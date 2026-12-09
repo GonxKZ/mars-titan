@@ -1543,7 +1543,7 @@ def test_mcs_scale_relative_deduplication_extreme_scales() -> None:
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     t_len=st.integers(min_value=4, max_value=14),
     kernel_size=st.integers(min_value=1, max_value=6),
@@ -1566,7 +1566,7 @@ def test_prop_dlinear_left_ma_exact_causality(
     assert float((se_a[:, :, : t0 + 1] - se_b[:, :, : t0 + 1]).abs().max().item()) == 0.0
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     scale=st.floats(min_value=1e-4, max_value=1e3, allow_nan=False, allow_infinity=False),
     seed=st.integers(min_value=0, max_value=10_000),
@@ -1586,7 +1586,7 @@ def test_prop_monotone_quantile19_head_never_crosses(scale: float, seed: int, n_
     assert bool(((q19[..., 1:] - q19[..., :-1]) >= 0.0).all().item())
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     t_len=st.integers(min_value=4, max_value=14),
     win=st.one_of(st.none(), st.integers(min_value=1, max_value=8)),
@@ -1608,7 +1608,7 @@ def test_prop_causal_scale_only_rms_strict_prefix_invariance(
     assert bool((sc_a > 0.0).all().item())
 
 
-@settings(max_examples=40, derandomize=True, deadline=None)
+@settings(max_examples=40, derandomize=True, deadline=None, database=None)
 @given(
     offset_ns=st.integers(min_value=-10 * NS_PER_DAY, max_value=10 * NS_PER_DAY),
 )
@@ -1624,7 +1624,7 @@ def test_prop_kronos_quarantine_exact_nanosecond_boundary(offset_ns: int) -> Non
         assert rec.permitted is True and rec.min_decision_ts_ns == ts
 
 
-@settings(max_examples=15, derandomize=True, deadline=None)
+@settings(max_examples=15, derandomize=True, deadline=None, database=None)
 @given(
     perm_idx=st.permutations([0, 1, 2, 3, 4, 5]),
     seed=st.integers(min_value=0, max_value=5_000),
@@ -1649,7 +1649,7 @@ def test_prop_master_fm8_isolation_arbitrary_asset_permutations(
     assert bool(torch.isnan(out_b[:, non_us]).all().item())
 
 
-@settings(max_examples=15, derandomize=True, deadline=None)
+@settings(max_examples=15, derandomize=True, deadline=None, database=None)
 @given(
     s_blocks=st.sampled_from([4, 6, 8]),
     bad_val=st.sampled_from([float("nan"), float("inf"), float("-inf")]),

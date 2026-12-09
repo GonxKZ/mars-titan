@@ -29,6 +29,7 @@ import hashlib
 import json
 import math
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import Any
 
 import numpy as np
@@ -47,15 +48,24 @@ def _require(condition: bool, message: str) -> None:
 
 
 def _canonical_json(obj: Any) -> str:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(
+        obj,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
 
 
 def _finite_sample_quantile(scores: np.ndarray, nominal: float) -> float:
     arr = np.sort(np.asarray(scores, dtype=np.float64))
     n = int(arr.size)
     _require(n > 0, "Se requiere al menos una puntuación de calibración")
-    rank = math.ceil((n + 1) * nominal)
-    return float(arr[-1]) if rank > n else float(arr[rank - 1])
+    _require(bool(np.isfinite(arr).all()), "Las puntuaciones de calibración deben ser finitas")
+    nom_f = float(nominal)
+    _require(math.isfinite(nom_f) and 0.0 < nom_f <= 1.0, "nominal debe estar en (0, 1]")
+    rank = math.ceil((n + 1) * Fraction(str(nom_f)))
+    return float(arr[-1]) if rank > n else float(arr[max(rank - 1, 0)])
 
 
 def _interval_indices(
@@ -113,13 +123,137 @@ def _compute_row_scale(
     return np.clip(raw_h, scale_floor, scale_ceiling)
 
 
-def _enforce_monotone_quantiles(q: np.ndarray) -> np.ndarray:
-    """Garantiza cuantiles no decrecientes por fila sin alterar la mediana."""
+def _pava_nondecreasing_1d(values: np.ndarray) -> np.ndarray:
+    """Exact O(K) unweighted Pool-Adjacent-Violators Euclidean isotonic projection."""
+    n = int(values.size)
+    if n <= 1:
+        return np.array(values, dtype=np.float64, copy=True)
+    sums: list[float] = []
+    counts: list[int] = []
+    for v in values.tolist():
+        sums.append(float(v))
+        counts.append(1)
+        while len(sums) >= 2 and (sums[-2] / counts[-2]) > (sums[-1] / counts[-1]):
+            sums[-2] += sums[-1]
+            counts[-2] += counts[-1]
+            sums.pop()
+            counts.pop()
+    out = np.empty(n, dtype=np.float64)
+    pos = 0
+    for s_val, cnt in zip(sums, counts, strict=True):
+        out[pos : pos + cnt] = s_val / cnt
+        pos += cnt
+    return out
+
+
+def _validate_strictly_increasing_levels(
+    levels: tuple[float, ...] | list[float],
+) -> tuple[float, ...]:
+    """Validate finite, strictly increasing quantile levels inside `(0, 1)`."""
+    levels_t = tuple(float(v) for v in levels)
+    _require(
+        len(levels_t) >= 1 and all(math.isfinite(v) and 0.0 < v < 1.0 for v in levels_t),
+        "levels debe contener niveles finitos estrictamente crecientes en (0, 1)",
+    )
+    for i in range(1, len(levels_t)):
+        _require(
+            levels_t[i] > levels_t[i - 1],
+            "levels debe contener niveles finitos estrictamente crecientes en (0, 1)",
+        )
+    return levels_t
+
+
+def _validate_pid_hyperparams(
+    *,
+    scale_mode: str,
+    kp: float,
+    ki: float,
+    kd: float,
+    c_sat: float,
+    err_decay: float,
+    ema_fast_alpha: float,
+    ema_slow_alpha: float,
+    q_min: float,
+    q_max: float,
+) -> tuple[float, float]:
+    """Validate NormalizedConformalPID hyperparameters consistently across start() & restore()."""
+    _require(scale_mode in SCALE_MODES, f"scale_mode inválido: {scale_mode!r}")
+    _require(
+        math.isfinite(float(kp))
+        and math.isfinite(float(ki))
+        and math.isfinite(float(kd))
+        and math.isfinite(float(c_sat))
+        and math.isfinite(float(err_decay))
+        and math.isfinite(float(ema_fast_alpha))
+        and math.isfinite(float(ema_slow_alpha))
+        and float(kp) >= 0.0
+        and float(ki) >= 0.0
+        and float(kd) >= 0.0
+        and float(c_sat) > 0.0
+        and 0.0 < float(err_decay) <= 1.0
+        and 0.0 < float(ema_fast_alpha) <= 1.0
+        and 0.0 < float(ema_slow_alpha) <= 1.0,
+        "Parámetros PID inválidos",
+    )
+    q_min_f = float(q_min)
+    q_max_f = float(q_max)
+    _require(
+        math.isfinite(q_min_f) and math.isfinite(q_max_f) and q_min_f <= q_max_f,
+        f"q_min ({q_min}) debe ser finito y <= q_max ({q_max})",
+    )
+    return q_min_f, q_max_f
+
+
+def _enforce_monotone_quantiles(
+    q: np.ndarray,
+    *,
+    median_idx: int | None = None,
+    levels: tuple[float, ...] | list[float] | None = None,
+) -> np.ndarray:
+    """Garantiza cuantiles no decrecientes vía proyección isotónica PAV preservando la mediana."""
     out = np.array(q, dtype=np.float64, copy=True)
-    # Reordenación exacta fila a fila solo en filas con cruce (<0.1% típico)
-    crossed = np.any(np.diff(out, axis=1) < 0.0, axis=1)
-    if np.any(crossed):
-        out[crossed] = np.sort(out[crossed], axis=1)
+    _require(
+        bool(np.isfinite(out).all()),
+        "quantiles debe contener solo valores finitos",
+    )
+    n_cols = int(out.shape[1]) if out.ndim == 2 else 0
+    if n_cols <= 1:
+        return out
+    if median_idx is not None:
+        _require(
+            type(median_idx) is int and 0 <= median_idx < n_cols,
+            f"median_idx inválido ({median_idx}) para {n_cols} columnas",
+        )
+        if levels is not None:
+            levels_v = _validate_strictly_increasing_levels(levels)
+            _require(
+                len(levels_v) == n_cols,
+                f"levels debe tener longitud {n_cols}, recibido {len(levels_v)}",
+            )
+        pivot: int | None = int(median_idx)
+    elif levels is not None:
+        levels_v = _validate_strictly_increasing_levels(levels)
+        _require(
+            len(levels_v) == n_cols,
+            f"levels debe tener longitud {n_cols}, recibido {len(levels_v)}",
+        )
+        med_matches = [i for i, lv in enumerate(levels_v) if abs(lv - 0.5) < 1e-6]
+        pivot = med_matches[0] if len(med_matches) == 1 else None
+    else:
+        pivot = (n_cols // 2) if (n_cols % 2 == 1) else None
+
+    crossed_idx = np.flatnonzero(np.any(np.diff(out, axis=1) < 0.0, axis=1))
+    for r_idx in crossed_idx.tolist():
+        row = out[r_idx]
+        if pivot is not None:
+            med = float(row[pivot])
+            if pivot > 0:
+                out[r_idx, :pivot] = np.minimum(_pava_nondecreasing_1d(row[:pivot]), med)
+            out[r_idx, pivot] = med
+            if pivot + 1 < n_cols:
+                out[r_idx, pivot + 1 :] = np.maximum(_pava_nondecreasing_1d(row[pivot + 1 :]), med)
+        else:
+            out[r_idx] = _pava_nondecreasing_1d(row)
     return out
 
 
@@ -203,15 +337,22 @@ class NormalizedConformalPID:
         q_max: float = 10.0,
     ) -> NormalizedConformalPID:
         """Ajusta la CQR normalizada inicial en calibración por grupo y nominal."""
-        _require(scale_mode in SCALE_MODES, f"scale_mode inválido: {scale_mode!r}")
-        _require(
-            kp >= 0.0 and ki >= 0.0 and kd >= 0.0 and c_sat > 0.0 and 0.0 < err_decay <= 1.0,
-            "Parámetros PID inválidos",
+        _validate_pid_hyperparams(
+            scale_mode=scale_mode,
+            kp=kp,
+            ki=ki,
+            kd=kd,
+            c_sat=c_sat,
+            err_decay=err_decay,
+            ema_fast_alpha=ema_fast_alpha,
+            ema_slow_alpha=ema_slow_alpha,
+            q_min=q_min,
+            q_max=q_max,
         )
         y = np.asarray(target, dtype=np.float64)
         q = np.asarray(quantiles, dtype=np.float64)
         g = np.asarray(groups).astype(str)
-        levels_t = tuple(float(v) for v in levels)
+        levels_t = _validate_strictly_increasing_levels(levels)
         nominals_t = tuple(float(v) for v in nominals)
         pairs = _interval_indices(levels_t, nominals_t)
         _require(
@@ -380,6 +521,7 @@ class NormalizedConformalPID:
         matures_at: int | None = None,
     ) -> tuple[np.ndarray, list[dict[str, Any]]]:
         """Madura cohortes pasadas, emite intervalos para la cohorte actual y encola su madurez."""
+        # Validación atómica COMPLETA antes de mutar ningún estado interno!
         _require(group in self.channels, f"Grupo desconocido en NormalizedConformalPID: {group!r}")
         now_us = int(prediction_at)
         _require(now_us < FINAL_TEST_START_US, "Violación del sello de 2024 en prediction_at")
@@ -388,10 +530,41 @@ class NormalizedConformalPID:
             prev_t is None or now_us >= prev_t,
             f"Orden cronológico violado en {group}: {now_us} < {prev_t}",
         )
+        q_in = np.asarray(quantiles, dtype=np.float64)
+        _require(
+            q_in.ndim == 2 and q_in.shape[1] == len(self.levels) and len(q_in) > 0,
+            "Dimensiones incompatibles de quantiles en emit_cohort",
+        )
+        _require(
+            bool(np.isfinite(q_in).all()),
+            "quantiles debe contener solo valores finitos",
+        )
+        if self.scale_mode != "width":
+            _require(
+                scales is not None and len(scales) == len(q_in),
+                f"scale_mode={self.scale_mode!r} requiere `scales` causal "
+                "con la misma longitud que quantiles",
+            )
+        mat_us: int | None = None
+        y_arr: np.ndarray | None = None
+        if matures_at is not None:
+            mat_us = int(matures_at)
+            _require(mat_us < FINAL_TEST_START_US, "Violación del sello de 2024 en matures_at")
+            _require(mat_us > now_us, "matures_at debe ser estrictamente posterior a prediction_at")
+        if target is not None:
+            y_arr = np.asarray(target, dtype=np.float64)
+            _require(
+                y_arr.ndim == 1 and len(y_arr) == len(q_in),
+                "target debe ser 1D con la misma longitud que quantiles",
+            )
+            _require(
+                bool(np.isfinite(y_arr).all()),
+                "target debe contener solo valores finitos",
+            )
+
         self.last_time_by_group[group] = now_us
 
         updates = self._mature_until(group, now_us)
-        q_in = np.asarray(quantiles, dtype=np.float64)
         q_out = q_in.copy()
         emitted_q = [self.current_q(group, j) for j in range(len(self.nominals))]
 
@@ -411,20 +584,16 @@ class NormalizedConformalPID:
             q_out[:, lo_i] = q_in[:, lo_i] - emitted_q[j] * s
             q_out[:, hi_i] = q_in[:, hi_i] + emitted_q[j] * s
 
-        q_out = _enforce_monotone_quantiles(q_out)
+        q_out = _enforce_monotone_quantiles(q_out, levels=self.levels)
         self.emissions_count += 1
 
-        if target is not None and matures_at is not None:
-            mat_us = int(matures_at)
-            _require(mat_us < FINAL_TEST_START_US, "Violación del sello de 2024 en matures_at")
-            _require(mat_us > now_us, "matures_at debe ser estrictamente posterior a prediction_at")
-            y = np.asarray(target, dtype=np.float64)
+        if y_arr is not None and mat_us is not None:
             miscovs: list[float] = []
             score_qs: list[float] = []
             for j, (nom, (lo_i, hi_i)) in enumerate(zip(self.nominals, self.pairs, strict=True)):
-                covered = (y >= q_out[:, lo_i]) & (y <= q_out[:, hi_i])
+                covered = (y_arr >= q_out[:, lo_i]) & (y_arr <= q_out[:, hi_i])
                 miscovs.append(float(1.0 - np.mean(covered)))
-                norm_sc = np.maximum(q_in[:, lo_i] - y, y - q_in[:, hi_i]) / s_list[j]
+                norm_sc = np.maximum(q_in[:, lo_i] - y_arr, y_arr - q_in[:, hi_i]) / s_list[j]
                 score_qs.append(float(np.quantile(norm_sc, nom)))
             self.pending.append(
                 dict(
@@ -465,13 +634,33 @@ class NormalizedConformalPID:
     @classmethod
     def restore(cls, state: dict[str, Any]) -> NormalizedConformalPID:
         _require(state.get("kind") == KIND, f"Estado incompatible: {state.get('kind')!r}")
-        levels = tuple(float(v) for v in state["levels"])
+        levels = _validate_strictly_increasing_levels(state["levels"])
         nominals = tuple(float(v) for v in state["nominals"])
+        scale_mode = str(state["scale_mode"])
+        kp_f = float(state["kp"])
+        ki_f = float(state["ki"])
+        kd_f = float(state["kd"])
+        c_sat_f = float(state["c_sat"])
+        err_decay_f = float(state["err_decay"])
+        ema_fast_f = float(state["ema_fast_alpha"])
+        ema_slow_f = float(state["ema_slow_alpha"])
+        q_min_f, q_max_f = _validate_pid_hyperparams(
+            scale_mode=scale_mode,
+            kp=kp_f,
+            ki=ki_f,
+            kd=kd_f,
+            c_sat=c_sat_f,
+            err_decay=err_decay_f,
+            ema_fast_alpha=ema_fast_f,
+            ema_slow_alpha=ema_slow_f,
+            q_min=float(state["q_min"]),
+            q_max=float(state["q_max"]),
+        )
         return cls(
             levels=levels,
             nominals=nominals,
             pairs=_interval_indices(levels, nominals),
-            scale_mode=str(state["scale_mode"]),
+            scale_mode=scale_mode,
             scale_floors={str(k): [float(x) for x in v] for k, v in state["scale_floors"].items()},
             scale_ceilings={
                 str(k): [float(x) for x in v] for k, v in state["scale_ceilings"].items()
@@ -479,15 +668,15 @@ class NormalizedConformalPID:
             hybrid_ratios={
                 str(k): [float(x) for x in v] for k, v in state["hybrid_ratios"].items()
             },
-            kp=float(state["kp"]),
-            ki=float(state["ki"]),
-            kd=float(state["kd"]),
-            c_sat=float(state["c_sat"]),
-            err_decay=float(state["err_decay"]),
-            ema_fast_alpha=float(state["ema_fast_alpha"]),
-            ema_slow_alpha=float(state["ema_slow_alpha"]),
-            q_min=float(state["q_min"]),
-            q_max=float(state["q_max"]),
+            kp=kp_f,
+            ki=ki_f,
+            kd=kd_f,
+            c_sat=c_sat_f,
+            err_decay=err_decay_f,
+            ema_fast_alpha=ema_fast_f,
+            ema_slow_alpha=ema_slow_f,
+            q_min=q_min_f,
+            q_max=q_max_f,
             channels={
                 str(g): [_ChannelState.from_dict(c) for c in chs]
                 for g, chs in state["channels"].items()

@@ -28,6 +28,17 @@ import torch
 import torch.nn as nn
 
 
+def _assert_strict_fp32_or_fp64(t: torch.Tensor | None, name: str) -> None:
+    """Enforce `#1934` strict IEEE FP32/FP64 policy (forbids bfloat16/float16/complex*)."""
+    if t is None:
+        return
+    if t.dtype not in (torch.float32, torch.float64):
+        raise TypeError(
+            f"STRICT_FP32_POLICY_VIOLATION (#1934): {name} forbids dtype {t.dtype}; "
+            "expected torch.float32 or torch.float64"
+        )
+
+
 def _apply_linear_neutralize_scaled(
     vec: torch.Tensor,
     *,
@@ -37,7 +48,7 @@ def _apply_linear_neutralize_scaled(
     denom: torch.Tensor | None,
     has_enough: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Scale-normalized linear ridge factor neutralization (exact up to `0.95 * FLT_MAX`)."""
+    """Scale-normalized FP64 ridge factor neutralization (exact up to `0.95 * FLT_MAX`)."""
     v = vec.float()
     flt_lim = 0.95 * float(torch.finfo(torch.float32).max)
     if mask_b is None:
@@ -49,11 +60,13 @@ def _apply_linear_neutralize_scaled(
         if x_aug is None or gram is None:
             r_s = v_dm_s
         else:
-            beta = torch.linalg.solve(gram, x_aug.T @ v_dm_s)
-            r_raw = v_dm_s - x_aug @ beta
-            r_s = r_raw - r_raw.mean()
+            v_dm64 = v_dm_s.to(dtype=torch.float64)
+            beta = torch.linalg.solve(gram, x_aug.T @ v_dm64)
+            r_raw = v_dm64 - x_aug @ beta
+            r_s = (r_raw - r_raw.mean()).to(dtype=torch.float32)
     else:
-        assert denom is not None
+        if denom is None:
+            raise RuntimeError("Invariant violation: denom must be provided when mask_b is set")
         v_clean = torch.where(mask_b, v, 0.0)
         v_max = v_clean.detach().abs().amax()
         v_has = torch.isfinite(v_max) & (v_max > 0.0)
@@ -63,10 +76,12 @@ def _apply_linear_neutralize_scaled(
         if x_aug is None or gram is None or has_enough is None:
             r_s = v_dm_s
         else:
-            beta = torch.linalg.solve(gram, x_aug.T @ v_dm_s)
-            r_raw = torch.where(mask_b, v_dm_s - x_aug @ beta, 0.0)
-            r_dm = torch.where(mask_b, r_raw - (r_raw.sum() / denom), 0.0)
-            r_s = torch.where(has_enough, r_dm, v_dm_s)
+            v_dm64 = v_dm_s.to(dtype=torch.float64)
+            denom64 = denom.to(dtype=torch.float64)
+            beta = torch.linalg.solve(gram, x_aug.T @ v_dm64)
+            r_raw = torch.where(mask_b, v_dm64 - x_aug @ beta, torch.zeros_like(v_dm64))
+            r_dm = torch.where(mask_b, r_raw - (r_raw.sum() / denom64), torch.zeros_like(r_raw))
+            r_s = torch.where(has_enough, r_dm.to(dtype=torch.float32), v_dm_s)
 
     r_max = r_s.detach().abs().amax()
     out_scale = torch.where(
@@ -166,40 +181,50 @@ def _unit_neutralize_with_exposures(
     ridge_lambda: float,
     mask_b: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Unit-scale differentiable ridge neutralization w.r.t. BOTH `v_s` and `exposures`."""
+    """Unit-scale FP64 differentiable ridge neutralization w.r.t. BOTH `v_s` and `exposures`."""
     n = int(v_s.shape[0])
-    x = torch.nan_to_num(exposures_f, nan=0.0, posinf=0.0, neginf=0.0)
+    v64 = v_s.to(dtype=torch.float64)
+    x64 = torch.nan_to_num(exposures_f.to(dtype=torch.float64), nan=0.0, posinf=0.0, neginf=0.0)
     if mask_b is None:
-        v_dm_s = v_s - v_s.mean()
-        if x.ndim == 2 and int(x.shape[0]) == n and n >= 8:
-            ones = torch.ones((n, 1), device=v_s.device, dtype=torch.float32)
-            x_aug = torch.cat([ones, x], dim=-1)
+        v_dm_s = v64 - v64.mean()
+        if x64.ndim == 2 and int(x64.shape[0]) == n and int(x64.shape[1]) > 0 and n >= 8:
+            col_max = x64.detach().abs().amax(dim=0, keepdim=True)
+            col_floor = torch.maximum(col_max.amax() * 1e-14, col_max.new_full((), 1e-15))
+            col_scale = torch.maximum(col_max, col_floor)
+            x_u = x64 / col_scale
+            ones = torch.ones((n, 1), device=v_s.device, dtype=torch.float64)
+            x_aug = torch.cat([ones, x_u], dim=-1)
             k = int(x_aug.shape[1])
-            pen = ridge_lambda * torch.eye(k, device=v_s.device, dtype=torch.float32)
+            pen = float(ridge_lambda) * torch.eye(k, device=v_s.device, dtype=torch.float64)
             pen[0, 0] = 0.0
             gram = x_aug.T @ x_aug + pen
             beta = torch.linalg.solve(gram, x_aug.T @ v_dm_s)
             r_raw = v_dm_s - x_aug @ beta
-            return r_raw - r_raw.mean()
-        return v_dm_s
-    m_f = mask_b.to(dtype=torch.float32)
+            return (r_raw - r_raw.mean()).to(dtype=torch.float32)
+        return v_dm_s.to(dtype=torch.float32)
+    m_f = mask_b.to(dtype=torch.float64)
     cnt = m_f.sum()
     denom = cnt.clamp_min(1.0)
-    v_clean = torch.where(mask_b, v_s, 0.0)
-    v_dm_s = torch.where(mask_b, v_clean - (v_clean.sum() / denom), 0.0)
-    if x.ndim == 2 and int(x.shape[0]) == n and n >= 8:
+    v_clean = torch.where(mask_b, v64, torch.zeros_like(v64))
+    v_dm_s = torch.where(mask_b, v_clean - (v_clean.sum() / denom), torch.zeros_like(v64))
+    if x64.ndim == 2 and int(x64.shape[0]) == n and int(x64.shape[1]) > 0 and n >= 8:
         m_col = m_f.unsqueeze(-1)
-        x_aug = torch.cat([m_col, x * m_col], dim=-1)
+        x_masked = x64 * m_col
+        col_max = x_masked.detach().abs().amax(dim=0, keepdim=True)
+        col_floor = torch.maximum(col_max.amax() * 1e-14, col_max.new_full((), 1e-15))
+        col_scale = torch.maximum(col_max, col_floor)
+        x_u = x_masked / col_scale
+        x_aug = torch.cat([m_col, x_u], dim=-1)
         k = int(x_aug.shape[1])
-        pen = ridge_lambda * torch.eye(k, device=v_s.device, dtype=torch.float32)
+        pen = float(ridge_lambda) * torch.eye(k, device=v_s.device, dtype=torch.float64)
         has_enough = cnt >= 8.0
         pen[0, 0] = torch.where(has_enough, pen.new_zeros(()), pen.new_ones(()))
         gram = x_aug.T @ x_aug + pen
         beta = torch.linalg.solve(gram, x_aug.T @ v_dm_s)
-        r_raw = torch.where(mask_b, v_dm_s - x_aug @ beta, 0.0)
-        r_dm = torch.where(mask_b, r_raw - (r_raw.sum() / denom), 0.0)
-        return torch.where(has_enough, r_dm, v_dm_s)
-    return v_dm_s
+        r_raw = torch.where(mask_b, v_dm_s - x_aug @ beta, torch.zeros_like(v_dm_s))
+        r_dm = torch.where(mask_b, r_raw - (r_raw.sum() / denom), torch.zeros_like(r_raw))
+        return torch.where(has_enough, r_dm, v_dm_s).to(dtype=torch.float32)
+    return v_dm_s.to(dtype=torch.float32)
 
 
 class _ScaledNeutralizeWithExpGradFn(torch.autograd.Function):
@@ -323,6 +348,8 @@ def differentiable_factor_neutralize_fp32(
     (`_ScaledNeutralizeWithExpGradFn`) paths, preserving exact FP32 residuals & gradients up
     to `0.95 * FLT_MAX` (e.g. `2e38 * x -> 6.667e37`) with ZERO intermediate overflow!
     """
+    _assert_strict_fp32_or_fp64(pred, "pred")
+    _assert_strict_fp32_or_fp64(exposures, "exposures")
     p = pred.float()
     n = int(p.shape[0])
     exp_needs_grad = bool(exposures is not None and exposures.requires_grad)
@@ -343,13 +370,20 @@ def differentiable_factor_neutralize_fp32(
             exposures is not None
             and exposures.ndim == 2
             and int(exposures.shape[0]) == n
+            and int(exposures.shape[1]) > 0
             and n >= 8
         ):
-            x = torch.nan_to_num(exposures.float(), nan=0.0, posinf=0.0, neginf=0.0)
-            ones = torch.ones((n, 1), device=p.device, dtype=torch.float32)
-            x_aug = torch.cat([ones, x], dim=-1)  # [N, K+1]
+            x64 = torch.nan_to_num(
+                exposures.to(dtype=torch.float64), nan=0.0, posinf=0.0, neginf=0.0
+            )
+            col_max = x64.detach().abs().amax(dim=0, keepdim=True)
+            col_floor = torch.maximum(col_max.amax() * 1e-14, col_max.new_full((), 1e-15))
+            col_scale = torch.maximum(col_max, col_floor)
+            x_u = x64 / col_scale
+            ones = torch.ones((n, 1), device=p.device, dtype=torch.float64)
+            x_aug = torch.cat([ones, x_u], dim=-1)  # [N, K+1] in FP64
             k = int(x_aug.shape[1])
-            pen = ridge_lambda * torch.eye(k, device=p.device, dtype=torch.float32)
+            pen = float(ridge_lambda) * torch.eye(k, device=p.device, dtype=torch.float64)
             pen[0, 0] = 0.0  # Unpenalized intercept guarantees exact shift invariance
             gram = x_aug.T @ x_aug + pen
     else:
@@ -360,13 +394,21 @@ def differentiable_factor_neutralize_fp32(
             exposures is not None
             and exposures.ndim == 2
             and int(exposures.shape[0]) == n
+            and int(exposures.shape[1]) > 0
             and n >= 8
         ):
-            x = torch.nan_to_num(exposures.float(), nan=0.0, posinf=0.0, neginf=0.0)
-            m_col = m_f.unsqueeze(-1)
-            x_aug = torch.cat([m_col, x * m_col], dim=-1)  # [N, K+1]; masked rows are identically 0
+            x64 = torch.nan_to_num(
+                exposures.to(dtype=torch.float64), nan=0.0, posinf=0.0, neginf=0.0
+            )
+            m_col64 = mask_b.to(dtype=torch.float64).unsqueeze(-1)
+            x_masked = x64 * m_col64
+            col_max = x_masked.detach().abs().amax(dim=0, keepdim=True)
+            col_floor = torch.maximum(col_max.amax() * 1e-14, col_max.new_full((), 1e-15))
+            col_scale = torch.maximum(col_max, col_floor)
+            x_u = x_masked / col_scale
+            x_aug = torch.cat([m_col64, x_u], dim=-1)  # [N, K+1] in FP64; masked rows are 0
             k = int(x_aug.shape[1])
-            pen = ridge_lambda * torch.eye(k, device=p.device, dtype=torch.float32)
+            pen = float(ridge_lambda) * torch.eye(k, device=p.device, dtype=torch.float64)
             has_enough = cnt >= 8.0
             pen[0, 0] = torch.where(has_enough, pen.new_zeros(()), pen.new_ones(()))
             gram = x_aug.T @ x_aug + pen
@@ -387,19 +429,46 @@ def differentiable_unit_l1_weights(
     eps: float = 1e-6,
     mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Exact differentiable dollar-neutral unit-L1 portfolio weights (0-sync masked support)."""
-    a = alpha.float()
+    """Exact differentiable dollar-neutral unit-L1 portfolio weights (0-sync, overflow-proof)."""
+    _assert_strict_fp32_or_fp64(alpha, "alpha")
+    orig_dtype = alpha.dtype
+    a64 = alpha.to(dtype=torch.float64)
+    if a64.numel() == 0:
+        return torch.zeros_like(alpha)
+    eps_f = float(eps)
     if mask is None:
-        a_dm = a - a.mean()
-        l1 = a_dm.abs().sum().clamp_min(eps)
-        return a_dm / l1
-    m_b = mask.to(device=a.device, dtype=torch.bool).reshape(-1)
-    m_f = m_b.to(dtype=torch.float32)
-    a_clean = torch.where(m_b, a, 0.0)
-    a_mean = a_clean.sum() / m_f.sum().clamp_min(1.0)
-    a_dm = torch.where(m_b, a_clean - a_mean, 0.0)
-    l1 = a_dm.abs().sum().clamp_min(eps)
-    return a_dm / l1
+        a_max = a64.detach().abs().amax()
+        has_a = torch.isfinite(a_max) & (a_max > 0.0)
+        a_scale = torch.where(has_a, a_max.clamp_min(1e-150), torch.ones_like(a_max))
+        a_u = a64 / a_scale
+        a_dm_u = a_u - a_u.mean()
+        l1_u = a_dm_u.abs().sum()
+        # Overflow-proof comparison l1_u * a_scale >= eps_f without multiplying a_scale into bwd!
+        use_l1 = has_a & (l1_u > 0.0) & (l1_u >= (eps_f / a_scale))
+        w_norm = a_dm_u / l1_u.clamp_min(1e-30)
+        n_f = float(a64.numel())
+        a_dm_raw = a64 - (a64 / n_f).sum()
+        a_dm_raw_safe = torch.where(use_l1, torch.zeros_like(a_dm_raw), a_dm_raw)
+        w_eps = a_dm_raw_safe / eps_f
+        return torch.where(use_l1, w_norm, w_eps).to(dtype=orig_dtype)
+    m_b = mask.to(device=a64.device, dtype=torch.bool).reshape(-1)
+    m_f = m_b.to(dtype=torch.float64)
+    cnt_f = m_f.sum().clamp_min(1.0)
+    a_clean = torch.where(m_b, a64, torch.zeros_like(a64))
+    a_max = a_clean.detach().abs().amax()
+    has_a = torch.isfinite(a_max) & (a_max > 0.0)
+    a_scale = torch.where(has_a, a_max.clamp_min(1e-150), torch.ones_like(a_max))
+    a_u = a_clean / a_scale
+    a_mean_u = a_u.sum() / cnt_f
+    a_dm_u = torch.where(m_b, a_u - a_mean_u, torch.zeros_like(a64))
+    l1_u = a_dm_u.abs().sum()
+    use_l1 = has_a & (l1_u > 0.0) & (l1_u >= (eps_f / a_scale))
+    w_norm = a_dm_u / l1_u.clamp_min(1e-30)
+    a_mean_raw = (a_clean / cnt_f).sum()
+    a_dm_raw = torch.where(m_b, a_clean - a_mean_raw, torch.zeros_like(a64))
+    a_dm_raw_safe = torch.where(use_l1, torch.zeros_like(a_dm_raw), a_dm_raw)
+    w_eps = a_dm_raw_safe / eps_f
+    return torch.where(use_l1, w_norm, w_eps).to(dtype=orig_dtype)
 
 
 def _turnover_with_sorted(
@@ -420,6 +489,8 @@ def _turnover_with_sorted(
         or w_prev.numel() == 0
     ):
         return w_curr.abs().sum()
+    if w_curr.numel() == 0 or aid_curr.numel() == 0 or aid_curr_s.numel() == 0:
+        return w_prev.abs().sum()
 
     idx = torch.searchsorted(aid_prev_s, aid_curr)
     idx_c = idx.clamp(max=max(int(aid_prev_s.numel()) - 1, 0))
@@ -441,8 +512,12 @@ def differentiable_asset_turnover(
     aid_prev: torch.Tensor | None,
 ) -> torch.Tensor:
     """Exact differentiable asset-aligned two-way turnover between consecutive sessions."""
+    _assert_strict_fp32_or_fp64(w_curr, "w_curr")
+    _assert_strict_fp32_or_fp64(w_prev, "w_prev")
     if w_prev is None or aid_prev is None or w_prev.numel() == 0:
         return w_curr.abs().sum()
+    if w_curr.numel() == 0 or aid_curr.numel() == 0:
+        return w_prev.abs().sum()
 
     order_p = torch.argsort(aid_prev)
     aid_p_s = aid_prev[order_p]
@@ -507,7 +582,25 @@ class DecisionFocusedNetSharpeLoss(nn.Module):
         """Compute differentiable net-return trajectory & Sharpe/Sortino loss (zero host syncs)."""
         w_len = len(preds)
         if w_len < 2:
-            zero = preds[0].new_tensor(0.0) if w_len > 0 else torch.tensor(0.0)
+            if w_len == 1:
+                _assert_strict_fp32_or_fp64(preds[0], "preds[0]")
+                _assert_strict_fp32_or_fp64(targets[0], "targets[0]")
+                _assert_strict_fp32_or_fp64(exposures[0], "exposures[0]")
+                p0 = preds[0].float()
+                m0 = masks[0] if (masks is not None and masks[0] is not None) else None
+                if m0 is not None:
+                    m0_b = m0.to(device=p0.device, dtype=torch.bool).reshape(-1)
+                    p0 = torch.where(m0_b, p0, torch.zeros_like(p0))
+                p0_safe = torch.where(torch.isfinite(p0), p0, torch.zeros_like(p0))
+                loss_zero = p0_safe.sum() * 0.0
+                zero_det = loss_zero.detach()
+                return {
+                    "loss": loss_zero,
+                    "window_sharpe": zero_det,
+                    "mean_net_bps": zero_det,
+                    "mean_turnover": zero_det,
+                }
+            zero = torch.tensor(0.0, dtype=torch.float32)
             return {
                 "loss": zero,
                 "window_sharpe": zero,
@@ -525,6 +618,9 @@ class DecisionFocusedNetSharpeLoss(nn.Module):
         has_prev: torch.Tensor | None = None
 
         for i in range(w_len):
+            _assert_strict_fp32_or_fp64(preds[i], f"preds[{i}]")
+            _assert_strict_fp32_or_fp64(targets[i], f"targets[{i}]")
+            _assert_strict_fp32_or_fp64(exposures[i], f"exposures[{i}]")
             p = preds[i].float()
             y = targets[i].float()
             aid = asset_ids[i]
@@ -630,7 +726,10 @@ class DecisionFocusedNetSharpeLoss(nn.Module):
                 w_prev, aid_prev, aid_prev_s, w_prev_s = w_t, aid_eff, aid_c_s, w_c_s
                 has_prev = sess_ok
             else:
-                assert aid_prev is not None and aid_prev_s is not None and w_prev_s is not None
+                if aid_prev is None or aid_prev_s is None or w_prev_s is None:
+                    raise RuntimeError(
+                        "Invariant violation: aid_prev, aid_prev_s, and w_prev_s must be set"
+                    )
                 n_max = max(int(w_t.shape[0]), int(w_prev.shape[0]))
                 wc_p, ac_p, acs_p, wcs_p = _pad_portfolio_state(w_t, aid_eff, aid_c_s, w_c_s, n_max)
                 wp_p, ap_p, aps_p, wps_p = _pad_portfolio_state(

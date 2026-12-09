@@ -665,7 +665,7 @@ def test_dated_cn_stamp_duty_step_2023_08_27_vs_2023_08_28() -> None:
 # ---------------------------------------------------------------------------
 
 
-@settings(derandomize=True, max_examples=40, deadline=None)
+@settings(derandomize=True, max_examples=40, deadline=None, database=None)
 @given(
     n_unique=st.integers(min_value=20, max_value=300),
     n_dup_add=st.integers(min_value=0, max_value=100),
@@ -755,7 +755,7 @@ def test_prop_neff_monotonicity_and_cross_dataset_overlap_invariance(
     assert b_absent.n_eff_total <= b_stale.n_eff_total <= b_no_dup.n_eff_total + 1e-12
 
 
-@settings(derandomize=True, max_examples=40, deadline=None)
+@settings(derandomize=True, max_examples=40, deadline=None, database=None)
 @given(
     n_dim=st.integers(min_value=2, max_value=25),
     rho=st.floats(min_value=0.0, max_value=0.999, allow_nan=False, allow_infinity=False),
@@ -773,7 +773,7 @@ def test_prop_participation_ratio_exact_closed_form_and_scale_invariance(
     assert 1.0 <= pr <= float(n_dim)
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     n_lo=st.integers(min_value=500, max_value=50_000),
     n_add=st.integers(min_value=1, max_value=200_000),
@@ -821,7 +821,7 @@ def test_prop_autosizer_joint_monotonicity_vram_safety_and_5_family_closure(
             sizer.size_family(bad_fam, b_lo, hardware=hw)
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     offset_days=st.integers(min_value=-500, max_value=500),
     split_b=st.sampled_from(("val", "cal", "eval", "mode_b_holdout")),
@@ -905,7 +905,7 @@ def test_prop_cross_dataset_zero_double_count_and_split_isolation(
             aud.audit_two_dataset_overlap_and_splits([ob1], [ob2_leak])
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     days_before_cutoff=st.integers(min_value=1, max_value=3000),
 )
@@ -939,7 +939,7 @@ def test_prop_knowledge_cutoff_fail_closed_rejection(days_before_cutoff: int) ->
     assert rep_post.passed
 
 
-@settings(derandomize=True, max_examples=35, deadline=None)
+@settings(derandomize=True, max_examples=35, deadline=None, database=None)
 @given(
     day_offset=st.integers(min_value=-300, max_value=300),
 )
@@ -953,7 +953,7 @@ def test_prop_cn_stamp_duty_dated_step_invariant(day_offset: int) -> None:
     assert math.isclose(res_buy.stamp_duty_bps, 0.0, abs_tol=1e-12)
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     n_cal_sessions=st.integers(min_value=1, max_value=10_000),
     market=st.sampled_from((MarketId.US_EQ, MarketId.CN_A, MarketId.CRYPTO_24X7)),
@@ -993,7 +993,7 @@ def test_prop_stage5_h1y_always_honest_uncertified_abstain(
     )
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     scale_exp=st.integers(min_value=-450, max_value=450),
 )
@@ -2364,7 +2364,7 @@ def test_p1_1_p1_2_p1_3_p1_4_mixed_scales_var05_input_hygiene_and_tz_costs() -> 
     assert "mode_b_live_2024_plus" in rep_b.by_period
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     scale_exp=st.integers(min_value=-400, max_value=1000),
     rho=st.floats(min_value=0.0, max_value=0.95, allow_nan=False, allow_infinity=False),

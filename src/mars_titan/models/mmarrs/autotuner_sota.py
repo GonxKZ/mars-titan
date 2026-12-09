@@ -252,10 +252,11 @@ class ParamSpec:
 
 @dataclass(frozen=True)
 class SearchSpaceSpec:
-    """Contrato inmutable del espacio de búsqueda para cualquiera de las 4 familias Titans."""
+    """Contrato inmutable del espacio de búsqueda para cualquiera de las familias Titans."""
 
     params: tuple[ParamSpec, ...]
     sealed_test_start_year: int = 2024
+    simplex_constraints: tuple[tuple[tuple[str, ...], tuple[float, ...]], ...] = ()
 
     def __post_init__(self) -> None:
         if not self.params:
@@ -276,8 +277,25 @@ class SearchSpaceSpec:
                 return p
         raise KeyError(f"Parámetro desconocido {name!r}")
 
+    def project_constraints(self, cand: Mapping[str, Any]) -> dict[str, Any]:
+        out = dict(cand)
+        for s_names, s_floors in self.simplex_constraints:
+            fl = [float(f) for f in s_floors]
+            slack = 1.0 - math.fsum(fl)
+            excess = [max(0.0, float(out[nm]) - fl_j) for nm, fl_j in zip(s_names, fl, strict=True)]
+            tot_ex = math.fsum(excess)
+            if tot_ex > 1e-12:
+                ws = [fl_j + slack * (ex / tot_ex) for fl_j, ex in zip(fl, excess, strict=True)]
+            else:
+                ws = [fl_j + slack / float(len(fl)) for fl_j in fl]
+            ws[-1] = max(fl[-1], ws[-1] + (1.0 - math.fsum(ws)))
+            for nm, wv in zip(s_names, ws, strict=True):
+                out[nm] = float(wv)
+        return out
+
     def sample_random(self, rng: np.random.Generator) -> dict[str, Any]:
-        return {p.name: p.sample_random(rng) for p in self.params}
+        raw = {p.name: p.sample_random(rng) for p in self.params}
+        return self.project_constraints(raw)
 
     def validate_params(self, params: Mapping[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -300,6 +318,15 @@ class SearchSpaceSpec:
                 if not math.isfinite(fv) or fv < float(p.low) - 1e-12 or fv > float(p.high) + 1e-12:
                     raise ValueError(f"{p.name}={val!r} fuera del rango [{p.low}, {p.high}]")
                 out[p.name] = int(round(fv)) if p.kind == "int" else fv
+        for s_names, s_floors in self.simplex_constraints:
+            s_vals = [float(out[nm]) for nm in s_names]
+            for nm, sv, sf in zip(s_names, s_vals, s_floors, strict=True):
+                if not math.isfinite(sv) or sv < float(sf) - 1e-6:
+                    raise ValueError(f"Simplex floor violated on {nm}={sv} < {sf}")
+            if abs(math.fsum(s_vals) - 1.0) > 1e-5:
+                raise ValueError(
+                    f"Simplex unit-sum violated on {s_names}: sum={math.fsum(s_vals):.6f} != 1.0"
+                )
         return out
 
     def to_dict(self) -> dict[str, Any]:
@@ -328,6 +355,49 @@ class SearchSpaceSpec:
                 ParamSpec("w_sharpe", "log_float", low=0.05, high=1.0),
                 ParamSpec("w_energy", "log_float", low=0.05, high=1.0),
             ),
+        )
+
+    @classmethod
+    def v15_family_space(
+        cls,
+        family_id: str = "F5",
+        *,
+        sealed_test_start_year: int = 2024,
+    ) -> SearchSpaceSpec:
+        """Puente limpio hacia el espacio V15 Wave-3/4/SSA/HED para `F1..F5` (`d_base=64`)."""
+        from mars_titan.v15.tier_b.v15_hpo_and_scaling_verifier import (
+            build_v15_family_search_space,
+        )
+
+        v15_axes = build_v15_family_search_space(family_id)  # validates F1..F5 fail-closed
+        converted: list[ParamSpec] = []
+        simplex_blocks: list[tuple[tuple[str, ...], tuple[float, ...]]] = []
+        for ax in v15_axes:
+            if ax.kind == "simplex_block":
+                fl_sum = math.fsum(ax.simplex_floors)
+                slack = 1.0 - fl_sum
+                for s_name, s_floor in zip(ax.simplex_names, ax.simplex_floors, strict=True):
+                    converted.append(
+                        ParamSpec(
+                            s_name,
+                            "float",
+                            low=float(s_floor),
+                            high=float(s_floor) + slack,
+                        )
+                    )
+                simplex_blocks.append((tuple(ax.simplex_names), tuple(ax.simplex_floors)))
+            elif ax.kind == "categorical":
+                converted.append(ParamSpec(ax.name, "categorical", choices=ax.choices))
+            elif ax.kind == "int":
+                converted.append(ParamSpec(ax.name, "int", low=ax.low, high=ax.high))
+            elif ax.kind == "log_float":
+                converted.append(ParamSpec(ax.name, "log_float", low=ax.low, high=ax.high))
+            else:
+                converted.append(ParamSpec(ax.name, "float", low=ax.low, high=ax.high))
+        return cls(
+            sealed_test_start_year=sealed_test_start_year,
+            params=tuple(converted),
+            simplex_constraints=tuple(simplex_blocks),
         )
 
 
@@ -677,6 +747,7 @@ class TPEHyperbandAutoTuner:
         n_ei_candidates: int = 48,
         exploration_beta: float = 1.5,
         min_trials_for_pruning: int | None = None,
+        fidelity_pure_surrogate: bool = False,
         seed: int = 42,
     ) -> None:
         if min_resource < 1 or max_resource < min_resource:
@@ -701,8 +772,10 @@ class TPEHyperbandAutoTuner:
         self.min_trials_for_pruning = int(
             min_trials_for_pruning if min_trials_for_pruning is not None else reduction_factor
         )
+        self.fidelity_pure_surrogate = bool(fidelity_pure_surrogate)
         self.seed = int(seed)
         self._rng = np.random.default_rng(self.seed)
+        self._cliff_probe_evals: int = 0
 
         rungs: list[int] = []
         r = self.min_resource
@@ -735,7 +808,12 @@ class TPEHyperbandAutoTuner:
                 bins = (np.arange(n, dtype=np.float64) + self._rng.uniform(0.0, 1.0, size=n)) / n
                 order = self._rng.permutation(n)
                 columns[spec.name] = [spec.from_unit(float(bins[int(i)])) for i in order]
-        return [{spec.name: columns[spec.name][i] for spec in self.space.params} for i in range(n)]
+        return [
+            self.space.project_constraints(
+                {spec.name: columns[spec.name][i] for spec in self.space.params}
+            )
+            for i in range(n)
+        ]
 
     @property
     def n_total_trials(self) -> int:
@@ -791,13 +869,19 @@ class TPEHyperbandAutoTuner:
                     pruned_or_partial.append((float(s), rec.params))
 
         total_obs = len(completed) + len(pruned_or_partial)
-        if total_obs < max(self.n_startup_trials, 4):
-            return self.space.sample_random(self._rng)
-
-        # Ordenar completados arriba y podados en el grupo inferior (apple-to-apple en max_resource)
-        completed.sort(key=lambda item: item[0], reverse=True)
-        pruned_or_partial.sort(key=lambda item: item[0], reverse=True)
-        ranked = completed + pruned_or_partial
+        min_startup = max(self.n_startup_trials, 4)
+        if self.fidelity_pure_surrogate:
+            if len(completed) < min_startup:
+                return self.space.sample_random(self._rng)
+            completed.sort(key=lambda item: item[0], reverse=True)
+            ranked = completed
+            total_obs = len(ranked)
+        else:
+            if total_obs < min_startup:
+                return self.space.sample_random(self._rng)
+            completed.sort(key=lambda item: item[0], reverse=True)
+            pruned_or_partial.sort(key=lambda item: item[0], reverse=True)
+            ranked = completed + pruned_or_partial
 
         n_good = max(2, min(total_obs - 2, int(math.ceil(self.tpe_gamma * total_obs))))
         good_params = [p for _, p in ranked[:n_good]]
@@ -868,7 +952,7 @@ class TPEHyperbandAutoTuner:
                         cv = src_p[sp.name]
                     cand_cats[sp.name].append(cv)
                     cand[sp.name] = cv
-            cand_dicts.append(cand)
+            cand_dicts.append(self.space.project_constraints(cand))
 
         # Evaluar log l(z) - log g(z) usando núcleo producto multivariado
         prior_density = 1.0
@@ -1043,33 +1127,59 @@ class TPEHyperbandAutoTuner:
         n_failed = sum(1 for r in self._ledger if r.status == "failed")
 
         all_scores = [r.score for r in self._ledger]
-        haircut = compute_multiplicity_haircut(all_scores, n_total_trials=n_total)
+        n_honest = max(n_total + self._cliff_probe_evals, 1)
+        haircut = compute_multiplicity_haircut(all_scores, n_total_trials=n_honest)
         best = self._best_trial()
 
         if best is not None and best.returns is not None:
+            best_arr = np.asarray(best.returns, dtype=np.float64)
+            best_arr = best_arr[np.isfinite(best_arr)]
+            best_len = int(best_arr.size)
             emp_sharpes: list[float] = []
+            full_ret_cols: list[np.ndarray] = []
             for rec in self._ledger:
                 if rec.returns is not None:
                     r_arr = np.asarray(rec.returns, dtype=np.float64)
                     r_arr = r_arr[np.isfinite(r_arr)]
                     if len(r_arr) >= 5:
+                        if int(r_arr.size) >= best_len and best_len >= 5:
+                            full_ret_cols.append(r_arr[:best_len])
                         sd_r = float(np.std(r_arr, ddof=1))
                         if sd_r > 1e-12:
                             emp_sharpes.append(float(np.mean(r_arr) / sd_r))
+            n_eff_est = float(n_honest)
+            if len(full_ret_cols) >= 2 and best_len >= 5:
+                from mars_titan.v15.tier_b.v15_hpo_and_scaling_verifier import (
+                    compute_effective_independent_trials,
+                )
+
+                ne_rep = compute_effective_independent_trials(np.stack(full_ret_cols, axis=1))
+                extra_unaligned = max(0, n_honest - len(full_ret_cols))
+                n_eff_est = min(
+                    float(n_honest), float(ne_rep["n_eff_conservative"]) + float(extra_unaligned)
+                )
             dsr_rep = deflated_sharpe_ratio(
                 best.returns,
-                n_trials=max(n_total, 1),
+                n_trials=n_honest,
                 trial_sharpes=emp_sharpes if len(emp_sharpes) >= 2 else None,
                 trial_sharpes_annualized=False,
             )
-            dsr_report: dict[str, Any] = dict(dsr_rep, from_returns=True, n_trials=n_total)
+            dsr_report: dict[str, Any] = dict(
+                dsr_rep,
+                from_returns=True,
+                n_trials=n_honest,
+                n_eff_trials=n_eff_est,
+                n_cliff_probe_evals=self._cliff_probe_evals,
+            )
         else:
             dsr_report = dict(
                 sr_annual=0.0,
                 sr_threshold=0.0,
                 dsr=0.5,
                 from_returns=False,
-                n_trials=n_total,
+                n_trials=n_total + self._cliff_probe_evals,
+                n_eff_trials=float(max(n_total + self._cliff_probe_evals, 1)),
+                n_cliff_probe_evals=self._cliff_probe_evals,
             )
 
         best_raw = float(best.score) if (best is not None and best.score is not None) else None
@@ -1117,6 +1227,7 @@ class TPEHyperbandAutoTuner:
                 max_drop_ratio=max_drop_ratio,
                 min_robustness_fraction=min_robustness_fraction,
             )
+            self._cliff_probe_evals += int(sens.get("n_perturbations", 0))
             evaluations.append((rec, sens))
             if sens["is_cliff"]:
                 rejected_cliff_ids.append(rec.trial_id)
@@ -1759,6 +1870,29 @@ POLAR_EXPRESS_FP32_COEFFS_L1E2: tuple[tuple[float, float, float], ...] = (
 )
 
 
+def _resolve_newtonschulz5_coeffs(
+    steps: int,
+    *,
+    use_polar_express: bool,
+) -> list[tuple[float, float, float]]:
+    if use_polar_express:
+        pe = POLAR_EXPRESS_FP32_COEFFS_L1E2
+        return [pe[k] if k < len(pe) else pe[-1] for k in range(steps)]
+    if steps == 1:
+        # Monotone quintic Newton-Schulz p(s) = (15/8)s - (5/4)s^3 + (3/8)s^5 maps [0, 1] -> [0, 1]
+        return [(1.875, -1.25, 0.375)]
+    # CX-08b/c: Standard (3.4445, -4.7750, 2.0315) peaks at max_{s in [0,1.203]} q(s) = 1.202373
+    # (at s* = 0.554529). Folding 1/1.2040 pre-scaling into a final monotone quintic NS
+    # polishing step guarantees sigma_max <= 1.0 strictly across ALL steps >= 2 (even under FP32
+    # baddbmm rounding, 0 extra bmm).
+    ns5_peak = 1.2040
+    ns5_p3 = ns5_peak * ns5_peak * ns5_peak
+    ns5_p5 = ns5_p3 * ns5_peak * ns5_peak
+    return [(3.4445, -4.7750, 2.0315)] * (steps - 1) + [
+        (1.875 / ns5_peak, -1.25 / ns5_p3, 0.375 / ns5_p5)
+    ]
+
+
 def zeropower_via_newtonschulz5(
     grad: torch.Tensor,
     *,
@@ -1769,9 +1903,9 @@ def zeropower_via_newtonschulz5(
 ) -> torch.Tensor:
     """Ortogonalización matricial quintic Newton-Schulz en 5 iteraciones (Muon, 2D o 3D `bmm`).
 
-    Calcula la norma estrictamente en FP32/FP64 con margen de seguridad `1.01` ANTES del cast
-    a `bfloat16` para impedir desbordamiento/subdesbordamiento o `sigma_max > 1` bajo BF16 AMP.
-    Opera 100 % sobre tensores en dispositivo sin ninguna sincronización host (`.item()`/`.cpu()`).
+    Elimina por completo losas transitorias `[K, M, N]` en `FP64` mediante pre-escalado invariante
+    `L_inf` (`amax`) en `FP32`/`FP64` nativo, acumulación escalar Frobenius en `FP64`
+    (`[k_c, 1, 1]`) y micro-lotes `chunk_k = 4` con `baddbmm` preasignado (`0` syncs host).
     """
     if bool(use_bf16):
         raise ValueError(
@@ -1787,56 +1921,117 @@ def zeropower_via_newtonschulz5(
         raise ValueError(
             f"zeropower_via_newtonschulz5 requiere tensor 2D o 3D; recibido ndim={grad.ndim}"
         )
-    if steps < 1:
+    if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
         raise ValueError("steps debe ser >= 1")
+    if (
+        isinstance(eps, bool)
+        or not isinstance(eps, (int, float))
+        or not math.isfinite(float(eps))
+        or float(eps) < 0.0
+    ):
+        raise ValueError(f"eps debe ser un float finito >= 0.0; recibido {eps!r}")
     if grad.numel() == 0:
         return grad.clone()
 
     orig_dtype = grad.dtype
     calc_dtype = _stable_calc_dtype(orig_dtype)
-    x_f = grad.to(dtype=calc_dtype)
-    transposed = x_f.shape[-2] > x_f.shape[-1]
-    if transposed:
-        x_f = x_f.transpose(-2, -1)
+    eps_rel = min(float(eps), 1e-12)
+    coeff_seq = _resolve_newtonschulz5_coeffs(steps, use_polar_express=bool(use_polar_express))
 
-    # P1-3 / #2700 #11 / #2745 P1-2: Scale-invariant FP64 L_inf pre-scaling prevents BOTH 1e-7
-    # underflow at |g|=1e-20 AND float32 norm overflow at |g|>=1e19 while preserving NaN/Inf
-    # (NEVER silently turning NaN matrices into exact 0.0!).
-    x64 = x_f.to(dtype=torch.float64)
-    is_nonfinite = (~torch.isfinite(x64)).any(dim=(-2, -1), keepdim=True)
-    x64_clean = torch.where(torch.isfinite(x64), x64, torch.zeros_like(x64))
-    amax = x64_clean.detach().abs().amax(dim=(-2, -1), keepdim=True)
-    has_nz = (~is_nonfinite) & (amax > 0.0)
-    amax_safe = torch.where(has_nz, amax, torch.ones_like(amax))
-    x_scaled = torch.where(has_nz, x64_clean / amax_safe, torch.zeros_like(x64_clean))
-    norm_s = torch.sqrt(x_scaled.pow(2).sum(dim=(-2, -1), keepdim=True).clamp_min(1e-300))
-    _eps_rel = min(float(eps), 1e-12)
-    x_fin = torch.where(
-        has_nz,
-        x_scaled / (norm_s * 1.01 + _eps_rel),
-        torch.zeros_like(x_scaled),
-    )
-    x = torch.where(is_nonfinite, torch.full_like(x_fin, float("nan")), x_fin).to(dtype=calc_dtype)
-
-    if use_polar_express:
-        pe = POLAR_EXPRESS_FP32_COEFFS_L1E2
-        coeff_seq = [pe[k] if k < len(pe) else pe[-1] for k in range(steps)]
-    else:
-        coeff_seq = [(3.4445, -4.7750, 2.0315)] * steps
-    if x.ndim == 3:
+    if grad.requires_grad and torch.is_grad_enabled():
+        x_f = grad if grad.dtype == calc_dtype else grad.to(dtype=calc_dtype)
+        transposed_ag = x_f.shape[-2] > x_f.shape[-1]
+        if transposed_ag:
+            x_f = x_f.transpose(-2, -1)
+        dev_ag = x_f.device
+        zero_ag = torch.zeros((), device=dev_ag, dtype=calc_dtype)
+        one_ag = torch.ones((), device=dev_ag, dtype=calc_dtype)
+        nan_ag = torch.full((), float("nan"), device=dev_ag, dtype=calc_dtype)
+        fin_ag = torch.isfinite(x_f)
+        nonfin_ag = (~fin_ag).any(dim=(-2, -1), keepdim=True)
+        clean_ag = torch.where(fin_ag, x_f, zero_ag)
+        amax_ag = clean_ag.detach().abs().amax(dim=(-2, -1), keepdim=True)
+        has_nz_ag = (~nonfin_ag) & (amax_ag > 0.0)
+        scaled_ag = torch.where(
+            has_nz_ag, clean_ag / torch.where(has_nz_ag, amax_ag, one_ag), zero_ag
+        )
+        sq64_ag = (scaled_ag * scaled_ag).sum(dim=(-2, -1), keepdim=True, dtype=torch.float64)
+        denom_ag = (torch.sqrt(sq64_ag.clamp_min(1e-300)) * 1.01 + eps_rel).to(dtype=calc_dtype)
+        x_ag = torch.where(
+            nonfin_ag,
+            nan_ag,
+            torch.where(has_nz_ag, scaled_ag / torch.where(has_nz_ag, denom_ag, one_ag), zero_ag),
+        )
         for a, b, c in coeff_seq:
-            a_mat = torch.bmm(x, x.transpose(-2, -1))
-            b_mat = b * a_mat + c * torch.bmm(a_mat, a_mat)
-            x = a * x + torch.bmm(b_mat, x)
-    else:
-        for a, b, c in coeff_seq:
-            a_mat = torch.matmul(x, x.transpose(-2, -1))
+            a_mat = torch.matmul(x_ag, x_ag.transpose(-2, -1))
             b_mat = b * a_mat + c * torch.matmul(a_mat, a_mat)
-            x = a * x + torch.matmul(b_mat, x)
+            x_ag = a * x_ag + torch.matmul(b_mat, x_ag)
+        if transposed_ag:
+            x_ag = x_ag.transpose(-2, -1)
+        return x_ag if x_ag.dtype == orig_dtype else x_ag.to(dtype=orig_dtype)
 
-    if transposed:
-        x = x.transpose(-2, -1)
-    return x.to(dtype=orig_dtype)
+    with torch.inference_mode(False), torch.no_grad():
+        x_in = grad if grad.dtype == calc_dtype else grad.to(dtype=calc_dtype)
+        is_2d = x_in.ndim == 2
+        x_3d = x_in.unsqueeze(0) if is_2d else x_in
+        transposed = x_3d.shape[-2] > x_3d.shape[-1]
+        if transposed:
+            x_3d = x_3d.transpose(-2, -1)
+
+        k_tot = int(x_3d.shape[0])
+        m_dim = int(x_3d.shape[1])
+        n_dim = int(x_3d.shape[2])
+        chunk_k = 4
+        k_buf = min(k_tot, chunk_k)
+        dev = x_3d.device
+
+        out_3d = torch.empty((k_tot, m_dim, n_dim), device=dev, dtype=calc_dtype)
+        a_full = torch.empty((k_buf, m_dim, m_dim), device=dev, dtype=calc_dtype)
+        b_full = torch.empty((k_buf, m_dim, m_dim), device=dev, dtype=calc_dtype)
+        x_alt_full = torch.empty((k_buf, m_dim, n_dim), device=dev, dtype=calc_dtype)
+
+        zero_s = torch.zeros((), device=dev, dtype=calc_dtype)
+        one_s = torch.ones((), device=dev, dtype=calc_dtype)
+        nan_s = torch.full((), float("nan"), device=dev, dtype=calc_dtype)
+        odd_steps = (steps % 2) == 1
+
+        for start in range(0, k_tot, chunk_k):
+            end = min(start + chunk_k, k_tot)
+            k_c = end - start
+            x_chunk = x_3d[start:end]
+            out_slice = out_3d[start:end]
+            alt_slice = x_alt_full[:k_c]
+            a_buf = a_full[:k_c]
+            b_buf = b_full[:k_c]
+
+            x_cur, x_next = (alt_slice, out_slice) if odd_steps else (out_slice, alt_slice)
+
+            torch.abs(x_chunk, out=x_next)
+            amax = x_next.amax(dim=(-2, -1), keepdim=True)
+            is_nonfinite = ~torch.isfinite(amax)
+            has_nz = (~is_nonfinite) & (amax > 0.0)
+            torch.where(has_nz, x_chunk, zero_s, out=x_cur)
+            amax_safe = torch.where(has_nz, amax, one_s)
+            x_cur.div_(amax_safe)
+
+            torch.mul(x_cur, x_cur, out=x_next)
+            sq_sum_64 = x_next.sum(dim=(-2, -1), keepdim=True, dtype=torch.float64)
+            sq_sum_64.clamp_min_(1e-300).sqrt_().mul_(1.01).add_(eps_rel)
+            denom = sq_sum_64.to(dtype=calc_dtype)
+            denom_safe = torch.where(has_nz, denom, one_s)
+            x_cur.div_(denom_safe)
+            torch.where(is_nonfinite, nan_s, x_cur, out=x_cur)
+
+            for a, b, c in coeff_seq:
+                torch.bmm(x_cur, x_cur.transpose(-2, -1), out=a_buf)
+                torch.baddbmm(a_buf, a_buf, a_buf, beta=b, alpha=c, out=b_buf)
+                torch.baddbmm(x_cur, b_buf, x_cur, beta=a, alpha=1.0, out=x_next)
+                x_cur, x_next = x_next, x_cur
+
+        res = out_3d.transpose(-2, -1) if transposed else out_3d
+        if is_2d:
+            res = res.squeeze(0)
+        return res if res.dtype == orig_dtype else res.to(dtype=orig_dtype)
 
 
 def _is_router_param(name: str) -> bool:
@@ -2052,6 +2247,17 @@ def _normalize_muon_step_tensor(s_prev: Any, device: torch.device) -> torch.Tens
     return torch.full((), s_int, device=device, dtype=torch.int64)
 
 
+def _assert_muon_strict_fp32_runtime(module: nn.Module | None = None) -> None:
+    """Enforce `#1934` IEEE FP32/FP64 across ALL 9 precision nodes on CPU and CUDA."""
+    from mars_titan.ops.blackwell_async_concurrency import (
+        assert_strict_ieee_fp32_runtime_policy,
+    )
+    from mars_titan.v15.tier_b.intra_family_deep_coupling import assert_v15_strict_fp32_runtime
+
+    assert_strict_ieee_fp32_runtime_policy()
+    assert_v15_strict_fp32_runtime(module=module)
+
+
 class MuonHybridOptimizer(torch.optim.Optimizer):
     """Optimizador híbrido Muon (NS-5 batcheado por `bmm` en 2D/3D-MoE) + AdamW `_foreach_*`.
 
@@ -2074,8 +2280,9 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
         router_lr_scale: float = 1.0 / 3.0,
         muon_lr_scale: float = 1.0,
         rms_match_adamw: bool = True,
+        modular_duality: bool = False,
         use_bf16_ns: bool = False,
-        strict_v15_fp32: bool = False,
+        strict_v15_fp32: bool = True,
     ) -> None:
         if (
             isinstance(lr, bool)
@@ -2097,15 +2304,12 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
         if self.strict_v15_fp32:
             if use_bf16_ns:
                 raise ValueError(
-                    "V15_STRICT_FP32_VIOLATION: MuonHybridOptimizer(use_bf16_ns=True) is forbidden "
-                    "under #1934 pure IEEE FP32/FP64 precision mandate"
+                    "V15_STRICT_FP32_VIOLATION / STRICT_FP32_POLICY_VIOLATION (#1934): "
+                    "MuonHybridOptimizer(use_bf16_ns=True) is forbidden under pure IEEE FP32/FP64"
                 )
-            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
-                assert_v15_strict_fp32_runtime,
-            )
+            _assert_muon_strict_fp32_runtime(params if isinstance(params, nn.Module) else None)
 
-            assert_v15_strict_fp32_runtime(module=params if isinstance(params, nn.Module) else None)
-
+        pre_mod_dual_flags: list[bool] = []
         if isinstance(params, nn.Module):
             param_groups: Any = _partition_model_parameters(
                 params,
@@ -2115,8 +2319,14 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
                 enable_muon=True,
                 muon_lr_scale=muon_lr_scale,
             )
+            pre_mod_dual_flags = [False] * len(param_groups)
         else:
-            param_groups = params
+            param_groups = list(params)
+            if param_groups and isinstance(param_groups[0], dict):
+                pre_mod_dual_flags = [
+                    bool(raw_g.get("modular_duality", False)) if isinstance(raw_g, dict) else False
+                    for raw_g in param_groups
+                ]
 
         defaults = dict(
             lr=float(lr),
@@ -2128,18 +2338,29 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
             eps=float(eps),
             use_muon=False,
             group_role="adamw_default",
-            rms_match_adamw=bool(rms_match_adamw),
+            rms_match_adamw=bool(rms_match_adamw) and not bool(modular_duality),
+            modular_duality=bool(modular_duality),
             use_bf16_ns=bool(use_bf16_ns),
             step=0,
         )
         super().__init__(param_groups, defaults)
+        if bool(modular_duality):
+            for idx, grp in enumerate(self.param_groups):
+                if bool(grp.get("use_muon", False)):
+                    pre_md = idx < len(pre_mod_dual_flags) and pre_mod_dual_flags[idx]
+                    grp["modular_duality"] = True
+                    if not pre_md and not bool(grp.get("_mup_width_undone", False)):
+                        w_sc = grp.get("mup_width_lr_scale", grp.get("mup_lr_scale"))
+                        if isinstance(w_sc, (int, float)) and float(w_sc) > 0.0:
+                            grp["lr"] = float(grp["lr"]) / float(w_sc)
+                            grp["_mup_width_undone"] = True
         _c32 = getattr(torch, "complex32", None)
         for group in self.param_groups:
             if self.strict_v15_fp32:
                 if bool(group.get("use_bf16_ns", False)):
                     raise ValueError(
-                        "V15_STRICT_FP32_VIOLATION: MuonHybridOptimizer param_group "
-                        "use_bf16_ns=True is forbidden under #1934 pure IEEE FP32/FP64 mandate"
+                        "V15_STRICT_FP32_VIOLATION / STRICT_FP32_POLICY_VIOLATION (#1934): "
+                        "MuonHybridOptimizer param_group use_bf16_ns=True is forbidden"
                     )
                 for p in group["params"]:
                     if (
@@ -2148,8 +2369,8 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
                         or (_c32 is not None and p.dtype == _c32)
                     ):
                         raise TypeError(
-                            f"V15_STRICT_FP32_VIOLATION: MuonHybridOptimizer received "
-                            f"non-FP32/FP64 param dtype={p.dtype}"
+                            "V15_STRICT_FP32_VIOLATION / STRICT_FP32_POLICY_VIOLATION (#1934): "
+                            f"MuonHybridOptimizer received non-FP32/FP64 param dtype={p.dtype}"
                         )
             if group.get("use_muon", False):
                 for p in group["params"]:
@@ -2178,18 +2399,14 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
 
     @torch.no_grad()
     def step(self, closure: Callable[[], torch.Tensor] | None = None) -> torch.Tensor | None:
-        if bool(getattr(self, "strict_v15_fp32", False)):
-            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
-                assert_v15_strict_fp32_runtime,
-            )
-
-            assert_v15_strict_fp32_runtime()
+        if bool(getattr(self, "strict_v15_fp32", True)):
+            _assert_muon_strict_fp32_runtime()
             _c32 = getattr(torch, "complex32", None)
             for group in self.param_groups:
                 if bool(group.get("use_bf16_ns", False)):
                     raise ValueError(
-                        "V15_STRICT_FP32_VIOLATION: MuonHybridOptimizer param_group "
-                        "use_bf16_ns=True is forbidden under #1934 pure IEEE FP32/FP64 mandate"
+                        "V15_STRICT_FP32_VIOLATION / STRICT_FP32_POLICY_VIOLATION (#1934): "
+                        "MuonHybridOptimizer param_group use_bf16_ns=True is forbidden"
                     )
                 glr = group.get("lr")
                 if (
@@ -2206,8 +2423,8 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
                         or (_c32 is not None and p.dtype == _c32)
                     ):
                         raise TypeError(
-                            f"V15_STRICT_FP32_VIOLATION: MuonHybridOptimizer.step received "
-                            f"non-FP32/FP64 param dtype={p.dtype}"
+                            "V15_STRICT_FP32_VIOLATION / STRICT_FP32_POLICY_VIOLATION (#1934): "
+                            f"MuonHybridOptimizer.step received non-FP32/FP64 param dtype={p.dtype}"
                         )
                     if p.grad is not None and (
                         (
@@ -2218,7 +2435,8 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
                         or (_c32 is not None and p.grad.dtype == _c32)
                     ):
                         raise TypeError(
-                            f"V15_STRICT_FP32_VIOLATION: MuonHybridOptimizer.step received "
+                            "V15_STRICT_FP32_VIOLATION / STRICT_FP32_POLICY_VIOLATION (#1934): "
+                            "MuonHybridOptimizer.step received "
                             f"non-FP32/FP64 grad dtype={p.grad.dtype}"
                         )
         loss = None
@@ -2236,6 +2454,7 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
                 nesterov = bool(group["nesterov"])
                 ns_steps = int(group["ns_steps"])
                 rms_match = bool(group["rms_match_adamw"])
+                mod_dual = bool(group.get("modular_duality", False))
                 use_bf16_ns = bool(group["use_bf16_ns"])
 
                 # Agrupar por (device, calc_dtype) para operaciones `_foreach_*` y `bmm`
@@ -2296,20 +2515,22 @@ class MuonHybridOptimizer(torch.optim.Optimizer):
                         ]
                     )
 
-                    # Agrupar por forma matricial (rows, cols) para ortogonalización `torch.bmm`
-                    shape_groups: dict[tuple[int, int], list[int]] = {}
+                    # Agrupar por (ndim, rows, cols) para orientación exacta 2D vs 3D MoE
+                    shape_groups: dict[tuple[int, int, int], list[int]] = {}
                     for i, g_eff in enumerate(g_effs):
-                        rc = (int(g_eff.shape[-2]), int(g_eff.shape[-1]))
+                        rc = (int(g_eff.ndim), int(g_eff.shape[-2]), int(g_eff.shape[-1]))
                         shape_groups.setdefault(rc, []).append(i)
 
                     orths: list[torch.Tensor | None] = [None] * len(ps_b)
                     alphas: list[float] = [0.0] * len(ps_b)
-                    for (rows, cols), idxs in shape_groups.items():
-                        scale = (
-                            0.2 * math.sqrt(float(max(rows, cols)))
-                            if rms_match
-                            else math.sqrt(max(1.0, float(rows) / float(cols)))
-                        )
+                    for (ndim_g, rows, cols), idxs in shape_groups.items():
+                        if mod_dual:
+                            d_out, d_in = (rows, cols) if ndim_g == 2 else (cols, rows)
+                            scale = math.sqrt(float(d_out) / float(d_in))
+                        elif rms_match:
+                            scale = 0.2 * math.sqrt(float(max(rows, cols)))
+                        else:
+                            scale = math.sqrt(max(1.0, float(rows) / float(cols)))
                         alpha_val = -lr * scale
                         if len(idxs) == 1 and g_effs[idxs[0]].ndim == 2:
                             i0 = idxs[0]

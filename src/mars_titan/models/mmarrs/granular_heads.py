@@ -43,7 +43,8 @@ from .frontier_modules_sota import (
 
 _FM8_NUM_BUCKETS: int = 128  # Covers canonical codes {17,18,22,23,35,38,39,52,53}
 _FM8_CANONICAL_CODES: tuple[int, ...] = (17, 18, 22, 23, 35, 38, 39, 52, 53)
-_FM8_ASSET_ID_SENTINEL: int = (1 << 62) - 1
+# CX-06: Separate sentinel (1 << 62) strictly above MAX_VALID_ASSET_UID = (1 << 62) - 1
+_FM8_ASSET_ID_SENTINEL: int = 1 << 62
 _FM8_INT_DTYPES: tuple[torch.dtype, ...] = (
     torch.int8,
     torch.int16,
@@ -747,42 +748,60 @@ def _align_unique_asset_ids_zero_sync(
     u_p: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Zero-sync deterministic (`stable=True`) unique ID join masking sentinels & duplicates."""
+    dev = u_p.device
+    if c_ids.dtype not in _FM8_INT_DTYPES:
+        raise TypeError(
+            f"c_ids must be a signed integer torch.Tensor (int8/16/32/64), got {c_ids.dtype}"
+        )
+    if p_ids.dtype not in _FM8_INT_DTYPES:
+        raise TypeError(
+            f"p_ids must be a signed integer torch.Tensor (int8/16/32/64), got {p_ids.dtype}"
+        )
     n_cur = int(c_ids.shape[0])
     m_prev = int(p_ids.shape[0])
     n_h = int(u_p.shape[-1])
     if n_cur == 0 or m_prev == 0:
         return (
-            torch.zeros((n_cur, n_h), device=u_p.device, dtype=u_p.dtype),
-            torch.zeros((n_cur,), device=u_p.device, dtype=torch.bool),
+            torch.zeros((n_cur, n_h), device=dev, dtype=u_p.dtype),
+            torch.zeros((n_cur,), device=dev, dtype=torch.bool),
         )
-    p_sent = torch.full_like(p_ids, _FM8_ASSET_ID_SENTINEL)
-    c_sent = torch.full_like(c_ids, _FM8_ASSET_ID_SENTINEL)
-    p_key = torch.where(p_ok, p_ids, p_sent)
-    c_key = torch.where(c_ok, c_ids, c_sent)
+    # CX-06a/b/c: Upcast int8/16/32 safely to int64 BEFORE full_like(_FM8_ASSET_ID_SENTINEL),
+    # accept full 62-bit valid UID domain [0, (1 << 62) - 1], and require p_ok_sorted[pos_safe]
+    # so padded (-1, p_ok=False) prev rows can NEVER match even if caller passed c_ok=True.
+    c_i64 = c_ids.to(device=dev, dtype=torch.int64)
+    p_i64 = p_ids.to(device=dev, dtype=torch.int64)
+    c_ok_b = c_ok.to(device=dev, dtype=torch.bool) & (c_i64 >= 0) & (c_i64 < _FM8_ASSET_ID_SENTINEL)
+    p_ok_b = p_ok.to(device=dev, dtype=torch.bool) & (p_i64 >= 0) & (p_i64 < _FM8_ASSET_ID_SENTINEL)
+    p_sent = torch.full_like(p_i64, _FM8_ASSET_ID_SENTINEL)
+    c_sent = torch.full_like(c_i64, _FM8_ASSET_ID_SENTINEL)
+    p_key = torch.where(p_ok_b, p_i64, p_sent)
+    c_key = torch.where(c_ok_b, c_i64, c_sent)
     order = torch.argsort(p_key, stable=True)
     p_sorted = p_key[order]
+    p_ok_sorted = p_ok_b[order]
     pos = torch.searchsorted(p_sorted, c_key, right=False)
     in_b = pos < m_prev
     pos_safe = pos.clamp_max(m_prev - 1)
-    hit = c_ok & in_b & (p_sorted[pos_safe] == c_key)
+    hit = c_ok_b & in_b & p_ok_sorted[pos_safe] & (p_sorted[pos_safe] == c_key)
     has_next = (pos_safe + 1) < m_prev
     next_pos = (pos_safe + 1).clamp_max(m_prev - 1)
-    is_dup_prev = has_next & (p_sorted[next_pos] == c_key)
+    is_dup_prev = has_next & p_ok_sorted[next_pos] & (p_sorted[next_pos] == c_key)
     c_order = torch.argsort(c_key, stable=True)
     c_sorted = c_key[c_order]
-    c_dup_s = torch.zeros_like(c_ok)
+    c_ok_s = c_ok_b[c_order]
+    c_dup_s = torch.zeros_like(c_ok_b)
     if n_cur > 1:
-        eq_adj = c_sorted[1:] == c_sorted[:-1]
+        eq_adj = (c_sorted[1:] == c_sorted[:-1]) & c_ok_s[1:] & c_ok_s[:-1]
         c_dup_s[1:] = c_dup_s[1:] | eq_adj
         c_dup_s[:-1] = c_dup_s[:-1] | eq_adj
-    c_dup = torch.zeros_like(c_ok)
+    c_dup = torch.zeros_like(c_ok_b)
     c_dup.scatter_(0, c_order, c_dup_s)
     matched = hit & (~is_dup_prev) & (~c_dup)
     src_idx = order[pos_safe]
     aligned = torch.where(
         matched.unsqueeze(-1),
         u_p[src_idx],
-        torch.zeros((n_cur, n_h), device=u_p.device, dtype=u_p.dtype),
+        torch.zeros((n_cur, n_h), device=dev, dtype=u_p.dtype),
     )
     return aligned, matched
 
@@ -850,6 +869,9 @@ def _fm8_polar_persistence_loss_zero_sync(
         )
     if w_churn == 0.0 or u_cur.shape[0] == 0:
         return torch.zeros((), device=device, dtype=u_cur.dtype)
+    _, vp_cur_l, ps_cur_l = _prepare_fm8_buckets(p_safe, int(u_cur.shape[0]), device)
+    valid_p = valid_p.to(device=device, dtype=torch.bool) & vp_cur_l
+    p_safe = torch.where(valid_p, ps_cur_l, torch.zeros_like(ps_cur_l))
     u_t2 = (u_cur.unsqueeze(-1) if u_cur.ndim == 1 else u_cur).to(dtype=torch.float64)
     u_p2 = (
         (u_prev.unsqueeze(-1) if u_prev.ndim == 1 else u_prev)
@@ -878,10 +900,36 @@ def _fm8_polar_persistence_loss_zero_sync(
                 )
                 u_p_aligned = torch.where(m_c.unsqueeze(-1), a_c, u_p_aligned)
                 matched = matched | m_c
-        else:
-            u_p_aligned, matched = _align_unique_asset_ids_zero_sync(
-                c_ids, c_id_ok, p_ids, p_id_ok, u_p
+        elif int(u_p.shape[0]) == int(u_t.shape[0]):
+            # CX-06d: When shapes match and prev_fm8_partition_ids is omitted, scope matches
+            # within current per-row FM-8 partitions AND invalidate cross-partition duplicates.
+            p_id_ok_same = p_id_ok & valid_p
+            u_p_aligned = torch.zeros_like(u_t)
+            matched = torch.zeros((u_t.shape[0],), device=device, dtype=torch.bool)
+            for code in _FM8_CANONICAL_CODES:
+                a_c, m_c = _align_unique_asset_ids_zero_sync(
+                    c_ids,
+                    c_id_ok & (p_safe == code),
+                    p_ids,
+                    p_id_ok_same & (p_safe == code),
+                    u_p,
+                )
+                u_p_aligned = torch.where(m_c.unsqueeze(-1), a_c, u_p_aligned)
+                matched = matched | m_c
+            _, global_m = _align_unique_asset_ids_zero_sync(c_ids, c_id_ok, p_ids, p_id_ok, u_p)
+            matched = matched & global_m
+            u_p_aligned = torch.where(
+                matched.unsqueeze(-1), u_p_aligned, torch.zeros_like(u_p_aligned)
             )
+        else:
+            # CX-06d: Variable-length prev without prev_fm8_partition_ids is only unambiguous
+            # when current active rows belong to <= 1 active FM-8 partition (0 host syncs!).
+            b_cnt = torch.zeros((_FM8_NUM_BUCKETS,), device=device, dtype=torch.int64)
+            b_cnt.scatter_add_(0, p_safe, valid_p.to(dtype=torch.int64))
+            single_active_part = (b_cnt > 0).sum() <= 1
+            u_p_raw, m_raw = _align_unique_asset_ids_zero_sync(c_ids, c_id_ok, p_ids, p_id_ok, u_p)
+            matched = m_raw & single_active_part
+            u_p_aligned = torch.where(matched.unsqueeze(-1), u_p_raw, torch.zeros_like(u_p_raw))
     else:
         if u_p.shape[0] != u_t.shape[0]:
             raise ValueError(

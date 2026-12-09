@@ -1981,7 +1981,7 @@ class TestPillar2DifferentialFP64Reference:
 class TestPillar3PropertyBasedFuzzing:
     """Deterministic Hypothesis fuzzing over clocks, permutations, extreme scales, NaN/Inf."""
 
-    @settings(max_examples=25, derandomize=True, deadline=None)
+    @settings(max_examples=25, derandomize=True, deadline=None, database=None)
     @given(
         scale_exp=st.integers(min_value=-10, max_value=10),
         runup=st.floats(min_value=-0.8, max_value=3.0, allow_nan=False, allow_infinity=False),
@@ -2078,7 +2078,7 @@ class TestPillar3PropertyBasedFuzzing:
             r1.scalar_feature_vector(), r2.scalar_feature_vector(), label="hyp_surp"
         )
 
-    @settings(max_examples=25, derandomize=True, deadline=None)
+    @settings(max_examples=25, derandomize=True, deadline=None, database=None)
     @given(
         edge_exp=st.integers(min_value=-10, max_value=10),
         perm_seed=st.integers(min_value=0, max_value=10_000),
@@ -3464,7 +3464,7 @@ class TestBugToPropertyAndImplicitInvariants:
     """Universal deterministic Hypothesis proofs generalizing every P0/P1/P2 bug class
     and verifying hidden/implicit algebraic invariants across the full domain."""
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         year=st.integers(min_value=1926, max_value=2023),
         src_offsets_h=st.lists(st.integers(min_value=0, max_value=48), min_size=3, max_size=4),
@@ -3626,7 +3626,7 @@ class TestBugToPropertyAndImplicitInvariants:
         )
         assert_zero_drift_disabled(out_base[perm].detach(), out_perm, label="p0_prop_perm")
 
-    @settings(max_examples=25, derandomize=True, deadline=None)
+    @settings(max_examples=25, derandomize=True, deadline=None, database=None)
     @given(
         year=st.integers(min_value=1926, max_value=2023),
         iv_a=st.floats(min_value=0.0, max_value=3.0, allow_nan=False, allow_infinity=False),
@@ -3760,7 +3760,7 @@ class TestBugToPropertyAndImplicitInvariants:
         r_hi = dec.decompose_event(ev, decision_ts_ns=t_dec, pre_event_market_obs=[obs_hi])
         assert 0.0 <= r_lo.priced_in_exhaustion <= r_hi.priced_in_exhaustion <= 1.0
 
-    @settings(max_examples=25, derandomize=True, deadline=None)
+    @settings(max_examples=25, derandomize=True, deadline=None, database=None)
     @given(
         ticker=st.text(alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", min_size=2, max_size=8),
         speaker=st.text(alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZ_", min_size=2, max_size=8),
@@ -3896,7 +3896,7 @@ class TestBugToPropertyAndImplicitInvariants:
             ra.scalar_feature_vector(), rb.scalar_feature_vector(), label="hist_perm_sca"
         )
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         uid_val=st.integers(min_value=1, max_value=(1 << 60)),
         p_idx_a=st.integers(min_value=0, max_value=4),
@@ -3925,7 +3925,7 @@ class TestBugToPropertyAndImplicitInvariants:
         with pytest.raises(FM8IsolationViolationError):
             gr.build_causal_snapshot([GraphNodeState(uid_val, m_b, i_b, t0, t0, 1.0)])
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         n_rows=st.integers(min_value=12, max_value=68),
         dt_ns=st.integers(min_value=10, max_value=10_000),
@@ -3976,7 +3976,7 @@ class TestBugToPropertyAndImplicitInvariants:
         assert len(snap.neighbors_by_dst[u_d]) == 0
         assert len(snap.neighbors_by_dst[u_s]) == 0
 
-    @settings(max_examples=25, derandomize=True, deadline=None)
+    @settings(max_examples=25, derandomize=True, deadline=None, database=None)
     @given(
         u64_val=st.integers(min_value=(1 << 63), max_value=(1 << 64) - 1),
         t_early_y=st.integers(min_value=1926, max_value=1969),
@@ -4014,7 +4014,7 @@ class TestBugToPropertyAndImplicitInvariants:
                 instrument_types=np.array([int(InstrumentType.SINGLE_STOCK_US)], dtype=np.int64),
             )
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         n_valid=st.integers(min_value=0, max_value=4),
         n_pad=st.integers(min_value=1, max_value=3),
@@ -4098,7 +4098,7 @@ class TestBugToPropertyAndImplicitInvariants:
             reindexed = torch.stack([out_all[inv_perm[i]].detach() for i in range(n_valid)], dim=0)
             assert_zero_drift_disabled(out_clean, reindexed, label="prop_pad_exact")
 
-    @settings(max_examples=30, derandomize=True, deadline=None)
+    @settings(max_examples=30, derandomize=True, deadline=None, database=None)
     @given(
         dim=st.integers(min_value=2, max_value=12),
         exp_e=st.integers(min_value=-290, max_value=290),
@@ -4152,7 +4152,7 @@ class TestBugToPropertyAndImplicitInvariants:
         pyth = res.embedding_novelty_ratio**2 + res.cosine_alignment_with_prior**2
         assert abs(pyth - 1.0) <= 1e-13
 
-    @settings(max_examples=25, derandomize=True, deadline=None)
+    @settings(max_examples=25, derandomize=True, deadline=None, database=None)
     @given(
         t_obs=st.integers(min_value=4, max_value=24),
         n_act=st.integers(min_value=0, max_value=4),
@@ -4238,7 +4238,7 @@ class TestBugToPropertyAndImplicitInvariants:
         else:
             assert w2 == pytest.approx(math.exp(log_expected), rel=1e-11, abs=0.0)
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         m_bars=st.integers(min_value=2, max_value=6),
         perm_seed=st.integers(min_value=0, max_value=10_000),
@@ -4446,7 +4446,7 @@ class TestPass2BAuditClosures:
         assert_zero_drift_disabled(x_causal, out_0, label="p0_dis_id")
         assert_zero_drift_disabled(out_0, out_1, label="p0_dis_mut_zero")
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         ticker=st.text(alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", min_size=2, max_size=8),
     )
@@ -4528,7 +4528,7 @@ class TestPass2BAuditClosures:
             assert rec.instrument_type == exp_inst
             assert rec.asset_uid == exp_uid
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         frac_ts=st.floats(min_value=10.1, max_value=1e15, allow_nan=False, allow_infinity=False),
         td_days=st.integers(min_value=1, max_value=10_000),
@@ -4572,7 +4572,7 @@ class TestPass2BAuditClosures:
                 bad_ev, event_embedding=np.array([1.0], dtype=np.float64), actual_signal=1.0
             )
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         e_choice=st.sampled_from(
             [
@@ -4646,7 +4646,7 @@ class TestPass2BAuditClosures:
                 res.narrative_surprise_embedding, [0.0, 1.5e308], rtol=1e-14, atol=0.0
             )
 
-    @settings(max_examples=15, derandomize=True, deadline=None)
+    @settings(max_examples=15, derandomize=True, deadline=None, database=None)
     @given(
         mag=st.floats(min_value=1.8e38, max_value=3.0e38, allow_nan=False, allow_infinity=False),
     )
@@ -4692,7 +4692,7 @@ class TestPass2BAuditClosures:
         )
         assert bool(torch.isfinite(out_fut).all().item())
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         iv_val=st.floats(min_value=0.1, max_value=1.5, allow_nan=False, allow_infinity=False),
         rv_val=st.floats(min_value=0.0, max_value=1.5, allow_nan=False, allow_infinity=False),
@@ -4746,7 +4746,7 @@ class TestPass2BAuditClosures:
             r_single.scalar_feature_vector(), r_dup.scalar_feature_vector(), label="dup_obs_idem"
         )
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         t_obs=st.integers(min_value=4, max_value=20),
         n_missing=st.integers(min_value=0, max_value=3),
@@ -4859,7 +4859,7 @@ class TestPass2BAuditClosures:
 class TestPass3BAuditClosures:
     """Exact Astra Pass 3B witnesses + deterministic Hypothesis property closures."""
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         p0=st.floats(min_value=0.5, max_value=10.0, allow_nan=False, allow_infinity=False),
         p1=st.floats(min_value=0.5, max_value=10.0, allow_nan=False, allow_infinity=False),
@@ -5020,7 +5020,7 @@ class TestPass3BAuditClosures:
                 decision_ts_ns=torch.tensor([t_ok], dtype=torch.int64),
             )
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         mkt=st.sampled_from([MarketId.US_EQ, MarketId.CN_A, MarketId.CRYPTO_24X7]),
         bad_pair=st.sampled_from(
@@ -5104,7 +5104,7 @@ class TestPass3BAuditClosures:
             )
             assert rec_ok.instrument_type == exp
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         ret_exp=st.integers(min_value=-150, max_value=150),
         beta_scale=st.sampled_from([1.0, 1e10, 1e200, 1.5e308]),
@@ -5177,7 +5177,7 @@ class TestPass3BAuditClosures:
         assert e_sc.weight == pytest.approx(e_ref.weight, rel=1e-12, abs=0.0)
         assert prop_sc[u_us] == pytest.approx(prop_ref[u_us], rel=1e-12, abs=0.0)
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         n_cols=st.integers(min_value=2, max_value=5),
         t_rows=st.integers(min_value=30, max_value=80),
@@ -5217,7 +5217,7 @@ class TestPass3BAuditClosures:
 class TestPass4BAuditClosures:
     """Exact Astra Pass 4B-B3 counterexamples + deterministic Hypothesis property closures."""
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         scale_e=st.sampled_from([1.5e308, 1e300, 1e150, 1.0, 1e-150]),
         scale_p=st.sampled_from([1.0, 1e50, 1e150, 1e300]),
@@ -5277,7 +5277,7 @@ class TestPass4BAuditClosures:
         assert abs(float(np.dot(r, res.expected_prior.expected_embedding))) <= 1e-14 * e_n * p_n
         assert float(np.linalg.norm(r)) <= 1e-14 * e_n
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         bad_name=st.sampled_from(["PERP", "CRYPTO_PERP", "SPOT", "SINGLE_STOCK_CN"]),
         spoof_int=st.sampled_from([1, 2, 3, 4, 5]),
@@ -5372,7 +5372,7 @@ class TestPass4BAuditClosures:
         assert obs_ok.instrument_type == InstrumentType.CRYPTO_PERP
         assert nd_ok.instrument_type == InstrumentType.CRYPTO_PERP
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         ret_scale=st.sampled_from([1e-300, 1e-100, 1.0, 1e100, 1e308]),
         const_val=st.sampled_from([1e-200, 1.0, 1e60, 1e308]),
@@ -5462,7 +5462,7 @@ class TestPass4BAuditClosures:
         assert e_l3.w_l3_signed == pytest.approx(1.0, rel=1e-12, abs=0.0)
         assert prop_l3[u_us] == pytest.approx(1.0, rel=1e-12, abs=0.0)
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         scale_val=st.sampled_from([1e37, 2e38, 3e38]),
         gate_bias=st.sampled_from([-2.0, 0.0, 2.0, 10.0]),
@@ -5513,7 +5513,7 @@ class TestPass4BAuditClosures:
         assert bool(torch.isfinite(out).all().item())
         assert_zero_drift_disabled(hidden, out, label="p1_b3_add1_2e38_rezero")
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         exp_k=st.sampled_from([50, 250, 511]),
     )
@@ -5615,7 +5615,7 @@ class TestPass4BAuditClosures:
                     graph=gr,
                 )
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         w_edge=st.sampled_from([0.5, 1.0, 1e50, 1e200, 1e308]),
         sig0=st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False),
@@ -5662,7 +5662,7 @@ class TestPass4BAuditClosures:
         assert math.isfinite(prop_gen[u2])
         assert prop_gen[u2] == pytest.approx(exp_gen, rel=1e-12, abs=1e-14)
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         act_sig=st.sampled_from([-1e308, -10.0, 0.0, 1.0, 1e308]),
         runup_val=st.sampled_from([0.0, 1.5, 1e200, 1e308]),
@@ -5800,7 +5800,7 @@ class TestPass4BAuditClosures:
             assert math.isfinite(val)
         assert 0.0 <= res.priced_in_exhaustion <= 1.0
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         amp=st.sampled_from([0.1, 1.0, 10.0, 1e100]),
         above_thresh=st.booleans(),
@@ -5832,7 +5832,7 @@ class TestPass4BAuditClosures:
             assert np.array_equal(c_s, np.eye(2, dtype=np.float64))
             assert np.array_equal(m_s, np.zeros((2, 2), dtype=np.float64))
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         ofi_val=st.floats(min_value=-5.0, max_value=5.0, allow_nan=False, allow_infinity=False),
         delta_ofi=st.floats(min_value=0.1, max_value=5.0, allow_nan=False, allow_infinity=False),
@@ -5931,7 +5931,7 @@ class TestPass4BAuditClosures:
 class TestPass5BAuditClosures:
     """Exact Astra Pass 5B-B3 witnesses + deterministic Hypothesis property closures."""
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         exp_big=st.sampled_from([200, 500, 700]),
         exp_small=st.sampled_from([-500, -200, -50]),
@@ -5962,7 +5962,7 @@ class TestPass5BAuditClosures:
         exp_p_grad = -(4.0 / 9.0) * math.ldexp(1.0, 1023)
         assert p_ext.grad.tolist() == pytest.approx([exp_p_grad, exp_p_grad], rel=1e-12)
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         bad_name=st.sampled_from(["PERP", "CRYPTO_PERP", "SPOT", "SINGLE_STOCK_CN"]),
         spoof_int=st.sampled_from([1, 2, 3, 4]),
@@ -6028,7 +6028,7 @@ class TestPass5BAuditClosures:
                 instrument_types=np.array([int(InstrumentType.SINGLE_STOCK_US)], dtype=np.int64),
             )
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         offset_exp=st.sampled_from([30, 45, 53]),
         n_rows=st.sampled_from([16, 64]),
@@ -6103,7 +6103,7 @@ class TestPass5BAuditClosures:
         _, d_lo = rmt_marchenko_pastur_denoise_corr_fp64(mat_dup, min_std=0.4)
         assert d_lo.n_assets_active == 2
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         exp_a=st.sampled_from([200, 400, 600]),
     )
@@ -6229,7 +6229,7 @@ class TestPass5BAuditClosures:
         assert attn_f[1] == pytest.approx(1.0 - exp_f0, abs=1e-6)
         assert attn_f[0] == pytest.approx(0.730986, abs=1e-5)
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         n_edges=st.sampled_from([2, 11, 20]),
         small_exp=st.sampled_from([-200, -100, -50]),
@@ -6367,7 +6367,7 @@ class TestPass5BAuditClosures:
         )
         assert res_sub.expected_prior.expected_signal == pytest.approx(math.asinh(0.5), rel=1e-12)
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         dxy_beta=st.sampled_from([0.0, 1e-4]),
         n_shocks=st.sampled_from([2, 5]),
@@ -6423,7 +6423,7 @@ class TestPass5BAuditClosures:
                 exp_w = 1.0 + (b_norm * b_norm) * float(n_shocks) * 1e308
                 assert w_edge == pytest.approx(exp_w, rel=1e-11)
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         bad_ofi=st.sampled_from([1e100, -1e100, 1e308]),
     )
@@ -6457,7 +6457,7 @@ class TestPass5BAuditClosures:
 class TestPass6BAuditClosures:
     """Exact Astra Pass 6B-B3 witnesses + deterministic Hypothesis closures (12 P1 + 6 P2)."""
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         exp_big=st.sampled_from([300, 500, 700]),
         exp_small=st.sampled_from([-500, -300, -100]),
@@ -6572,7 +6572,7 @@ class TestPass6BAuditClosures:
                 lambda x, y: smooth_orthogonal_surprise_torch(x, y, eps=0.5), (e_gg, p_gg)
             )
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         n_rows=st.sampled_from([16, 64]),
     )
@@ -7072,7 +7072,7 @@ class TestPass6BAuditClosures:
 class TestPass7BAuditClosures:
     """Exact Astra Pass 7B-B3 counterexamples (10 P1 + 5 P2) + deterministic properties."""
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         scale_exp=st.sampled_from([-600, -300, -50, 0, 50, 300]),
     )
@@ -7156,7 +7156,7 @@ class TestPass7BAuditClosures:
         out_empty.sum().backward()
         assert e_empty.grad is not None and p_empty.grad is not None
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         small_exp=st.sampled_from([-600, -500, -400, -200]),
         sub_n=st.sampled_from([0, 1, 2, 3, (1 << 52) - 1]),
@@ -7348,7 +7348,7 @@ class TestPass7BAuditClosures:
         assert len(snap_cm.neighbors_by_dst[u_us]) == 1
         assert snap_cm.neighbors_by_dst[u_us][0].w_l2_signed == 0.6546536707079772
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         hl_gap=st.sampled_from([900, 1025, 1100, 1400]),
         layer_w_exp=st.sampled_from([900, 1000]),
@@ -7450,7 +7450,7 @@ class TestPass7BAuditClosures:
         )
         assert g_l3.build_causal_snapshot(nds).neighbors_by_dst[u1][0].w_l3_signed == exp_edge
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         ofi_x=st.sampled_from([-5.0, -2.0, 0.5, 2.0, 1e100]),
         w_sign=st.sampled_from([-3.5, -1.0, 1.0, 4.0]),
@@ -7500,7 +7500,7 @@ class TestPass7BAuditClosures:
         )
         assert res_c.expected_prior.expected_signal == 0.0
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         inv_s=st.sampled_from([0.25, 0.5, 1.0, 2.0]),
         x_step=st.integers(min_value=-3, max_value=3),
@@ -7627,7 +7627,7 @@ class TestPass7BAuditClosures:
 class TestPass8BAuditClosures:
     """Exact Pass 8B-B3 counterexamples (4 P1 + 5 P2) + deterministic Hypothesis properties."""
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         age_hl=st.sampled_from([10_001, 15_000, 25_000]),
         scale_exp=st.sampled_from([0, 300, 1000]),
@@ -7825,7 +7825,7 @@ class TestPass8BAuditClosures:
             == 1.0
         )
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         scale_exp=st.sampled_from([15, 20, 40]),
     )
@@ -7903,7 +7903,7 @@ class TestPass8BAuditClosures:
         assert ec.w_l1_signed == 1.0
         assert ec.w_l2_signed == pytest.approx(5e-13, rel=1e-12, abs=0.0)
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         tiny_exp=st.sampled_from([-1000, -900, -800]),
     )
@@ -7986,7 +7986,7 @@ class TestPass8BAuditClosures:
         )
         assert r_sub.expected_prior.expected_signal == 0.0
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         bad_bool=st.sampled_from([True, False]),
         bad_grad=st.sampled_from([float("inf"), float("-inf"), float("nan")]),
@@ -8126,7 +8126,7 @@ class TestPass8BAuditClosures:
 class TestPass9BAuditClosures:
     """Exact Pass 9B-B3 counterexamples (2 P1 + 2 P2 + ISO8 helper) + deterministic properties."""
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         exh_exp=st.sampled_from([-60, -80, -100, -150]),
     )
@@ -8201,7 +8201,7 @@ class TestPass9BAuditClosures:
         )
         assert r_u.effective_surprise == -math.ldexp(1.0, exh_exp)
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         tiny_half_exp=st.sampled_from([-540, -550, -560]),
     )
@@ -8296,7 +8296,7 @@ class TestPass9BAuditClosures:
         assert r_iv.priced_in_exhaustion == math.ldexp(1.0, -59)
         assert r_iv.effective_surprise == -math.ldexp(1.0, 500)
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         perm_seed=st.integers(min_value=0, max_value=50),
         age_hl=st.sampled_from([0.0, 1.0, 1200.0, 1500.0]),

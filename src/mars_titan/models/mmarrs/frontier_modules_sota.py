@@ -195,10 +195,14 @@ def align_by_asset_ids(
     v_sorted = prev_values[sort_idx]
     pos = torch.searchsorted(p_sorted, c_ids)
     pos_safe = pos.clamp(max=p_sorted.shape[0] - 1)
-    # F-04: Reject negative padding sentinels (e.g. PADDING_ASSET_UID = -1) & >= _ASSET_ID_SENTINEL.
-    _sentinel_id = (1 << 62) - 1
+    # CX-06 / F-04: Reject negative padding sentinels (-1) and >= _ASSET_ID_SENTINEL (1 << 62).
+    # Valid 62-bit canonical asset_uid domain is [0, (1 << 62) - 1] inclusive (MAX_VALID_ASSET_UID).
+    _sentinel_id = 1 << 62
     c_real = (c_ids >= 0) & (c_ids < _sentinel_id)
-    matched = c_real & (pos < p_sorted.shape[0]) & (p_sorted[pos_safe] == c_ids)
+    p_sorted_real = (p_sorted >= 0) & (p_sorted < _sentinel_id)
+    matched = (
+        c_real & (pos < p_sorted.shape[0]) & p_sorted_real[pos_safe] & (p_sorted[pos_safe] == c_ids)
+    )
     gathered = v_sorted[pos_safe]
     m_view = matched if gathered.ndim == 1 else matched.unsqueeze(-1)
     aligned = torch.where(m_view, gathered, torch.zeros_like(gathered))
@@ -942,6 +946,53 @@ def polar_alpha_order_loss(
 # ---------------------------------------------------------------------------
 
 
+def _resolve_modality_mask_bool_zero_sync(
+    mask_t: torch.Tensor,
+    *,
+    device: torch.device,
+    calc_dt: torch.dtype,
+    mode: str = "auto",
+) -> torch.Tensor:
+    """Resolve binary or V15 EraTag tri-state `{-1, 0, +1}` masks row-by-row with 0 host syncs.
+
+    Eliminates batch-wide `(m < 0).any()` coupling (`CX-01`):
+      - `torch.bool`: binary `{False, True}` (`era_tristate` mode raises `TypeError`).
+      - `torch.uint8`: binary `{0, 1}` (`> 0`; `era_tristate` mode raises `TypeError`).
+      - Signed integers (`int8`, `int16`, `int32`, `int64`): V15 `EraTag` tri-state under
+        `"auto"` and `"era_tristate"` where `0` (`STALE_PIT`) and `+1` (`FRESH`) are active
+        (`(m >= 0) & (m <= 1)`) and `-1` (`ERA_ABSENT`) is masked; binary `m > 0` under `"binary"`.
+      - Floating-point: legacy `(m > 0.5)` under `"auto"`/`"binary"`, or exact `{0.0, 1.0}`
+        active / `-1.0` masked under `"era_tristate"`.
+    """
+    if mode not in ("auto", "era_tristate", "binary"):
+        raise ValueError(
+            f"Invalid modality/obs mask mode {mode!r}; expected 'auto', 'era_tristate', or 'binary'"
+        )
+    dt = mask_t.dtype
+    if dt == torch.bool:
+        if mode == "era_tristate":
+            raise TypeError(
+                "era_tristate mask mode requires signed integer or floating-point EraTag tensor, "
+                "got torch.bool"
+            )
+        return mask_t.to(device=device)
+    if dt == torch.uint8:
+        if mode == "era_tristate":
+            raise TypeError("era_tristate mask mode forbids unsigned torch.uint8")
+        return mask_t.to(device=device) > 0
+    if dt in (torch.int8, torch.int16, torch.int32, torch.int64):
+        m_i = mask_t.to(device=device)
+        if mode == "binary":
+            return m_i > 0
+        return (m_i >= 0) & (m_i <= 1)
+    if mask_t.is_floating_point():
+        m_f = mask_t.to(device=device, dtype=calc_dt)
+        if mode == "era_tristate":
+            return torch.isfinite(m_f) & (m_f == torch.trunc(m_f)) & (m_f >= 0.0) & (m_f <= 1.0)
+        return torch.isfinite(m_f) & (m_f > 0.5)
+    raise TypeError(f"Unsupported modality/obs mask dtype {dt}")
+
+
 class ObservedSlotEncoder(nn.Module):
     """Variance-stabilized sparse triplet encoder fixing `LayerNorm(78)` `3x` CN gain blowup.
 
@@ -964,6 +1015,7 @@ class ObservedSlotEncoder(nn.Module):
         max_staleness_days: float = 600.0,
         staleness_halflife_days: float = 63.0,
         eps: float = 1e-6,
+        obs_mask_mode: str = "auto",
     ) -> None:
         super().__init__()
         if n_slots < 1:
@@ -972,9 +1024,15 @@ class ObservedSlotEncoder(nn.Module):
             raise ValueError(f"hidden_dim must be >= 1; got {hidden_dim}")
         if max_staleness_days <= 0.0 or staleness_halflife_days <= 0.0:
             raise ValueError("max_staleness_days and staleness_halflife_days must be > 0")
+        if obs_mask_mode not in ("auto", "era_tristate", "binary"):
+            raise ValueError(
+                f"Invalid obs_mask_mode {obs_mask_mode!r}; "
+                "expected 'auto', 'era_tristate', or 'binary'"
+            )
 
         self.n_slots = int(n_slots)
         self.hidden_dim = int(hidden_dim)
+        self.obs_mask_mode = str(obs_mask_mode)
         self.max_staleness_days = float(max_staleness_days)
         self.staleness_halflife_days = float(staleness_halflife_days)
         self.max_log_age = math.log1p(self.max_staleness_days)
@@ -992,18 +1050,22 @@ class ObservedSlotEncoder(nn.Module):
         obs_mask: torch.Tensor | None = None,
         staleness_decay: torch.Tensor | None = None,
         log_ages: torch.Tensor | None = None,
+        obs_mask_mode: str | None = None,
     ) -> torch.Tensor:
         """Encode packed `[..., 3*S]` triplet or explicit `(vals, obs_mask, staleness_decay)`."""
         orig_dtype = x.dtype
         device = x.device
         calc_dt = _calc_dtype(orig_dtype)
+        eff_mode = self.obs_mask_mode if obs_mask_mode is None else str(obs_mask_mode)
 
         with _autocast_disabled(device):
             if obs_mask is None and x.shape[-1] == 3 * self.n_slots:
                 v_raw, o_raw, la_raw = torch.split(x, self.n_slots, dim=-1)
                 v_c = v_raw.to(dtype=calc_dt)
-                o_c = o_raw.to(dtype=calc_dt)
-                obs_bool = torch.isfinite(o_c) & (o_c > 0.5) & torch.isfinite(v_c)
+                o_bool = _resolve_modality_mask_bool_zero_sync(
+                    o_raw, device=device, calc_dt=calc_dt, mode=eff_mode
+                )
+                obs_bool = o_bool & torch.isfinite(v_c)
                 la_c = la_raw.to(dtype=calc_dt)
                 la_safe = torch.where(
                     obs_bool & torch.isfinite(la_c),
@@ -1024,13 +1086,10 @@ class ObservedSlotEncoder(nn.Module):
                 v_c = x.to(dtype=calc_dt)
                 if obs_mask is None:
                     obs_bool = torch.isfinite(v_c)
-                elif obs_mask.dtype in (torch.int8, torch.int16, torch.int32, torch.int64):
-                    om_i = obs_mask.to(device=device)
-                    is_tri = (om_i < 0).any()
-                    obs_bool = torch.where(is_tri, om_i >= 0, om_i > 0) & torch.isfinite(v_c)
                 else:
-                    om_c = obs_mask.to(device=device, dtype=calc_dt)
-                    obs_bool = torch.isfinite(om_c) & (om_c > 0.5) & torch.isfinite(v_c)
+                    obs_bool = _resolve_modality_mask_bool_zero_sync(
+                        obs_mask, device=device, calc_dt=calc_dt, mode=eff_mode
+                    ) & torch.isfinite(v_c)
 
                 zeros_s = torch.zeros_like(v_c)
                 if staleness_decay is not None:
@@ -1197,15 +1256,14 @@ class MissingnessAwareSetModalityFusion(nn.Module):
 
         with _autocast_disabled(device):
             tok_c = mod_tokens.to(dtype=calc_dt)
-            # Guard present modalities against NaN/Inf tokens (#202 P1-4, #203 P0-2a)
+            # Guard present modalities against NaN/Inf tokens (#202 P1-4, #203 P0-2a, CX-01)
             tok_fin = torch.isfinite(tok_c).all(dim=-1)
-            if mod_mask.dtype in (torch.int8, torch.int16, torch.int32, torch.int64):
-                mm_i = mod_mask.to(device=device)
-                is_tri = (mm_i < 0).any()
-                mask_bool = torch.where(is_tri, mm_i >= 0, mm_i > 0) & tok_fin  # [N, M]
-            else:
-                m_raw = mod_mask.to(device=device, dtype=calc_dt)
-                mask_bool = torch.isfinite(m_raw) & (m_raw > 0.5) & tok_fin  # [N, M]
+            mask_bool = (
+                _resolve_modality_mask_bool_zero_sync(
+                    mod_mask, device=device, calc_dt=calc_dt, mode="auto"
+                )
+                & tok_fin
+            )  # [N, M]
             core_raw = core_emb.to(device=device, dtype=calc_dt)
             core_c = torch.where(torch.isfinite(core_raw), core_raw, torch.zeros_like(core_raw))
 

@@ -2498,7 +2498,7 @@ def test_pillar2_differential_utc_bridge_and_fm8_bank_vs_naive_references() -> N
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=40, derandomize=True, deadline=None)
+@settings(max_examples=40, derandomize=True, deadline=None, database=None)
 @given(
     vals=st.lists(
         st.floats(min_value=-1e6, max_value=1e6, allow_nan=False, allow_infinity=False),
@@ -2523,7 +2523,7 @@ def test_pillar3_hypothesis_entmax15_invariants(vals: list[float], shift: float)
     assert float((p_perm - p[perm]).abs().max().item()) <= 1e-12
 
 
-@settings(max_examples=30, derandomize=True, deadline=None)
+@settings(max_examples=30, derandomize=True, deadline=None, database=None)
 @given(
     query_day_offset=st.integers(min_value=0, max_value=200),
     future_shock=st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False),
@@ -2567,7 +2567,7 @@ def test_pillar3_hypothesis_utc_bridge_causality(
     assert sa.features.shape == (CONTEXT_FEATURE_DIM,)
 
 
-@settings(max_examples=30, derandomize=True, deadline=None)
+@settings(max_examples=30, derandomize=True, deadline=None, database=None)
 @given(
     us_vals=st.lists(
         st.one_of(
@@ -2987,7 +2987,7 @@ def test_pillar4_genuine_production_mutation_suite_kills_all_6_mutants(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=35, derandomize=True, deadline=None)
+@settings(max_examples=35, derandomize=True, deadline=None, database=None)
 @given(
     u64_val=st.integers(min_value=INT64_MAX + 1, max_value=(1 << 64) - 1),
     valid_ts=st.integers(min_value=EARLIEST_VALID_TS_NS, max_value=SEAL_CUTOFF_TS_NS - 10).filter(
@@ -3057,7 +3057,7 @@ def test_prop_p0_b1_1_5_10_clock_and_enum_algebra(
         )
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     n_outer=st.integers(min_value=36, max_value=64),
     holdout_shock=st.floats(
@@ -3126,7 +3126,7 @@ def test_prop_p0_b1_2_inner_calibration_zero_holdout_leak(
     assert abs(p_a - p_b) == 0.0
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     mut_start=st.integers(min_value=24, max_value=40),
     label_shock=st.floats(min_value=-1e4, max_value=1e4, allow_nan=False, allow_infinity=False),
@@ -3219,7 +3219,7 @@ def test_prop_p0_b1_3_as_of_cutoff_and_oof_routed_identity(
         assert float(np.max(np.abs(ea - eb))) == 0.0
 
 
-@settings(max_examples=35, derandomize=True, deadline=None)
+@settings(max_examples=35, derandomize=True, deadline=None, database=None)
 @given(
     ds_id=st.sampled_from(
         [UnifiedDatasetId.DATASET_1926_UNIFIED, UnifiedDatasetId.DATASET_2000_UNIFIED]
@@ -3308,7 +3308,7 @@ def test_prop_p0_b1_4_tristate_honesty_lattice(
                 )
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     n_horizons=st.integers(min_value=2, max_value=4),
     h_idx=st.integers(min_value=0, max_value=3),
@@ -3362,7 +3362,7 @@ _INDEPENDENT_US_SPECIAL_CLOSURES: frozenset[dt.date] = frozenset(
 )
 
 
-@settings(max_examples=40, derandomize=True, deadline=None)
+@settings(max_examples=40, derandomize=True, deadline=None, database=None)
 @given(
     mkt=st.sampled_from([MarketId.US_EQ, MarketId.CN_A]),
     day_offset=st.integers(min_value=0, max_value=35_000),
@@ -3411,7 +3411,7 @@ def test_prop_p0_b1_7_exchange_calendar_and_1ns_boundary(
     assert s_at.latest_avail_ts_ns[mkt] == t_close
 
 
-@settings(max_examples=16, derandomize=True, deadline=None)
+@settings(max_examples=16, derandomize=True, deadline=None, database=None)
 @given(
     seed=st.integers(min_value=0, max_value=1000),
     val_block=st.sampled_from([5, 7, 10]),
@@ -3494,7 +3494,7 @@ def test_prop_p1_b1_1_2_partition_and_prefix_extension_invariance(
     )
 
 
-@settings(max_examples=35, derandomize=True, deadline=None)
+@settings(max_examples=35, derandomize=True, deadline=None, database=None)
 @given(
     s0_vals=st.lists(
         st.one_of(
@@ -3550,7 +3550,7 @@ def test_prop_p1_b1_3_snapshot_ranks_zero_mean_and_isolation(
                 assert r_only[i] == r_only[j]
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     exp_pow=st.integers(min_value=-250, max_value=307),
     purge_mult=st.sampled_from([1.0, -1.0]),
@@ -3591,7 +3591,7 @@ def test_prop_p1_b1_4_scaler_bank_extreme_scales_and_purge_isolation(
     assert float(np.max(np.abs(z_a[:20] - z_b))) == 0.0
 
 
-@settings(max_examples=35, derandomize=True, deadline=None)
+@settings(max_examples=35, derandomize=True, deadline=None, database=None)
 @given(
     logits=st.lists(
         st.floats(min_value=-50.0, max_value=50.0, allow_nan=False, allow_infinity=False),
@@ -3647,7 +3647,7 @@ def test_prop_p2_b1_2_3_entmax_vjp_and_rmsnorm_algebraic_invariants(
     assert float((y_large - y_large_2x).abs().max().item()) <= 1e-12
 
 
-@settings(max_examples=16, derandomize=True, deadline=None)
+@settings(max_examples=16, derandomize=True, deadline=None, database=None)
 @given(
     batch_size=st.integers(min_value=2, max_value=5),
     split_mode=st.sampled_from(["entmax15", "softsign", "sigmoid"]),
@@ -4341,7 +4341,7 @@ def test_pass2a_p2_b1_2_4_and_new_p2_b1_1_entmax_active_support_tail_stress_and_
         assert float(np.max(np.abs(r_a.oof_predictions - r_b.oof_predictions))) == 0.0
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     out_exp=st.integers(min_value=100, max_value=305),
     query_val=st.floats(min_value=-100.0, max_value=100.0, allow_nan=False, allow_infinity=False),
@@ -4383,7 +4383,7 @@ def test_prop_pass2a_p1_b1_4_mixed_magnitude_robust_scale_invariance(
     assert sc_big.channel_status_ == ["iqr_mad"]
 
 
-@settings(max_examples=35, derandomize=True, deadline=None)
+@settings(max_examples=35, derandomize=True, deadline=None, database=None)
 @given(
     delta=st.floats(min_value=-1.0, max_value=1.0, allow_nan=False, allow_infinity=False),
     act_exp=st.integers(min_value=-200, max_value=-10),
@@ -4410,7 +4410,7 @@ def test_prop_pass2a_p2_b1_2_entmax_inactive_cotangent_invariance(
     assert float((z_a.grad[:2] - z_b.grad[:2]).abs().max().item()) <= 1e-12 * ref_scale
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     bad_flag=st.one_of(
         st.integers(min_value=2, max_value=10_000),
@@ -5079,7 +5079,7 @@ def test_pass3a_p1_b1_add2_add3_add4_and_p2_b1_add1_2_3_witnesses() -> None:
     )
 
 
-@settings(max_examples=30, derandomize=True, deadline=None)
+@settings(max_examples=30, derandomize=True, deadline=None, database=None)
 @given(
     big_exp=st.integers(min_value=100, max_value=307),
     tiny_exp=st.integers(min_value=-250, max_value=-20),
@@ -5107,7 +5107,7 @@ def test_prop_pass3a_kulisch_entmax_cancellation_and_realmlp_clip(
     assert float(clip_ext[2].item()) == 0.0
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     ext_shift_days=st.integers(min_value=1, max_value=10),
     floor_back_ns=st.integers(min_value=0, max_value=30 * NS_PER_DAY),
@@ -5199,7 +5199,7 @@ def test_prop_pass3a_external_fold_standalone_bank_and_teacher_dec_cutoff(
     assert sc.center_ is not None and float(sc.center_[0]) == 0.0
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     pre_day_off=st.integers(min_value=0, max_value=351),  # 1990-01-01 .. 1990-12-18 (pre-XSHG!)
     k_landmarks=st.integers(min_value=2, max_value=5),
@@ -5951,7 +5951,7 @@ def test_pass4a_p1_b1_new2_new3_new4_and_p2_b1_add1_new2_new3_new4_witnesses() -
     assert y_mc.shape == (3,) and bool(torch.isfinite(y_mc).all().item())
 
 
-@settings(max_examples=30, derandomize=True, deadline=None)
+@settings(max_examples=30, derandomize=True, deadline=None, database=None)
 @given(
     exp_q=st.integers(min_value=100, max_value=1020),
     a_coef=st.integers(min_value=1, max_value=3),
@@ -6001,7 +6001,7 @@ def test_prop_pass4a_twoprod_kulisch_fraction_ewma_clip_and_panel_scaling(
     assert math.isclose(lm_s.dispersion, small_x, rel_tol=1e-14)
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     z_vals=st.lists(
         st.floats(min_value=-4.0, max_value=4.0, allow_nan=False, allow_infinity=False),
@@ -6036,7 +6036,7 @@ def test_prop_pass4a_entmax_jvp_matches_central_finite_difference(
         assert float((jvp_out - fd).abs().max().item()) <= 1e-6
 
 
-@settings(max_examples=15, derandomize=True, deadline=None)
+@settings(max_examples=15, derandomize=True, deadline=None, database=None)
 @given(
     day_idx=st.integers(min_value=0, max_value=15),
     overflow_exp=st.integers(min_value=40, max_value=250),
@@ -6701,7 +6701,7 @@ def test_pass5a_p1_b1_new2_new3_new4_and_p2_b1_1_jvp_panel_mean_mask_and_subnorm
     assert abs(float(x_sub.grad[1].item()) - exact_slope) <= 1e-14
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     k_dim=st.integers(min_value=2, max_value=6),
     const_exp=st.integers(min_value=-200, max_value=1023),
@@ -6741,7 +6741,7 @@ def test_prop_pass5a_jvp_const_panel_mean_and_dimensionless_clip_slope(
     assert abs(float(xt.grad[0].item()) - 1.0 / (2.0 * math.sqrt(2.0))) <= 1e-14
 
 
-@settings(max_examples=15, derandomize=True, deadline=None)
+@settings(max_examples=15, derandomize=True, deadline=None, database=None)
 @given(
     week_idx=st.integers(min_value=0, max_value=40),
     is_sunday=st.booleans(),
@@ -7475,7 +7475,7 @@ def test_pass6a_p1_3_4_5_and_p2_1_2_3_4_numerics_and_guards() -> None:
         assert aux_b.feature_weights.reshape(-1).tolist() == [1.0, 0.0]
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     z0=st.floats(min_value=-0.4, max_value=0.4, allow_nan=False, allow_infinity=False),
     z1=st.floats(min_value=-0.4, max_value=0.4, allow_nan=False, allow_infinity=False),
@@ -7546,7 +7546,7 @@ def test_prop_pass6a_entmax_2nd_order_centered_clip_and_selector_overflow(
     assert aux_t.feature_weights.reshape(-1).tolist() == [1.0, 0.0]
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     year_pre52=st.integers(min_value=1927, max_value=1951),
     day_off=st.integers(min_value=0, max_value=600),
@@ -8005,7 +8005,7 @@ def test_pass7a_p2_1_p2_2_p2_3_crypto_bounds_padding_ingest_and_bool_nan_guards(
         head_off(x_nan)
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     k_dim=st.integers(min_value=3, max_value=8),
     scale_exp=st.integers(min_value=200, max_value=1000),
@@ -8035,7 +8035,7 @@ def test_prop_pass7a_entmax_exact_shift_and_scaled_2nd_order_hvp(
     assert torch.allclose(hh, exp_h, rtol=1e-13, atol=0.0)
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     xshg_idx=st.integers(min_value=0, max_value=8790),
     lunch_min=st.integers(min_value=1, max_value=89),
@@ -8330,7 +8330,7 @@ def test_pass8a_p1_4_p2_3_p2_4_constant_prescale_strict_bools_and_masks() -> Non
     assert empty_lids.shape == (0, len(hgb_m._predictors)) and empty_lids.dtype == np.int64
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     k_half=st.integers(min_value=2, max_value=6),
     exp_h=st.integers(min_value=200, max_value=540),
@@ -8362,7 +8362,7 @@ def test_prop_pass8a_entmax_hvp_kulisch_zero_and_fp32_smooth_clip_2nd_order(
     assert abs(float(h32.item()) - float(h64.item())) <= 1e-5
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     const_exp=st.integers(min_value=118, max_value=300),
     n_ret=st.integers(min_value=20, max_value=55),
@@ -9164,7 +9164,7 @@ def test_carbon_xseam_p2_2_hash_leaf_indices_rejects_unsigned_integers() -> None
         assert np.array_equal(got, ref)
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     pre26_ts=st.integers(min_value=-3_786_825_600_000_000_000, max_value=EARLIEST_VALID_TS_NS - 1),
     too_old_delta=st.integers(min_value=1, max_value=10**16),

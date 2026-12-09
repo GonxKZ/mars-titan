@@ -42,12 +42,36 @@ def _require(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
+def _as_real_f64_1d(values: Any, name: str, *, allow_bool: bool = False) -> np.ndarray:
+    """Coerce real numeric array to float64 without ComplexWarning (rejects complex/object/str)."""
+    if isinstance(values, np.ma.MaskedArray):
+        raise TypeError(f"{name} no admite numpy.ma.MaskedArray")
+    raw = np.asarray(values)
+    bad_kinds = (
+        ("c", "m", "M", "U", "S", "V", "O")
+        if allow_bool
+        else ("b", "c", "m", "M", "U", "S", "V", "O")
+    )
+    if raw.dtype.kind in bad_kinds:
+        raise TypeError(f"{name} requiere array numérico real, recibido dtype={raw.dtype}")
+    return np.asarray(raw, dtype=np.float64)
+
+
 def brier_score(probabilities: np.ndarray, outcomes: np.ndarray) -> float:
-    """Puntuación de Brier media `mean((p - y)^2)`."""
-    p = np.asarray(probabilities, dtype=np.float64)
-    y = np.asarray(outcomes, dtype=np.float64)
+    """Puntuación de Brier media `mean((p - y)^2)` con validación fail-closed."""
+    p = _as_real_f64_1d(probabilities, "probabilities", allow_bool=False)
+    y = _as_real_f64_1d(outcomes, "outcomes", allow_bool=True)
     _require(
-        len(p) == len(y) and len(p) > 0, "brier_score requiere arrays no vacíos de igual longitud"
+        p.ndim == 1 and y.ndim == 1 and len(p) == len(y) and len(p) > 0,
+        "brier_score requiere arrays 1D no vacíos de igual longitud",
+    )
+    _require(
+        bool(np.isfinite(p).all()) and bool(np.all((p >= 0.0) & (p <= 1.0))),
+        "brier_score requiere probabilidades finitas en [0, 1]",
+    )
+    _require(
+        bool(np.isfinite(y).all()) and bool(np.all((y == 0.0) | (y == 1.0))),
+        "brier_score requiere outcomes binarios finitos en {0, 1}",
     )
     return float(np.mean((p - y) ** 2))
 
@@ -58,11 +82,27 @@ def expected_calibration_error(
     *,
     n_bins: int = 10,
 ) -> float:
-    """Error de calibración esperado (ECE) ponderado por tamaño de intervalo."""
-    p = np.asarray(probabilities, dtype=np.float64)
-    y = np.asarray(outcomes, dtype=np.float64)
-    _require(len(p) == len(y) and len(p) > 0 and n_bins >= 1, "Entradas inválidas para ECE")
-    bins = np.clip((p * n_bins).astype(np.int64), 0, n_bins - 1)
+    """Error de calibración esperado (ECE) ponderado por tamaño de intervalo (fail-closed)."""
+    p = _as_real_f64_1d(probabilities, "probabilities", allow_bool=False)
+    y = _as_real_f64_1d(outcomes, "outcomes", allow_bool=True)
+    _require(
+        p.ndim == 1
+        and y.ndim == 1
+        and len(p) == len(y)
+        and len(p) > 0
+        and type(n_bins) is int
+        and n_bins >= 1,
+        "Entradas inválidas para ECE",
+    )
+    _require(
+        bool(np.isfinite(p).all()) and bool(np.all((p >= 0.0) & (p <= 1.0))),
+        "expected_calibration_error requiere probabilidades finitas en [0, 1]",
+    )
+    _require(
+        bool(np.isfinite(y).all()) and bool(np.all((y == 0.0) | (y == 1.0))),
+        "expected_calibration_error requiere outcomes binarios finitos en {0, 1}",
+    )
+    bins = np.clip(np.floor(p * n_bins).astype(np.int64), 0, n_bins - 1)
     n = float(len(p))
     ece = 0.0
     for b in range(n_bins):
@@ -131,12 +171,14 @@ def _venn_abers_precompute_python(
     w_list = w_cum.tolist()
     y_list = y_cum.tolist()
 
+    # Cancellation-free ordering: subtract (w_list[w] - w_list[u]) BEFORE adding tiny dx/dy
+    # so w == u never suffers (2.0 + 1e-140) - 2.0 == 0.0 FP64 absorption!
     def _move_right(u: int, w: int, dx: float, dy: float) -> bool:
         nw = next_r[w]
         if nw == -1:
             return False
-        return (y_list[nw] - y_list[w]) * ((w_list[w] + dx) - w_list[u]) < (
-            (y_list[w] + dy) - y_list[u]
+        return (y_list[nw] - y_list[w]) * ((w_list[w] - w_list[u]) + dx) < (
+            (y_list[w] - y_list[u]) + dy
         ) * (w_list[nw] - w_list[w])
 
     def _best_right(u: int, k_right: int, dx: float, dy: float) -> float:
@@ -147,7 +189,7 @@ def _venn_abers_precompute_python(
                 if cand != -1 and _move_right(u, cand, dx, dy):
                     cur = cand
             cur = next_r[cur]
-        return ((y_list[cur] + dy) - y_list[u]) / ((w_list[cur] + dx) - w_list[u])
+        return ((y_list[cur] - y_list[u]) + dy) / ((w_list[cur] - w_list[u]) + dx)
 
     def _move_left(u: int, k_right: int, dx: float, dy: float) -> bool:
         pu = parent_l[u]
@@ -224,22 +266,51 @@ class VennAbersCalibrator:
             )
         _require(test_weight > 0.0 and math.isfinite(test_weight), "test_weight debe ser > 0")
 
+        w_max = float(np.max(w))
+        w_for_eff = w / w_max if w_max > 0.0 else w
+        sw_eff = float(np.sum(w_for_eff))
+        n_eff = float((sw_eff * sw_eff) / float(np.sum(w_for_eff * w_for_eff)))
+
+        # Rescale extreme weights jointly with test_weight against cross-product overflow/underflow
+        joint_max = max(w_max, float(test_weight))
+        if joint_max > 1e100 or joint_max < 1e-100:
+            w_work = w / joint_max
+            w_test_work = float(test_weight) / joint_max
+        else:
+            w_work = w.copy()
+            w_test_work = float(test_weight)
+        # Floor active weights >= 1e-140 * scale so GCM cross-products dy*dw >= 1e-280 >> DBL_MIN
+        w_ref_scale = max(float(np.max(w_work)), w_test_work, 1e-140)
+        w_floor = 1e-140 * w_ref_scale
+        w_work = np.maximum(w_work, w_floor)
+        w_test_work = max(w_test_work, w_floor)
+
         uniq, inv = np.unique(x, return_inverse=True)
-        w_u = np.bincount(inv, weights=w, minlength=len(uniq))
-        y_u = np.bincount(inv, weights=w * y, minlength=len(uniq))
+        w_u = np.bincount(inv, weights=w_work, minlength=len(uniq))
+        y_u = np.bincount(inv, weights=w_work * y, minlength=len(uniq))
         w_cum = np.concatenate(([0.0], np.cumsum(w_u, dtype=np.float64)))
         y_cum = np.concatenate(([0.0], np.cumsum(y_u, dtype=np.float64)))
-
-        native = fk.venn_abers_precompute(w_cum, y_cum, float(test_weight))
+        w_total = float(w_cum[-1])
+        w_min_eff = min(float(np.min(w_u)), w_test_work)
+        # Bypass C kernel when extreme dynamic range (< 1e-12 * w_total) risks (W[cur]+dx)-W[u]
+        # FP64 absorption, using exact cancellation-free Python hull precomputation instead.
+        use_native = (w_total > 0.0) and (w_min_eff >= 1e-12 * w_total)
+        native = fk.venn_abers_precompute(w_cum, y_cum, w_test_work) if use_native else None
         if native is not None:
             gap_p0, gap_p1, tie_p0, tie_p1 = native
         else:
+            if not bool(np.all(np.diff(w_cum) > 0.0)):
+                # Guarantee strictly increasing FP64 prefix coords even if tiny weights follow 1.0
+                w_safe_floor = max(w_floor, 1e-14 * w_ref_scale)
+                w_u_eff = np.maximum(w_u, w_safe_floor)
+                y_u_eff = np.where(w_u > 0.0, y_u * (w_u_eff / w_u), 0.0)
+                w_cum = np.concatenate(([0.0], np.cumsum(w_u_eff, dtype=np.float64)))
+                y_cum = np.concatenate(([0.0], np.cumsum(y_u_eff, dtype=np.float64)))
+                w_test_work = max(w_test_work, w_safe_floor)
             gap_p0, gap_p1, tie_p0, tie_p1 = _venn_abers_precompute_python(
-                w_cum, y_cum, float(test_weight)
+                w_cum, y_cum, w_test_work
             )
 
-        sw = float(w.sum())
-        n_eff = float((sw * sw) / np.sum(w * w))
         return cls(
             unique_x=uniq,
             gap_p0=gap_p0,
@@ -265,28 +336,68 @@ class VennAbersCalibrator:
         t = np.asarray(session_order, dtype=np.float64)
         _require(len(t) == len(scores) and bool(np.isfinite(t).all()), "session_order incompatible")
         ages = float(t.max()) - t
-        weights = np.power(2.0, -ages / float(half_life))
+        exponent = np.minimum(ages / float(half_life), 450.0)
+        weights = np.maximum(np.power(2.0, -exponent), 1e-140)
         return cls.fit(scores, outcomes, weights=weights, test_weight=1.0)
 
     def predict(self, scores: np.ndarray) -> dict[str, np.ndarray]:
         """Evalúa `[p0, p1]`, probabilidad minimax `p1 / (1 - p0 + p1)` y anchura `p1 - p0`."""
         x = np.asarray(scores, dtype=np.float64)
+        fin = np.isfinite(x)
+        x_safe = np.where(fin, x, 0.0)
         u_count = len(self.unique_x)
-        pos = np.searchsorted(self.unique_x, x, side="left")
+        pos = np.searchsorted(self.unique_x, x_safe, side="left")
         safe_pos = np.minimum(pos, u_count - 1)
-        is_tie = (pos < u_count) & (self.unique_x[safe_pos] == x)
+        is_tie = fin & (pos < u_count) & (self.unique_x[safe_pos] == x_safe)
         p0 = np.where(is_tie, self.tie_p0[safe_pos], self.gap_p0[pos])
         p1 = np.where(is_tie, self.tie_p1[safe_pos], self.gap_p1[pos])
         p0 = np.clip(p0, 0.0, 1.0)
         p1 = np.clip(np.maximum(p1, p0), 0.0, 1.0)
         denom = 1.0 - p0 + p1
         p_minimax = np.where(denom > 0.0, p1 / denom, 0.5)
+        p0 = np.where(fin, p0, np.nan)
+        p1 = np.where(fin, p1, np.nan)
+        p_minimax = np.where(fin, p_minimax, np.nan)
+        uncertainty = np.where(fin, p1 - p0, np.nan)
         return dict(
             p0=p0,
             p1=p1,
             p_minimax=p_minimax,
-            uncertainty=p1 - p0,
+            uncertainty=uncertainty,
         )
+
+
+def _hoeffding_bentkus_reliability_pval(
+    n_blocks: int,
+    n_session_misses: int,
+    block_size: int,
+    target_reliability: float,
+) -> float:
+    """Exact finite-sample Hoeffding-Bentkus p-value for H0: E[block_hit_rate] <= r.
+
+    Each block observation is the bounded per-session indicator average
+    `I_bar_b = (1 / B) * sum_{t in b} 1[M_t > margin] in [0, 1]`.
+    Uses exact Chernoff-KL (Hoeffding 1963 Thm 1) and Bentkus (2004) / Bates et al. (2021) Prop. 3
+    with exact integer ceiling `ceil(n_session_misses / B)` so no CLT mean-inflation is possible
+    and FWER <= delta holds in finite samples under arbitrary within-block autocorrelation.
+    """
+    if n_blocks <= 0:
+        return 1.0
+    n_total_sess = n_blocks * block_size
+    mu_hat = float(n_total_sess - n_session_misses) / float(n_total_sess)
+    if mu_hat <= target_reliability:
+        return 1.0
+    # 1) Exact Chernoff-KL / Hoeffding bound: exp(-K * D_KL(mu_hat || r))
+    kl = 0.0
+    if mu_hat > 0.0:
+        kl += mu_hat * math.log(mu_hat / target_reliability)
+    if mu_hat < 1.0:
+        kl += (1.0 - mu_hat) * math.log((1.0 - mu_hat) / (1.0 - target_reliability))
+    p_kl = math.exp(-float(n_blocks) * max(kl, 0.0))
+    # 2) Exact Bentkus bound on L_b = 1 - I_bar_b in [0, 1] with exact integer ceil(sum L_b)
+    k_fail_ceil = (n_session_misses + block_size - 1) // block_size
+    p_bent = math.e * float(binom.cdf(k_fail_ceil, n_blocks, 1.0 - target_reliability))
+    return float(min(1.0, p_kl, p_bent))
 
 
 def _wilson_ci(hits: int, total: int, z: float = Z95) -> dict[str, Any] | None:
@@ -340,11 +451,16 @@ class SessionLTTGate:
         - `method="fixed_sequence"`: prueba secuencial fija desde el umbral contrastable más
           estricto hacia abajo, parando en el primer fallo.
         - `method="bonferroni"`: exige `p <= delta / M_testable` en cada umbral contrastable.
-        - `block_size > 1`: agrupa las sesiones seleccionadas en bloques consecutivos no solapados
-          y contrasta la media del bloque `> margin` (robusto a autocorrelación).
+        - `block_size > 1`: agrupa los indicadores por sesión `1[M_t > margin]` en bloques
+          consecutivos no solapados (`I_bar_b in [0, 1]`) y aplica el p-valor finito exacto
+          Hoeffding-Bentkus contra `H0: E[I_bar_b] <= target_reliability` (sin inflación CLT).
         """
-        _require(0.0 < target_reliability < 1.0, "target_reliability debe estar en (0, 1)")
-        _require(0.0 < delta < 1.0, "delta debe estar en (0, 1)")
+        _require(
+            math.isfinite(target_reliability) and 0.0 < target_reliability < 1.0,
+            "target_reliability debe estar en (0, 1)",
+        )
+        _require(math.isfinite(delta) and 0.0 < delta < 1.0, "delta debe estar en (0, 1)")
+        _require(math.isfinite(margin), "margin debe ser finito")
         _require(method in ("holm", "fixed_sequence", "bonferroni"), f"method inválido: {method!r}")
         _require(type(block_size) is int and block_size >= 1, "block_size debe ser entero >= 1")
 
@@ -355,11 +471,27 @@ class SessionLTTGate:
         g = g[valid]
         m = m[valid]
 
+        if len(g) == 0 and thresholds is None:
+            return cls(
+                chosen_threshold=None,
+                target_reliability=float(target_reliability),
+                delta=float(delta),
+                margin=float(margin),
+                block_size=block_size,
+                method=method,
+                tests=[],
+            )
+
         if thresholds is None:
             raw_grid = [float(np.quantile(g, q)) if q > 0.0 else -math.inf for q in quantiles]
             grid = sorted(set(raw_grid))
         else:
-            grid = sorted({float(v) for v in thresholds})
+            parsed_thrs: list[float] = []
+            for v in thresholds:
+                vf = float(v)
+                _require(not math.isnan(vf), "thresholds no puede contener NaN")
+                parsed_thrs.append(vf)
+            grid = sorted(set(parsed_thrs))
         _require(len(grid) > 0, "La rejilla de umbrales no puede estar vacía")
 
         # 1) Calcular unidades, aciertos y p-valor binomial exacto por umbral
@@ -375,20 +507,31 @@ class SessionLTTGate:
             if block_size > 1:
                 n_blk = len(active_m) // block_size
                 if n_blk > 0:
-                    blk_means = (
-                        active_m[: n_blk * block_size].reshape(n_blk, block_size).mean(axis=1)
-                    )
+                    used_n = n_blk * block_size
+                    sess_hits = int(np.sum(active_m[:used_n] > margin))
+                    sess_misses = used_n - sess_hits
                     n_units = int(n_blk)
-                    hits = int(np.sum(blk_means > margin))
+                    rate_val: float | None = float(sess_hits) / float(used_n)
+                    hits_reported = sess_hits
                 else:
-                    n_units, hits = 0, 0
+                    n_units = 0
+                    sess_misses = 0
+                    rate_val = None
+                    hits_reported = 0
             else:
                 n_units = int(len(active_m))
-                hits = int(np.sum(active_m > margin))
+                hits_reported = int(np.sum(active_m > margin))
+                sess_misses = n_units - hits_reported
+                rate_val = (hits_reported / n_units) if n_units > 0 else None
 
             testable = n_units >= min_power_units
             if testable:
-                pval = float(binom.cdf(n_units - hits, n_units, 1.0 - target_reliability))
+                if block_size > 1:
+                    pval = _hoeffding_bentkus_reliability_pval(
+                        n_units, sess_misses, block_size, float(target_reliability)
+                    )
+                else:
+                    pval = float(binom.cdf(sess_misses, n_units, 1.0 - target_reliability))
                 testable_thrs.append(thr)
             else:
                 pval = 1.0
@@ -396,8 +539,8 @@ class SessionLTTGate:
             records[thr] = dict(
                 threshold=float(thr),
                 units=n_units,
-                hits=hits,
-                rate=(hits / n_units) if n_units > 0 else None,
+                hits=hits_reported,
+                rate=rate_val,
                 p_value=pval,
                 testable=testable,
                 valid=False,
@@ -473,10 +616,13 @@ class SessionLTTGate:
         blk_wilson = None
         if self.block_size > 1 and n_act >= self.block_size:
             n_blk = n_act // self.block_size
-            blk_means = (
-                active_m[: n_blk * self.block_size].reshape(n_blk, self.block_size).mean(axis=1)
+            blk_ind_rates = (
+                (active_m[: n_blk * self.block_size] > self.margin)
+                .astype(np.float64)
+                .reshape(n_blk, self.block_size)
+                .mean(axis=1)
             )
-            blk_wilson = _wilson_ci(int(np.sum(blk_means > self.margin)), n_blk)
+            blk_wilson = _wilson_ci(int(np.sum(blk_ind_rates >= self.target_reliability)), n_blk)
         return dict(
             chosen_threshold=self.chosen_threshold,
             sessions=int(len(m)),

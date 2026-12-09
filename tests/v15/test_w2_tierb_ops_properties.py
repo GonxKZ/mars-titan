@@ -1221,8 +1221,8 @@ def test_p2_1_nsf_0d_decision_ts_raises_value_error() -> None:
 
 
 def test_p2_4_p2_7_zero_bare_asserts_and_strict_json_across_all_28_owned_files() -> None:
-    """AST gate: 0 bare ``assert``s, strict ``json.dump[s]`` & ``json.load[s]`` in all 28 files."""
-    assert len(_OWNED_FILES) == 28
+    """AST gate: 0 bare ``assert``s, strict ``json.dump[s]`` & ``json.load[s]`` in all 31 files."""
+    assert len(_OWNED_FILES) == 31
     for p in _OWNED_FILES:
         tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
         for node in ast.walk(tree):

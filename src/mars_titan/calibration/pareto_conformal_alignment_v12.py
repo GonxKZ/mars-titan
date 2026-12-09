@@ -2858,7 +2858,14 @@ class ParetoConformalPostTrainingAligner:
         enable_eshift: bool = True,
         enable_online_kappa: bool = True,
         require_quantile_levels: bool = False,
+        purge_sessions: int = 1,
     ) -> None:
+        if (
+            isinstance(purge_sessions, bool)
+            or not isinstance(purge_sessions, int)
+            or purge_sessions < 1
+        ):
+            raise ValueError(f"purge_sessions must be an integer >= 1, got {purge_sessions!r}")
         self.market = str(market).upper()
         self.gross_floor = float(gross_floor)
         self.half_life_sessions = float(half_life_sessions)
@@ -2875,10 +2882,58 @@ class ParetoConformalPostTrainingAligner:
         self.enable_eshift = bool(enable_eshift)
         self.enable_online_kappa = bool(enable_online_kappa)
         self.require_quantile_levels = bool(require_quantile_levels)
+        self.purge_sessions = int(purge_sessions)
         self.params_: ParetoAlignerParams | None = None
         self._strata: dict[str, _StratumParams] = {}
         self._ivap_models: dict[str, VennAbersCalibrator] = {}
         self._eshift_states: dict[str, _EShiftState] = {}
+
+    @staticmethod
+    def _build_purged_cv_folds(
+        t_cal: int, *, purge_sessions: int = 1
+    ) -> list[tuple[int, int, int]]:
+        """Build chronological CV folds `(tr_end_s, va_lo_s, va_hi_s)` with `>= purge_sessions`."""
+        if (
+            isinstance(purge_sessions, bool)
+            or not isinstance(purge_sessions, int)
+            or purge_sessions < 1
+        ):
+            raise ValueError(f"purge_sessions must be an integer >= 1, got {purge_sessions!r}")
+        purge_gap = max(1, int(purge_sessions))
+        folds: list[tuple[int, int, int]] = []
+        if t_cal >= 30:
+            t1 = t_cal // 2
+            t2 = (2 * t_cal) // 3
+            t3 = (5 * t_cal) // 6
+            for s_lo, s_hi in ((t1, t2), (t2, t3), (t3, t_cal)):
+                tr_end_s = max(0, s_lo - purge_gap)
+                if s_hi > s_lo and tr_end_s >= 5:
+                    folds.append((tr_end_s, s_lo, s_hi))
+        elif t_cal >= 8:
+            t1 = t_cal // 2
+            tr_end_s = max(0, t1 - purge_gap)
+            if t_cal > t1 and tr_end_s >= 1:
+                folds.append((tr_end_s, t1, t_cal))
+        return folds
+
+    @staticmethod
+    def _resolve_purged_split_half(
+        t_len: int, *, purge_sessions: int = 1, min_total: int = 20
+    ) -> tuple[int, int]:
+        """Return `(tr_end_s, va_start_s)` with `va_start_s - tr_end_s >= purge_sessions`."""
+        if (
+            isinstance(purge_sessions, bool)
+            or not isinstance(purge_sessions, int)
+            or purge_sessions < 1
+        ):
+            raise ValueError(f"purge_sessions must be an integer >= 1, got {purge_sessions!r}")
+        if t_len < min_total:
+            return 0, t_len
+        tr_end_s = t_len // 2
+        va_start_s = tr_end_s + max(1, int(purge_sessions))
+        if tr_end_s <= 0 or va_start_s >= t_len:
+            return 0, t_len
+        return tr_end_s, va_start_s
 
     def _resolve_wns_geo(self, arr: Mapping[str, np.ndarray]) -> bool:
         """Select WNS-Geo strictly on `cal`: explicit flag or heavy-tail kurtosis > threshold."""
@@ -3323,11 +3378,14 @@ class ParetoConformalPostTrainingAligner:
                     mu_p_row[lo_i:hi_i] = mu_p_sess[s_i]
             return u_p, beta_p, mu_p_row, u_p * beta_p + mu_p_row
 
-        # Shared prefix-only split-half anchor (`[:split_h]`): ZERO suffix contamination across
-        # all split-half gates (`use_iso_q50`, `use_raw_q_wings`, `eta_conv`, `k_gpd`, `var_target`)
-        split_h = t_cal // 2 if t_cal >= 20 else 0
+        # Shared prefix-only split-half anchor (`[:split_h]` vs `[va_split_h:]` separated by
+        # `self.purge_sessions`): ZERO suffix contamination across all inner-cal split-half gates!
+        split_h, va_split_h = self._resolve_purged_split_half(
+            t_cal, purge_sessions=self.purge_sessions, min_total=20
+        )
         cut_half = cal_bounds[split_h][0] if split_h > 0 else 0
-        has_split_half = t_cal >= 20 and 0 < cut_half < n_rows
+        cut_va_half = cal_bounds[va_split_h][0] if (split_h > 0 and va_split_h < t_cal) else n_rows
+        has_split_half = split_h > 0 and va_split_h < t_cal and 0 < cut_half < cut_va_half < n_rows
         u_h = best_u
         beta_h = beta_cs
         mu_h_row = mu_cal_row
@@ -3335,7 +3393,7 @@ class ParetoConformalPostTrainingAligner:
         if has_split_half:
             u_h, beta_h, mu_h_row, y_hat_h = _fit_prefix_linear_anchor(split_h)
 
-        # Monotone 21-bin L1-PAVA q50 anchor (strictly prefix-clean inner-cal MAE gate)
+        # Monotone 21-bin L1-PAVA q50 anchor (strictly purged prefix-clean inner-cal MAE gate)
         use_iso_q50 = False
         iso_kx: tuple[float, ...] = ()
         iso_ky: tuple[float, ...] = ()
@@ -3347,14 +3405,14 @@ class ParetoConformalPostTrainingAligner:
                 row_w[:cut_half],
             )
             q50_iso_va = (
-                _eval_monotone_q50_anchor(u_h[cut_half:], kx_tr, ky_tr, beta_h)
-                + mu_h_row[cut_half:]
+                _eval_monotone_q50_anchor(u_h[cut_va_half:], kx_tr, ky_tr, beta_h)
+                + mu_h_row[cut_va_half:]
             )
-            fin_va_m = np.isfinite(cal_y[cut_half:])
+            fin_va_m = np.isfinite(cal_y[cut_va_half:])
             if np.any(fin_va_m) and float(
-                np.mean(np.abs(cal_y[cut_half:][fin_va_m] - q50_iso_va[fin_va_m]))
+                np.mean(np.abs(cal_y[cut_va_half:][fin_va_m] - q50_iso_va[fin_va_m]))
             ) + 1e-6 < float(
-                np.mean(np.abs(cal_y[cut_half:][fin_va_m] - y_hat_h[cut_half:][fin_va_m]))
+                np.mean(np.abs(cal_y[cut_va_half:][fin_va_m] - y_hat_h[cut_va_half:][fin_va_m]))
             ):
                 use_iso_q50 = True
                 kx_f, ky_f = _fit_monotone_21bin_q50_anchor(
@@ -3457,11 +3515,11 @@ class ParetoConformalPostTrainingAligner:
                 row_w[:cut_half],
             )
             crps_v = _eval_conformal_crps_q9(
-                cal_y[cut_half:],
-                y_hat_h[cut_half:],
+                cal_y[cut_va_half:],
+                y_hat_h[cut_va_half:],
                 None,
                 0.0,
-                s_v_all[cut_half:],
+                s_v_all[cut_va_half:],
                 c_tr_v,
             )
             c_tr_q = _fit_conformal_offsets_q9(
@@ -3473,11 +3531,11 @@ class ParetoConformalPostTrainingAligner:
                 row_w[:cut_half],
             )
             crps_q = _eval_conformal_crps_q9(
-                cal_y[cut_half:],
-                y_hat_h[cut_half:],
-                q_raw_cal[cut_half:],
+                cal_y[cut_va_half:],
+                y_hat_h[cut_va_half:],
+                q_raw_cal[cut_va_half:],
                 qb_h,
-                s_base_h[cut_half:],
+                s_base_h[cut_va_half:],
                 c_tr_q,
             )
             if crps_v + 1e-6 < crps_q:
@@ -3505,11 +3563,11 @@ class ParetoConformalPostTrainingAligner:
                     row_w[:cut_half],
                 )
                 crps_c = _eval_conformal_crps_q9(
-                    cal_y[cut_half:],
-                    y_hat_h[cut_half:],
-                    qr_h[cut_half:] if qr_h is not None else None,
+                    cal_y[cut_va_half:],
+                    y_hat_h[cut_va_half:],
+                    qr_h[cut_va_half:] if qr_h is not None else None,
                     qb_h,
-                    s_c[cut_half:],
+                    s_c[cut_va_half:],
                     c_tr,
                 )
                 if eta_c == 0.0:
@@ -3559,13 +3617,13 @@ class ParetoConformalPostTrainingAligner:
                         c_tr_emp_h, gpd_tr_tails, kg, enforce_wing_order=(qb_h <= 0.0)
                     )
                     crps_g = _eval_conformal_crps_q9(
-                        cal_y[cut_half:],
-                        y_hat_h[cut_half:],
-                        qr_h[cut_half:] if qr_h is not None else None,
+                        cal_y[cut_va_half:],
+                        y_hat_h[cut_va_half:],
+                        qr_h[cut_va_half:] if qr_h is not None else None,
                         qb_h,
-                        s_base_h[cut_half:],
+                        s_base_h[cut_va_half:],
                         c_cand,
-                        s_med=s_med_half[cut_half:],
+                        s_med=s_med_half[cut_va_half:],
                         fixed_q50=True,
                     )
                     if kg == 0.0:
@@ -3618,16 +3676,17 @@ class ParetoConformalPostTrainingAligner:
             c_vec,
             need_static=True,
         )
-        assert q_cal_post_opt is not None
+        if q_cal_post_opt is None:
+            raise RuntimeError("Invariant violation: q_cal_post_opt is None")
         q_cal_post = q_cal_post_opt
 
-        # Inner-`cal` variance-targeting gate: STRICTLY prefix-fitted `[:cut_v]` anchor, dispersion,
-        # offsets, and `var_r2_tr` (mutating `cal_y[cut_v:]` produces 0.0 change on `[:cut_v]`!).
+        # Inner-`cal` variance-targeting gate: STRICTLY purged prefix-fitted `[:cut_v]` vs
+        # `[cut_va_v:]` anchor, dispersion, offsets, and `var_r2_tr`.
         use_var_target = False
         if self.enable_online_pid and t_cal >= 30 and tr_half_bundle is not None:
-            split_v = split_h
             cut_v = cut_half
-            if 0 < cut_v < n_rows:
+            cut_va_v = cut_va_half
+            if 0 < cut_v < cut_va_v < n_rows:
                 y_hat_vt, s_vt, s_med_vt, c_tr_vt, qb_vt, qr_vt = tr_half_bundle
                 q50_tr_vt = y_hat_vt[:cut_v] + c_tr_vt[im] * s_med_vt[:cut_v]
                 fin_z_tr = np.isfinite(cal_y[:cut_v]) & np.isfinite(q50_tr_vt)
@@ -3644,14 +3703,14 @@ class ParetoConformalPostTrainingAligner:
                 else:
                     var_r2_tr = 1.0
 
-                va_bnds_arr = cal_bounds_arr[split_v:] - cut_v
+                va_bnds_arr = cal_bounds_arr[va_split_h:] - cut_va_v
                 va_bnds_t = [(int(r[0]), int(r[1])) for r in va_bnds_arr]
                 bq_va, _ = _build_base_and_static_q9(
-                    y_hat_vt[cut_v:],
-                    qr_vt[cut_v:] if qr_vt is not None else None,
+                    y_hat_vt[cut_va_v:],
+                    qr_vt[cut_va_v:] if qr_vt is not None else None,
                     qb_vt,
-                    s_vt[cut_v:],
-                    s_med_vt[cut_v:],
+                    s_vt[cut_va_v:],
+                    s_med_vt[cut_va_v:],
                     c_tr_vt,
                     need_static=False,
                 )
@@ -3661,8 +3720,8 @@ class ParetoConformalPostTrainingAligner:
                     bounds=va_bnds_t,
                     bounds_arr=va_bnds_arr,
                     base_q_shifted=bq_va,
-                    scale=s_vt[cut_v:],
-                    y=cal_y[cut_v:],
+                    scale=s_vt[cut_va_v:],
+                    y=cal_y[cut_va_v:],
                     c_wings=c_pid_tr,
                     shift_mult=None,
                     pid_kp=self.pid_kp,
@@ -3676,8 +3735,8 @@ class ParetoConformalPostTrainingAligner:
                     bounds=va_bnds_t,
                     bounds_arr=va_bnds_arr,
                     base_q_shifted=bq_va,
-                    scale=s_vt[cut_v:],
-                    y=cal_y[cut_v:],
+                    scale=s_vt[cut_va_v:],
+                    y=cal_y[cut_va_v:],
                     c_wings=c_pid_tr,
                     shift_mult=None,
                     pid_kp=self.pid_kp,
@@ -3688,8 +3747,8 @@ class ParetoConformalPostTrainingAligner:
                     var_target_r2=var_r2_tr,
                 )
                 if _pinball_crps_fast(
-                    q_with_vt, cal_y[cut_v:], already_sorted=True
-                ) + 1e-6 < _pinball_crps_fast(q_no_vt, cal_y[cut_v:], already_sorted=True):
+                    q_with_vt, cal_y[cut_va_v:], already_sorted=True
+                ) + 1e-6 < _pinball_crps_fast(q_no_vt, cal_y[cut_va_v:], already_sorted=True):
                     use_var_target = True
 
         fin_z_cal = np.isfinite(cal_y) & np.isfinite(q_cal_post[:, im])
@@ -3749,7 +3808,8 @@ class ParetoConformalPostTrainingAligner:
             c_vec,
             need_static=True,
         )
-        assert q_es_cal_opt is not None
+        if q_es_cal_opt is None:
+            raise RuntimeError("Invariant violation: q_es_cal_opt is None")
         eshift_state = _fit_eshift_reference(
             cal_bounds,
             cal_y,
@@ -3782,20 +3842,7 @@ class ParetoConformalPostTrainingAligner:
             cal_bounds, n_rows, self.half_life_sessions
         )
 
-        cv_folds_s: list[tuple[int, int, int]] = []  # (tr_end_sess, va_lo_sess, va_hi_sess)
-        if t_cal >= 30:
-            t1 = t_cal // 2
-            t2 = (2 * t_cal) // 3
-            t3 = (5 * t_cal) // 6
-            for s_lo, s_hi in ((t1, t2), (t2, t3), (t3, t_cal)):
-                tr_end_s = max(0, s_lo - 1)  # 1-session purge gap!
-                if s_hi > s_lo and tr_end_s >= 5:
-                    cv_folds_s.append((tr_end_s, s_lo, s_hi))
-        elif t_cal >= 8:
-            t1 = t_cal // 2
-            tr_end_s = max(1, t1 - 1)
-            if t_cal > t1:
-                cv_folds_s.append((tr_end_s, t1, t_cal))
+        cv_folds_s = self._build_purged_cv_folds(t_cal, purge_sessions=self.purge_sessions)
 
         prob_mode = "static_cdf"
         prob_native_weight = 0.0
@@ -3892,15 +3939,18 @@ class ParetoConformalPostTrainingAligner:
             # (prevents IVAP from reusing a Platt mode selected with `va_yb`!)
             f_mode = "static_cdf"
             f_wnat = 0.0
-            if tr_end_s >= 10:
-                in_mid = tr_end_s // 2
+            in_mid, in_va_s = self._resolve_purged_split_half(
+                tr_end_s, purge_sessions=self.purge_sessions, min_total=10
+            )
+            if in_mid > 0 and in_va_s < tr_end_s:
                 in_cut = cal_bounds[in_mid][0]
-                if 20 <= in_cut < tr_hi:
+                in_va_cut = cal_bounds[in_va_s][0]
+                if 20 <= in_cut < in_va_cut < tr_hi:
                     in_tr_fin = tr_fin[:in_cut]
-                    in_va_fin = tr_fin[in_cut:]
+                    in_va_fin = tr_fin[in_va_cut:]
                     if np.any(in_tr_fin) and np.any(in_va_fin):
                         p_ic = _apply_std_platt(
-                            zc_tr[in_cut:][in_va_fin],
+                            zc_tr[in_va_cut:][in_va_fin],
                             *_fit_std_platt(
                                 zc_tr[:in_cut][in_tr_fin],
                                 tr_yb[:in_cut][in_tr_fin],
@@ -3908,7 +3958,7 @@ class ParetoConformalPostTrainingAligner:
                             ),
                         )
                         p_is = _apply_std_platt(
-                            zs_tr[in_cut:][in_va_fin],
+                            zs_tr[in_va_cut:][in_va_fin],
                             *_fit_std_platt(
                                 zs_tr[:in_cut][in_tr_fin],
                                 tr_yb[:in_cut][in_tr_fin],
@@ -3916,12 +3966,12 @@ class ParetoConformalPostTrainingAligner:
                             ),
                         )
                         f_best = _proper_prob_score(
-                            tr_yb[in_cut:][in_va_fin], p_ic, weights=tr_w[in_cut:][in_va_fin]
+                            tr_yb[in_va_cut:][in_va_fin], p_ic, weights=tr_w[in_va_cut:][in_va_fin]
                         )
                         in_cands: list[tuple[str, float, np.ndarray]] = [("static_snr", 0.0, p_is)]
                         if zn_tr is not None:
                             p_in = _apply_std_platt(
-                                zn_tr[in_cut:][in_va_fin],
+                                zn_tr[in_va_cut:][in_va_fin],
                                 *_fit_std_platt(
                                     zn_tr[:in_cut][in_tr_fin],
                                     tr_yb[:in_cut][in_tr_fin],
@@ -3938,7 +3988,9 @@ class ParetoConformalPostTrainingAligner:
                                 )
                         for m_i, w_i, p_i in in_cands:
                             l_i = _proper_prob_score(
-                                tr_yb[in_cut:][in_va_fin], p_i, weights=tr_w[in_cut:][in_va_fin]
+                                tr_yb[in_va_cut:][in_va_fin],
+                                p_i,
+                                weights=tr_w[in_va_cut:][in_va_fin],
                             )
                             if l_i + 1e-6 < f_best:
                                 f_best = l_i
@@ -4352,7 +4404,8 @@ class ParetoConformalPostTrainingAligner:
         )
 
         if not run_pid:
-            assert q_static is not None
+            if q_static is None:
+                raise RuntimeError("Invariant violation: q_static is None")
             q_out = q_static
         else:
             shift_mult: np.ndarray | None = None
@@ -4549,10 +4602,11 @@ class ParetoConformalPostTrainingAligner:
         t_all = len(bnds_all)
         dr_gp_active = False
 
-        if t_all >= 40:
+        purge_gap = max(1, int(self.purge_sessions))
+        if t_all >= 40 and (t_all // 2) + purge_gap < t_all:
             mid = t_all // 2
             cal_tr = _slice_panel_by_sessions(cal_arr, 0, mid)
-            cal_va = _slice_panel_by_sessions(cal_arr, mid + 1, t_all)  # 1-session purge gap!
+            cal_va = _slice_panel_by_sessions(cal_arr, mid + purge_gap, t_all)
             ic_tr = np.asarray(cal_tr["is_crypto"], dtype=bool).reshape(-1)
             ic_va = np.asarray(cal_va["is_crypto"], dtype=bool).reshape(-1)
 
@@ -5258,7 +5312,10 @@ def _simplex_kkt_residual(grad_w: np.ndarray, w_vec: np.ndarray, floor_vec: np.n
         return max(fw_gap, 0.0)
     mu_kkt = float(np.mean(g[interior]))
     kkt_int = float(np.max(np.abs(g[interior] - mu_kkt)))
-    kkt_bnd = float(np.max(np.maximum(mu_kkt - g[~interior], 0.0))) if np.any(~interior) else 0.0
+    with np.errstate(over="ignore"):
+        kkt_bnd = (
+            float(np.max(np.maximum(mu_kkt - g[~interior], 0.0))) if np.any(~interior) else 0.0
+        )
     return max(kkt_int, kkt_bnd, max(fw_gap, 0.0))
 
 
@@ -5267,43 +5324,58 @@ def _chen_oas_and_cc_covariance(returns: np.ndarray) -> tuple[np.ndarray, float]
     r = np.asarray(returns, dtype=np.float64)
     t_obs, m = r.shape
     if m == 1:
-        return np.array([[max(float(np.var(r[:, 0])), 1e-10)]], dtype=np.float64), 0.0
+        rc1 = r[:, 0] - np.mean(r[:, 0])
+        sc1 = float(np.max(np.abs(rc1))) if rc1.size > 0 else 0.0
+        if math.isfinite(sc1) and sc1 > 0.0:
+            v1_u = float(np.mean((rc1 / sc1) ** 2))
+            v1 = v1_u * sc1 * sc1 if sc1 <= 1e150 else 1e300
+        else:
+            v1 = 0.0
+        return np.array([[max(v1, 1e-10)]], dtype=np.float64), 0.0
+
     rc = r - np.mean(r, axis=0, keepdims=True)
-    s_emp = (rc.T @ rc) / float(max(t_obs, 1))
-    s_emp = 0.5 * (s_emp + s_emp.T)
+    r_scale = float(np.max(np.abs(rc))) if rc.size > 0 else 0.0
+    if not math.isfinite(r_scale) or r_scale == 0.0:
+        return 1e-30 * np.eye(m, dtype=np.float64), 1.0
+
+    rc_u = rc / r_scale
+    s_emp_u = (rc_u.T @ rc_u) / float(max(t_obs, 1))
+    s_emp_u = 0.5 * (s_emp_u + s_emp_u.T)
 
     # 1. Exact scale-invariant cancellation-free Chen et al. (2010) OAS via ||S - mu * I||_F^2!
-    tr_s = float(np.trace(s_emp))
-    mu = tr_s / float(m)
-    s_dev = s_emp - mu * np.eye(m, dtype=np.float64)
-    f_norm2 = float(np.sum(s_dev * s_dev))
-    tr_s2 = float(np.sum(s_emp * s_emp))
-    num_oas = (1.0 - 2.0 / float(m)) * tr_s2 + tr_s * tr_s
-    den_oas = (float(t_obs) + 1.0 - 2.0 / float(m)) * f_norm2
-    # Scale-relative denominator preserves analytic OAS invariance under arbitrary return rescaling.
-    if f_norm2 > 1e-24 * tr_s * tr_s and den_oas > 0.0:
+    tr_s_u = float(np.trace(s_emp_u))
+    mu_u = tr_s_u / float(m)
+    s_dev_u = s_emp_u - mu_u * np.eye(m, dtype=np.float64)
+    f_norm2_u = float(np.sum(s_dev_u * s_dev_u))
+    tr_s2_u = float(np.sum(s_emp_u * s_emp_u))
+    num_oas = (1.0 - 2.0 / float(m)) * tr_s2_u + tr_s_u * tr_s_u
+    den_oas = (float(t_obs) + 1.0 - 2.0 / float(m)) * f_norm2_u
+    if f_norm2_u > 1e-24 * tr_s_u * tr_s_u and den_oas > 0.0:
         rho_oas = float(np.clip(num_oas / den_oas, 0.0, 1.0))
     else:
         rho_oas = 1.0
-    sigma_oas = (1.0 - rho_oas) * s_emp + rho_oas * mu * np.eye(m, dtype=np.float64)
+    sigma_oas_u = (1.0 - rho_oas) * s_emp_u + rho_oas * mu_u * np.eye(m, dtype=np.float64)
 
-    # 2. Constant-Correlation Shrinkage Target (scale-relative diagonal floor)
-    diag_floor = max(1e-30, 1e-18 * max(mu, 0.0))
-    diag_s = np.maximum(np.diag(s_emp), diag_floor)
-    sd = np.sqrt(diag_s)
-    corr = s_emp / np.outer(sd, sd)
-    r_bar = float((np.sum(corr) - float(m)) / max(float(m * (m - 1)), 1.0))
+    # 2. Constant-Correlation Shrinkage Target: average r_bar ONLY over non-degenerate pairs!
+    raw_diag_u = np.diag(s_emp_u)
+    non_degen = raw_diag_u > 1e-30
+    diag_floor_u = max(1e-30, 1e-18 * max(mu_u, 0.0))
+    diag_s_u = np.maximum(raw_diag_u, diag_floor_u)
+    sd_u = np.sqrt(diag_s_u)
+    corr = s_emp_u / np.outer(sd_u, sd_u)
+    off_mask = (~np.eye(m, dtype=bool)) & np.outer(non_degen, non_degen)
+    r_bar = float(np.mean(corr[off_mask])) if np.any(off_mask) else 0.0
     r_bar = float(np.clip(r_bar, -0.5 / max(m - 1, 1), 0.99))
-    f_cc = r_bar * np.outer(sd, sd)
-    np.fill_diagonal(f_cc, diag_s)
+    f_cc_u = r_bar * np.outer(sd_u, sd_u)
+    np.fill_diagonal(f_cc_u, diag_s_u)
     rho_cc = float(np.clip(0.5 * rho_oas + 0.15, 0.05, 0.85))
-    sigma_cc = (1.0 - rho_cc) * s_emp + rho_cc * f_cc
+    sigma_cc_u = (1.0 - rho_cc) * s_emp_u + rho_cc * f_cc_u
 
-    sigma = 0.5 * sigma_oas + 0.5 * sigma_cc
+    sigma_u = 0.5 * sigma_oas_u + 0.5 * sigma_cc_u
 
     if m >= 30 and t_obs > 5:
-        evals, evecs = np.linalg.eigh(s_emp)
-        evals = np.maximum(evals, diag_floor)
+        evals, evecs = np.linalg.eigh(s_emp_u)
+        evals = np.maximum(evals, diag_floor_u)
         q_rat = float(m) / float(max(t_obs, 1))
         h_bw = max(min(q_rat, 1.0) * (float(t_obs) ** (-0.35)), 0.05)
         d_shrunk = np.empty_like(evals)
@@ -5314,12 +5386,19 @@ def _chen_oas_and_cc_covariance(returns: np.ndarray) -> tuple[np.ndarray, float]
             w_h[i] = 0.0
             hilb = float(np.mean(w_h))
             denom = (1.0 - q_rat - q_rat * li * hilb) ** 2 + (math.pi * q_rat * li * h_bw) ** 2
-            d_shrunk[i] = max(li / max(denom, 0.25), diag_floor)
-        d_shrunk *= tr_s / max(float(np.sum(d_shrunk)), diag_floor)
-        sigma_nl = (evecs * d_shrunk[None, :]) @ evecs.T
-        sigma = 0.5 * sigma + 0.5 * (0.5 * (sigma_nl + sigma_nl.T))
+            d_shrunk[i] = max(li / max(denom, 0.25), diag_floor_u)
+        d_shrunk *= tr_s_u / max(float(np.sum(d_shrunk)), diag_floor_u)
+        sigma_nl_u = (evecs * d_shrunk[None, :]) @ evecs.T
+        sigma_u = 0.5 * sigma_u + 0.5 * (0.5 * (sigma_nl_u + sigma_nl_u.T))
 
-    floor_eig = max(1e-30, 1e-6 * max(mu, 0.0))
+    # Rescale back to return^2 units, guarded strictly against FP64 overflow at r_scale > 1e150
+    max_abs_u = float(np.max(np.abs(sigma_u)))
+    if r_scale <= 1e150:
+        scale2 = r_scale * r_scale
+    else:
+        scale2 = 1e300 / max(max_abs_u, 1.0)
+    sigma = sigma_u * scale2
+    floor_eig = max(1e-30, 1e-6 * max(mu_u * scale2, 0.0))
     sigma = 0.5 * (sigma + sigma.T) + floor_eig * np.eye(m, dtype=np.float64)
     return sigma, rho_oas
 

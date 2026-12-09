@@ -976,7 +976,7 @@ def test_subnormal_and_1e300_finite_guards(scale: float) -> None:
 # ---------------------------------------------------------------------------
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     vals=st.lists(
         st.floats(min_value=-1e4, max_value=1e4, allow_nan=False, allow_infinity=False),
@@ -1001,7 +1001,7 @@ def test_prop_1_ffd_zero_future_drift(
     assert np.array_equal(m1[: t0 + 1], m2[: t0 + 1])
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     vals=st.lists(
         st.floats(min_value=-1e3, max_value=1e3, allow_nan=False, allow_infinity=False),
@@ -1019,7 +1019,7 @@ def test_prop_2_ffd_exact_oracle_parity(vals: list[float], d: float) -> None:
     assert np.array_equal(y_fast, y_orc)
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     d=st.floats(min_value=0.0, max_value=2.0, allow_nan=False, allow_infinity=False),
     max_width=st.integers(min_value=1, max_value=64),
@@ -1034,7 +1034,7 @@ def test_prop_3_ffd_weights_recurrence_and_bounds(d: float, max_width: int) -> N
         assert math.isclose(float(w[k]), expected, rel_tol=1e-14, abs_tol=1e-15)
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     vals=st.lists(
         st.floats(min_value=-1e3, max_value=1e3, allow_nan=False, allow_infinity=False),
@@ -1059,7 +1059,7 @@ def test_prop_4_hampel_zero_future_drift(vals: list[float], window: int, cut_fra
     assert np.array_equal(o1.repaired_mask[: t0 + 1], o2.repaired_mask[: t0 + 1])
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     spike=st.floats(min_value=5.0, max_value=1e3, allow_nan=False, allow_infinity=False),
     vol_mult=st.floats(min_value=3.5, max_value=50.0, allow_nan=False, allow_infinity=False),
@@ -1080,7 +1080,7 @@ def test_prop_5_hampel_high_volume_always_preserved(
     assert not bool(out.repaired_mask[28])
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     rows=st.lists(
         st.tuples(
@@ -1104,7 +1104,7 @@ def test_prop_6_ohlcv_envelope_invariant(rows: list[tuple[float, float, float, f
     )
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     alpha=st.floats(min_value=1e-4, max_value=1e4, allow_nan=False, allow_infinity=False),
     seed=st.integers(min_value=0, max_value=10_000),
@@ -1120,7 +1120,7 @@ def test_prop_7_ohlcv_multiplicative_scale_invariance(alpha: float, seed: int) -
     assert float(np.max(np.abs(r1.geometry_fp32 - r2.geometry_fp32))) <= 1e-6
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     base_ts=st.integers(
         min_value=EARLIEST_VALID_TS_NS, max_value=SEAL_CUTOFF_TS_NS - 100 * NS_PER_DAY
@@ -1150,7 +1150,7 @@ def test_prop_8_staleness_decay_monotone_and_bounded(
         assert int(out_av[0]) == AVAIL_STALE_PIT
 
 
-@settings(derandomize=True, max_examples=20, deadline=None)
+@settings(derandomize=True, max_examples=20, deadline=None, database=None)
 @given(
     poison_val=st.one_of(
         st.just(float("nan")),
@@ -1178,7 +1178,7 @@ def test_prop_9_fm8_zero_cross_bucket_bleed(poison_val: float, seed: int) -> Non
     assert np.array_equal(o1.purity_score_fp32[:, 0], o2.purity_score_fp32[:, 0])
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     exp=st.integers(min_value=-295, max_value=295),
     mant=st.floats(min_value=0.5, max_value=1.0, allow_nan=False, allow_infinity=False),

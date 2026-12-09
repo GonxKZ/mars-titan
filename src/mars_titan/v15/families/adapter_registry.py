@@ -341,7 +341,11 @@ class _FamilyReferenceBackbone(nn.Module):
             self.causal_conv = nn.Conv1d(
                 self.hidden_dim, self.hidden_dim, kernel_size=3, groups=self.hidden_dim, padding=0
             )
-            self.phase_angle = nn.Linear(self.hidden_dim, self.hidden_dim // 2, dtype=torch.float32)
+            self.phase_angle: nn.Linear | None = (
+                nn.Linear(self.hidden_dim, self.hidden_dim // 2, dtype=torch.float32)
+                if self.hidden_dim >= 2
+                else None
+            )
         elif self.family_id == "F3":
             # Sparse 4-expert gated MoE block (MMARRS-TITAN / V12.5 style)
             self.n_experts = 4
@@ -381,7 +385,9 @@ class _FamilyReferenceBackbone(nn.Module):
             h = h + gate * torch.tanh(self.mem_val(h))
         elif self.family_id == "F2":
             # Strict causal left-padding along temporal axis (if rank >= 3)
-            if h.ndim == 4:
+            if h.numel() == 0:
+                h_conv = h
+            elif h.ndim == 4:
                 b, t, n, d = h.shape
                 # (B, T, N, D) -> (B*N, D, T)
                 h_seq = h.permute(0, 2, 3, 1).contiguous().view(b * n, d, t)
@@ -394,19 +400,22 @@ class _FamilyReferenceBackbone(nn.Module):
                 h_conv = self.causal_conv(h_pad).permute(2, 0, 1).contiguous()
             else:
                 h_conv = h
-            # Exact orthogonal 2D planar phase rotation preserving norm
-            half = self.hidden_dim // 2
-            theta = self.phase_angle(h_conv)
-            cos_t = torch.cos(theta)
-            sin_t = torch.sin(theta)
-            h_re = h_conv[..., :half]
-            h_im = h_conv[..., half : 2 * half]
-            rot_re = h_re * cos_t - h_im * sin_t
-            rot_im = h_re * sin_t + h_im * cos_t
-            if self.hidden_dim % 2 == 1:
-                h = torch.cat([rot_re, rot_im, h_conv[..., -1:]], dim=-1)
+            # Exact orthogonal 2D planar phase rotation preserving norm (identity on D == 1)
+            if self.phase_angle is None:
+                h = h_conv
             else:
-                h = torch.cat([rot_re, rot_im], dim=-1)
+                half = self.hidden_dim // 2
+                theta = self.phase_angle(h_conv)
+                cos_t = torch.cos(theta)
+                sin_t = torch.sin(theta)
+                h_re = h_conv[..., :half]
+                h_im = h_conv[..., half : 2 * half]
+                rot_re = h_re * cos_t - h_im * sin_t
+                rot_im = h_re * sin_t + h_im * cos_t
+                if self.hidden_dim % 2 == 1:
+                    h = torch.cat([rot_re, rot_im, h_conv[..., -1:]], dim=-1)
+                else:
+                    h = torch.cat([rot_re, rot_im], dim=-1)
         elif self.family_id == "F3":
             probs = torch.softmax(self.moe_router(h), dim=-1)
             exp_stack = torch.stack(
@@ -2924,9 +2933,9 @@ class V15AdapterWrapperConfig:
         if (
             isinstance(self.hidden_dim, bool)
             or not isinstance(self.hidden_dim, int)
-            or self.hidden_dim < 4
+            or self.hidden_dim < 1
         ):
-            raise ValueError(f"hidden_dim must be int >= 4, got {self.hidden_dim!r}")
+            raise ValueError(f"hidden_dim must be int >= 1, got {self.hidden_dim!r}")
         if (
             isinstance(self.n_horizons, bool)
             or not isinstance(self.n_horizons, int)

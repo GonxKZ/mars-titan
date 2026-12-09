@@ -323,8 +323,12 @@ class ContextEngineerGPU(nn.Module):
         prev_notes: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Selecciona/poda modalidades causales y actualiza notas externas `[M_notes, D]`."""
+        from .frontier_modules_sota import _resolve_modality_mask_bool_zero_sync
+
         device, dtype = mod_tokens.device, mod_tokens.dtype
-        mask_bool = modality_mask.to(device=device) > 0.5
+        mask_bool = _resolve_modality_mask_bool_zero_sync(
+            modality_mask, device=device, calc_dt=torch.float32, mode="auto"
+        )
         mask = mask_bool.to(dtype=dtype)
         # Aislar modalidades ausentes con torch.where (seguro ante NaN/Inf * 0!)
         present_tokens = torch.where(
@@ -1597,8 +1601,12 @@ class DifferentiableQuantToolbox(nn.Module):
         device, dtype = mod_tokens.device, mod_tokens.dtype
         calc_dtype = _stable_calc_dtype(dtype)
 
-        # Aislamiento bit-a-bit de modalidades ausentes/NaN/Inf (CN fundamentales ausentes)
-        mask_bool = modality_mask.to(device=device) > 0.5
+        # Aislamiento bit-a-bit de modalidades ausentes/NaN/Inf (EraTag tri-estado y binario)
+        from .frontier_modules_sota import _resolve_modality_mask_bool_zero_sync
+
+        mask_bool = _resolve_modality_mask_bool_zero_sync(
+            modality_mask, device=device, calc_dt=calc_dtype, mode="auto"
+        )
         finite_tok = torch.isfinite(mod_tokens).all(dim=-1)
         valid_bool = mask_bool & finite_tok
         valid_f = valid_bool.to(dtype=calc_dtype)

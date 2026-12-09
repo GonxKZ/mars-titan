@@ -248,11 +248,7 @@ def classify_param_organ(name: str) -> str:
     if head == "recursive_core":
         if len(parts) >= 2 and parts[1] == "step_blocks":
             tail = ".".join(parts[3:]) if len(parts) > 3 else ""
-            if (
-                tail.startswith("router")
-                or tail.startswith("ctx_norm")
-                or "balance_bias" in tail
-            ):
+            if tail.startswith("router") or tail.startswith("ctx_norm") or "balance_bias" in tail:
                 return "moe_routers"
             if (
                 tail.startswith("shared_")
@@ -267,11 +263,7 @@ def classify_param_organ(name: str) -> str:
             return "moe_routers"
         if len(parts) >= 2 and parts[1] == "shared_moe":
             tail = ".".join(parts[2:]) if len(parts) > 2 else ""
-            if (
-                tail.startswith("router")
-                or tail.startswith("ctx_norm")
-                or "balance_bias" in tail
-            ):
+            if tail.startswith("router") or tail.startswith("ctx_norm") or "balance_bias" in tail:
                 return "moe_routers"
             return "moe_experts"
         return "contractive_loop"
@@ -400,7 +392,9 @@ def _batch_scalars_to_floats(tensors: list[torch.Tensor]) -> list[float]:
     out: list[float] = [0.0] * len(tensors)
     by_dev: dict[torch.device, list[tuple[int, torch.Tensor]]] = {}
     for idx, t in enumerate(tensors):
-        by_dev.setdefault(t.device, []).append((idx, t.detach().float().reshape(())))
+        by_dev.setdefault(t.device, []).append(
+            (idx, t.detach().to(dtype=torch.float64).reshape(()))
+        )
     for items in by_dev.values():
         stacked = torch.stack([it[1] for it in items]).cpu().tolist()
         for (idx, _), val in zip(items, stacked, strict=True):
@@ -1064,9 +1058,10 @@ class ResearchTelemetryMonitor:
             n_tensors = len(plist)
             n_params = sum(p.numel() for _, p in plist)
             first_p = plist[0][1]
-            sq_sum = first_p.new_zeros((), dtype=torch.float32)
-            elem_sum = first_p.new_zeros((), dtype=torch.float32)
-            fin_cnt = first_p.new_zeros((), dtype=torch.float32)
+            sq_sum = first_p.new_zeros((), dtype=torch.float64)
+            elem_sum = first_p.new_zeros((), dtype=torch.float64)
+            fin_cnt = first_p.new_zeros((), dtype=torch.float64)
+            centered_sq_sum = first_p.new_zeros((), dtype=torch.float64)
             abs_max = first_p.new_zeros((), dtype=torch.float32)
             zero_cnt = first_p.new_zeros((), dtype=torch.float32)
             spec_max = first_p.new_zeros((), dtype=torch.float32)
@@ -1075,30 +1070,38 @@ class ResearchTelemetryMonitor:
 
             if self.config.track_weights:
                 for _, p in plist:
-                    w = p.detach().float()
-                    nan_cnt.add_(torch.isnan(w).sum())
-                    inf_cnt.add_(torch.isinf(w).sum())
-                    fin = torch.isfinite(w)
-                    w_fin = torch.where(fin, w, torch.zeros_like(w))
-                    fin_cnt.add_(fin.sum())
-                    elem_sum.add_(w_fin.sum())
-                    sq_sum.add_((w_fin * w_fin).sum())
-                    abs_w = w_fin.abs()
+                    w64 = p.detach().to(dtype=torch.float64)
+                    nan_cnt.add_(torch.isnan(w64).sum())
+                    inf_cnt.add_(torch.isinf(w64).sum())
+                    fin = torch.isfinite(w64)
+                    w_fin64 = torch.where(fin, w64, torch.zeros_like(w64))
+                    fin_cnt.add_(fin.sum(dtype=torch.float64))
+                    elem_sum.add_(w_fin64.sum())
+                    sq_sum.add_((w_fin64 * w_fin64).sum())
+                    w_fin32 = w_fin64.to(dtype=torch.float32)
+                    abs_w = w_fin32.abs()
                     abs_max = torch.maximum(abs_max, abs_w.max())
                     zero_cnt.add_((abs_w <= z_eps).sum())
                     if compute_spectral:
-                        spec_max = torch.maximum(spec_max, _spectral_norm_approx(w_fin))
+                        spec_max = torch.maximum(spec_max, _spectral_norm_approx(w_fin32))
+                # Cancellation-free two-pass FP64 population variance (0 catastrophic cancellation!)
+                organ_mean64 = elem_sum / fin_cnt.clamp_min(1.0)
+                for _, p in plist:
+                    w64 = p.detach().to(dtype=torch.float64)
+                    fin = torch.isfinite(w64)
+                    diff64 = torch.where(fin, w64 - organ_mean64, torch.zeros_like(w64))
+                    centered_sq_sum.add_((diff64 * diff64).sum())
 
             # Karpathy update-to-weight ratio ||W_after - W_before||_2 / ||W_before||_2
             has_pre = self.config.track_update_ratios and organ in self._pre_step_weights
-            dw_sq = first_p.new_zeros((), dtype=torch.float32)
-            w_pre_sq = first_p.new_zeros((), dtype=torch.float32)
+            dw_sq = first_p.new_zeros((), dtype=torch.float64)
+            w_pre_sq = first_p.new_zeros((), dtype=torch.float64)
             if has_pre:
                 cur_trainable = [p.detach() for _, p in plist if p.requires_grad]
                 pre_list = self._pre_step_weights[organ]
                 for w_after, w_before in zip(cur_trainable, pre_list, strict=True):
-                    wa = w_after.float()
-                    wb = w_before.float()
+                    wa = w_after.to(dtype=torch.float64)
+                    wb = w_before.to(dtype=torch.float64)
                     diff = wa - wb
                     diff_fin = torch.where(torch.isfinite(diff), diff, torch.zeros_like(diff))
                     wb_fin = torch.where(torch.isfinite(wb), wb, torch.zeros_like(wb))
@@ -1111,6 +1114,7 @@ class ResearchTelemetryMonitor:
                     sq_sum,
                     elem_sum,
                     fin_cnt,
+                    centered_sq_sum,
                     abs_max,
                     zero_cnt,
                     spec_max,
@@ -1134,11 +1138,12 @@ class ResearchTelemetryMonitor:
         any_update = False
 
         for idx, (organ, n_params, n_tensors, has_pre) in enumerate(organ_meta):
-            base = 10 * idx
+            base = 11 * idx
             (
                 sq_sum_v,
                 elem_sum_v,
                 fin_cnt_v,
+                centered_sq_sum_v,
                 abs_max_v,
                 zero_cnt_v,
                 spec_max_v,
@@ -1146,7 +1151,7 @@ class ResearchTelemetryMonitor:
                 inf_v,
                 dw_sq_v,
                 w_pre_sq_v,
-            ) = vals[base : base + 10]
+            ) = vals[base : base + 11]
 
             w_nan = int(round(nan_v))
             w_inf = int(round(inf_v))
@@ -1166,8 +1171,7 @@ class ResearchTelemetryMonitor:
                     w_rms = w_l2 / math.sqrt(max(float(n_params), 1.0))
                     g_w_sq += max(sq_sum_v, 0.0)
                 if fin_cnt_v > 0.0:
-                    mean_v = elem_sum_v / fin_cnt_v
-                    var_v = max(sq_sum_v / fin_cnt_v - mean_v * mean_v, 0.0)
+                    var_v = max(centered_sq_sum_v / fin_cnt_v, 0.0)
                     w_std = math.sqrt(var_v)
                 else:
                     w_std = 0.0
@@ -1798,9 +1802,7 @@ class ResearchTelemetryMonitor:
             cognitive_core_diag
             if isinstance(cognitive_core_diag, dict)
             else (
-                diag.get("cognitive_core")
-                if isinstance(diag.get("cognitive_core"), dict)
-                else None
+                diag.get("cognitive_core") if isinstance(diag.get("cognitive_core"), dict) else None
             )
         )
         cog_tool_names: tuple[str, ...] = TOOL_NAMES
@@ -1940,9 +1942,7 @@ class ResearchTelemetryMonitor:
         if raw_step_flat and cog_step_w_shape is not None:
             n_k, n_t = cog_step_w_shape
             if len(raw_step_flat) == n_k * n_t:
-                cog_weights_by_step = [
-                    raw_step_flat[i * n_t : (i + 1) * n_t] for i in range(n_k)
-                ]
+                cog_weights_by_step = [raw_step_flat[i * n_t : (i + 1) * n_t] for i in range(n_k)]
         cog_tool_entropy = scalar_vals["cog_tool_entropy"]
         cog_pruned_ratio = scalar_vals["cog_pruned_ratio"]
         cog_lip = scalar_vals["cog_lip"]
@@ -2029,9 +2029,7 @@ class ResearchTelemetryMonitor:
             step_time_ms=step_ms,
         )
 
-    def _summarize_activations(
-        self, raw_acts: dict[str, dict[str, Any]]
-    ) -> dict[str, Any]:
+    def _summarize_activations(self, raw_acts: dict[str, dict[str, Any]]) -> dict[str, Any]:
         """Agrega estadísticas de activación por módulo, órgano y totales globales."""
         if not raw_acts:
             return dict(
@@ -2232,9 +2230,7 @@ class ResearchTelemetryMonitor:
                         step=step,
                         value=ent if ent is not None else load_r,
                         threshold=c.dead_router_entropy_threshold,
-                        message=(
-                            f"Anomalía de router MoE: entropy={ent}, load_max_min={load_r}"
-                        ),
+                        message=(f"Anomalía de router MoE: entropy={ent}, load_max_min={load_r}"),
                     )
                 )
             if e_corr is not None and e_corr > c.moe_corr_alert_threshold:

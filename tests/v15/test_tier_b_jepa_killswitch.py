@@ -1385,7 +1385,7 @@ def test_pillar2_differential_exact_fp64_references() -> None:
 # ===========================================================================
 
 
-@settings(max_examples=40, derandomize=True, deadline=None)
+@settings(max_examples=40, derandomize=True, deadline=None, database=None)
 @given(
     ctx_ts=st.integers(min_value=-1_000_000_000_000_000_000, max_value=SEAL_CUTOFF_TS_NS - 10_000),
     gap=st.integers(min_value=-1_000, max_value=1_000),
@@ -1410,7 +1410,7 @@ def test_pillar3_hypothesis_temporal_separation_and_era_honesty(ctx_ts: int, gap
         assert bool((flags[0, 6:] == int(EraTag.FRESH)).all().item())
 
 
-@settings(max_examples=40, derandomize=True, deadline=None)
+@settings(max_examples=40, derandomize=True, deadline=None, database=None)
 @given(
     z_lo=st.floats(min_value=-5.0, max_value=10.0, allow_nan=False, allow_infinity=False),
     delta_z=st.floats(min_value=0.0, max_value=10.0, allow_nan=False, allow_infinity=False),
@@ -1458,7 +1458,7 @@ def test_pillar3_hypothesis_killswitch_bounds_and_monotonicity(
     assert d2.gross_exposure_cap <= d1.gross_exposure_cap + 1e-12
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     scale_exp=st.floats(min_value=-6.0, max_value=6.0, allow_nan=False, allow_infinity=False),
     top_k=st.sampled_from([None, 1, 2, 3, 4]),
@@ -2610,7 +2610,7 @@ def test_regression_p1_b2_9_10_and_p2_b2_1_4_5_killswitch_numerics_and_atomicity
 # ===========================================================================
 
 
-@settings(max_examples=40, derandomize=True, deadline=None)
+@settings(max_examples=40, derandomize=True, deadline=None, database=None)
 @given(
     ctx_ts=st.integers(min_value=-1_388_534_400_000_000_000, max_value=SEAL_CUTOFF_TS_NS - 10),
     gap_days=st.integers(min_value=1, max_value=20),
@@ -2663,7 +2663,7 @@ def test_property_p0_b2_1_full_window_mode_a_seal_padding_and_int64_bounds(
         )
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     submit_t=st.integers(min_value=0, max_value=5),
     delay=st.integers(min_value=1, max_value=6),
@@ -2730,7 +2730,7 @@ def test_property_p0_b2_2_immature_payload_invariance_and_maturity_trigger(
         assert d_mat.ttt_lr_scale == 0.0 and d_mat.gross_exposure_cap == 0.0
 
 
-@settings(max_examples=40, derandomize=True, deadline=None)
+@settings(max_examples=40, derandomize=True, deadline=None, database=None)
 @given(
     exp_scale=st.integers(min_value=-1074, max_value=280),
     gamma=st.floats(min_value=0.05, max_value=1.0, allow_nan=False, allow_infinity=False),
@@ -2768,7 +2768,7 @@ def test_property_p0_b2_3_and_p1_b2_9_and_p2_b2_1_wwz26_scale_invariance_and_unc
     assert math.isclose(dec.edet_last_e_value, expected_e, rel_tol=1e-12, abs_tol=1e-13)
 
 
-@settings(max_examples=30, derandomize=True, deadline=None)
+@settings(max_examples=30, derandomize=True, deadline=None, database=None)
 @given(
     alpha=st.floats(min_value=0.03, max_value=0.25, allow_nan=False, allow_infinity=False),
     delta=st.floats(min_value=0.01, max_value=0.20, allow_nan=False, allow_infinity=False),
@@ -2809,7 +2809,7 @@ def test_property_p0_b2_4_and_p1_b2_6_conformal_min_blocks_and_selective_risk_do
     assert math.isclose(ucb_100, 1.0, abs_tol=1e-12)
 
 
-@settings(max_examples=30, derandomize=True, deadline=None)
+@settings(max_examples=30, derandomize=True, deadline=None, database=None)
 @given(
     shift_exp=st.integers(min_value=0, max_value=51),
     n_valid=st.sampled_from([0, 1]),
@@ -2872,7 +2872,7 @@ def test_property_p1_b2_2_3_4_jepa_shift_tail_and_masked_nan_invariants(
     assert float(z_nan.grad.abs().max().item()) == 0.0
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     n_shocks=st.integers(min_value=1, max_value=10),
     shock_exp=st.floats(min_value=2.0, max_value=8.0, allow_nan=False, allow_infinity=False),
@@ -2907,7 +2907,7 @@ def test_property_p1_b2_10_mad_warmup_50pct_breakdown_immunity(
     assert d_post.regime_alert_level == RegimeAlertLevel.STRUCTURAL_BREAK_ABSTAIN
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     replays=st.integers(min_value=1, max_value=5),
     top_k=st.sampled_from([None, 1, 2, 3, 4]),
@@ -2988,7 +2988,7 @@ def test_property_p1_b2_7_8_moe_idempotence_causality_and_fm8_grad_isolation(
     assert float((h_solo.grad[0] - g0_1).abs().max().item()) <= 1e-14
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     t_abs_days=st.integers(min_value=1, max_value=50),
     back_days=st.integers(min_value=1, max_value=10),
@@ -3050,7 +3050,7 @@ def test_property_p1_b2_9_and_p2_b2_4_5_rollback_atomicity_clock_and_exposure_ca
     assert isinstance(w_safe, np.ndarray) and float(np.sum(np.abs(w_safe))) == 0.0
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     start_ts=st.sampled_from([-631_152_000_000_000_000, TS_1985_MID, TS_2015_MID]),
     ctx_win=st.integers(min_value=8, max_value=14),
@@ -3838,7 +3838,7 @@ def test_pass2a_new_p1_b2_6_7_8_and_p2_b2_3_and_new_p2_1_2() -> None:
         )
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     scale_exp=st.integers(min_value=0, max_value=240),
     shock_gap=st.integers(min_value=10, max_value=60),
@@ -3871,7 +3871,7 @@ def test_property_pass2a_new_p1_b2_6_turbulence_scale_invariance(
     assert d.gross_exposure_cap == 0.0 and d.ttt_lr_scale == 0.0
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     w_vals=st.lists(
         st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False),
@@ -3903,7 +3903,7 @@ def test_property_pass2a_new_p1_b2_8_exact_returned_dtype_gross_cap(
     assert gross_np <= d.gross_exposure_cap
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     n_cn=st.integers(min_value=0, max_value=5),
     cn_scale=st.floats(min_value=0.1, max_value=50.0, allow_nan=False, allow_infinity=False),
@@ -3949,7 +3949,7 @@ def test_property_pass2a_p1_b2_8_moe_foreign_insertion_masking_zero_grad_drift(
     assert_zero_drift_disabled(h_mix.grad[:2], g_us_ref, label="prop_moe_foreign_insert_grad")
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     emit_day=st.integers(min_value=1, max_value=10),
     mat_delay=st.integers(min_value=1, max_value=5),
@@ -4782,7 +4782,7 @@ def test_pass3a_p1_b2_add3_and_all_5_p2_fixes() -> None:
     assert math.isclose(hub, 5e-309, rel_tol=1e-12)
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     losses=st.lists(
         st.floats(min_value=0.0, max_value=200.0, allow_nan=False, allow_infinity=False),
@@ -4841,7 +4841,7 @@ def test_property_pass3a_wwz_reverse_delivery_matches_chronological_oracle(
     assert len(ks_perm._edet_applied_intervals) == 0
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     big_exp=st.integers(min_value=50, max_value=308),
     small_exp=st.integers(min_value=-18, max_value=0),
@@ -4888,7 +4888,7 @@ def test_property_pass3a_mixed_scale_turbulence_and_fsum_gross_cap(
     assert isinstance(c_huge, np.ndarray) and np.allclose(c_huge, [0.5, 0.5], atol=1e-15)
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     l1=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
     l2=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
@@ -5585,7 +5585,7 @@ def test_pass4a_p1_3_4_5_6_8_9_and_all_4_p2_closures() -> None:
     assert d_hon.flash_crash_triggered is False
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     outer_exp=st.integers(min_value=0, max_value=308),
     vol_exp=st.integers(min_value=0, max_value=307),
@@ -6304,7 +6304,7 @@ def test_pass5a_p1_2_3_4_5_6_7_8_wwz_avl_turb_perm_moe_atomic_int64min_same_emit
     assert d_p18.request_fast_weight_reset is True
 
 
-@settings(max_examples=20, deadline=None, derandomize=True)
+@settings(max_examples=20, deadline=None, derandomize=True, database=None)
 @given(
     perm_seed=st.integers(min_value=0, max_value=10_000),
     scale_exp=st.sampled_from([-18, 0, 100, 308]),
@@ -7227,7 +7227,7 @@ def test_pass6a_p1_2_3_4_wwz_heap_dedup_turb_tiny_shrink_and_fresh_moe_assign() 
     assert torch.equal(fw.head.weight, orig_head_vals)
 
 
-@settings(max_examples=20, deadline=None, derandomize=True)
+@settings(max_examples=20, deadline=None, derandomize=True, database=None)
 @given(
     eps_mult=st.integers(min_value=3, max_value=15),
     ruin_exp=st.integers(min_value=10, max_value=310),
@@ -7807,7 +7807,7 @@ def test_pass7a_p0_2_3_4_and_p1_3_4_and_p2_1_2_3_4_5_jepa_seal_preflight_grad_an
         )
 
 
-@settings(max_examples=20, deadline=None, derandomize=True)
+@settings(max_examples=20, deadline=None, derandomize=True, database=None)
 @given(
     col_exp=st.sampled_from([0, 50, 150, 308]),
     shrink_exp=st.sampled_from([60, 300, 1074]),
@@ -8122,7 +8122,7 @@ def test_pass8a_p1_1_2_3_and_p2_1_2_3_closures() -> None:
     assert math.isinf(float(q_sub.grad[0, 15].item())) and float(q_sub.grad[0, 15].item()) > 0.0
 
 
-@settings(max_examples=16, deadline=None, derandomize=True)
+@settings(max_examples=16, deadline=None, derandomize=True, database=None)
 @given(
     big_exp=st.sampled_from([6, 12, 20]),
     seed_i=st.integers(min_value=0, max_value=19),

@@ -1255,7 +1255,7 @@ def test_mode_a_seal_1926_pre1970_and_strict_matured_oof_gates() -> None:
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=30, deadline=None, derandomize=True)
+@settings(max_examples=30, deadline=None, derandomize=True, database=None)
 @given(
     g1=st.lists(
         st.floats(-1e4, 1e4, allow_nan=False, allow_infinity=False), min_size=2, max_size=8
@@ -1288,7 +1288,7 @@ def test_prop_analytical_cagrad_duality_and_conflict_bound(
     assert bool(torch.isfinite(res.d_cagrad_fp64).all().item())
 
 
-@settings(max_examples=25, deadline=None, derandomize=True)
+@settings(max_examples=25, deadline=None, derandomize=True, database=None)
 @given(
     w_vals=st.lists(
         st.floats(-1.0, 1.0, allow_nan=False, allow_infinity=False), min_size=4, max_size=6
@@ -1358,7 +1358,7 @@ def test_prop_f5_overlay_feasibility_killswitch_cna_and_fm8_isolation(
     )
 
 
-@settings(max_examples=25, deadline=None, derandomize=True)
+@settings(max_examples=25, deadline=None, derandomize=True, database=None)
 @given(
     xs=st.lists(
         st.floats(-50.0, 50.0, allow_nan=False, allow_infinity=False), min_size=2, max_size=12
@@ -1386,7 +1386,7 @@ def test_prop_smooth_cvar_translation_homogeneity_and_variational_bound(
     assert c0 >= float(t.mean().item()) - 1e-9
 
 
-@settings(max_examples=25, deadline=None, derandomize=True)
+@settings(max_examples=25, deadline=None, derandomize=True, database=None)
 @given(
     day_offset=st.integers(0, 35_000),
     is_mode_b_ts=st.booleans(),
@@ -1434,7 +1434,7 @@ def test_prop_mode_a_seal_and_conftr_dcal_disjointness(
             )
 
 
-@settings(max_examples=30, deadline=None, derandomize=True)
+@settings(max_examples=30, deadline=None, derandomize=True, database=None)
 @given(
     rewards=st.lists(
         st.floats(-10.0, 10.0, allow_nan=False, allow_infinity=False), min_size=4, max_size=12
@@ -1464,7 +1464,7 @@ def test_prop_drgrpo_advantages_bounded_shift_invariant_and_zero_var_safe(
         assert float(adv.abs().max().item()) == 0.0
 
 
-@settings(max_examples=25, deadline=None, derandomize=True)
+@settings(max_examples=25, deadline=None, derandomize=True, database=None)
 @given(
     v_dfl_vals=st.lists(
         st.floats(-2.0, 2.0, allow_nan=False, allow_infinity=False), min_size=2, max_size=6
@@ -2522,7 +2522,7 @@ def test_p2_1_hygiene_ordering_ma_config_t1_lock_mode_b_train_and_closed_loop() 
     assert rep_cl.league_role == "STRESS_EVAL_ONLY" and rep_cl.stress_gate_passed is True
 
 
-@settings(max_examples=25, deadline=None, derandomize=True)
+@settings(max_examples=25, deadline=None, derandomize=True, database=None)
 @given(
     exp1=st.integers(min_value=-120, max_value=120),
     exp2=st.integers(min_value=-120, max_value=120),
@@ -2541,7 +2541,7 @@ def test_prop_cagrad_mixed_exponent_strong_duality_no_nan(
     assert res.conflict_bound_satisfied is True
 
 
-@settings(max_examples=25, deadline=None, derandomize=True)
+@settings(max_examples=25, deadline=None, derandomize=True, database=None)
 @given(
     g_size=st.integers(min_value=2, max_value=11),
     base=st.floats(min_value=-1e15, max_value=1e15, allow_nan=False, allow_infinity=False),

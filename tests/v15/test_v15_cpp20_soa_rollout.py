@@ -709,7 +709,7 @@ def test_fail_closed_aliasing_readonly_nan_overflow_and_zero_copy_reuse() -> Non
     assert bool(np.all(sentinel_nav == -999.0))
 
 
-@settings(max_examples=20, deadline=None, derandomize=True)
+@settings(max_examples=20, deadline=None, derandomize=True, database=None)
 @given(
     n_steps=st.integers(min_value=1, max_value=8),
     n_assets=st.integers(min_value=1, max_value=4),
@@ -790,7 +790,7 @@ def test_hypothesis_0bit_parity_against_world_stepper_v3(
     assert parity["parity_ok"] is True
 
 
-@settings(max_examples=15, deadline=None, derandomize=True)
+@settings(max_examples=15, deadline=None, derandomize=True, database=None)
 @given(
     n_worlds=st.integers(min_value=2, max_value=8),
     n_steps=st.integers(min_value=2, max_value=8),

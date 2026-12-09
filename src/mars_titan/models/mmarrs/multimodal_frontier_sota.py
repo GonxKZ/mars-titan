@@ -2363,7 +2363,10 @@ def _attach_mmarrs_family(
         batch: dict[str, torch.Tensor],
         *,
         fm8_partition_ids: torch.Tensor | None = None,
+        single_part_legacy_parity: bool = True,
+        **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        _ = kwargs
         prices_raw = batch["prices"]
         n_assets = int(prices_raw.shape[0])
         device, dtype = prices_raw.device, prices_raw.dtype
@@ -2376,6 +2379,12 @@ def _attach_mmarrs_family(
             rm = raw_mask.to(device=device, dtype=dtype)
             mask = torch.where(torch.isfinite(rm), rm.clamp(0.0, 1.0), torch.zeros_like(rm))
         mask_bool = mask > 0.5
+        if fm8_partition_ids is not None and n_assets > 0:
+            from .granular_heads import _prepare_fm8_buckets
+
+            _, _vp_mm, _ = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+            mask_bool = mask_bool & _vp_mm.unsqueeze(-1)
+            mask = torch.where(_vp_mm.unsqueeze(-1), mask, torch.zeros_like(mask))
 
         raw_age = batch.get("modality_age")
         age_t: torch.Tensor | None = None
@@ -2398,7 +2407,14 @@ def _attach_mmarrs_family(
         # Prices (strictly masked & finite-isolated)
         p_t = prices_raw.to(device=device, dtype=dtype)
         p_safe = torch.where(mask_bool[:, 0:1] & torch.isfinite(p_t), p_t, torch.zeros_like(p_t))
-        pp_kw = {"fm8_partition_ids": fm8_partition_ids} if fm8_partition_ids is not None else {}
+        pp_kw: dict[str, Any] = (
+            {
+                "fm8_partition_ids": fm8_partition_ids,
+                "single_part_legacy_parity": bool(single_part_legacy_parity),
+            }
+            if fm8_partition_ids is not None
+            else {}
+        )
         prices_in = self_m._preprocess_cross_section(  # type: ignore[operator]
             p_safe,
             apply_gaussian_rank=True,
@@ -2584,7 +2600,10 @@ def _attach_f2_neuro_brain(
         batch: dict[str, torch.Tensor],
         *,
         fm8_partition_ids: torch.Tensor | None = None,
+        single_part_legacy_parity: bool = True,
+        **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        _ = (single_part_legacy_parity, kwargs)
         from .neuro_brain_sota import _lgn_dual_transform
 
         prices = batch["prices"]
@@ -2598,6 +2617,11 @@ def _attach_f2_neuro_brain(
         else:
             rm = raw_mask.to(device=device)
             mask_bool = torch.isfinite(rm) & (rm > 0.5)
+        if fm8_partition_ids is not None and n_assets > 0:
+            from .granular_heads import _prepare_fm8_buckets
+
+            _, _vp_f2, _ = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+            mask_bool = mask_bool & _vp_f2.unsqueeze(-1)
         mask_t = mask_bool.to(dtype=dtype)
 
         raw_age = batch.get("modality_age")
@@ -2796,7 +2820,10 @@ def _attach_3mem_v3_v4(
         batch: dict[str, torch.Tensor],
         *,
         fm8_partition_ids: torch.Tensor | None = None,
+        single_part_legacy_parity: bool = True,
+        **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        _ = kwargs
         prices_raw = batch["prices"]
         n_assets = int(prices_raw.shape[0])
         device, dtype = prices_raw.device, prices_raw.dtype
@@ -2809,6 +2836,12 @@ def _attach_3mem_v3_v4(
             rm = raw_mask.to(device=device, dtype=dtype)
             mask = torch.where(torch.isfinite(rm), rm.clamp(0.0, 1.0), torch.zeros_like(rm))
         mask_bool = mask > 0.5
+        if fm8_partition_ids is not None and n_assets > 0:
+            from .granular_heads import _prepare_fm8_buckets
+
+            _, _vp_mm3, _ = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+            mask_bool = mask_bool & _vp_mm3.unsqueeze(-1)
+            mask = torch.where(_vp_mm3.unsqueeze(-1), mask, torch.zeros_like(mask))
 
         raw_age = batch.get("modality_age")
         age_clean: torch.Tensor | None = None
@@ -2829,7 +2862,14 @@ def _attach_3mem_v3_v4(
             return torch.where(ok, t, torch.zeros_like(t))
 
         prices_clean = _get_clean("prices", int(mc.prices_dim), PRICE_IDX)
-        pp_kw = {"fm8_partition_ids": fm8_partition_ids} if fm8_partition_ids is not None else {}
+        pp_kw: dict[str, Any] = (
+            {
+                "fm8_partition_ids": fm8_partition_ids,
+                "single_part_legacy_parity": bool(single_part_legacy_parity),
+            }
+            if fm8_partition_ids is not None
+            else {}
+        )
         prices_in = self_m._preprocess_cross_section(  # type: ignore[operator]
             prices_clean, apply_gaussian_rank=True, present_row_mask=mask_bool[:, 0], **pp_kw
         )
@@ -2919,40 +2959,95 @@ def _attach_3mem_v3_v4(
         n_assets = int(prices_raw.shape[0])
         device, dtype = prices_raw.device, prices_raw.dtype
         mc = self_m.config  # type: ignore[attr-defined]
+        explicit_batch_fm8 = isinstance(batch.get("fm8_partition_ids"), torch.Tensor) or isinstance(
+            batch.get("fm8_partition_id"), torch.Tensor
+        )
+        single_part_legacy_parity = not explicit_batch_fm8
+        _vp_pre: torch.Tensor | None = None
+        _ps_pre: torch.Tensor | None = None
+        if fm8_partition_ids is not None and n_assets > 0:
+            from .granular_heads import _FM8_NUM_BUCKETS, _prepare_fm8_buckets
+
+            _, _vp_pre, _ps_pre = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
 
         if fm8_partition_ids is not None:
             mod_tokens, mod_mask, prices_in, mod_age = self_m._encode_modalities(  # type: ignore[operator]
-                batch, fm8_partition_ids=fm8_partition_ids
+                batch,
+                fm8_partition_ids=fm8_partition_ids,
+                single_part_legacy_parity=single_part_legacy_parity,
             )
         else:
             mod_tokens, mod_mask, prices_in, mod_age = self_m._encode_modalities(batch)  # type: ignore[operator]
 
-        phys_raw = batch.get("physics_v4")
+        phys_raw = batch.get("physics_v4") if "physics_v4" in batch else batch.get("physics")
         if phys_raw is None:
             phys_z = torch.zeros((n_assets, int(mc.physics_dim)), device=device, dtype=dtype)
             phys_in = (
                 torch.cat([phys_z, phys_z], dim=-1) if mc.use_dual_level_rank_input else phys_z
             )
         else:
-            phys_kw = (
-                {"fm8_partition_ids": fm8_partition_ids} if fm8_partition_ids is not None else {}
+            phys_t = phys_raw.to(device=device, dtype=dtype)
+            if _vp_pre is not None:
+                phys_t = torch.where(_vp_pre.unsqueeze(-1), phys_t, torch.zeros_like(phys_t))
+            phys_kw: dict[str, Any] = (
+                {
+                    "fm8_partition_ids": fm8_partition_ids,
+                    "single_part_legacy_parity": single_part_legacy_parity,
+                }
+                if fm8_partition_ids is not None
+                else {}
             )
             phys_in = self_m._preprocess_cross_section(  # type: ignore[operator]
-                phys_raw.to(device=device, dtype=dtype), apply_gaussian_rank=True, **phys_kw
+                phys_t,
+                apply_gaussian_rank=True,
+                present_row_mask=_vp_pre,
+                **phys_kw,
             )
         phys_emb = self_m.enc_physics(phys_in)  # type: ignore[operator]
+        if _vp_pre is not None:
+            phys_emb = torch.where(_vp_pre.unsqueeze(-1), phys_emb, torch.zeros_like(phys_emb))
 
-        ctx_raw = batch.get("high_snr_context")
+        ctx_raw = (
+            batch.get("high_snr_context") if "high_snr_context" in batch else batch.get("context")
+        )
         if ctx_raw is None:
             ctx = torch.zeros((n_assets, int(mc.context_dim)), device=device, dtype=dtype)
         else:
             ctx = _smooth_compress_features(ctx_raw.to(device=device, dtype=dtype))
+        if _vp_pre is not None:
+            ctx = torch.where(_vp_pre.unsqueeze(-1), ctx, torch.zeros_like(ctx))
 
         regime_raw = batch.get("regime_vec")
         if isinstance(regime_raw, torch.Tensor):
-            regime_vec = _smooth_compress_features(
-                regime_raw.to(device=device, dtype=dtype).reshape(-1)
-            )
+            rv_t = regime_raw.to(device=device, dtype=dtype)
+            if rv_t.ndim == 2 and int(rv_t.shape[0]) == n_assets:
+                regime_vec = _smooth_compress_features(rv_t)
+                if _vp_pre is not None:
+                    regime_vec = torch.where(
+                        _vp_pre.unsqueeze(-1), regime_vec, torch.zeros_like(regime_vec)
+                    )
+            else:
+                regime_vec = _smooth_compress_features(rv_t.reshape(-1))
+        elif _vp_pre is not None and _ps_pre is not None:
+            if single_part_legacy_parity:
+                _cnt_reg = _vp_pre.to(dtype=torch.float64).sum().clamp_min(1.0)
+                _reg_masked = (ctx.to(dtype=torch.float64).sum(dim=0) / _cnt_reg).to(dtype=dtype)
+                regime_vec = torch.where(_vp_pre.all(), ctx.mean(dim=0), _reg_masked)
+            else:
+                c_dim = int(ctx.shape[-1])
+                cnt_b = torch.zeros((_FM8_NUM_BUCKETS, 1), device=device, dtype=torch.float64)
+                cnt_b.scatter_add_(
+                    0, _ps_pre.unsqueeze(-1), _vp_pre.unsqueeze(-1).to(torch.float64)
+                )
+                ctx64 = torch.where(
+                    _vp_pre.unsqueeze(-1),
+                    ctx.to(dtype=torch.float64),
+                    torch.zeros((n_assets, c_dim), device=device, dtype=torch.float64),
+                )
+                rsum_b = torch.zeros((_FM8_NUM_BUCKETS, c_dim), device=device, dtype=torch.float64)
+                rsum_b.scatter_add_(0, _ps_pre.unsqueeze(-1).expand(n_assets, c_dim), ctx64)
+                reg_2d = (rsum_b / cnt_b.clamp_min(1.0))[_ps_pre].to(dtype=dtype)
+                regime_vec = torch.where(_vp_pre.unsqueeze(-1), reg_2d, torch.zeros_like(reg_2d))
         else:
             regime_vec = ctx.mean(dim=0)
 
@@ -2960,7 +3055,7 @@ def _attach_3mem_v3_v4(
             self_m.fusion_proj(torch.cat([mod_tokens[:, PRICE_IDX], phys_emb], dim=-1))  # type: ignore[operator]
         )
         sbox = self_m._mm_3mem_state_box  # type: ignore[attr-defined]
-        run_al = bool(self_m.training and sbox["in_forward"])
+        run_al = bool(self_m.training and sbox["in_forward"] and not explicit_batch_fm8)
         h_raw, f_diag = self_m.mm_frontier_adapter(  # type: ignore[operator]
             mod_tokens,
             mod_mask,
@@ -2973,8 +3068,10 @@ def _attach_3mem_v3_v4(
 
         if self_m.enc_tabm_skip is not None:
             h_raw = h_raw + self_m.enc_tabm_skip(torch.cat([prices_in, phys_in], dim=-1))  # type: ignore[operator]
+        if _vp_pre is not None:
+            h_raw = torch.where(_vp_pre.unsqueeze(-1), h_raw, torch.zeros_like(h_raw))
         if n_assets >= 2:
-            if fm8_partition_ids is not None:
+            if fm8_partition_ids is not None and _vp_pre is not None and _ps_pre is not None:
                 from mars_titan.v15.tier_b.intra_family_deep_coupling import (
                     fm8_partitioned_zscore_clip,
                 )
@@ -2982,16 +3079,20 @@ def _attach_3mem_v3_v4(
                 _z_part = fm8_partitioned_zscore_clip(
                     h_raw,
                     fm8_partition_ids=fm8_partition_ids,
+                    mask=_vp_pre.unsqueeze(-1),
                     clip_val=8.0,
                 )
-                _p_dev = fm8_partition_ids.to(device=h_raw.device)
-                _p_single = (_p_dev == _p_dev[0]).all()
-                _z_single = fused_cross_sectional_zscore_clip(
-                    torch.where(_p_single, h_raw, torch.zeros_like(h_raw)),
-                    clip_val=8.0,
-                    use_triton=bool(mc.use_fused_blackwell_kernels and h_raw.is_cuda),
-                )
-                h_raw = h_raw + 0.05 * torch.where(_p_single, _z_single, _z_part)
+                if single_part_legacy_parity:
+                    _p_single = _vp_pre.all() & (_ps_pre == _ps_pre[:1]).all()
+                    _z_single = fused_cross_sectional_zscore_clip(
+                        torch.where(_p_single, h_raw, torch.zeros_like(h_raw)),
+                        clip_val=8.0,
+                        use_triton=bool(mc.use_fused_blackwell_kernels and h_raw.is_cuda),
+                    )
+                    h_raw = h_raw + 0.05 * torch.where(_p_single, _z_single, _z_part)
+                else:
+                    h_raw = h_raw + 0.05 * _z_part
+                h_raw = torch.where(_vp_pre.unsqueeze(-1), h_raw, torch.zeros_like(h_raw))
             else:
                 h_raw = h_raw + 0.05 * fused_cross_sectional_zscore_clip(
                     h_raw,

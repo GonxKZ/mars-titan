@@ -5760,9 +5760,34 @@ class MinimaxCVaRVerifiedLookahead:
         target_sign: np.ndarray | None = None,
         eff_cap: float,
         require_mode_a: bool = True,
+        decision_cutoff_ts_ns: int | None = None,
     ) -> FrontierRolloutTape:
         """Build an isolated scenario `FrontierRolloutTape` (zero mutation to original tape)."""
         cfg = self.config
+        if not cfg.causal_model_based:
+            if decision_cutoff_ts_ns is None:
+                raise ValueError(
+                    "UNMATURED_HISTORICAL_REPLAY_FORBIDDEN: causal_model_based=False requires "
+                    "explicit decision_cutoff_ts_ns maturity gate"
+                )
+            cutoff_i = _require_strict_int(decision_cutoff_ts_ns, "decision_cutoff_ts_ns")
+            is_mode_a_chk = bool(require_mode_a) or (sub_tape.data_mode == DataMode.MODE_A_PRE2024)
+            if is_mode_a_chk and cutoff_i >= SEAL_CUTOFF_TS_NS:
+                raise SealViolationError(
+                    f"Mode A seal violation: decision_cutoff_ts_ns={cutoff_i} >= "
+                    f"SEAL_CUTOFF_TS_NS ({SEAL_CUTOFF_TS_NS})"
+                )
+            n_rep = min(int(h_steps), int(sub_tape.n_steps))
+            if n_rep > 0:
+                max_mat_ns = max(
+                    int(np.max(sub_tape.label_matured_ts_ns[:n_rep])),
+                    int(np.max(sub_tape.close_ts_ns[:n_rep])),
+                )
+                if max_mat_ns > cutoff_i:
+                    raise ValueError(
+                        f"UNMATURED_HISTORICAL_REPLAY_FORBIDDEN: replay bars [0:{n_rep}] mature at "
+                        f"{max_mat_ns} > decision_cutoff_ts_ns ({cutoff_i})"
+                    )
         n_p = sub_tape.n_assets
         prev_px = np.empty((h_steps, n_p), dtype=np.int64)
         open_px = np.empty((h_steps, n_p), dtype=np.int64)
@@ -6101,6 +6126,7 @@ class MinimaxCVaRVerifiedLookahead:
         eff_cap: float,
         expected_returns_p: np.ndarray | None,
         require_mode_a: bool,
+        decision_cutoff_ts_ns: int | None = None,
     ) -> tuple[np.ndarray, int]:
         """Evaluate `[M, H, N_p]` beam across `S` stress scenarios inside `WorldStepperV3SoA`."""
         cfg = self.config
@@ -6121,6 +6147,7 @@ class MinimaxCVaRVerifiedLookahead:
                 target_sign=sgn,
                 eff_cap=eff_cap,
                 require_mode_a=require_mode_a,
+                decision_cutoff_ts_ns=decision_cutoff_ts_ns,
             )
             res = scen_tape.run_target_weights_soa(
                 batch_w,
@@ -6162,12 +6189,38 @@ class MinimaxCVaRVerifiedLookahead:
         q19_log_returns: np.ndarray | Tensor | None = None,
         opponent_flow_intensity: float = 0.0,
         require_mode_a: bool = True,
+        decision_cutoff_ts_ns: int | None = None,
     ) -> MinimaxLookaheadPlan:
         """Select the minimax worst-case CVaR-optimal `H`-step schedule via `WorldStepperV3SoA`."""
         if not isinstance(tape, FrontierRolloutTape):
             raise TypeError(f"tape must be FrontierRolloutTape, got {type(tape).__name__}")
         req_a = _require_strict_bool(require_mode_a, "require_mode_a")
         tape.validate(require_mode_a=req_a)
+        if self.config.enabled and not self.config.causal_model_based:
+            if decision_cutoff_ts_ns is None:
+                raise ValueError(
+                    "UNMATURED_HISTORICAL_REPLAY_FORBIDDEN: causal_model_based=False requires "
+                    "explicit decision_cutoff_ts_ns maturity gate"
+                )
+            cutoff_chk = _require_strict_int(decision_cutoff_ts_ns, "decision_cutoff_ts_ns")
+            if (req_a or tape.data_mode == DataMode.MODE_A_PRE2024) and (
+                cutoff_chk >= SEAL_CUTOFF_TS_NS
+            ):
+                raise SealViolationError(
+                    f"Mode A seal violation: decision_cutoff_ts_ns={cutoff_chk} >= "
+                    f"SEAL_CUTOFF_TS_NS ({SEAL_CUTOFF_TS_NS})"
+                )
+            n_rep_chk = min(int(self.config.horizon_steps), int(tape.n_steps))
+            if n_rep_chk > 0:
+                max_mat_chk = max(
+                    int(np.max(tape.label_matured_ts_ns[:n_rep_chk])),
+                    int(np.max(tape.close_ts_ns[:n_rep_chk])),
+                )
+                if max_mat_chk > cutoff_chk:
+                    raise ValueError(
+                        f"UNMATURED_HISTORICAL_REPLAY_FORBIDDEN: replay bars [0:{n_rep_chk}] "
+                        f"mature at {max_mat_chk} > decision_cutoff_ts_ns ({cutoff_chk})"
+                    )
         assert_strict_ieee_fp32_runtime(
             w_prev, w_target, expected_returns, q19_log_returns, require_float=True
         )
@@ -6347,6 +6400,7 @@ class MinimaxCVaRVerifiedLookahead:
                 eff_cap=eff_cap,
                 expected_returns_p=sub_mu,
                 require_mode_a=require_mode_a,
+                decision_cutoff_ts_ns=decision_cutoff_ts_ns,
             )
             total_worlds += w_exec
             myopic_row = util_mat[0].copy()
@@ -6405,6 +6459,7 @@ class MinimaxCVaRVerifiedLookahead:
                         eff_cap=eff_cap,
                         expected_returns_p=sub_mu,
                         require_mode_a=require_mode_a,
+                        decision_cutoff_ts_ns=decision_cutoff_ts_ns,
                     )
                     total_worlds += w_new
                     scheds.extend(new_scheds)

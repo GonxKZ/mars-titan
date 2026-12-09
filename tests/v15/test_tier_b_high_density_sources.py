@@ -737,7 +737,7 @@ def test_connector_integrates_directly_with_unified_2dataset_tape_batch() -> Non
 # ---------------------------------------------------------------------------
 
 
-@settings(derandomize=True, max_examples=50, deadline=None)
+@settings(derandomize=True, max_examples=50, deadline=None, database=None)
 @given(
     exp_shift=st.integers(min_value=-1060, max_value=1010),
     base_vals=st.lists(
@@ -772,7 +772,7 @@ def test_property_causal_rolling_zscore_dyadic_scale_invariance_and_prefix_causa
     assert np.array_equal(z_base[:cut], z_mut[:cut])
 
 
-@settings(derandomize=True, max_examples=50, deadline=None)
+@settings(derandomize=True, max_examples=50, deadline=None, database=None)
 @given(
     day_offset=st.integers(min_value=0, max_value=35_000),  # 1926-01-05 .. ~2021-10-30
 )
@@ -792,7 +792,7 @@ def test_property_cftc_and_fred_clocks_strictly_causal_pre1970_to_2023(day_offse
     assert obs_ns < f_rel_ns < f_eq_ns
 
 
-@settings(derandomize=True, max_examples=40, deadline=None)
+@settings(derandomize=True, max_examples=40, deadline=None, database=None)
 @given(
     ts_offset_ns=st.integers(min_value=0, max_value=10**15),
     bad_dtype_kind=st.sampled_from(["uint64", "float64", "bool", "object"]),
@@ -1080,7 +1080,7 @@ def test_harvester_safe_rmtree_rejects_escape_outside_generations(tmp_path: Path
     assert not old_gen.exists()
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(perm=st.permutations(list(range(18))))
 def test_property_connector_arbitrary_row_permutation_bit_exact(perm: list[int]) -> None:
     """#1694 Property: ANY row permutation yields bit-exact non-zero FP32 scaled & presence."""
@@ -1268,7 +1268,7 @@ def test_p0_1_us_federal_holiday_calendar_cftc_and_fred_h41_zero_lookahead() -> 
     assert next_us_federal_and_xnys_business_day(dt.date(2021, 11, 10)) == dt.date(2021, 11, 12)
 
 
-@settings(derandomize=True, max_examples=50, deadline=None)
+@settings(derandomize=True, max_examples=50, deadline=None, database=None)
 @given(day_offset=st.integers(min_value=0, max_value=14_500))  # 1986-01-01 .. ~2025-09
 def test_property_p0_1_cftc_and_h41_releases_always_federal_business_days(
     day_offset: int,
@@ -1534,7 +1534,7 @@ def test_p1_3_causal_rolling_zscore_extreme_1e308_outlier_saturates_clip_limit()
     assert z3[-1] == -8.0
 
 
-@settings(derandomize=True, max_examples=40, deadline=None)
+@settings(derandomize=True, max_examples=40, deadline=None, database=None)
 @given(
     sign=st.sampled_from([-1.0, 1.0]),
     base_exp=st.integers(min_value=-400, max_value=200),

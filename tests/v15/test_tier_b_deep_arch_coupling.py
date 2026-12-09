@@ -2110,7 +2110,7 @@ def test_pillar2_differential_fp64_references() -> None:
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     scale_exp=st.floats(min_value=-12.0, max_value=12.0, allow_nan=False, allow_infinity=False),
     ttt_lr=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
@@ -2170,7 +2170,7 @@ def test_pillar3_hypothesis_scales_ttt_and_f2_norm_invariants(
         assert lr_m == 0.3 and mom_m == 0.9 and torch.equal(g_m, h)
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(perm=st.permutations([0, 1, 2, 3, 4]))
 def test_pillar3_hypothesis_exact_permutation_equivariance(perm: list[int]) -> None:
     """Arbitrary asset permutations yield exact 0.000e+00 equivariance across hooks."""
@@ -2222,7 +2222,7 @@ def test_pillar3_hypothesis_exact_permutation_equivariance(perm: list[int]) -> N
     assert (d1.weights[idx] - d1_p.weights).abs().max().item() <= 1e-13
 
 
-@settings(max_examples=30, derandomize=True, deadline=None)
+@settings(max_examples=30, derandomize=True, deadline=None, database=None)
 @given(
     ts=st.one_of(
         st.just(INT64_MIN),
@@ -2669,7 +2669,7 @@ def test_pillar4_fourteen_production_mutant_fault_injection_kill_matrix(
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     exp_h=st.sampled_from([-323, -300, -150, -12, 0, 12, 150, 290, 307]),
     exp_d=st.sampled_from([-323, -300, -12, 0, 12, 150, 307]),
@@ -2706,7 +2706,7 @@ def test_bug_to_property_sphere_retraction_subnormal_huge_and_radial(
         assert float((out[0, 1] / r_h).item()) >= 0.0
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     s_exp=st.floats(min_value=-6.0, max_value=12.0, allow_nan=False, allow_infinity=False),
     b_exp=st.floats(min_value=-3.0, max_value=6.0, allow_nan=False, allow_infinity=False),
@@ -2729,7 +2729,7 @@ def test_bug_to_property_factor_neutralize_exact_penalty_and_grad(
     assert torch.isfinite(grad_b).all()
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     d_vals=st.lists(
         st.floats(min_value=-2.0, max_value=2.0, allow_nan=False, allow_infinity=False),
@@ -2770,7 +2770,7 @@ def test_implicit_invariant_prox_l1_impact32_stationarity_and_zero_cost(
     assert bool((u_pos * d >= -1e-15).all().item())
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     losses=st.lists(
         st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False),
@@ -2820,7 +2820,7 @@ def test_implicit_invariant_envelope_cvar_coherence_and_componentwise_monotonici
     assert abs(c_rev - c_base) <= 1e-13
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     x_exp=st.sampled_from([-323, -200, -12, 0, 12, 200, 305]),
     ks_cap=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
@@ -2859,7 +2859,7 @@ def test_implicit_invariant_rmsnorm_subnormal_308_and_multipartition_gross_cap(
         assert gross_l1 == 0.0
 
 
-@settings(max_examples=30, derandomize=True, deadline=None)
+@settings(max_examples=30, derandomize=True, deadline=None, database=None)
 @given(
     extreme_exp=st.sampled_from([15, 25, 100, 200, 300, 307]),
     mid_a=st.floats(min_value=-5.0, max_value=5.0, allow_nan=False, allow_infinity=False),
@@ -2896,7 +2896,7 @@ def test_bug_to_property_ce_b6_1_kkt_neutrality_exact_to_1e307(
     assert torch.isfinite(gz).all()
 
 
-@settings(max_examples=30, derandomize=True, deadline=None)
+@settings(max_examples=30, derandomize=True, deadline=None, database=None)
 @given(
     mag_exp=st.sampled_from([-323, -150, -12, 0, 12, 150, 200, 300, 307]),
     c_l1=st.floats(min_value=0.0, max_value=0.5, allow_nan=False, allow_infinity=False),
@@ -2920,7 +2920,7 @@ def test_bug_to_property_ce_b6_2_smooth_prox_overflow_free_fwd_and_bwd(
     assert torch.isfinite(gz).all() and torch.isfinite(gw).all()
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     col0_exp=st.sampled_from([-323, -150, -6, 0, 6, 150, 200, 300]),
     col1_exp=st.sampled_from([-6, 0, 6]),
@@ -2954,7 +2954,7 @@ def test_bug_to_property_ce_b6_3_multiscale_factor_neutralization(
     assert torch.isfinite(gs).all() and torch.isfinite(gb).all()
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     shift_pow=st.sampled_from([0, 20, 40, 48, 50, 52]),
     p_tail=st.floats(min_value=0.1, max_value=0.8, allow_nan=False, allow_infinity=False),
@@ -2979,7 +2979,7 @@ def test_bug_to_property_ce_b6_4_cvar_translation_gradient_axiom_to_2pow52(
     assert abs((c1_val - shift) - c0_val) <= math.ulp(max(abs(c1_val), 1.0)) + 1e-12
 
 
-@settings(max_examples=30, derandomize=True, deadline=None)
+@settings(max_examples=30, derandomize=True, deadline=None, database=None)
 @given(
     outlier_exp=st.sampled_from([20, 48, 100, 250]),
     upper_outlier=st.booleans(),
@@ -3014,7 +3014,7 @@ def test_bug_to_property_ce_b6_5_and_p1_b6_5_cvar_outliers_and_boundary_splits(
     assert abs(float(g_s.item()) - 1.0) <= 1e-12
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     p_ruin_v=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
     rec_v=st.floats(min_value=0.0, max_value=0.95, allow_nan=False, allow_infinity=False),
@@ -3569,7 +3569,7 @@ def test_pass2_all_26_exact_astra_witnesses() -> None:
     assert g_empty.shape == (0, 2, 4)
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     mag_exp=st.sampled_from([-200, -50, -6, 0, 6, 50, 200, 250]),
     eps_v=st.sampled_from([1e-6, 1e-4, 1e-2]),
@@ -3603,7 +3603,7 @@ def test_pass2_property_scale_safe_sharpe_and_tiny_p_cvar(
     assert math.isclose(float(g_1.item()), 1.0, abs_tol=1e-14)
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     col_pow=st.sampled_from([20, 40, 60]),
     ulp_mult=st.sampled_from([1.0, 4.0, 16.0]),
@@ -3639,7 +3639,7 @@ def test_pass2_property_106bit_dd_ridge_near_collinear(
     assert torch.allclose(gb, expected_gb, rtol=1e-10, atol=1e-15)
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     lock_bound_exp=st.sampled_from([6, 16, 100, 200]),
     tgt_v=st.floats(min_value=-0.8, max_value=0.8, allow_nan=False, allow_infinity=False),
@@ -4058,7 +4058,7 @@ def test_pass3_all_24_exact_astra_witnesses() -> None:
         V15DeepCouplingConfig(family_id="F5", hidden_dim=4, dfl_spectral_gamma=1e40)
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     shift_pow=st.sampled_from([20, 40, 60]),
     delta_step=st.sampled_from([1.0, 16.0, 128.0]),
@@ -4659,7 +4659,7 @@ def test_pass4_all_20_exact_live_repros_and_gradchecks() -> None:
     assert "nextafter" in doc_kkt and "1e-12 * (hi_i - lo_i)" not in doc_kkt
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     simbal_exp=st.integers(min_value=101, max_value=153),
     miras_exp=st.sampled_from([-1074, -1050, -300, 0, 200]),
@@ -4700,7 +4700,7 @@ def test_pass4_property_extreme_scale_backward_vjp_invariants(
     assert math.isclose(float(gx_r[1].item()), 0.07636035483212122, rel_tol=1e-11)
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     tiny_exp=st.sampled_from([-317, -100, -25, -13]),
     box_exp=st.sampled_from([25, 100, 250]),
@@ -4963,7 +4963,7 @@ def test_pass5_all_9_exact_live_repros() -> None:
         assert check(float(gx.item()))
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     tiny_q_exp=st.sampled_from([-312, -300, -200, -155]),
     hi_clamp=st.sampled_from([250.0, 300.0, 700.0]),

@@ -1460,7 +1460,7 @@ def test_b4_selfplay_league_manager_integration() -> None:
 # ===========================================================================
 
 
-@settings(derandomize=True, max_examples=40, deadline=None)
+@settings(derandomize=True, max_examples=40, deadline=None, database=None)
 @given(
     n_steps=st.integers(min_value=1, max_value=24),
     gamma=st.floats(min_value=0.05, max_value=1.0, allow_nan=False, allow_infinity=False),
@@ -1489,7 +1489,7 @@ def test_prop_ng99_potential_shaping_exact_telescoping(
     assert abs((ds1 - ds2) - (dr1 - dr2)) <= 1e-11
 
 
-@settings(derandomize=True, max_examples=35, deadline=None)
+@settings(derandomize=True, max_examples=35, deadline=None, database=None)
 @given(
     xs=st.lists(
         st.floats(min_value=-5.0, max_value=5.0, allow_nan=False, allow_infinity=False),
@@ -1512,7 +1512,7 @@ def test_prop_smooth_cvar_translation_parity_and_mean_bound(
     assert c_base >= float(np.mean(arr)) - 1e-12
 
 
-@settings(derandomize=True, max_examples=35, deadline=None)
+@settings(derandomize=True, max_examples=35, deadline=None, database=None)
 @given(
     scores=st.lists(
         st.floats(min_value=0.0, max_value=5.0, allow_nan=False, allow_infinity=False),
@@ -1561,7 +1561,7 @@ def test_prop_plr_distribution_simplex_and_rank_monotonicity(
                 assert probs_pure[f"w_{i}"] >= probs_pure[f"w_{j}"] - 1e-15
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     ks_cap=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
     w_raw=st.lists(
@@ -1602,7 +1602,7 @@ def test_prop_policy_feasibility_fm8_cn_and_killswitch(
     assert float(abs(w[2]) + abs(w[3])) <= eff_cap + 1e-6
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     scale_cn=st.floats(min_value=-5.0, max_value=5.0, allow_nan=False, allow_infinity=False),
     seed=st.integers(min_value=0, max_value=10_000),
@@ -1640,7 +1640,7 @@ def test_prop_policy_fm8_zero_cross_market_bleed(scale_cn: float, seed: int) -> 
     assert np.all(ctx_a.grad.numpy()[2:] == 0.0)
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(offset_ns=st.integers(min_value=0, max_value=INT64_MAX - SEAL_CUTOFF_TS_NS))
 def test_prop_mode_a_seal_rejects_any_post_2024_timestamp(offset_ns: int) -> None:
     """Property 6: Every single timestamp >= 2024-01-01T00:00:00Z raises SealViolationError."""
@@ -1653,7 +1653,7 @@ def test_prop_mode_a_seal_rejects_any_post_2024_timestamp(offset_ns: int) -> Non
         RegimeWindowSpec("post2024", "LIVE", BASE_TS_NS, BASE_TS_NS, bad_ts)
 
 
-@settings(derandomize=True, max_examples=12, deadline=None)
+@settings(derandomize=True, max_examples=12, deadline=None, database=None)
 @given(
     dw0=st.floats(min_value=-0.20, max_value=0.20, allow_nan=False, allow_infinity=False),
     dw2=st.floats(min_value=-0.20, max_value=0.20, allow_nan=False, allow_infinity=False),

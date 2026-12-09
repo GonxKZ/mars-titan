@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import TYPE_CHECKING, Literal
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
@@ -280,6 +281,50 @@ TELESCOPING_12_BRANCHES: tuple[tuple[int, ...], ...] = (
 )
 
 
+_UHH_DEVICE_FP64_VEC_CACHE: dict[tuple[torch.device, tuple[float, ...]], Tensor] = {}
+_UHH_DEVICE_INT64_VEC_CACHE: dict[tuple[torch.device, tuple[int, ...]], Tensor] = {}
+
+
+def _is_cuda_stream_capturing(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+
+
+def _get_cached_device_fp64_vector(device: torch.device, values: tuple[float, ...]) -> Tensor:
+    """Zero-sync cached on-device FP64 1D constant vector (0 H2D copies, CUDAGraph-safe)."""
+    key = (device, values)
+    cached = _UHH_DEVICE_FP64_VEC_CACHE.get(key)
+    if cached is not None:
+        return cached
+    with torch.inference_mode(False), torch.no_grad():
+        if device.type == "cuda":
+            vec = torch.stack(
+                [torch.full((), float(v), device=device, dtype=torch.float64) for v in values]
+            )
+        else:
+            vec = torch.tensor(values, device=device, dtype=torch.float64)
+    if not _is_cuda_stream_capturing(device) and len(_UHH_DEVICE_FP64_VEC_CACHE) < 256:
+        _UHH_DEVICE_FP64_VEC_CACHE[key] = vec
+    return vec
+
+
+def _get_cached_device_int64_vector(device: torch.device, values: tuple[int, ...]) -> Tensor:
+    """Zero-sync cached on-device int64 1D constant vector (0 H2D copies, CUDAGraph-safe)."""
+    key = (device, values)
+    cached = _UHH_DEVICE_INT64_VEC_CACHE.get(key)
+    if cached is not None:
+        return cached
+    with torch.inference_mode(False), torch.no_grad():
+        if device.type == "cuda":
+            vec = torch.stack(
+                [torch.full((), int(v), device=device, dtype=torch.long) for v in values]
+            )
+        else:
+            vec = torch.tensor(values, device=device, dtype=torch.long)
+    if not _is_cuda_stream_capturing(device) and len(_UHH_DEVICE_INT64_VEC_CACHE) < 256:
+        _UHH_DEVICE_INT64_VEC_CACHE[key] = vec
+    return vec
+
+
 def extract_10_from_12_horizons(tensor_12: Tensor, *, horizon_dim: int = -1) -> Tensor:
     """Project a 12-horizon tensor cleanly onto the canonical 10-slot TradingView subset."""
     if int(tensor_12.shape[horizon_dim]) != NUM_CANONICAL_12_HORIZONS:
@@ -287,7 +332,7 @@ def extract_10_from_12_horizons(tensor_12: Tensor, *, horizon_dim: int = -1) -> 
             f"Expected size {NUM_CANONICAL_12_HORIZONS} along dim={horizon_dim}, "
             f"got {tensor_12.shape[horizon_dim]}"
         )
-    idx = torch.tensor(HORIZON_12_TO_10_INDICES, device=tensor_12.device, dtype=torch.long)
+    idx = _get_cached_device_int64_vector(tensor_12.device, HORIZON_12_TO_10_INDICES)
     return torch.index_select(tensor_12, dim=horizon_dim, index=idx)
 
 
@@ -378,18 +423,39 @@ def fp64_safe_rmsnorm(x: Tensor, weight: Tensor | None = None, eps: float = 1e-6
     )
 
     _assert_no_autocast_active("fp64_safe_rmsnorm")
-    x64 = _assert_float_ieee_tensor(x, "x").to(dtype=torch.float64)
-    if x64.ndim < 1:
-        raise ValueError(f"fp64_safe_rmsnorm requires x.ndim >= 1, got shape {tuple(x64.shape)}")
-    d_last = int(x64.shape[-1])
+    x_t = _assert_float_ieee_tensor(x, "x")
+    if x_t.ndim < 1:
+        raise ValueError(f"fp64_safe_rmsnorm requires x.ndim >= 1, got shape {tuple(x_t.shape)}")
+    d_last = int(x_t.shape[-1])
+    if x_t.device.type == "meta":
+        x64 = x_t.to(dtype=torch.float64)
+        normed = x64 * torch.rsqrt(x64.square().mean(dim=-1, keepdim=True) + float(eps))
+        if weight is None:
+            return normed.to(dtype=x_t.dtype)
+        w_meta = _assert_float_ieee_tensor(weight, "weight").to(device=x_t.device)
+        out_dt = (
+            torch.float32
+            if (
+                x_t.dtype == torch.float32
+                and w_meta.dtype == torch.float32
+                and w_meta.ndim == 1
+                and int(w_meta.shape[0]) == d_last
+            )
+            else torch.float64
+        )
+        return (normed * w_meta.to(dtype=torch.float64)).to(dtype=out_dt)
     if weight is None:
-        unit_w = torch.ones((d_last,), device=x.device, dtype=torch.float64)
-        return _cids_fp64_safe_rmsnorm(x64, unit_w, eps=eps)
-    w64 = _assert_float_ieee_tensor(weight, "weight").to(device=x.device, dtype=torch.float64)
-    if w64.ndim == 1 and int(w64.shape[0]) == d_last:
-        return _cids_fp64_safe_rmsnorm(x64, w64, eps=eps)
-    unit_w = torch.ones((d_last,), device=x.device, dtype=torch.float64)
-    return _cids_fp64_safe_rmsnorm(x64, unit_w, eps=eps) * w64
+        unit_w = torch.ones((d_last,), device=x_t.device, dtype=x_t.dtype)
+        return _cids_fp64_safe_rmsnorm(x_t, unit_w, eps=eps)
+    w_t = _assert_float_ieee_tensor(weight, "weight").to(device=x_t.device)
+    if w_t.ndim == 1 and int(w_t.shape[0]) == d_last:
+        if x_t.dtype == torch.float32 and w_t.dtype == torch.float32:
+            return _cids_fp64_safe_rmsnorm(x_t, w_t, eps=eps)
+        return _cids_fp64_safe_rmsnorm(
+            x_t.to(dtype=torch.float64), w_t.to(dtype=torch.float64), eps=eps
+        )
+    unit_w = torch.ones((d_last,), device=x_t.device, dtype=x_t.dtype)
+    return _cids_fp64_safe_rmsnorm(x_t, unit_w, eps=eps) * w_t.to(dtype=torch.float64)
 
 
 def _compute_default_horizon_scales(
@@ -462,7 +528,7 @@ def _resolve_horizon_scales_tensor(
                 f"horizon_scales entries must be strictly positive and finite, got {v!r}"
             )
         cleaned.append(max(vf, floor_f))
-    return torch.tensor(cleaned, device=device, dtype=torch.float64)
+    return _get_cached_device_fp64_vector(device, tuple(cleaned))
 
 
 class _SmoothRecoveryClampSTE(torch.autograd.Function):
@@ -541,13 +607,13 @@ class UnifiedHorizonHeadConfig:
                     f"{bname} must be a strict bool, got {type(bval).__name__}: {bval!r}"
                 )
         if isinstance(self.hidden_dim, bool):
-            raise ValueError(f"hidden_dim must be int >= 4, got {self.hidden_dim!r}")
+            raise ValueError(f"hidden_dim must be int >= 1, got {self.hidden_dim!r}")
         if type(self.hidden_dim) is not int:
             raise TypeError(
                 f"hidden_dim must be exact int (no subclass), got {type(self.hidden_dim).__name__}"
             )
-        if self.hidden_dim < 4:
-            raise ValueError(f"hidden_dim must be int >= 4, got {self.hidden_dim!r}")
+        if self.hidden_dim < 1:
+            raise ValueError(f"hidden_dim must be int >= 1, got {self.hidden_dim!r}")
         if isinstance(self.n_horizons, bool):
             raise ValueError(
                 f"UnifiedHorizonHead supports {SUPPORTED_HORIZON_COUNTS} canonical horizon slots, "
@@ -881,6 +947,19 @@ class UnifiedHorizonHead(nn.Module):
             torch.tensor(session_eqs, dtype=torch.float64),
             persistent=False,
         )
+        from mars_titan.v15.families.dataset_era_adapter import LEGAL_FM8_PARTITION_IDS
+
+        fm8_legal_lut = torch.zeros((128,), dtype=torch.bool)
+        fm8_cpu_shifted_lut = torch.full((129,), 2, dtype=torch.int64)
+        fm8_cpu_shifted_lut[0] = 0
+        for code in LEGAL_FM8_PARTITION_IDS:
+            fm8_legal_lut[int(code)] = True
+            fm8_cpu_shifted_lut[int(code) + 1] = 1
+        self.register_buffer("_fm8_legal_lut", fm8_legal_lut, persistent=False)
+        self.register_buffer("_fm8_cpu_shifted_lut", fm8_cpu_shifted_lut, persistent=False)
+        self.register_buffer(
+            "_fm8_cpu_probe", torch.zeros((2,), dtype=torch.int64), persistent=False
+        )
 
         # Overflow-safe input RMSNorm + projections (strict FP32 parameters)
         self.in_norm_weight = nn.Parameter(torch.ones(self.hidden_dim, dtype=torch.float32))
@@ -1063,8 +1142,10 @@ class UnifiedHorizonHead(nn.Module):
     ) -> UnifiedHorizonOutput:
         """Decode 10/12 horizons & 19 strictly non-crossing quantiles from ``hidden (..., D)``."""
         from mars_titan.v15.families.dataset_era_adapter import (
+            _SIGNED_INT_DTYPES,
+            LEGAL_FM8_PARTITION_IDS,
             _assert_no_autocast_active,
-            _is_cuda_capturing,
+            _latch_trace_hub_from_device_flag,
             _record_or_raise_device_flag,
             attach_strict_fp32_backward_guard,
         )
@@ -1078,21 +1159,102 @@ class UnifiedHorizonHead(nn.Module):
             raise ValueError(
                 f"hidden must have shape (..., {self.hidden_dim}), got {tuple(hidden.shape)}"
             )
+
+        orig_dtype = hidden.dtype
+        prefix_shape = hidden.shape[:-1]
+
+        # Validate fm8_partition_id and build branchless zero-sync active mask BEFORE finite check
+        # so NaN/±Inf strictly inside FM-8 == -1 PAD rows are quarantined without false errors.
+        fm8_active_prefix: Tensor | None = None
+        if fm8_partition_id is not None:
+            if not isinstance(fm8_partition_id, Tensor):
+                raise TypeError(
+                    "fm8_partition_id must be a signed integer torch.Tensor, "
+                    f"got {type(fm8_partition_id).__name__}"
+                )
+            if fm8_partition_id.dtype not in _SIGNED_INT_DTYPES:
+                raise TypeError(
+                    "fm8_partition_id must have signed integer dtype (int8/int16/int32/int64), "
+                    f"got {fm8_partition_id.dtype}"
+                )
+            fm8_t = fm8_partition_id.to(device=hidden.device, dtype=torch.int64)
+            if tuple(fm8_t.shape) == tuple(prefix_shape):
+                fm8_aligned = fm8_t
+            elif fm8_t.ndim == 1 and int(fm8_t.shape[0]) == int(prefix_shape[0]):
+                fm8_aligned = fm8_t.view(int(prefix_shape[0]), *([1] * (len(prefix_shape) - 1)))
+            elif fm8_t.ndim == 1 and int(fm8_t.shape[0]) == int(prefix_shape[-1]):
+                fm8_aligned = fm8_t.view(*([1] * (len(prefix_shape) - 1)), int(prefix_shape[-1]))
+            else:
+                raise ValueError(
+                    f"fm8_partition_id shape {tuple(fm8_t.shape)} incompatible with "
+                    f"hidden prefix {tuple(prefix_shape)}"
+                )
+
+            lut = self._fm8_legal_lut
+            if lut.device != fm8_aligned.device:
+                lut = lut.to(device=fm8_aligned.device)
+            is_pad = fm8_aligned == -1
+            in_lut_range = (fm8_aligned >= 0) & (fm8_aligned < 128)
+            safe_idx = torch.where(in_lut_range, fm8_aligned, torch.zeros_like(fm8_aligned))
+            is_legal_active = in_lut_range & lut[safe_idx]
+            illegal_fm8 = ~(is_pad | is_legal_active)
+
+            if fm8_aligned.device.type == "cpu" and out_err_flag is None:
+                flat_p = fm8_aligned.reshape(-1)
+                if flat_p.numel() > 0:
+                    shifted_lut = self._fm8_cpu_shifted_lut
+                    probe = self._fm8_cpu_probe
+                    if shifted_lut.device != fm8_aligned.device:
+                        shifted_lut = shifted_lut.to(device=fm8_aligned.device)
+                    if probe.device != fm8_aligned.device:
+                        probe = probe.to(device=fm8_aligned.device)
+                    in_shift_range = (flat_p >= -1) & (flat_p < 128)
+                    idx_shifted = torch.where(
+                        in_shift_range, flat_p + 1, torch.full_like(flat_p, 129)
+                    )
+                    try:
+                        mapped = torch.index_select(shifted_lut, 0, idx_shifted)
+                        _ = torch.index_select(probe, 0, mapped)
+                    except (IndexError, RuntimeError) as exc:
+                        _latch_trace_hub_from_device_flag(
+                            illegal_fm8.any(), "ILLEGAL_FM8_PARTITION_ID", 4
+                        )
+                        raise ValueError(
+                            "ILLEGAL_FM8_PARTITION_ID: fm8_partition_id contains code outside "
+                            f"{{-1}} | canonical legal FM-8 set {sorted(LEGAL_FM8_PARTITION_IDS)}"
+                        ) from exc
+            else:
+                _record_or_raise_device_flag(
+                    illegal_fm8.any(),
+                    "ILLEGAL_FM8_PARTITION_ID: fm8_partition_id contains code outside "
+                    f"{{-1}} | canonical legal FM-8 set {sorted(LEGAL_FM8_PARTITION_IDS)}",
+                    out_err_flag=out_err_flag,
+                    bit=4,
+                    check_finite=check_finite,
+                )
+            fm8_active_prefix = is_legal_active
+
+        if fm8_active_prefix is not None:
+            active_nonfin = (fm8_active_prefix.unsqueeze(-1) & (~torch.isfinite(hidden))).any()
+        else:
+            active_nonfin = (~torch.isfinite(hidden)).any()
         _record_or_raise_device_flag(
-            ~torch.isfinite(hidden).all(),
+            active_nonfin,
             "NON-FINITE hidden tensor passed to UnifiedHorizonHead",
             out_err_flag=out_err_flag,
             bit=1,
             check_finite=check_finite,
         )
-        hidden_safe = (
-            torch.where(torch.isfinite(hidden), hidden, torch.zeros_like(hidden))
-            if out_err_flag is not None or check_finite is False
-            else hidden
-        )
-
-        orig_dtype = hidden_safe.dtype
-        prefix_shape = hidden_safe.shape[:-1]
+        if fm8_active_prefix is not None:
+            hidden_safe = torch.where(
+                fm8_active_prefix.unsqueeze(-1), hidden, torch.zeros_like(hidden)
+            )
+        else:
+            hidden_safe = hidden
+        if out_err_flag is not None or check_finite is False:
+            hidden_safe = torch.where(
+                torch.isfinite(hidden_safe), hidden_safe, torch.zeros_like(hidden_safe)
+            )
 
         # Overflow-safe FP64 RMSNorm followed by FP32 linear projections
         h_norm_32 = fp64_safe_rmsnorm(hidden_safe, self.in_norm_weight).to(dtype=torch.float32)
@@ -1136,9 +1298,7 @@ class UnifiedHorizonHead(nn.Module):
             )
         if factor_loadings is not None and factor_cov is not None:
             eff_cf = (
-                (not _is_cuda_capturing(hidden_safe.device))
-                if check_finite is None
-                else bool(check_finite)
+                (hidden_safe.device.type == "cpu") if check_finite is None else bool(check_finite)
             )
             if out_err_flag is not None:
                 eff_cf = False
@@ -1203,6 +1363,25 @@ class UnifiedHorizonHead(nn.Module):
         e_surv_simple_64 = (torch.expm1(q_clamped_64) * w_quad).sum(dim=-1)
         expected_simple_64 = (1.0 - p_ruin_64) * e_surv_simple_64 + p_ruin_64 * (ruin_rec_64 - 1.0)
 
+        if fm8_active_prefix is not None:
+            m_h = fm8_active_prefix.unsqueeze(-1)
+            m_hq = m_h.unsqueeze(-1)
+            quantiles_64 = torch.where(m_hq, quantiles_64, torch.zeros_like(quantiles_64))
+            mu_log_quad_64 = torch.where(m_h, mu_log_quad_64, torch.zeros_like(mu_log_quad_64))
+            mu_log_tele_64 = torch.where(m_h, mu_log_tele_64, torch.zeros_like(mu_log_tele_64))
+            branch_inc_64 = torch.where(m_h, branch_inc_64, torch.zeros_like(branch_inc_64))
+            expected_simple_64 = torch.where(
+                m_h, expected_simple_64, torch.zeros_like(expected_simple_64)
+            )
+            p_ruin_64 = torch.where(m_h, p_ruin_64, torch.zeros_like(p_ruin_64))
+            ruin_logits_64 = torch.where(m_h, ruin_logits_64, torch.zeros_like(ruin_logits_64))
+            ruin_rec_64 = torch.where(m_h, ruin_rec_64, torch.zeros_like(ruin_rec_64))
+            p_abstain_64 = torch.where(m_h, p_abstain_64, torch.zeros_like(p_abstain_64))
+            abstain_logits_64 = torch.where(
+                m_h, abstain_logits_64, torch.zeros_like(abstain_logits_64)
+            )
+            confidence_64 = torch.where(m_h, confidence_64, torch.zeros_like(confidence_64))
+
         eff_h_scales: tuple[float, ...] | None = None
         if self.config.horizon_scale_norm:
             eff_h_scales = (
@@ -1222,8 +1401,23 @@ class UnifiedHorizonHead(nn.Module):
                 t.to(dtype=orig_dtype), "UnifiedHorizonHead.forward"
             )
 
+        q_out = _guard(quantiles_64)
+        from mars_titan.v15.tier_b.v15_observability_traces import (
+            BIT_QUANTILE_CROSSING,
+            get_active_v15_trace_hub,
+        )
+
+        trace_hub = get_active_v15_trace_hub()
+        if trace_hub is not None and q_out.device.type != "meta" and q_out.numel() > 0:
+            with torch.no_grad():
+                trace_hub.record_fault_bit_nosync(
+                    BIT_QUANTILE_CROSSING, (torch.diff(q_out.detach(), dim=-1) < 0.0).any()
+                )
+                if fm8_partition_id is not None:
+                    trace_hub.record_fm8_and_era_nosync(fm8_ids=fm8_partition_id)
+
         return UnifiedHorizonOutput(
-            quantiles_log=_guard(quantiles_64),
+            quantiles_log=q_out,
             mu_log_quadrature=_guard(mu_log_quad_64),
             mu_log_telescoped=_guard(mu_log_tele_64),
             branch_log_increments=_guard(branch_inc_64),
@@ -1302,7 +1496,8 @@ def pinball_loss_fp64(
         m64 = torch.ones_like(y64, dtype=torch.bool)
         y_safe = y64
 
-    bad_y = (m64 & ~torch.isfinite(y_safe)).any()
+    y_fin = torch.isfinite(y_safe)
+    bad_y = (m64 & ~y_fin).any()
     _record_or_raise_device_flag(
         bad_y,
         "NON-FINITE active target_log passed to pinball_loss_fp64",
@@ -1311,10 +1506,14 @@ def pinball_loss_fp64(
         check_finite=check_finite,
     )
     if out_err_flag is not None or check_finite is False:
-        y_safe = torch.where(torch.isfinite(y_safe), y_safe, torch.zeros_like(y_safe))
+        # CE-6: Exclude non-finite active targets from m64 denominator (zero -23.22% dilution!).
+        m64 = m64 & y_fin
+        y_safe = torch.where(m64, y_safe, torch.zeros_like(y_safe))
 
-    taus = torch.tensor(quantile_levels, device=q64.device, dtype=torch.float64)
-    diff = y_safe.unsqueeze(-1) - q64  # (..., H, 19)
+    taus = _get_cached_device_fp64_vector(q64.device, tuple(float(t) for t in quantile_levels))
+    zero_64 = q64.new_zeros(())
+    q_safe = torch.where(m64.unsqueeze(-1), q64, zero_64)
+    diff = y_safe.unsqueeze(-1) - q_safe  # (..., H, 19)
     pinball = torch.maximum(taus * diff, (taus - 1.0) * diff).mean(dim=-1)  # (..., H)
     if horizon_scales is not None and pinball.ndim >= 1:
         s_h = _resolve_horizon_scales_tensor(
@@ -1344,15 +1543,18 @@ def _crps_step_cdf_oq_fp64(atoms: Tensor, masses: Tensor, y_safe: Tensor) -> Ten
     a_sorted, order = torch.sort(atoms, dim=-1)
     m_sorted = torch.gather(masses, dim=-1, index=order)
     a_det = a_sorted.detach().contiguous()
-    first_idx = torch.searchsorted(a_det, a_det, right=False)
-    last_idx = torch.searchsorted(a_det, a_det, right=True) - 1
+    q_max = max(int(a_det.shape[-1]) - 1, 0)
+    first_idx = torch.searchsorted(a_det, a_det, right=False).clamp(0, q_max)
+    last_idx = (torch.searchsorted(a_det, a_det, right=True) - 1).clamp(0, q_max)
     c_inc = torch.cumsum(m_sorted, dim=-1)
     c_exc = c_inc - m_sorted
     total_m = c_inc[..., -1:]
     f_strict_lt = torch.gather(c_exc, dim=-1, index=first_idx)
     f_strict_gt = total_m - torch.gather(c_inc, dim=-1, index=last_idx)
     term1 = (m_sorted * torch.abs(a_sorted - y_safe.unsqueeze(-1))).sum(dim=-1)
-    term2 = (m_sorted * a_sorted * (f_strict_lt - f_strict_gt)).sum(dim=-1)
+    a0 = a_sorted[..., :1].detach()
+    shift = torch.where(torch.isfinite(a0), a0, a0.new_zeros(()))
+    term2 = (m_sorted * (a_sorted - shift) * (f_strict_lt - f_strict_gt)).sum(dim=-1)
     return torch.clamp(term1 - term2, min=0.0)
 
 
@@ -1402,7 +1604,7 @@ def _crps_sqf_linear_fp64(
     (``#2695 P1-4``).
     """
     dev = x_surv.device
-    taus = torch.tensor(quantile_levels, device=dev, dtype=torch.float64)
+    taus = _get_cached_device_fp64_vector(dev, tuple(float(t) for t in quantile_levels))
     # Sort surviving knots safely without asymmetric torch.maximum zero-grad trapping
     x_s, _ = torch.sort(x_surv, dim=-1)
     p_e = p_ruin.unsqueeze(-1)
@@ -1484,7 +1686,6 @@ def crps_mix_loss_fp64(
     from mars_titan.v15.families.dataset_era_adapter import (
         _assert_float_ieee_tensor,
         _assert_no_autocast_active,
-        _is_cuda_capturing,
         _record_or_raise_device_flag,
     )
 
@@ -1523,7 +1724,8 @@ def crps_mix_loss_fp64(
 
     y_dev = y_in.to(device=dev)
     y_masked = torch.where(m_bool, y_dev, torch.zeros_like(y_dev))
-    bad_y = (m_bool & ~torch.isfinite(y_masked)).any()
+    y_fin = torch.isfinite(y_masked)
+    bad_y = (m_bool & ~y_fin).any()
     _record_or_raise_device_flag(
         bad_y,
         "NON-FINITE active target_simple passed to crps_mix_loss_fp64",
@@ -1532,7 +1734,9 @@ def crps_mix_loss_fp64(
         check_finite=check_finite,
     )
     if out_err_flag is not None or check_finite is False:
-        y_masked = torch.where(torch.isfinite(y_masked), y_masked, torch.zeros_like(y_masked))
+        # CE-6: Exclude non-finite active targets from m_bool denominator (zero -23.22% dilution!).
+        m_bool = m_bool & y_fin
+        y_masked = torch.where(m_bool, y_masked, torch.zeros_like(y_masked))
 
     # K3-CRPS-FZ0 certified fused kernel wiring (strict FP32, 19Q, discrete_q2)
     can_fuse = (
@@ -1552,14 +1756,16 @@ def crps_mix_loss_fp64(
             fused_crps_mix_fz0_loss_fp32,
         )
 
-        eff_cf = (not _is_cuda_capturing(dev)) if check_finite is None else bool(check_finite)
+        eff_cf = (dev.type == "cpu") if check_finite is None else bool(check_finite)
         if out_err_flag is not None:
             eff_cf = False
-        p_32 = p_in.to(device=dev).clamp(0.0, 1.0)
-        rec_32 = rec_in.to(device=dev)
+        zero_32 = q_in.new_zeros(())
+        q_32 = torch.where(m_bool.unsqueeze(-1), q_in, zero_32)
+        p_32 = torch.where(m_bool, p_in.to(device=dev), zero_32).clamp(0.0, 1.0)
+        rec_32 = torch.where(m_bool, rec_in.to(device=dev), zero_32)
         if horizon_scales is None:
             return fused_crps_mix_fz0_loss_fp32(
-                q_in,
+                q_32,
                 p_32,
                 rec_32,
                 y_masked,
@@ -1571,7 +1777,7 @@ def crps_mix_loss_fp64(
                 check_finite=eff_cf,
             ).to(dtype=torch.float64)
         crps_elem_64 = fused_crps_mix_fz0_loss_fp32(
-            q_in,
+            q_32,
             p_32,
             rec_32,
             y_masked,
@@ -1594,9 +1800,10 @@ def crps_mix_loss_fp64(
             crps_elem_64 = crps_elem_64 / s_h
         return _branchless_masked_mean(crps_elem_64, m_bool.to(dtype=torch.float64))
 
-    q64 = q_in.to(dtype=torch.float64)
-    p64 = p_in.to(device=dev, dtype=torch.float64).clamp(0.0, 1.0)
-    rec64 = rec_in.to(device=dev, dtype=torch.float64)
+    zero_64 = q_in.new_zeros((), dtype=torch.float64)
+    q64 = torch.where(m_bool.unsqueeze(-1), q_in.to(dtype=torch.float64), zero_64)
+    p64 = torch.where(m_bool, p_in.to(device=dev, dtype=torch.float64), zero_64).clamp(0.0, 1.0)
+    rec64 = torch.where(m_bool, rec_in.to(device=dev, dtype=torch.float64), zero_64)
     y_safe = y_masked.to(dtype=torch.float64)
 
     # Atom locations (20 atoms): ruin atom x_0 = g_rec - 1, plus 19 surviving simple-return atoms
@@ -1608,16 +1815,16 @@ def crps_mix_loss_fp64(
     if crps_mode == "sqf_linear":
         crps = _crps_sqf_linear_fp64(x_ruin, x_surv, p64, quantile_levels, y_safe)
     else:
-        omega = torch.tensor(
-            compute_canonical_quadrature_weights(quantile_levels),
-            device=dev,
-            dtype=torch.float64,
+        omega = _get_cached_device_fp64_vector(
+            dev, compute_canonical_quadrature_weights(quantile_levels)
         )
         atoms = torch.cat([x_ruin, x_surv], dim=-1)  # (..., H, 20)
         m_ruin = p64.unsqueeze(-1)  # (..., H, 1)
         m_surv = (1.0 - p64).unsqueeze(-1) * omega  # (..., H, 19)
         masses = torch.cat([m_ruin, m_surv], dim=-1)  # (..., H, 20)
-        if crps_mode == "discrete_oq":
+        if crps_mode == "discrete_oq" or (dev.type != "meta" and int(y_safe.numel()) > 2560):
+            # Exact O(Q log Q) tie-aware identity (matches O(Q^2) fwd & bwd to <=1e-15 while
+            # avoiding [N, H, 20, 20] 4D FP64 materialization: 422 MiB -> ~30 MiB at N=2048!)
             crps = _crps_step_cdf_oq_fp64(atoms, masses, y_safe)
         else:
             term1 = (masses * torch.abs(atoms - y_safe.unsqueeze(-1))).sum(dim=-1)
@@ -1665,6 +1872,25 @@ def telescoping_consistency_loss_fp64(
     )
 
     _assert_no_autocast_active("telescoping_consistency_loss_fp64")
+    if (
+        isinstance(huber_delta, bool)
+        or not math.isfinite(float(huber_delta))
+        or float(huber_delta) <= 0.0
+    ):
+        raise ValueError(f"huber_delta must be finite and > 0, got {huber_delta!r}")
+    if isinstance(vr_min, bool) or not math.isfinite(float(vr_min)) or float(vr_min) <= 0.0:
+        raise ValueError(f"vr_min must be finite and > 0, got {vr_min!r}")
+    if isinstance(vr_max, bool) or not math.isfinite(float(vr_max)) or float(vr_max) <= 0.0:
+        raise ValueError(f"vr_max must be finite and > 0, got {vr_max!r}")
+    if float(vr_min) > float(vr_max):
+        raise ValueError(f"vr_min ({vr_min!r}) must be <= vr_max ({vr_max!r})")
+    if (
+        isinstance(w_vr_barrier, bool)
+        or not math.isfinite(float(w_vr_barrier))
+        or float(w_vr_barrier) < 0.0
+    ):
+        raise ValueError(f"w_vr_barrier must be finite and >= 0, got {w_vr_barrier!r}")
+
     mu_q = _assert_float_ieee_tensor(output.mu_log_quadrature, "output.mu_log_quadrature").to(
         dtype=torch.float64
     )
@@ -1675,8 +1901,21 @@ def telescoping_consistency_loss_fp64(
         dtype=torch.float64
     )
     dev = mu_q.device
+    zero_64 = mu_q.new_zeros(())
+    one_64 = mu_q.new_ones(())
 
-    err = mu_q - mu_t
+    if mask_log is not None:
+        m_bool = _validate_bool_mask(mask_log, tuple(mu_q.shape), "mask_log", dev)
+        mu_q_safe = torch.where(m_bool, mu_q, zero_64)
+        mu_t_safe = torch.where(m_bool, mu_t, zero_64)
+        q64_safe = torch.where(m_bool.unsqueeze(-1), q64, zero_64)
+    else:
+        m_bool = torch.ones_like(mu_q, dtype=torch.bool)
+        mu_q_safe = mu_q
+        mu_t_safe = mu_t
+        q64_safe = q64
+
+    err = mu_q_safe - mu_t_safe
     abs_err = torch.abs(err)
     huber = torch.where(
         abs_err <= huber_delta,
@@ -1685,10 +1924,8 @@ def telescoping_consistency_loss_fp64(
     )
 
     if mask_log is not None:
-        m_bool = _validate_bool_mask(mask_log, tuple(mu_q.shape), "mask_log", dev)
         reconcile_loss = _branchless_masked_mean(huber, m_bool.to(dtype=torch.float64))
     else:
-        m_bool = torch.ones_like(mu_q, dtype=torch.bool)
         reconcile_loss = huber.mean()
 
     # Soft variance-ratio barrier on IQR^2 along clock-consistent branches (0 in [0.25, 4.0])
@@ -1704,26 +1941,26 @@ def telescoping_consistency_loss_fp64(
             f"Unsupported horizon dimension {n_h}; expected one of {SUPPORTED_HORIZON_COUNTS}"
         )
 
-    iqr = (q64[..., Q75_INDEX] - q64[..., Q25_INDEX]).clamp(min=1e-4)  # (..., H)
+    iqr = (q64_safe[..., Q75_INDEX] - q64_safe[..., Q25_INDEX]).clamp(min=1e-4)  # (..., H)
     vr_penalties: list[Tensor] = []
+    log_vr_min = math.log(float(vr_min))
+    log_vr_max = math.log(float(vr_max))
     for branch in branches:
         for i_short, i_long in zip(branch[:-1], branch[1:], strict=True):
             dt_ratio = sess_eq[i_long] / sess_eq[i_short]
-            vr = (iqr[..., i_long] / i_short_safe(iqr[..., i_short])).pow(2) / dt_ratio
-            # Soft log-barrier strictly outside [vr_min, vr_max]
-            below = torch.relu(
-                torch.log(torch.tensor(vr_min, device=dev, dtype=torch.float64))
-                - torch.log(vr.clamp(min=1e-8))
-            )
-            above = torch.relu(
-                torch.log(vr.clamp(min=1e-8))
-                - torch.log(torch.tensor(vr_max, device=dev, dtype=torch.float64))
-            )
+            pair_bool = m_bool[..., i_short] & m_bool[..., i_long]
+            iqr_s = torch.where(pair_bool, iqr[..., i_short], one_64)
+            iqr_l = torch.where(pair_bool, iqr[..., i_long], one_64)
+            vr = (iqr_l / i_short_safe(iqr_s)).pow(2) / dt_ratio
+            log_vr = torch.log(vr.clamp(min=1e-8))
+            # Soft log-barrier strictly outside [vr_min, vr_max] (zero H2D syncs)
+            below = torch.relu(log_vr_min - log_vr)
+            above = torch.relu(log_vr - log_vr_max)
             pair_pen = below.pow(2) + above.pow(2)
-            pair_mask = (m_bool[..., i_short] & m_bool[..., i_long]).to(dtype=torch.float64)
+            pair_mask = pair_bool.to(dtype=torch.float64)
             vr_penalties.append(_branchless_masked_mean(pair_pen, pair_mask))
 
-    vr_loss = torch.stack(vr_penalties).mean() if vr_penalties else (mu_q * 0.0).sum()
+    vr_loss = torch.stack(vr_penalties).mean() if vr_penalties else (mu_q_safe * 0.0).sum()
     return reconcile_loss + float(w_vr_barrier) * vr_loss
 
 
@@ -1764,6 +2001,9 @@ def derive_horizon_validity_mask_from_batch(
         DatasetEra,
         InstrumentType,
         _assert_int_tensor,
+        _cpu_safe_any,
+        _cpu_safe_masked_min_int,
+        _cpu_safe_masked_unique_ints,
         enforce_mode_a_seal,
         infer_era_presence_and_reason,
         parse_data_mode,
@@ -1804,19 +2044,34 @@ def derive_horizon_validity_mask_from_batch(
         raise ValueError("TypedEraBatch valid_mask inconsistent with asset_uid != -1")
     validate_asset_uid_range(uid_ts, valid_bool)
 
-    if bool(valid_bool.any().item()):
+    has_any_valid = _cpu_safe_any(valid_bool)
+    if has_any_valid:
         # Reject duplicate active asset_uid per (b, t) session (parity with DatasetEraAdapter)
-        for b_i in range(b):
-            for t_i in range(t):
-                u_valid = uid_ts[b_i, t_i][valid_bool[b_i, t_i]]
-                if u_valid.numel() > 1:
-                    u_sorted, _ = torch.sort(u_valid)
-                    if bool((u_sorted[1:] == u_sorted[:-1]).any().item()):
-                        raise ValueError(
-                            f"DUPLICATE ASSET_UID VIOLATION at (b={b_i}, t={t_i}): "
-                            "each active asset in a session must have a unique 64-bit asset_uid"
-                        )
-        min_dec = int(dec_ts[valid_bool].min().item())
+        if uid_ts.device.type == "cpu":
+            u_np_chk = uid_ts.detach().numpy()
+            vm_np_chk = valid_bool.detach().numpy()
+            for b_i in range(b):
+                for t_i in range(t):
+                    uv_np = u_np_chk[b_i, t_i][vm_np_chk[b_i, t_i]]
+                    if uv_np.size > 1:
+                        us_np = np.sort(uv_np)
+                        if bool(np.any(us_np[1:] == us_np[:-1])):
+                            raise ValueError(
+                                f"DUPLICATE ASSET_UID VIOLATION at (b={b_i}, t={t_i}): each "
+                                "active asset in a session must have a unique 64-bit asset_uid"
+                            )
+        else:
+            for b_i in range(b):
+                for t_i in range(t):
+                    u_valid = uid_ts[b_i, t_i][valid_bool[b_i, t_i]]
+                    if u_valid.numel() > 1:
+                        u_sorted, _ = torch.sort(u_valid)
+                        if bool((u_sorted[1:] == u_sorted[:-1]).any().item()):
+                            raise ValueError(
+                                f"DUPLICATE ASSET_UID VIOLATION at (b={b_i}, t={t_i}): each "
+                                "active asset in a session must have a unique 64-bit asset_uid"
+                            )
+        min_dec = _cpu_safe_masked_min_int(dec_ts, valid_bool)
         if min_dec < EARLIEST_VALID_TS_NS:
             raise ValueError(
                 f"Active decision_ts_ns {min_dec} precedes earliest valid era "
@@ -1830,7 +2085,7 @@ def derive_horizon_validity_mask_from_batch(
         validate_original_market_and_instrument(mkt_ts, inst_ts, valid_bool)
         allowed_mkts = {int(m) for m in era_spec.allowed_markets}
         allowed_insts = {int(i) for i in era_spec.allowed_instruments}
-        pair_keys = torch.unique(mkt_ts[valid_bool] * 16 + inst_ts[valid_bool]).tolist()
+        pair_keys = _cpu_safe_masked_unique_ints(mkt_ts * 16 + inst_ts, valid_bool)
         for pkey in pair_keys:
             m_val = int(pkey) // 16
             i_val = int(pkey) % 16
@@ -1857,13 +2112,13 @@ def derive_horizon_validity_mask_from_batch(
         )
         if pub_ts.shape != (b, t, n):
             raise ValueError(f"batch.public_avail_ts_ns shape {tuple(pub_ts.shape)} != {(b, t, n)}")
-        if bool(valid_bool.any().item()):
-            if int(pub_ts[valid_bool].min().item()) < EARLIEST_VALID_TS_NS:
+        if has_any_valid:
+            if _cpu_safe_masked_min_int(pub_ts, valid_bool) < EARLIEST_VALID_TS_NS:
                 raise ValueError(
                     "INVALID PUBLIC AVAILABILITY TIMESTAMP: active public_avail_ts_ns precedes "
                     f"1926-01-01Z ({EARLIEST_VALID_TS_NS})"
                 )
-            if bool((valid_bool & (pub_ts > dec_ts)).any().item()):
+            if _cpu_safe_any(valid_bool & (pub_ts > dec_ts)):
                 raise ValueError(
                     "CAUSAL LOOKAHEAD VIOLATION: active public_avail_ts_ns > decision_ts_ns"
                 )
@@ -1874,7 +2129,7 @@ def derive_horizon_validity_mask_from_batch(
             f"TypedEraBatch presence_flags shape {tuple(pres_ts.shape)} incompatible with "
             f"(B={b}, T={t}, N={n}, M)"
         )
-    if bool(((pres_ts < ERA_ABSENT_FLAG) | (pres_ts > FRESH_FLAG)).any().item()):
+    if _cpu_safe_any((pres_ts < ERA_ABSENT_FLAG) | (pres_ts > FRESH_FLAG)):
         raise ValueError("TypedEraBatch presence_flags must lie in {-1, 0, +1}")
 
     mask = valid_bool.unsqueeze(-1).expand(b, t, n, n_horizons).clone()
@@ -2041,15 +2296,13 @@ def derive_horizon_validity_mask_from_batch(
                     "refusing to silently skip maturity masking"
                 )
             active_lbl = valid_bool.unsqueeze(-1).expand_as(lbl_ts)
-            if bool((active_lbl & (~is_unknown_sentinel) & (~known_maturity)).any().item()):
+            if _cpu_safe_any(active_lbl & (~is_unknown_sentinel) & (~known_maturity)):
                 raise ValueError(
                     "INVALID LABEL MATURITY TIMESTAMP: active label_avail_ts_ns precedes "
                     f"1926-01-01Z ({EARLIEST_VALID_TS_NS}) and is not INT64_MIN"
                 )
-            if bool(
-                (active_lbl & (~is_unknown_sentinel) & (lbl_ts <= dec_ts.unsqueeze(-1)))
-                .any()
-                .item()
+            if _cpu_safe_any(
+                active_lbl & (~is_unknown_sentinel) & (lbl_ts <= dec_ts.unsqueeze(-1))
             ):
                 raise ValueError(
                     "LABEL CAUSALITY VIOLATION: active label_avail_ts_ns <= decision_ts_ns"
@@ -2073,12 +2326,12 @@ def derive_horizon_validity_mask_from_batch(
                 raise ValueError(
                     f"TypedEraBatch label_avail_ts_ns shape {tuple(lbl_ts.shape)} != {(b, t, n)}"
                 )
-            if bool((valid_bool & (~is_unknown_sentinel) & (~known_maturity)).any().item()):
+            if _cpu_safe_any(valid_bool & (~is_unknown_sentinel) & (~known_maturity)):
                 raise ValueError(
                     "INVALID LABEL MATURITY TIMESTAMP: active label_avail_ts_ns precedes "
                     f"1926-01-01Z ({EARLIEST_VALID_TS_NS}) and is not INT64_MIN"
                 )
-            if bool((valid_bool & (~is_unknown_sentinel) & (lbl_ts <= dec_ts)).any().item()):
+            if _cpu_safe_any(valid_bool & (~is_unknown_sentinel) & (lbl_ts <= dec_ts)):
                 raise ValueError(
                     "LABEL CAUSALITY VIOLATION: active label_avail_ts_ns <= decision_ts_ns"
                 )
@@ -2227,17 +2480,18 @@ def compute_unified_horizon_loss(
             m_valid = m_valid & batch_mask
 
     y_simp_safe = torch.where(m_valid, y_simp, torch.zeros_like(y_simp))
+    y_simp_fin = torch.isfinite(y_simp_safe)
     _record_or_raise_device_flag(
-        (m_valid & ~torch.isfinite(y_simp_safe)).any(),
+        (m_valid & ~y_simp_fin).any(),
         "NON-FINITE active target_simple passed to compute_unified_horizon_loss",
         out_err_flag=out_err_flag,
         bit=2,
         check_finite=check_finite,
     )
     if out_err_flag is not None or check_finite is False:
-        y_simp_safe = torch.where(
-            torch.isfinite(y_simp_safe), y_simp_safe, torch.zeros_like(y_simp_safe)
-        )
+        # CE-6: Exclude non-finite active targets from m_valid denominator (zero -23.22% dilution!).
+        m_valid = m_valid & y_simp_fin
+        y_simp_safe = torch.where(m_valid, y_simp_safe, torch.zeros_like(y_simp_safe))
 
     wealth_factor = 1.0 + y_simp_safe
     near_ruin_bool = m_valid & (wealth_factor <= eff_eps_ruin)
@@ -2271,7 +2525,20 @@ def compute_unified_horizon_loss(
     if target_log is None:
         y_log = torch.log(wealth_factor.clamp(min=eff_eps_ruin))
     else:
-        y_log = target_log.to(device=dev, dtype=torch.float64)
+        y_log_raw = target_log.to(device=dev, dtype=torch.float64)
+        y_log_safe = torch.where(m_log, y_log_raw, torch.zeros_like(y_log_raw))
+        y_log_fin = torch.isfinite(y_log_safe)
+        _record_or_raise_device_flag(
+            (m_log & ~y_log_fin).any(),
+            "NON-FINITE active target_log passed to compute_unified_horizon_loss",
+            out_err_flag=out_err_flag,
+            bit=2,
+            check_finite=check_finite,
+        )
+        if out_err_flag is not None or check_finite is False:
+            m_log = m_log & y_log_fin
+            y_log_safe = torch.where(m_log, y_log_safe, torch.zeros_like(y_log_safe))
+        y_log = y_log_safe
 
     eff_scales = output.horizon_scales if horizon_scales is None else horizon_scales
     y_simp_for_crps = (
@@ -2318,7 +2585,8 @@ def compute_unified_horizon_loss(
     )
 
     # Numerically stable ruin BCE directly from logits in FP64 with exact smooth grad at logit==0!
-    ruin_logits_64 = output.ruin_logits.to(dtype=torch.float64)
+    zero_64 = y_simp_safe.new_zeros(())
+    ruin_logits_64 = torch.where(m_valid, output.ruin_logits.to(dtype=torch.float64), zero_64)
     ruin_tgt_64 = ruin_bool.to(dtype=torch.float64)
     ruin_bce_elem = F.binary_cross_entropy_with_logits(
         ruin_logits_64, ruin_tgt_64, reduction="none"
@@ -2330,7 +2598,9 @@ def compute_unified_horizon_loss(
     # Conditional recovery factor Huber supervision strictly on ruin/near-ruin rows (P1-16 / FIX-05)
     # Normalizing by denom_v (default 'valid') prevents a single rare ruin cell from spiking 13-16x
     # above CRPS_mix while staying bit-identical when all valid cells are ruin events.
-    rec_pred_unit = output.ruin_recovery_factor.to(dtype=torch.float64) / eff_eps_ruin
+    rec_pred_unit = torch.where(
+        ruin_bool, output.ruin_recovery_factor.to(dtype=torch.float64) / eff_eps_ruin, zero_64
+    )
     rec_tgt_unit = wealth_factor.clamp(min=0.0, max=eff_eps_ruin) / eff_eps_ruin
     rec_err = rec_pred_unit - rec_tgt_unit
     rec_abs = torch.abs(rec_err)
@@ -2345,11 +2615,12 @@ def compute_unified_horizon_loss(
         loss_rec = _branchless_masked_mean(rec_huber, mf_ruin)
 
     # Detached selective abstention calibration (ZERO cash-hiding bonus; exact grad at logit==0!)
-    abs_err_det = torch.abs(
-        output.expected_simple_return.detach().to(dtype=torch.float64) - y_simp_safe
+    exp_ret_det = torch.where(
+        m_valid, output.expected_simple_return.detach().to(dtype=torch.float64), zero_64
     )
+    abs_err_det = torch.abs(exp_ret_det - y_simp_safe)
     should_abstain_tgt = (abs_err_det > float(abstain_error_threshold)).to(dtype=torch.float64)
-    abst_logits_64 = output.abstain_logits.to(dtype=torch.float64)
+    abst_logits_64 = torch.where(m_valid, output.abstain_logits.to(dtype=torch.float64), zero_64)
     abst_bce_elem = F.binary_cross_entropy_with_logits(
         abst_logits_64, should_abstain_tgt, reduction="none"
     )

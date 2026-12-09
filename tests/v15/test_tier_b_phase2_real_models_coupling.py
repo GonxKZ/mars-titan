@@ -1741,7 +1741,7 @@ def test_phase2_1934_strict_fp32_rejects_bf16_fp16_autocast_across_all_5_familie
             m_f5.forward_latent(h_fp32, update_traces=False, v15_coupling=c5)
 
 
-@settings(derandomize=True, max_examples=15, deadline=None)
+@settings(derandomize=True, max_examples=15, deadline=None, database=None)
 @given(
     seed=st.integers(min_value=1, max_value=10_000),
     n_assets=st.integers(min_value=2, max_value=6),
@@ -2393,7 +2393,7 @@ def test_phase2_addendum_2243_fm8_partitioned_gaussian_rank_zero_crypto_bleed() 
     seed=st.integers(min_value=1, max_value=10_000),
     shock_mag=st.floats(min_value=-1e6, max_value=1e6, allow_nan=False, allow_infinity=False),
 )
-@settings(max_examples=20, deadline=None, derandomize=True)
+@settings(max_examples=20, deadline=None, derandomize=True, database=None)
 def test_phase2_hypothesis_fm8_rank_gauss_exact_isolation(
     n_assets: int, n_cols: int, seed: int, shock_mag: float
 ) -> None:

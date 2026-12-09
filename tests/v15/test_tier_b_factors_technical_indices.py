@@ -92,8 +92,8 @@ from mars_titan.v15.tier_b.factors_technical_indices_analytics import (
 )
 from mars_titan.v15.tier_b.regime_killswitch_ttt import encode_fm8_partition_id
 
-FAST_SETTINGS = settings(derandomize=True, max_examples=20, deadline=None)
-MED_SETTINGS = settings(derandomize=True, max_examples=10, deadline=None)
+FAST_SETTINGS = settings(derandomize=True, max_examples=20, deadline=None, database=None)
+MED_SETTINGS = settings(derandomize=True, max_examples=10, deadline=None, database=None)
 
 _EPOCH = dt.date(1970, 1, 1)
 

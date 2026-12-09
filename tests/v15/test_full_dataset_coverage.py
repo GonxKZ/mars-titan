@@ -1936,7 +1936,7 @@ def test_pass3a_p1_3_sec_loader_p1_4_uid_dedup_macro_p1_5_null_acc_p2_1_gt32mb(
 class TestDomain3BugToPropertyAndImplicitInvariants:
     """Deterministic Hypothesis property tests generalizing every fixed Domain 3 bug class."""
 
-    @settings(derandomize=True, max_examples=60, deadline=None)
+    @settings(derandomize=True, max_examples=60, deadline=None, database=None)
     @given(
         sym=st.from_regex(r"[A-Z0-9]{2,8}USDT", fullmatch=True),
         day_int=st.integers(min_value=16_330, max_value=PRE_2024_EPOCH_DAY - 1),
@@ -1969,7 +1969,7 @@ class TestDomain3BugToPropertyAndImplicitInvariants:
         assert d_us.asset_uid != PADDING_ASSET_UID
         assert d_us.asset_uid != d_flip.asset_uid
 
-    @settings(derandomize=True, max_examples=80, deadline=None)
+    @settings(derandomize=True, max_examples=80, deadline=None, database=None)
     @given(
         intervals=st.lists(
             st.tuples(
@@ -2083,7 +2083,7 @@ class TestDomain3BugToPropertyAndImplicitInvariants:
             assert fr["followup_avail_ts_ns"] < SEAL_CUTOFF_TS_NS
             assert fr["followup_delay_days"] > 0.0
 
-    @settings(derandomize=True, max_examples=40, deadline=None)
+    @settings(derandomize=True, max_examples=40, deadline=None, database=None)
     @given(
         specs=st.lists(
             st.tuples(
@@ -2167,7 +2167,7 @@ class TestDomain3BugToPropertyAndImplicitInvariants:
             == fast_acct["n_in"]
         )
 
-    @settings(derandomize=True, max_examples=50, deadline=None)
+    @settings(derandomize=True, max_examples=50, deadline=None, database=None)
     @given(
         mkt=st.sampled_from(["US", "CN", "CRYPTO"]),
         day_offset=st.integers(min_value=0, max_value=20),
@@ -2250,7 +2250,7 @@ class TestDomain3BugToPropertyAndImplicitInvariants:
                 seal_ts_ns=SEAL_CUTOFF_TS_NS,
             )
 
-    @settings(derandomize=True, max_examples=40, deadline=None)
+    @settings(derandomize=True, max_examples=40, deadline=None, database=None)
     @given(
         seed=st.integers(min_value=0, max_value=10_000),
         n_rows=st.integers(min_value=40, max_value=80),
@@ -2276,7 +2276,7 @@ class TestDomain3BugToPropertyAndImplicitInvariants:
         assert np.all(z[np.abs(raw[:, 18]) <= 1e-6, 18] == 0.0)
         assert np.all(z[mask[:, 1] == 0, 19:] == 0.0)
 
-    @settings(derandomize=True, max_examples=40, deadline=None)
+    @settings(derandomize=True, max_examples=40, deadline=None, database=None)
     @given(
         rg_specs=st.lists(
             st.tuples(
@@ -2324,7 +2324,7 @@ class TestDomain3BugToPropertyAndImplicitInvariants:
         else:
             assert got == (None, None)
 
-    @settings(derandomize=True, max_examples=30, deadline=None)
+    @settings(derandomize=True, max_examples=30, deadline=None, database=None)
     @given(
         sizes=st.lists(st.integers(min_value=1, max_value=2048), min_size=1, max_size=6),
         man_size=st.integers(min_value=1, max_value=2048),
@@ -2348,7 +2348,7 @@ class TestDomain3BugToPropertyAndImplicitInvariants:
             with pytest.raises(RuntimeError, match="exceeded budget"):
                 _assert_overlay_disk_budget(d, sum(sizes), exclude_manifest=True)
 
-    @settings(derandomize=True, max_examples=40, deadline=None)
+    @settings(derandomize=True, max_examples=40, deadline=None, database=None)
     @given(
         exit_day=st.integers(min_value=PRE_2024_EPOCH_DAY - 15, max_value=PRE_2024_EPOCH_DAY - 1),
         lag_hours=st.integers(min_value=0, max_value=72),
@@ -2463,7 +2463,7 @@ class TestDomain3BugToPropertyAndImplicitInvariants:
         assert math.isclose(stk_v18, math.asinh(math.log1p(float(n_stk_macro))), abs_tol=1e-5)
         assert etf_v18 == 0.0
 
-    @settings(derandomize=True, max_examples=40, deadline=None)
+    @settings(derandomize=True, max_examples=40, deadline=None, database=None)
     @given(
         hl_a=st.text(alphabet="abcdefghijklmnopqrstuvwxyz ", min_size=5, max_size=24),
         hl_b=st.text(alphabet="abcdefghijklmnopqrstuvwxyz ", min_size=5, max_size=24),
@@ -2675,7 +2675,7 @@ class TestDomain3BugToPropertyAndImplicitInvariants:
             evaluate_domain3_certification_gates(mut_sha)["overall_certification_status"] == "FAIL"
         )
 
-    @settings(derandomize=True, max_examples=24, deadline=None)
+    @settings(derandomize=True, max_examples=24, deadline=None, database=None)
     @given(
         n_assets=st.integers(min_value=3, max_value=12),
         exit_px_scale=st.floats(min_value=0.01, max_value=5000.0, allow_nan=False),
@@ -2753,7 +2753,7 @@ class TestDomain3BugToPropertyAndImplicitInvariants:
             assert tr["price_exit"] is None
             assert tr["exit_price_redacted_post_seal"] is True
 
-    @settings(derandomize=True, max_examples=16, deadline=None)
+    @settings(derandomize=True, max_examples=16, deadline=None, database=None)
     @given(
         payload_len=st.integers(min_value=16, max_value=256),
         flip_pos=st.integers(min_value=0, max_value=255),
@@ -2821,7 +2821,7 @@ class TestDomain3BugToPropertyAndImplicitInvariants:
                     ov, written, delist_audit=delist_a, qm_audit=qm_a
                 )
 
-    @settings(derandomize=True, max_examples=30, deadline=None)
+    @settings(derandomize=True, max_examples=30, deadline=None, database=None)
     @given(
         t_len=st.integers(min_value=14, max_value=32),
         margin=st.integers(min_value=2, max_value=6),
@@ -2862,7 +2862,7 @@ class TestDomain3BugToPropertyAndImplicitInvariants:
             assert bool(tape_1[lt, _aid]) is True
             assert not bool(tape_1[lt + 1 : ct + 1, _aid].any())
 
-    @settings(derandomize=True, max_examples=24, deadline=None)
+    @settings(derandomize=True, max_examples=24, deadline=None, database=None)
     @given(
         year=st.integers(min_value=1970, max_value=2030),
         day_of_year=st.integers(min_value=0, max_value=364),
@@ -2884,7 +2884,7 @@ class TestDomain3BugToPropertyAndImplicitInvariants:
         expected = int(pd.Timestamp(base_d).value)
         assert got == expected
 
-    @settings(derandomize=True, max_examples=20, deadline=None)
+    @settings(derandomize=True, max_examples=20, deadline=None, database=None)
     @given(
         mut_field=st.sampled_from(
             [

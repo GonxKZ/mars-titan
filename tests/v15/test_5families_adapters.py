@@ -4054,7 +4054,7 @@ def _safe_l2_norm_fp64(vec: torch.Tensor) -> float:
     return math.sqrt(float(v_s.pow(2).sum().item())) * scale
 
 
-@settings(derandomize=True, max_examples=60, deadline=None)
+@settings(derandomize=True, max_examples=60, deadline=None, database=None)
 @given(
     dim=st.integers(min_value=2, max_value=5),
     h_exp=st.integers(min_value=-295, max_value=295),
@@ -4103,7 +4103,7 @@ def test_prop_p2_4_sphere_retraction_universal_norm_and_parallel_invariance(
         assert _safe_l2_norm_fp64(out[0] - h[0]) / r_h <= 1e-14
 
 
-@settings(derandomize=True, max_examples=40, deadline=None)
+@settings(derandomize=True, max_examples=40, deadline=None, database=None)
 @given(
     delta_exp=st.integers(min_value=-50, max_value=-1),
     sign=st.sampled_from([-1.0, 1.0]),
@@ -4142,7 +4142,7 @@ def test_prop_p0_13_promoted_precision_never_narrows_fp64_to_fp32(
         w(feat_32, typed_batch=typed_64)
 
 
-@settings(derandomize=True, max_examples=50, deadline=None)
+@settings(derandomize=True, max_examples=50, deadline=None, database=None)
 @given(
     ts_offset_days=st.integers(min_value=-10, max_value=36_500),
     mode=st.sampled_from([DataMode.MODE_A_PRE2024, DataMode.MODE_B_LIVE_T0]),
@@ -4216,7 +4216,7 @@ def test_prop_p1_15_clock_seal_and_int64_min_maturity_algebra(
             assert bool(mask[0, 0, 0, int(HorizonSlot.H_1D)].item())
 
 
-@settings(derandomize=True, max_examples=24, deadline=None)
+@settings(derandomize=True, max_examples=24, deadline=None, database=None)
 @given(perm=st.permutations([0, 1, 2]))
 def test_prop_p1_12_sequential_order_permutation_injectivity(perm: list[int]) -> None:
     """Property (P1-12): Every non-identity child order in nn.Sequential yields distinct SHA-256."""
@@ -4266,7 +4266,7 @@ def test_prop_p1_12_sequential_order_permutation_injectivity(perm: list[int]) ->
         assert perm_sha != ref_sha
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     shock=st.floats(min_value=-1e3, max_value=1e3, allow_nan=False, allow_infinity=False),
     wrap_proxy=st.booleans(),
@@ -4350,7 +4350,7 @@ def test_prop_2b_p0_2_unequal_clocks_and_proxy_broadcast_zero_future_bleed(
     )
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     scale_exp=st.integers(min_value=-4, max_value=4),
     seed=st.integers(min_value=0, max_value=10_000),
@@ -4770,7 +4770,7 @@ def test_pass6b_p0_13_unequal_feature_widths_fail_closed() -> None:
         w_t(seg_16[:, -1, :], typed_batch=typed_15)
 
 
-@settings(derandomize=True, max_examples=12, deadline=None)
+@settings(derandomize=True, max_examples=12, deadline=None, database=None)
 @given(edge_ch=st.integers(min_value=1, max_value=6))
 def test_prop_pass6b_2b_p0_2_pairwise_with_trailing_edge_channel_rejected(edge_ch: int) -> None:
     """2B-P0-2 (Pass 6B-1): [1, 2, 2, E] (incl. [1, 2, 2, 1]) on B=1,T=N=2 fails closed."""
@@ -4820,7 +4820,7 @@ def test_prop_pass6b_2b_p0_2_pairwise_with_trailing_edge_channel_rejected(edge_c
         w(x_4d, typed_batch=typed, backbone_kwargs={"adj": adj_edge})
 
 
-@settings(derandomize=True, max_examples=12, deadline=None)
+@settings(derandomize=True, max_examples=12, deadline=None, database=None)
 @given(
     unsigned_dtype=st.sampled_from([torch.uint8, torch.uint16, torch.uint32, torch.uint64]),
     field_name=st.sampled_from(["decision_ts_ns", "public_avail_ts_ns", "label_avail_ts_ns"]),
@@ -4908,7 +4908,7 @@ def test_pass6b_4b_p1_4_mac_2x1_segment_with_1x1x2_dec_and_1x2_pub_succeeds() ->
     assert isinstance(out["backbone_state"], MACState)
 
 
-@settings(derandomize=True, max_examples=40, deadline=None)
+@settings(derandomize=True, max_examples=40, deadline=None, database=None)
 @given(
     a=st.integers(min_value=1, max_value=100),
     b=st.integers(min_value=1, max_value=100),
@@ -4949,7 +4949,7 @@ def test_prop_pass6b_p2_4_collinear_non_pow2_vectors_exact_zero_rotation(
 # ===========================================================================
 
 
-@settings(derandomize=True, max_examples=15, deadline=None)
+@settings(derandomize=True, max_examples=15, deadline=None, database=None)
 @given(
     mid_len=st.integers(min_value=1, max_value=3),
     tail_len=st.integers(min_value=1, max_value=3),
@@ -5067,7 +5067,7 @@ def test_pass7b_p0_13_rank5_tensor_and_complex_equality_rejected() -> None:
         w(ones_5d, typed_batch=typed)
 
 
-@settings(derandomize=True, max_examples=12, deadline=None)
+@settings(derandomize=True, max_examples=12, deadline=None, database=None)
 @given(unsigned_dtype=st.sampled_from([torch.uint8, torch.uint16, torch.uint32, torch.uint64]))
 def test_prop_pass7b_new_p0_3_loss_rejects_uint64_mode_a_pre1926_and_retrograde_label(
     unsigned_dtype: torch.dtype,
@@ -5188,7 +5188,7 @@ def test_pass7b_new_p0_4_active_int64_min_public_avail_rejected() -> None:
         adapter.validate_batch(poisoned)
 
 
-@settings(derandomize=True, max_examples=12, deadline=None)
+@settings(derandomize=True, max_examples=12, deadline=None, database=None)
 @given(
     c_shock=st.floats(min_value=-500.0, max_value=500.0, allow_nan=False, allow_infinity=False),
 )
@@ -5278,7 +5278,7 @@ def test_prop_pass7b_new_p0_5_effective_hidden_avail_blocks_transitive_cs_ssa_le
         )
 
 
-@settings(derandomize=True, max_examples=12, deadline=None)
+@settings(derandomize=True, max_examples=12, deadline=None, database=None)
 @given(delta_ns=st.integers(min_value=1, max_value=30 * DAY_NS))
 def test_prop_pass7b_new_p0_6_reversed_temporal_panel_rejected(delta_ns: int) -> None:
     """New P0-6 (Pass 7B): Non-monotonic reversed decision_ts_ns along T fails closed."""
@@ -5519,7 +5519,7 @@ def test_pass7b_new_p1_5_p1_6_bce_zero_logit_grad_and_config_threading() -> None
     assert float((loss_t.telescoping_loss - loss_w.telescoping_loss).abs().item()) > 1e-6
 
 
-@settings(derandomize=True, max_examples=20, deadline=None)
+@settings(derandomize=True, max_examples=20, deadline=None, database=None)
 @given(sub_exp=st.integers(min_value=-322, max_value=-308))
 def test_prop_pass7b_p2_4_double_double_tangent_grad_and_subnormal_backward(
     sub_exp: int,
@@ -5576,7 +5576,7 @@ def test_prop_pass7b_p2_4_double_double_tangent_grad_and_subnormal_backward(
 # ===========================================================================
 
 
-@settings(derandomize=True, max_examples=12, deadline=None)
+@settings(derandomize=True, max_examples=12, deadline=None, database=None)
 @given(
     future_bias=st.floats(min_value=-1e3, max_value=1e3, allow_nan=False, allow_infinity=False),
 )
@@ -6122,7 +6122,7 @@ def test_pass8b_p1_9_p1_10_padded_nans_nonfinite_false_and_mode_b_nan_label_cloc
         w.era_adapter.validate_batch(bad_pub_b)
 
 
-@settings(derandomize=True, max_examples=15, deadline=None)
+@settings(derandomize=True, max_examples=15, deadline=None, database=None)
 @given(a_coeff=st.floats(min_value=1.0, max_value=1.5, allow_nan=False, allow_infinity=False))
 def test_prop_pass8b_p2_1_dbl_max_tiny_ortho_and_large_residual_subtraction(
     a_coeff: float,
@@ -6232,7 +6232,7 @@ def test_pass8b_p2_2_p2_3_inferred_flags_absent_reason_and_fp32_expm1_bound() ->
 # ===========================================================================
 
 
-@settings(derandomize=True, max_examples=12, deadline=None)
+@settings(derandomize=True, max_examples=12, deadline=None, database=None)
 @given(
     future_bias=st.floats(min_value=-500.0, max_value=500.0, allow_nan=False, allow_infinity=False),
 )
@@ -7341,7 +7341,7 @@ def test_pass10b_p2_1_fp64_orthogonal_update_preserves_tiny_coordinate() -> None
     tiny_exp=st.integers(min_value=-304, max_value=-290),
     future_shock=st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False),
 )
-@settings(max_examples=20, deadline=None, derandomize=True)
+@settings(max_examples=20, deadline=None, derandomize=True, database=None)
 def test_pass10b_hypothesis_derandomized_retraction_and_fixed_layout_invariants(
     a_coeff: float,
     tiny_exp: int,
@@ -8307,7 +8307,7 @@ def test_pass11b_p2_1_tiny_orthogonal_update_coordinate_and_grad() -> None:
     tiny_exp=st.integers(min_value=-304, max_value=-290),
     shock=st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False),
 )
-@settings(max_examples=20, deadline=None, derandomize=True)
+@settings(max_examples=20, deadline=None, derandomize=True, database=None)
 def test_pass11b_hypothesis_derandomized_tiny_update_and_reducing_temporal_isolation(
     a_coeff: float,
     tiny_exp: int,
@@ -9614,7 +9614,7 @@ def test_pass12b_p2_1_sphere_retraction_is_extreme_tiny_orthogonal_coords_and_gr
             assert abs(float(d.grad[0, 1].item()) - ratio) / ratio <= 1e-12
 
 
-@settings(max_examples=25, deadline=None, derandomize=True)
+@settings(max_examples=25, deadline=None, derandomize=True, database=None)
 @given(
     exp_h=st.sampled_from([-200, 0, 100, 307]),
     ratio_t=st.floats(min_value=1.05, max_value=4.0, allow_nan=False, allow_infinity=False),
@@ -9653,7 +9653,7 @@ def test_pass12b_hypothesis_sphere_retraction_extreme_ratio_and_grad(
     assert abs(float(d.grad[0, 1].item()) - r_ratio) / r_ratio <= 1e-11
 
 
-@settings(max_examples=20, deadline=None, derandomize=True)
+@settings(max_examples=20, deadline=None, derandomize=True, database=None)
 @given(
     k=st.integers(min_value=2, max_value=4),
     collision_kind=st.sampled_from(["t_eq_n_1d", "b_eq_n_1d", "b_eq_t_1d", "t_eq_n_2d"]),
@@ -10963,7 +10963,7 @@ def test_pass13b_p2_3_stale_pit_with_era_absent_reason_rejected() -> None:
         adapter.validate_batch(valid_tb)
 
 
-@settings(max_examples=20, deadline=None, derandomize=True)
+@settings(max_examples=20, deadline=None, derandomize=True, database=None)
 @given(
     exp_h=st.sampled_from([-200, 0, 100, 307]),
     h_ang=st.floats(min_value=-3.0, max_value=3.0, allow_nan=False, allow_infinity=False),
@@ -11016,7 +11016,7 @@ def test_pass13b_hypothesis_sphere_retraction_multicoord_scale_invariant_vjp(
     assert float((d_sc.grad - d_o1.grad).abs().max().item()) <= 1e-11
 
 
-@settings(max_examples=12, deadline=None, derandomize=True)
+@settings(max_examples=12, deadline=None, derandomize=True, database=None)
 @given(
     k=st.integers(min_value=2, max_value=4),
     future_shock=st.floats(min_value=10.0, max_value=1000.0, allow_nan=False, allow_infinity=False),
@@ -11575,7 +11575,7 @@ def test_pass14b_p1_3_p1_4_p2_1_nan_cotangent_loss_autocast_and_step_matured_unw
     assert abs(float(res_off["seen_sum"].item()) - 8.0) < 1e-6
 
 
-@settings(max_examples=12, deadline=None, derandomize=True)
+@settings(max_examples=12, deadline=None, derandomize=True, database=None)
 @given(
     p_ruin_val=st.floats(min_value=0.0, max_value=0.95, allow_nan=False, allow_infinity=False),
     g_rec_val=st.floats(min_value=0.0, max_value=0.5, allow_nan=False, allow_infinity=False),

@@ -3463,14 +3463,6 @@ def compute_panel_causal_derived_indices(
             eta_row[bar_ok] = 0.5 * (np.log(h_row[bar_ok]) + np.log(l_row[bar_ok]))
             lc_row[bar_ok] = np.log(c_row[bar_ok])
 
-        old_cs_ok = cs_ok_ring[l_slot] > 0
-        if np.any(old_cs_ok):
-            cs_run_sum[old_cs_ok] -= cs_ring[l_slot, old_cs_ok]
-            cs_run_cnt[old_cs_ok] -= 1
-        old_ar_ok = ar_ok_ring[l_slot] > 0
-        if np.any(old_ar_ok):
-            ar_run_sum[old_ar_ok] -= ar_ring[l_slot, old_ar_ok]
-            ar_run_cnt[old_ar_ok] -= 1
         cs_ring[l_slot] = 0.0
         cs_ok_ring[l_slot] = 0
         ar_ring[l_slot] = 0.0
@@ -3488,35 +3480,37 @@ def compute_panel_causal_derived_indices(
             pos_cs = (l2a > 0.0) & (h2a > l2a)
             if np.any(pos_cs):
                 i_cs = idx_o[pos_cs]
-                r1 = np.log(h1v[pos_cs] / l1v[pos_cs])
-                r2 = np.log(h2a[pos_cs] / l2a[pos_cs])
+                # Overflow-proof log-difference: log(h) - log(l) never overflows h/l at 1e300/1e-300
+                r1 = np.log(h1v[pos_cs]) - np.log(l1v[pos_cs])
+                r2 = np.log(h2a[pos_cs]) - np.log(l2a[pos_cs])
                 beta = r1 * r1 + r2 * r2
                 h_m = np.maximum(h1v[pos_cs], h2a[pos_cs])
                 l_m = np.minimum(l1v[pos_cs], l2a[pos_cs])
-                g_log = np.log(h_m / l_m)
+                g_log = np.log(h_m) - np.log(l_m)
                 alpha = (np.sqrt(2.0 * beta) - np.sqrt(beta)) / _CS_DENOM - np.sqrt(
                     (g_log * g_log) / _CS_DENOM
                 )
                 s_cs = 2.0 * np.maximum(0.0, np.tanh(0.5 * alpha))
-                cs_ring[l_slot, i_cs] = s_cs
-                cs_ok_ring[l_slot, i_cs] = 1
-                cs_run_sum[i_cs] += s_cs
-                cs_run_cnt[i_cs] += 1
+                cs_fin = np.isfinite(s_cs)
+                if np.any(cs_fin):
+                    i_cs_f = i_cs[cs_fin]
+                    cs_ring[l_slot, i_cs_f] = s_cs[cs_fin]
+                    cs_ok_ring[l_slot, i_cs_f] = 1
 
             cov_v = (prev_lc[idx_o] - prev_eta[idx_o]) * (prev_lc[idx_o] - eta_row[idx_o])
             s_ar = 2.0 * np.sqrt(np.maximum(0.0, cov_v))
-            ar_ring[l_slot, idx_o] = s_ar
-            ar_ok_ring[l_slot, idx_o] = 1
-            ar_run_sum[idx_o] += s_ar
-            ar_run_cnt[idx_o] += 1
+            ar_fin = np.isfinite(s_ar)
+            if np.any(ar_fin):
+                i_ar_f = idx_o[ar_fin]
+                ar_ring[l_slot, i_ar_f] = s_ar[ar_fin]
+                ar_ok_ring[l_slot, i_ar_f] = 1
 
-        if t > 0 and t % 256 == 0:
-            am_run_sum = am_ring.sum(axis=0, dtype=np.float64)
-            am_run_cnt = am_ok_ring.sum(axis=0, dtype=np.int32)
-            cs_run_sum = cs_ring.sum(axis=0, dtype=np.float64)
-            cs_run_cnt = cs_ok_ring.sum(axis=0, dtype=np.int32)
-            ar_run_sum = ar_ring.sum(axis=0, dtype=np.float64)
-            ar_run_cnt = ar_ok_ring.sum(axis=0, dtype=np.int32)
+        # Exact 21-slot window sums (matching am_run_sum 5A-P1-1: zero NaN persistence or
+        # subtraction cancellation after a bad bar exits the 21-day ring!)
+        cs_run_sum = cs_ring.sum(axis=0, dtype=np.float64)
+        cs_run_cnt = cs_ok_ring.sum(axis=0, dtype=np.int32)
+        ar_run_sum = ar_ring.sum(axis=0, dtype=np.float64)
+        ar_run_cnt = ar_ok_ring.sum(axis=0, dtype=np.int32)
 
         am_elig = am_run_cnt >= 7
         if am_elig.sum() >= 5:

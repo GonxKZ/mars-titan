@@ -248,7 +248,7 @@ class DualSSABridgeConfig:
                 f"got {type(self.use_fused_triton_tssa).__name__}"
             )
         for iname, lo_val in (
-            ("hidden_dim", 4),
+            ("hidden_dim", 1),
             ("n_heads", 1),
             ("n_kv_heads", 1),
             ("t_block_size", 2),
@@ -649,7 +649,7 @@ class DualSSABridge(nn.Module):
         self.register_buffer(
             "_sparse_schedule_step",
             torch.zeros((), dtype=torch.int64),
-            persistent=False,
+            persistent=True,
         )
 
         n_heads, n_kv_heads = _resolve_valid_head_counts(
@@ -680,9 +680,9 @@ class DualSSABridge(nn.Module):
             else None
         )
 
-        # Ensure cs_n_landmarks >= 2 and d_idx <= hidden_dim
+        # Ensure cs_n_landmarks >= 2 and 1 <= d_idx <= hidden_dim
         cs_landmarks = max(2, int(config.cs_n_landmarks))
-        cs_d_idx = max(4, min(int(config.cs_d_idx), self.hidden_dim))
+        cs_d_idx = max(1, min(int(config.cs_d_idx), self.hidden_dim))
         self.cross_sectional_ssa: CrossSectionalSSA | None = (
             CrossSectionalSSA(
                 d_model=self.hidden_dim,
@@ -701,6 +701,33 @@ class DualSSABridge(nn.Module):
             if self.use_cross_sectional_ssa
             else None
         )
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        step_key = prefix + "_sparse_schedule_step"
+        had_step = step_key in state_dict
+        if not had_step:
+            with torch.no_grad():
+                self._sparse_schedule_step.zero_()
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+        if not had_step and step_key in missing_keys:
+            missing_keys.remove(step_key)
 
     def set_enabled(self, enabled: bool) -> None:
         self.enabled = bool(enabled)
@@ -1061,28 +1088,16 @@ class DualSSABridge(nn.Module):
             return h_g
 
         eff_force_sparse = self._resolve_force_sparse(force_sparse, force_dense)
-        _record_or_raise_device_flag(
-            ~torch.isfinite(hidden).all(),
-            "NON-FINITE hidden tensor passed to DualSSABridge",
-            out_err_flag=out_err_flag,
-            bit=1,
-            check_finite=check_finite,
-        )
-        hidden_safe = (
-            torch.where(torch.isfinite(hidden), hidden, torch.zeros_like(hidden))
-            if out_err_flag is not None or check_finite is False
-            else hidden
-        )
-
-        h_4d, orig_ndim = self._lift_to_4d(hidden_safe)
-        b, t, n, d = h_4d.shape
+        h_4d_raw, orig_ndim = self._lift_to_4d(hidden)
+        b, t, n, d = h_4d_raw.shape
         if d != self.hidden_dim:
             raise ValueError(f"hidden dim {d} != hidden_dim ({self.hidden_dim})")
 
-        orig_dtype = h_4d.dtype
-        dev = h_4d.device
+        orig_dtype = h_4d_raw.dtype
+        dev = h_4d_raw.device
 
-        # Resolve typed metadata from TypedEraBatch or explicit tensors
+        # Resolve typed metadata from TypedEraBatch or explicit tensors BEFORE finiteness check
+        # so FM-8 = -1 / ~valid_mask PAD NaN/Inf slots are zero-quarantined on CPU and GPU!
         uid = batch.asset_uid if (asset_uid is None and batch is not None) else asset_uid
         mkt = batch.market_id if (market_id is None and batch is not None) else market_id
         inst = (
@@ -1190,6 +1205,38 @@ class DualSSABridge(nn.Module):
             validate_asset_uid_range(uid_4d, v_mask_4d)
         if mkt_4d is not None and inst_4d is not None:
             validate_original_market_and_instrument(mkt_4d, inst_4d, v_mask_4d)
+
+        act_4d_d = v_mask_4d.unsqueeze(-1)
+        _record_or_raise_device_flag(
+            (act_4d_d & ~torch.isfinite(h_4d_raw)).any(),
+            "NON-FINITE hidden tensor passed to DualSSABridge",
+            out_err_flag=out_err_flag,
+            bit=1,
+            check_finite=check_finite,
+        )
+        keep_mask = (
+            torch.isfinite(h_4d_raw)
+            if (out_err_flag is not None or check_finite is False)
+            else (act_4d_d | torch.isfinite(h_4d_raw))
+        )
+        h_4d = torch.where(keep_mask, h_4d_raw, torch.zeros_like(h_4d_raw))
+
+        if self.cross_sectional_ssa is not None and n >= 1:
+            if uid_4d is None or mkt_4d is None or inst_4d is None:
+                raise ValueError(
+                    "CrossSectionalSSA requires asset_uid, market_id, and instrument_type "
+                    "(pass a validated TypedEraBatch or explicit tensors for FM-8 isolation)"
+                )
+
+        if h_4d.numel() == 0:
+            param_touch = sum((p.sum() * 0.0 for p in self.parameters()), h_4d.new_zeros(()))
+            h_empty = h_4d * 1.0 + param_touch.to(dtype=orig_dtype)
+            out_empty = attach_strict_fp32_backward_guard(
+                self._restore_rank(h_empty, orig_ndim), "DualSSABridge.forward"
+            )
+            if return_trace:
+                return out_empty, DualSSATrace(enabled=True)
+            return out_empty
 
         epoch_4d: Tensor | None
         if ep is not None:

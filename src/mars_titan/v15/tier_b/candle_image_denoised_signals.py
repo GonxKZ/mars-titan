@@ -929,13 +929,14 @@ def _efdd_pairwise_sum_last_dim(vh: Tensor, vl: Tensor, ve: Tensor, vnz: Tensor)
     return ch, cl, ce, cnz
 
 
-def _efdd_sum_last_dim_keepdim(a: _EFDD) -> _EFDD:
-    """Exponent-banded 106-bit ``EFDD`` pairwise tree reduction along ``dim=-1`` (keepdim=True).
+def _efdd_sum_last_dim_keepdim(a: _EFDD, *, nonnegative: bool = False) -> _EFDD:
+    """Zero-sync exponent-banded 106-bit ``EFDD`` pairwise tree reduction along ``dim=-1``.
 
-    Processes descending 36-bit exponent bands so massive opposing terms (e.g. ``[1e17, 1, -1e17]``,
-    ``[1e300, 1e-300, -1e300]``, or ``D=64`` ``[1, 1e-20, ..., -1]``) cancel cleanly before
-    lower-magnitude terms enter, leaving ``>= 70`` accurate bits (``<= 0.5`` FP64 ULP). Executes
-    a single log-depth pass on well-scaled tensors.
+    Processes descending 36-bit exponent bands completely branchlessly via ``torch.where``
+    (zero host syncs on CPU and CUDA, ``CUDAGraph``-safe) so massive opposing terms (e.g.
+    ``[1e17, 1, -1e17]``, ``[1e300, 1e-300, -1e300]``, or ``D=64`` ``[1, 1e-20, ..., -1]``)
+    cancel cleanly before lower-magnitude terms enter, leaving ``>= 70`` accurate bits
+    (``<= 0.5`` FP64 ULP).
     """
     vh, vl, ve, vnz = a
     out_shape = (*vh.shape[:-1], 1)
@@ -948,39 +949,58 @@ def _efdd_sum_last_dim_keepdim(a: _EFDD) -> _EFDD:
     if int(vh.shape[-1]) == 1:
         return vh, vl, ve, vnz
 
-    # Split nonzero 106-bit `vl` limbs into independent normalized 53-bit terms along dim=-1
-    # before banding so every term in a 36-bit band spans <= 36 + 53 = 89 < 106 bits (prevents
-    # intra-band `vl` truncation and phantom residuals on exact-zero sums; Pass 2 P2-3).
+    # Unconditionally split 106-bit `vl` limbs into independent normalized 53-bit terms along
+    # dim=-1 (0 host syncs!) so every term in a 36-bit band spans <= 36 + 53 = 89 < 106 bits.
     has_lo = vnz & (vl != 0.0)
-    if bool(has_lo.any()):
-        ml, el = torch.frexp(vl)
-        lnz = has_lo & (ml != 0.0)
-        z_h = torch.zeros_like(vh)
-        le = torch.where(lnz, ve + el.to(dtype=torch.int64), torch.zeros_like(ve))
-        vh = torch.cat([vh, torch.where(lnz, ml, z_h)], dim=-1)
-        vl = torch.zeros_like(vh)
-        ve = torch.cat([ve, le], dim=-1)
-        vnz = torch.cat([vnz, lnz], dim=-1)
+    z_in = torch.zeros_like(vh)
+    ml, el = torch.frexp(torch.where(has_lo, vl, z_in))
+    lnz = has_lo & (ml != 0.0)
+    le = torch.where(lnz, ve + el.to(dtype=torch.int64), torch.zeros_like(ve))
+    vh = torch.cat([vh, torch.where(lnz, ml, z_in)], dim=-1)
+    ve = torch.cat([ve, le], dim=-1)
+    vnz = torch.cat([vnz, lnz], dim=-1)
 
-    rem_nz = vnz.clone()
+    rem_nz = vnz
     neg_sent = torch.full_like(ve, _EFDD_NEG_EXP_SENTINEL)
     z_f = torch.zeros_like(vh)
     z_e = torch.zeros_like(ve)
-    while True:
+    # Non-negative sums (e.g. sum(x^2)) cannot cancel: 6 bands cover 6*37 = 222 > 160 + 53 bits.
+    # Signed sums run up to 16 descending bands (exact for up to 10 full-cancellation clusters
+    # plus 6 precision tail bands) followed by a residual fold, with 0 host syncs throughout.
+    n_terms = int(vh.shape[-1])
+    max_passes = min(n_terms, 6 if nonnegative else 16)
+    for _ in range(max_passes):
         has_rem = rem_nz.any(dim=-1, keepdim=True)
         e_top = torch.where(rem_nz, ve, neg_sent).amax(dim=-1, keepdim=True)
         row_active = has_rem & ((~acc_nz) | (e_top >= acc_e - _EFDD_STOP_GAP))
-        if not bool(row_active.any()):
-            break
         in_band = row_active & rem_nz & (ve >= e_top - _EFDD_BAND_WIDTH)
         bh, bl, be, bnz = _efdd_pairwise_sum_last_dim(
             torch.where(in_band, vh, z_f),
-            torch.where(in_band, vl, z_f),
+            z_f,
             torch.where(in_band, ve, z_e),
             in_band,
         )
-        acc_h, acc_l, acc_e, acc_nz = _efdd_add((acc_h, acc_l, acc_e, acc_nz), (bh, bl, be, bnz))
+        next_acc = _efdd_add((acc_h, acc_l, acc_e, acc_nz), (bh, bl, be, bnz))
+        acc_h, acc_l, acc_e, acc_nz = _efdd_where(
+            row_active, next_acc, (acc_h, acc_l, acc_e, acc_nz)
+        )
         rem_nz = rem_nz & (~in_band)
+
+    if (not nonnegative) and (n_terms > max_passes):
+        has_rem = rem_nz.any(dim=-1, keepdim=True)
+        e_top = torch.where(rem_nz, ve, neg_sent).amax(dim=-1, keepdim=True)
+        row_active = has_rem & ((~acc_nz) | (e_top >= acc_e - _EFDD_STOP_GAP))
+        rem_band = row_active & rem_nz
+        bh, bl, be, bnz = _efdd_pairwise_sum_last_dim(
+            torch.where(rem_band, vh, z_f),
+            z_f,
+            torch.where(rem_band, ve, z_e),
+            rem_band,
+        )
+        next_acc = _efdd_add((acc_h, acc_l, acc_e, acc_nz), (bh, bl, be, bnz))
+        acc_h, acc_l, acc_e, acc_nz = _efdd_where(
+            row_active, next_acc, (acc_h, acc_l, acc_e, acc_nz)
+        )
     return acc_h, acc_l, acc_e, acc_nz
 
 
@@ -1019,6 +1039,34 @@ class _FP64SafeRMSNormFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx: Any, x: Tensor, weight: Tensor, eps: float) -> Tensor:
         eps_f = _validate_rmsnorm_args(x, weight, eps)
+        if (
+            x.is_cuda
+            and weight.is_cuda
+            and x.device == weight.device
+            and x.dtype == torch.float32
+            and weight.dtype == torch.float32
+            and x.numel() > 0
+            and int(x.shape[-1]) > 0
+        ):
+            from mars_titan.v15.kernels.triton_v15_wave3_kernels import (
+                _HAS_TRITON,
+                _triton_fp64_safe_rmsnorm_fwd_raw,
+            )
+
+            if _HAS_TRITON:
+                out, x_c, w_c, r_hi, r_lo, nsq_hi, nsq_lo, row_flags = (
+                    _triton_fp64_safe_rmsnorm_fwd_raw(x, weight, eps_f, out_dtype=torch.float64)
+                )
+                ctx.use_triton = True
+                ctx.save_for_backward(x_c, w_c, r_hi, r_lo, nsq_hi, nsq_lo, row_flags)
+                ctx.eps = eps_f
+                ctx.x_shape = tuple(x.shape)
+                ctx.x_dtype = x.dtype
+                ctx.w_dtype = weight.dtype
+                ctx.w_device = weight.device
+                return out
+
+        ctx.use_triton = False
         x64 = x.to(dtype=torch.float64)
         w64 = weight.to(device=x.device, dtype=torch.float64)
 
@@ -1032,7 +1080,7 @@ class _FP64SafeRMSNormFn(torch.autograd.Function):
 
         x_ef = _efdd_from_fp64(x_fin)
         w_ef = _efdd_from_fp64(w_fin)
-        nsq_ef = _efdd_sum_last_dim_keepdim(_efdd_mul(x_ef, x_ef))
+        nsq_ef = _efdd_sum_last_dim_keepdim(_efdd_mul(x_ef, x_ef), nonnegative=True)
         d_ef = _efdd_from_scalar(float(int(x64.shape[-1])), x64)
         mean_sq_ef = _efdd_div(nsq_ef, d_ef)
         if eps_f > 0.0:
@@ -1043,25 +1091,23 @@ class _FP64SafeRMSNormFn(torch.autograd.Function):
         r_ef = _efdd_sqrt(rms_sq_ef)
         has_denom = r_ef[3]
 
+        z_out = torch.zeros_like(x64)
         out = torch.where(
             has_denom,
             _efdd_to_fp64(_efdd_div(_efdd_mul(x_ef, w_ef), r_ef)),
-            torch.zeros_like(x64),
+            z_out,
         )
-        if bool(w_nonfin.any()):
-            norm_fin = torch.where(
-                has_denom, _efdd_to_fp64(_efdd_div(x_ef, r_ef)), torch.zeros_like(x64)
-            )
-            out = torch.where((~row_x_nonfin) & w_nonfin, norm_fin * w64, out)
-        if bool(row_x_inf.any()):
-            inf_norm = torch.where(
-                torch.isinf(x64),
-                torch.full_like(x64, float("nan")),
-                torch.copysign(torch.zeros_like(x64), x64),
-            )
-            out = torch.where(row_x_inf, inf_norm * w64, out)
-        if bool(row_x_nan.any()):
-            out = torch.where(row_x_nan, torch.full_like(x64, float("nan")), out)
+        # Pure branchless IEEE-754 non-finite propagation (0 host syncs, 0-ULP parity!)
+        norm_fin = torch.where(has_denom, _efdd_to_fp64(_efdd_div(x_ef, r_ef)), z_out)
+        out = torch.where((~row_x_nonfin) & w_nonfin, norm_fin * w64, out)
+        nan_like = torch.full_like(x64, float("nan"))
+        inf_norm = torch.where(
+            torch.isinf(x64),
+            nan_like,
+            torch.copysign(z_out, x64),
+        )
+        out = torch.where(row_x_inf, inf_norm * w64, out)
+        out = torch.where(row_x_nan, nan_like, out)
 
         ctx.save_for_backward(
             x64,
@@ -1094,6 +1140,34 @@ class _FP64SafeRMSNormFn(torch.autograd.Function):
     def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor | None, Tensor | None, None]:
         grad_t = _assert_ieee_fp32_or_fp64_tensor(grad_out, "grad_out")
         assert_strict_ieee_fp32_runtime(grad_t.device)
+        if getattr(ctx, "use_triton", False):
+            from mars_titan.v15.kernels.triton_v15_wave3_kernels import (
+                _triton_fp64_safe_rmsnorm_bwd_raw,
+            )
+
+            x_c, w_c, r_hi, r_lo, nsq_hi, nsq_lo, row_flags = ctx.saved_tensors
+            if tuple(grad_t.shape) != tuple(ctx.x_shape):
+                raise ValueError(
+                    f"grad_out shape {tuple(grad_t.shape)} must match x shape {tuple(ctx.x_shape)}"
+                )
+            grad_x, grad_w = _triton_fp64_safe_rmsnorm_bwd_raw(
+                x_c,
+                w_c,
+                grad_t,
+                r_hi,
+                r_lo,
+                nsq_hi,
+                nsq_lo,
+                row_flags,
+                float(ctx.eps),
+                ctx.x_shape,
+                need_dx=bool(ctx.needs_input_grad[0]),
+                need_dw=bool(ctx.needs_input_grad[1]),
+                x_dtype=ctx.x_dtype,
+                w_dtype=ctx.w_dtype,
+                w_device=ctx.w_device,
+            )
+            return grad_x, grad_w, None
         (
             x64,
             w64,
@@ -1275,23 +1349,20 @@ class _FP64SafeRMSNormFn(torch.autograd.Function):
             )
             row_gw_nan = gw_nan.any(dim=-1, keepdim=True)
             row_gw_inf = gw_inf.any(dim=-1, keepdim=True)
-            if bool(row_gw_inf.any()):
-                inf_signed = torch.copysign(torch.full_like(x64, float("inf")), g64) * (
-                    torch.copysign(torch.ones_like(w64), w64)
-                )
-                zero_x_inf_mask = (~row_x_nonfin) & (~row_gw_nan) & (~has_x) & has_denom & gw_inf
-                gx64 = torch.where(zero_x_inf_mask, inf_signed, gx64)
-                if d_int == 1 and eps_f > 0.0:
-                    d1_inf_mask = (~row_x_nonfin) & (~row_gw_nan) & has_x & gw_inf
-                    gx64 = torch.where(d1_inf_mask, inf_signed, gx64)
-                else:
-                    coupled_inf = (
-                        (~row_x_nonfin) & (~row_gw_nan) & row_gw_inf & (has_x | ~has_denom)
-                    )
-                    gx64 = torch.where(coupled_inf, torch.full_like(x64, float("nan")), gx64)
+            nan_like_x = torch.full_like(x64, float("nan"))
+            inf_signed = torch.copysign(torch.full_like(x64, float("inf")), g64) * (
+                torch.copysign(torch.ones_like(w64), w64)
+            )
+            zero_x_inf_mask = (~row_x_nonfin) & (~row_gw_nan) & (~has_x) & has_denom & gw_inf
+            gx64 = torch.where(zero_x_inf_mask, inf_signed, gx64)
+            if d_int == 1 and eps_f > 0.0:
+                d1_inf_mask = (~row_x_nonfin) & (~row_gw_nan) & has_x & gw_inf
+                gx64 = torch.where(d1_inf_mask, inf_signed, gx64)
+            else:
+                coupled_inf = (~row_x_nonfin) & (~row_gw_nan) & row_gw_inf & (has_x | ~has_denom)
+                gx64 = torch.where(coupled_inf, nan_like_x, gx64)
             row_force_nan = row_x_nonfin | row_gw_nan
-            if bool(row_force_nan.any()):
-                gx64 = torch.where(row_force_nan, torch.full_like(x64, float("nan")), gx64)
+            gx64 = torch.where(row_force_nan, nan_like_x, gx64)
             grad_x = gx64.to(dtype=ctx.x_dtype)
 
         if ctx.needs_input_grad[1]:
@@ -1317,32 +1388,21 @@ class _FP64SafeRMSNormFn(torch.autograd.Function):
             else:
                 gw64 = _efdd_to_fp64(gw_row_ef)
 
-            any_g_nf = bool(g_nonfin.any())
-            any_xi = bool(row_x_inf.any())
-            any_xn = bool(row_x_nan.any())
-            if any_g_nf or any_xi or any_xn:
-                nonfin_contrib = torch.zeros_like(x64)
-                if any_g_nf:
-                    norm_fin = torch.where(
-                        has_denom, _efdd_to_fp64(_efdd_div(x_ef, r_ef)), torch.zeros_like(x64)
-                    )
-                    nonfin_contrib = torch.where(
-                        (~row_x_nonfin) & g_nonfin, g64 * norm_fin, nonfin_contrib
-                    )
-                if any_xi:
-                    inf_norm = torch.where(
-                        torch.isinf(x64),
-                        torch.full_like(x64, float("nan")),
-                        torch.copysign(torch.zeros_like(x64), x64),
-                    )
-                    nonfin_contrib = torch.where(row_x_inf, g64 * inf_norm, nonfin_contrib)
-                if any_xn:
-                    nonfin_contrib = torch.where(
-                        row_x_nan, torch.full_like(x64, float("nan")), nonfin_contrib
-                    )
-                if nonfin_contrib.ndim > 1:
-                    nonfin_contrib = nonfin_contrib.sum(dim=tuple(range(nonfin_contrib.ndim - 1)))
-                gw64 = gw64 + nonfin_contrib
+            # Pure branchless IEEE-754 non-finite weight-gradient accumulation (0 host syncs!)
+            nan_like_w = torch.full_like(x64, float("nan"))
+            norm_fin = torch.where(has_denom, _efdd_to_fp64(_efdd_div(x_ef, r_ef)), z_wf)
+            nonfin_contrib = torch.where((~row_x_nonfin) & g_nonfin, g64 * norm_fin, z_wf)
+            inf_norm = torch.where(torch.isinf(x64), nan_like_w, torch.copysign(z_wf, x64))
+            nonfin_contrib = torch.where(row_x_inf, g64 * inf_norm, nonfin_contrib)
+            nonfin_contrib = torch.where(row_x_nan, nan_like_w, nonfin_contrib)
+            has_nf_entry = g_nonfin | row_x_inf | row_x_nan
+            if nonfin_contrib.ndim > 1:
+                red_dims = tuple(range(nonfin_contrib.ndim - 1))
+                nonfin_contrib = nonfin_contrib.sum(dim=red_dims)
+                has_nf_col = has_nf_entry.any(dim=red_dims)
+            else:
+                has_nf_col = has_nf_entry
+            gw64 = torch.where(has_nf_col, gw64 + nonfin_contrib, gw64)
             grad_w = gw64.to(device=ctx.w_device, dtype=ctx.w_dtype)
 
         return grad_x, grad_w, None
@@ -1519,13 +1579,12 @@ def _get_cached_sg_conv_kernels_fp64(
     """Return cached ``(fir_w [3,1,W], moment_w [5,1,W], rhs_w [3,1,W])`` in FP64 on ``device``."""
     key = (str(device), int(window), int(poly_order), float(exp_decay))
     cached = _SG_CONV_KERNEL_CACHE.get(key)
-    if cached is not None:
+    if cached is not None and not any(t.is_inference() for t in cached):
         return cached
     p_eff = min(int(poly_order), int(window) - 1)
     h_np = compute_causal_savitzky_golay_kernels_fp64(window, poly_order=p_eff, exp_decay=exp_decay)
     h_pad = np.zeros((3, window), dtype=np.float64)
     h_pad[: h_np.shape[0], :] = h_np
-    fir_w = torch.from_numpy(h_pad).to(device=device, dtype=torch.float64).unsqueeze(1)
 
     l_scale = float(max(window - 1, 1))
     tau = np.arange(-(window - 1), 1, dtype=np.float64)
@@ -1538,9 +1597,13 @@ def _get_cached_sg_conv_kernels_fp64(
     u2 = u * u
     m_np = np.stack((w_vec, w_vec * u, w_vec * u2, w_vec * u2 * u, w_vec * u2 * u2), axis=0)
     r_np = np.stack((w_vec, w_vec * u, w_vec * u2), axis=0)
-    moment_w = torch.from_numpy(np.ascontiguousarray(m_np)).to(device=device, dtype=torch.float64)
-    rhs_w = torch.from_numpy(np.ascontiguousarray(r_np)).to(device=device, dtype=torch.float64)
-    val = (fir_w, moment_w.unsqueeze(1), rhs_w.unsqueeze(1))
+    with torch.inference_mode(False), torch.no_grad():
+        fir_w = torch.from_numpy(h_pad).to(device=device, dtype=torch.float64).unsqueeze(1)
+        moment_w = torch.from_numpy(np.ascontiguousarray(m_np)).to(
+            device=device, dtype=torch.float64
+        )
+        rhs_w = torch.from_numpy(np.ascontiguousarray(r_np)).to(device=device, dtype=torch.float64)
+        val = (fir_w, moment_w.unsqueeze(1), rhs_w.unsqueeze(1))
     if len(_SG_CONV_KERNEL_CACHE) >= _SG_CONV_CACHE_MAXSIZE:
         _SG_CONV_KERNEL_CACHE.pop(next(iter(_SG_CONV_KERNEL_CACHE)))
     _SG_CONV_KERNEL_CACHE[key] = val

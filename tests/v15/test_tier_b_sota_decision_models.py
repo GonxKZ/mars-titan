@@ -1507,7 +1507,7 @@ def test_pillar2_differential_ccca_factor_neutral_and_capacity_router() -> None:
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     shift=st.floats(min_value=-0.2, max_value=0.2, allow_nan=False, allow_infinity=False),
     scale=st.floats(min_value=1e-4, max_value=2.0, allow_nan=False, allow_infinity=False),
@@ -1544,7 +1544,7 @@ def test_pillar3_hypothesis_permutation_equivariance_and_simplex(
     assert simplex_kkt_residual(w - v, w, fl) <= 1e-10
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     log_scale=st.floats(min_value=-12.0, max_value=12.0, allow_nan=False, allow_infinity=False),
     seed=st.integers(min_value=1, max_value=10000),
@@ -1591,7 +1591,7 @@ def test_pillar3_hypothesis_extreme_magnitudes_and_nash_simplex(
     assert ind_fp <= 1e-7
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     ts_offset=st.integers(min_value=-100_000_000, max_value=100_000_000),
     bad_val=st.sampled_from([float("nan"), float("inf"), float("-inf")]),
@@ -2100,7 +2100,7 @@ def test_self_audit_adversarial_edge_cases_and_amp_fail_closed() -> None:
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     z_vals=st.lists(
         st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False),
@@ -2154,7 +2154,7 @@ def test_prop_implicit_projection_idempotence_kkt_and_locked_invariance(
     assert float(((w1 - z) * (w_zero - w1)).sum()) >= -1e-10
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     s_vals=st.lists(
         st.floats(min_value=-5.0, max_value=5.0, allow_nan=False, allow_infinity=False),
@@ -2209,7 +2209,7 @@ def test_prop_implicit_factor_neutralize_shift_scale_and_masked_nan_grad(
     assert float(b_pad.grad[0, 4].abs().max()) == 0.0
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     shock=st.floats(min_value=-1e4, max_value=1e4, allow_nan=False, allow_infinity=False),
     seed=st.integers(min_value=1, max_value=5000),
@@ -2263,7 +2263,7 @@ def test_prop_implicit_pointwise_fwd_and_bwd_fm8_zero_bleed(shock: float, seed: 
     assert float(gfb[0, 1].abs().max()) == 0.0
 
 
-@settings(max_examples=30, derandomize=True, deadline=None)
+@settings(max_examples=30, derandomize=True, deadline=None, database=None)
 @given(
     w0=st.floats(min_value=-1.0, max_value=1.0, allow_nan=False, allow_infinity=False),
     d=st.floats(min_value=-2.0, max_value=2.0, allow_nan=False, allow_infinity=False),
@@ -2293,7 +2293,7 @@ def test_prop_implicit_prox_contraction_odd_symmetry_and_fixed_point(
     assert abs(delta_p + delta_m) <= 1e-14
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     emit_ts=st.integers(min_value=EARLIEST_VALID_TS_NS, max_value=SEAL_CUTOFF_TS_NS - 10_000),
     delay_ns=st.integers(min_value=1, max_value=9_000),
@@ -2384,7 +2384,7 @@ def test_prop_implicit_immature_invariance_rollback_and_fm8_across_century(
     assert d_rb.n_matured == 0 and d_rb.n_pending_immature == 1
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     u64_bad=st.integers(min_value=MAX_VALID_TS_NS + 1, max_value=(1 << 64) - 1),
     bad_fam_num=st.integers(min_value=6, max_value=99),
@@ -2550,7 +2550,7 @@ def test_formal_prover_counterexamples_ce_b5_1_to_5_exact_witnesses() -> None:
     )
 
 
-@settings(max_examples=30, derandomize=True, deadline=None)
+@settings(max_examples=30, derandomize=True, deadline=None, database=None)
 @given(
     raw_z=st.lists(
         st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False),
@@ -2593,7 +2593,7 @@ def test_prop_ce_b5_1_projection_extreme_scales_and_asymmetric_boxes(
         assert abs(float(w.detach().sum()) - tgt) <= 1e-12
 
 
-@settings(max_examples=30, derandomize=True, deadline=None)
+@settings(max_examples=30, derandomize=True, deadline=None, database=None)
 @given(
     base_d=st.floats(min_value=-5.0, max_value=5.0, allow_nan=False, allow_infinity=False),
     exp_scale=st.integers(min_value=-10, max_value=295),
@@ -2618,7 +2618,7 @@ def test_prop_ce_b5_2_smooth_prox_overflow_free_extreme_scales(
     assert abs(float(out.detach()[0, 0])) <= abs(d_val) + 1e-12 * max(abs(d_val), 1.0)
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     int_losses=st.lists(
         st.lists(st.integers(min_value=0, max_value=100), min_size=5, max_size=5),
@@ -2665,7 +2665,7 @@ def test_prop_ce_b5_3_adahedge_exact_integer_shift_invariance(
     assert float(np.max(np.abs(sa.cum_loss - sb.cum_loss))) == 0.0
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     vals=st.lists(st.integers(min_value=-8, max_value=8), min_size=4, max_size=4),
     shift_pow=st.integers(min_value=10, max_value=48),
@@ -2684,7 +2684,7 @@ def test_prop_ce_b5_4_entropic_nash_constant_shift_invariance(
     assert float(out_b.fixed_point_residual) <= 1e-13
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     vals=st.lists(st.integers(min_value=-10, max_value=10), min_size=9, max_size=9),
     scale_exp=st.integers(min_value=-12, max_value=12),
@@ -2802,7 +2802,7 @@ def test_formal_prover_wave2_ce_b5_6_and_ce_b5_7_exact_witnesses() -> None:
     assert float((out_adv.detach() - out_tiny.detach()).abs().max()) <= 1e-13
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     int_vals=st.lists(st.integers(min_value=-20, max_value=20), min_size=3, max_size=8),
     shift_pow=st.integers(min_value=10, max_value=48),
@@ -2825,7 +2825,7 @@ def test_prop_ce_b5_7_smooth_cvar_coherent_cash_translation(
     assert abs(float(cvs.detach()) - (float(cv0.detach()) + sh)) <= float(np.spacing(sh))
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     s_vals=st.lists(
         st.floats(min_value=-5.0, max_value=5.0, allow_nan=False, allow_infinity=False),
@@ -4039,7 +4039,7 @@ def test_astra_pass1_p2_b5_1_to_8_all_minors_closed() -> None:
 # ---------------------------------------------------------------------------
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     p_hi=st.floats(min_value=0.05, max_value=0.95, allow_nan=False, allow_infinity=False),
     scale=st.floats(min_value=0.01, max_value=0.45, allow_nan=False, allow_infinity=False),
@@ -4081,7 +4081,7 @@ def test_prop_pass1_p0_b5_4_governor_skewed_martingale_and_domain(
     assert abs(mean_e_deg - 1.0) <= 1e-14
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     us_sc=st.lists(
         st.floats(min_value=-0.5, max_value=0.5, allow_nan=False, allow_infinity=False),
@@ -4130,7 +4130,7 @@ def test_prop_pass1_p0_b5_5_portfolio_fm8_zero_cross_bleed(
     assert float(g_ow[:, :, 2:].abs().max()) == 0.0
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     seed=st.integers(min_value=1, max_value=100),
     neutral=st.booleans(),
@@ -4183,7 +4183,7 @@ def test_prop_pass1_p1_b5_15_ow_hessian_qp_kkt_optimality(
     assert float(out.expected_objective[0].detach()) <= obj_eucl + 1e-12
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     p_ruin=st.floats(min_value=1e-4, max_value=0.99, allow_nan=False, allow_infinity=False),
     rec=st.floats(min_value=0.0, max_value=0.8, allow_nan=False, allow_infinity=False),
@@ -4215,7 +4215,7 @@ def test_prop_pass1_p1_b5_4_11_kelly_positive_wealth_and_cvar_tie(
     assert abs(float(g.sum()) - 1.0) <= 1e-12
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     n_dups=st.integers(min_value=1, max_value=4),
     a_val=st.integers(min_value=-5, max_value=-1),
@@ -4311,7 +4311,7 @@ def test_ce_b5_9_envelope_smooth_cvar_wide_gap_witnesses() -> None:
     )
 
 
-@settings(max_examples=30, derandomize=True, deadline=None)
+@settings(max_examples=30, derandomize=True, deadline=None, database=None)
 @given(
     m_len=st.integers(min_value=2, max_value=8),
     k_tail_raw=st.integers(min_value=1, max_value=7),
@@ -5208,7 +5208,7 @@ def test_astra_pass2_all_20_p1_and_6_p2_closed() -> None:
         SmoothPreTradeStressScreener(softmin_beta=0.0)
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     g_cap=st.floats(min_value=0.2, max_value=1.0, allow_nan=False, allow_infinity=False),
     blend_w=st.floats(min_value=-2.0, max_value=2.0, allow_nan=False, allow_infinity=False),
@@ -5275,7 +5275,7 @@ def test_prop_pass2_new_p0_1_2_partition_gross_and_blend_feasibility(
     assert float(o_ow.max_gross_residual) <= 1e-11
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     n_halts=st.integers(min_value=1, max_value=8),
     mu0=st.floats(min_value=-0.4, max_value=0.4, allow_nan=False, allow_infinity=False),
@@ -6380,7 +6380,7 @@ def test_astra_pass3_all_22_p1_and_4_p2_closed() -> None:
     assert abs(float(out_r.economic_objective.detach()) - (-0.375)) <= 1e-14
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     shift=st.floats(min_value=-1e4, max_value=1e4, allow_nan=False, allow_infinity=False),
     tau_exp=st.integers(min_value=-2, max_value=200),
@@ -6415,7 +6415,7 @@ def test_prop_pass3_cvar_hessian_extreme_tau_and_prox_fixed_point(
     assert float(y0.detach()) == 0.0 and torch.isfinite(g0).all()
 
 
-@settings(max_examples=15, derandomize=True, deadline=None)
+@settings(max_examples=15, derandomize=True, deadline=None, database=None)
 @given(
     n_dim=st.integers(min_value=65, max_value=80),
     delta=st.floats(min_value=2.0, max_value=16.0, allow_nan=False, allow_infinity=False),
@@ -6455,7 +6455,7 @@ def test_prop_pass3_large_matrix_nash_conv_and_orig_entropic_nash(
     assert float((on2.col_strategy.detach() - off2.col_strategy.detach()).abs().max()) == 0.0
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     exp_lo=st.integers(min_value=-900, max_value=-100),
     exp_hi=st.integers(min_value=100, max_value=900),
@@ -6957,7 +6957,7 @@ def test_astra_pass4_all_2_p0_8_p1_2_p2_closed() -> None:
             fn_bf16()
 
 
-@settings(max_examples=12, deadline=None, derandomize=True)
+@settings(max_examples=12, deadline=None, derandomize=True, database=None)
 @given(
     mu00=st.floats(min_value=0.05, max_value=0.8, allow_nan=False, allow_infinity=False),
     mu01=st.floats(min_value=0.05, max_value=0.4, allow_nan=False, allow_infinity=False),
@@ -7008,7 +7008,7 @@ def test_prop_pass4_asymmetric_tail_halt_and_limit_up_ow_qp(
     assert float(out.max_gross_residual) <= 1e-13
 
 
-@settings(max_examples=12, deadline=None, derandomize=True)
+@settings(max_examples=12, deadline=None, derandomize=True, database=None)
 @given(
     exp_a=st.integers(min_value=45, max_value=105),
     exp_d=st.integers(min_value=20, max_value=45),

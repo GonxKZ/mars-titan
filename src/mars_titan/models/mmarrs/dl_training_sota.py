@@ -148,6 +148,16 @@ _MUP_READOUT_TOKENS: tuple[str, ...] = (
     "q_median",
     "q_deltas_lo",
     "q_deltas_hi",
+    "q_delta_lo",
+    "q_delta_hi",
+    "log_inc_head",
+    "ruin_head",
+    "recovery_head",
+    "abstain_head",
+    "head_proj",
+    "loc_base",
+    "mass_base",
+    "tool_draft_head",
     "tb_head",
     "turn_head",
     "vol_head",
@@ -558,7 +568,7 @@ def _classify_mup_parameter(
     )
     is_no_decay = param.ndim <= 1 or is_bias_like or is_norm_mod or is_norm_name or is_tabm
 
-    min_hidden_fan_in = max(16, int(width) // 2)
+    min_hidden_fan_in = max(16, int(width) // 2) if int(width) >= 16 else max(1, int(width))
 
     if geometry_strict_mup and not is_no_decay:
         # U-01: Geometry-strict classification fixes 32x LR blowup on quadratic O(D^2) matrices
@@ -570,9 +580,26 @@ def _classify_mup_parameter(
             is_head_pfx = low.startswith("head.") or ".head." in low
             is_ro_name = is_head_pfx or any(tok in low for tok in _MUP_READOUT_TOKENS)
             is_router_tok = any(tok in low for tok in _MUP_ROUTER_TOKENS)
-            if in_f >= min_hidden_fan_in and out_f >= min_hidden_fan_in and not is_ro_name:
-                if not isinstance(parent_mod, nn.Embedding):
-                    return "hidden_2d"
+            is_direct_input_leaf = (
+                (first_input_linear_id is not None and id(parent_mod) == first_input_linear_id)
+                or low in ("enc_in.weight", "input_proj.weight", "in_proj.weight", "fc_in.weight")
+                or (
+                    int(width) < 16
+                    and (
+                        _has_prefix_or_segment(low, "enc_")
+                        or any(tok in low for tok in _MUP_EMBED_OR_INPUT_TOKENS)
+                    )
+                    and in_f != int(width)
+                )
+            )
+            if (
+                in_f >= min_hidden_fan_in
+                and out_f >= min_hidden_fan_in
+                and not is_ro_name
+                and not is_direct_input_leaf
+                and not isinstance(parent_mod, nn.Embedding)
+            ):
+                return "hidden_2d"
             if is_router_tok and in_f >= min_hidden_fan_in and out_f < min_hidden_fan_in:
                 return "router_width_decay"
         elif param.ndim == 3:
@@ -610,10 +637,41 @@ def _classify_mup_parameter(
             and in_features == int(width)
         ):
             return "readout"
+        is_hidden_tok = any(
+            h_tok in low
+            for h_tok in (
+                "trunk",
+                "hidden",
+                "block",
+                "layer",
+                "ffn",
+                "mlp",
+                "attn",
+                "fusion",
+                "memory",
+                "expert",
+                "dendrit",
+                "holograph",
+                "spec_w",
+                "down_proj",
+                "up_proj",
+                "q_proj",
+                "k_proj",
+                "v_proj",
+                "o_proj",
+            )
+        )
+        if (
+            not is_hidden_tok
+            and in_features == int(width)
+            and (out_features == 1 or (int(width) >= 4 and out_features < min_hidden_fan_in))
+        ):
+            return "readout"
 
         # Only width-scaling 2D hidden matrices get `base_width / width` LR
         # (fixed small-fan-in F4 scalar tools `T3-T8` stay at 1.0x LR)
-        if min(out_features, in_features) >= 2 and in_features >= min_hidden_fan_in:
+        min_dim_floor = 1 if int(width) < 2 else 2
+        if min(out_features, in_features) >= min_dim_floor and in_features >= min_hidden_fan_in:
             return "hidden_2d"
 
     # 5) Width-scaling 3D hidden expert/branch matrices (F3 MoE w1/w2, F2 dendritic & area_u/v)
@@ -806,26 +864,34 @@ def apply_mup_init_and_param_groups(
             upd_spec()
 
     r_w_lr = readout_lr * float(router_lr_scale)
-    group_specs: tuple[tuple[str, float, float, float, float], ...] = (
-        ("hidden_2d", hidden_lr, hidden_wd, lr_scale * depth_lr_mult * sde_ratio, hidden_eps),
-        ("readout", readout_lr, 0.0, lr_scale * sde_ratio, emb_out_eps),
-        ("input_or_embed_decay", in_other_lr, 0.0, sde_ratio, emb_out_eps),
-        ("input_or_embed_no_decay", in_other_lr, 0.0, sde_ratio, emb_out_eps),
+    group_specs: tuple[tuple[str, float, float, float, float, float], ...] = (
+        (
+            "hidden_2d",
+            hidden_lr,
+            hidden_wd,
+            lr_scale * depth_lr_mult * sde_ratio,
+            lr_scale,
+            hidden_eps,
+        ),
+        ("readout", readout_lr, 0.0, lr_scale * sde_ratio, lr_scale, emb_out_eps),
+        ("input_or_embed_decay", in_other_lr, 0.0, sde_ratio, 1.0, emb_out_eps),
+        ("input_or_embed_no_decay", in_other_lr, 0.0, sde_ratio, 1.0, emb_out_eps),
         (
             "router_width_decay",
             r_w_lr,
             0.0,
             lr_scale * float(router_lr_scale) * sde_ratio,
+            lr_scale,
             emb_out_eps,
         ),
-        ("router_decay", norm_bias_lr, 0.0, depth_lr_mult * sde_ratio, norm_eps),
-        ("router_no_decay", norm_bias_lr, 0.0, depth_lr_mult * sde_ratio, norm_eps),
-        ("norm_or_bias_no_decay", norm_bias_lr, 0.0, depth_lr_mult * sde_ratio, norm_eps),
-        ("other_decay", in_other_lr, other_wd, sde_ratio, emb_out_eps),
+        ("router_decay", norm_bias_lr, 0.0, depth_lr_mult * sde_ratio, 1.0, norm_eps),
+        ("router_no_decay", norm_bias_lr, 0.0, depth_lr_mult * sde_ratio, 1.0, norm_eps),
+        ("norm_or_bias_no_decay", norm_bias_lr, 0.0, depth_lr_mult * sde_ratio, 1.0, norm_eps),
+        ("other_decay", in_other_lr, other_wd, sde_ratio, 1.0, emb_out_eps),
     )
 
     param_groups: list[dict[str, Any]] = []
-    for role, grp_lr, grp_wd, grp_scale, grp_eps in group_specs:
+    for role, grp_lr, grp_wd, grp_scale, grp_w_scale, grp_eps in group_specs:
         plist = buckets[role]
         if plist:
             grp_dict: dict[str, Any] = dict(
@@ -834,6 +900,7 @@ def apply_mup_init_and_param_groups(
                 weight_decay=grp_wd,
                 mup_role=role,
                 mup_lr_scale=grp_scale,
+                mup_width_lr_scale=grp_w_scale,
             )
             if bool(scale_eps_mup):
                 grp_dict["eps"] = grp_eps

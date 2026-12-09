@@ -1402,6 +1402,53 @@ def _run_xasset_attn_qkv(
     regime_vec: torch.Tensor | None = None,
     fm8_partition_id: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Execute F3 Induced/Diff cross-asset attention (honoring activation checkpointing)."""
+    cur_landmarks = getattr(attn, "landmarks", None)
+    land_arg = cur_landmarks if isinstance(cur_landmarks, torch.Tensor) else None
+    if (
+        bool(getattr(attn, "_v15_sel_act_ckpt_wrapped", False))
+        and attn.training
+        and torch.is_grad_enabled()
+    ):
+        return torch.utils.checkpoint.checkpoint(
+            _run_xasset_attn_qkv_impl,
+            attn,
+            h_q,
+            h_k,
+            h_v,
+            landmarks_override=land_arg,
+            factor_mat=factor_mat,
+            step_emb=step_emb,
+            regime_vec=regime_vec,
+            fm8_partition_id=fm8_partition_id,
+            use_reentrant=False,
+            preserve_rng_state=True,
+        )
+    return _run_xasset_attn_qkv_impl(
+        attn,
+        h_q,
+        h_k,
+        h_v,
+        landmarks_override=land_arg,
+        factor_mat=factor_mat,
+        step_emb=step_emb,
+        regime_vec=regime_vec,
+        fm8_partition_id=fm8_partition_id,
+    )
+
+
+def _run_xasset_attn_qkv_impl(
+    attn: nn.Module,
+    h_q: torch.Tensor,
+    h_k: torch.Tensor,
+    h_v: torch.Tensor,
+    *,
+    landmarks_override: torch.Tensor | None = None,
+    factor_mat: torch.Tensor | None = None,
+    step_emb: torch.Tensor | None = None,
+    regime_vec: torch.Tensor | None = None,
+    fm8_partition_id: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Execute F3 Induced/Diff cross-asset attention with independent 3-way Q/K/V inputs.
 
     Exact bit-for-bit parity with `attn(h, ...)` when `h_q == h_k == h_v == h`:
@@ -1434,6 +1481,7 @@ def _run_xasset_attn_qkv(
         n_assets = h_q.shape[0]
         device, orig_dtype = h_q.device, h_q.dtype
         calc_dt = _calc_dtype(orig_dtype)
+        land_src = attn.landmarks if landmarks_override is None else landmarks_override
 
         if eff_v_top is not None and p_safe_top is not None:
             if n_assets == 0:
@@ -1464,7 +1512,7 @@ def _run_xasset_attn_qkv(
             cnt_b.scatter_add_(0, p_safe_b.unsqueeze(-1), eff_v.unsqueeze(-1).to(torch.float64))
             cnt_c = cnt_b.clamp_min(1.0).to(dtype=calc_dt)
 
-            q_land_base = attn.landmarks.to(device=device, dtype=orig_dtype)
+            q_land_base = land_src.to(device=device, dtype=orig_dtype)
             if step_emb is not None:
                 q_land_base = q_land_base + step_emb.to(device=device, dtype=orig_dtype).unsqueeze(
                     0
@@ -1663,7 +1711,7 @@ def _run_xasset_attn_qkv(
         hk_n = attn.in_norm(h_k)
         hv_n = attn.in_norm(h_v)
 
-        q_land = attn.landmarks.to(device=device, dtype=orig_dtype)
+        q_land = land_src.to(device=device, dtype=orig_dtype)
         if step_emb is not None:
             q_land = q_land + step_emb.to(device=device, dtype=orig_dtype).unsqueeze(0)
         if attn.regime_to_land is not None and regime_vec is not None:
@@ -1729,6 +1777,7 @@ def _run_xasset_attn_qkv(
     if isinstance(attn, InducedFactorCrossAttention):
         n_assets = h_q.shape[0]
         device, dtype = h_q.device, h_q.dtype
+        land_src_i = attn.landmarks if landmarks_override is None else landmarks_override
         if eff_v_top is not None and p_safe_top is not None:
             if n_assets == 0:
                 return torch.zeros_like(h_q), dict(
@@ -1753,7 +1802,7 @@ def _run_xasset_attn_qkv(
             cnt_b.scatter_add_(0, p_safe_b.unsqueeze(-1), eff_v.unsqueeze(-1).to(torch.float64))
             cnt_c = cnt_b.clamp_min(1.0).to(dtype=calc_dt)
 
-            q_land_base = attn.landmarks.to(device=device, dtype=dtype)
+            q_land_base = land_src_i.to(device=device, dtype=dtype)
             if step_emb is not None:
                 q_land_base = q_land_base + step_emb.to(device=device, dtype=dtype).unsqueeze(0)
             q_land_b = q_land_base.unsqueeze(0).expand(n_b, r_l, d_m)
@@ -1882,11 +1931,12 @@ def _run_xasset_attn_qkv(
                 )
                 else regime_vec
             )
-            out_s, diag_s = _run_xasset_attn_qkv(
+            out_s, diag_s = _run_xasset_attn_qkv_impl(
                 attn,
                 hq_cl,
                 hk_cl,
                 hv_cl,
+                landmarks_override=landmarks_override,
                 factor_mat=fm_s,
                 step_emb=step_emb,
                 regime_vec=rv_s,
@@ -1904,7 +1954,7 @@ def _run_xasset_attn_qkv(
         hk_n = attn.in_norm(h_k)
         hv_n = attn.in_norm(h_v)
 
-        q_land = attn.landmarks.to(device=device, dtype=dtype)
+        q_land = land_src_i.to(device=device, dtype=dtype)
         if step_emb is not None:
             q_land = q_land + step_emb.to(device=device, dtype=dtype).unsqueeze(0)
         if attn.regime_to_land is not None and regime_vec is not None:

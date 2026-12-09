@@ -3830,7 +3830,7 @@ class TestBugToPropertyAndImplicitInvariants:
     suites generalizing EVERY fixed P0/P1/P2/formal-prover bug class across all 6 owned modules.
     """
 
-    @settings(derandomize=True, max_examples=60, deadline=None)
+    @settings(derandomize=True, max_examples=60, deadline=None, database=None)
     @given(
         v_base=st.floats(-10.0, 10.0, allow_nan=False, allow_infinity=False),
         spread_base=st.floats(1e-4, 10.0, allow_nan=False, allow_infinity=False),
@@ -3878,7 +3878,7 @@ class TestBugToPropertyAndImplicitInvariants:
         inf_val = wwz26_e_value(1e308, 0.0, 2.0**-1074, 0.05, 1.0)
         assert math.isinf(inf_val) and inf_val > 0.0
 
-    @settings(derandomize=True, max_examples=50, deadline=None)
+    @settings(derandomize=True, max_examples=50, deadline=None, database=None)
     @given(
         seq=st.lists(
             st.sampled_from([0.0, 2.0**-1000, 1e-300, 1e-195, 0.5, 1.0, 5.0, 1e250, float("inf")]),
@@ -3937,7 +3937,7 @@ class TestBugToPropertyAndImplicitInvariants:
         assert r_r[2] == pytest.approx(1e200, rel=1e-12)
         assert r_r[3] == pytest.approx(1e5, rel=1e-12)
 
-    @settings(derandomize=True, max_examples=50, deadline=None)
+    @settings(derandomize=True, max_examples=50, deadline=None, database=None)
     @given(
         z1=st.floats(-3.0, 38.48, allow_nan=False, allow_infinity=False),
         dz=st.floats(1e-4, 5.0, allow_nan=False, allow_infinity=False),
@@ -3963,7 +3963,7 @@ class TestBugToPropertyAndImplicitInvariants:
             exact_p = math.exp(float(stats.norm.logsf(z1)))
             assert r1.p_value == pytest.approx(exact_p, rel=1e-12, abs=0.0)
 
-    @settings(derandomize=True, max_examples=30, deadline=None)
+    @settings(derandomize=True, max_examples=30, deadline=None, database=None)
     @given(
         t1=st.integers(2, 10),
         t2=st.integers(1, 6),
@@ -4026,7 +4026,7 @@ class TestBugToPropertyAndImplicitInvariants:
         assert_zero_drift_disabled(out_dis, x2, label="prop_tssa_disabled")
         assert tr2.branch_a_max_nodes_per_query <= sealed_branch_a_node_budget(t1 + t2)
 
-    @settings(derandomize=True, max_examples=25, deadline=None)
+    @settings(derandomize=True, max_examples=25, deadline=None, database=None)
     @given(
         n_valid=st.integers(2, 5),
         perm_seed=st.integers(0, 10_000),
@@ -4117,7 +4117,7 @@ class TestBugToPropertyAndImplicitInvariants:
             )
         assert_zero_drift_disabled(op[inv_perm], oa.detach(), label="prop_cs_perm")
 
-    @settings(derandomize=True, max_examples=25, deadline=None)
+    @settings(derandomize=True, max_examples=25, deadline=None, database=None)
     @given(
         n_small=st.integers(1, 2),
         n_large=st.integers(4, 7),
@@ -4174,7 +4174,7 @@ class TestBugToPropertyAndImplicitInvariants:
         if allow_zv:
             assert res.certification_valid is False
 
-    @settings(derandomize=True, max_examples=30, deadline=None)
+    @settings(derandomize=True, max_examples=30, deadline=None, database=None)
     @given(
         pi_exp=st.floats(0.01, 0.5, allow_nan=False, allow_infinity=False),
         alpha=st.floats(0.02, 0.4, allow_nan=False, allow_infinity=False),
@@ -4232,7 +4232,7 @@ class TestBugToPropertyAndImplicitInvariants:
                 emit_ts_ns=10, matured_ts_ns=11, selected=sel, loss=0.0, decision_id=dec_id
             )
 
-    @settings(derandomize=True, max_examples=30, deadline=None)
+    @settings(derandomize=True, max_examples=30, deadline=None, database=None)
     @given(
         base_days_from_1926=st.integers(0, 35_000),
         shock=st.floats(-1e6, 1e6, allow_nan=False, allow_infinity=False),
@@ -4334,7 +4334,7 @@ class TestBugToPropertyAndImplicitInvariants:
                 val_start_ts_ns=val_ts,
             )
 
-    @settings(derandomize=True, max_examples=50, deadline=None)
+    @settings(derandomize=True, max_examples=50, deadline=None, database=None)
     @given(
         x_val=st.floats(-1e6, 1e6, allow_nan=False, allow_infinity=False),
         shift=st.floats(-1e3, 1e3, allow_nan=False, allow_infinity=False),
@@ -5244,7 +5244,7 @@ class TestBugToPropertyAndImplicitInvariants:
 class TestPass6BBugToPropertySuites:
     """#1694 deterministic Hypothesis (derandomize=True) bug-to-property suites for Pass 6B-1."""
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         loss_val=st.floats(min_value=0.0, max_value=0.2, allow_nan=False, allow_infinity=False),
         cov_floor=st.floats(min_value=0.1, max_value=0.4, allow_nan=False, allow_infinity=False),
@@ -5295,7 +5295,7 @@ class TestPass6BBugToPropertySuites:
             assert res_chk.feasible is True
             assert float(res_chk.adjusted_p_values[0]) <= 0.05 + 1e-12
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         uid=st.integers(min_value=1, max_value=500),
         t1=st.integers(min_value=10, max_value=100),
@@ -5357,7 +5357,7 @@ class TestPass6BBugToPropertySuites:
         )
         assert g_new is not None and float(g_new["states"][0, 0].item()) == pytest.approx(77.0)
 
-    @settings(max_examples=25, derandomize=True, deadline=None)
+    @settings(max_examples=25, derandomize=True, deadline=None, database=None)
     @given(
         e1_exp=st.integers(min_value=-1022, max_value=-900),
         net_exp=st.integers(min_value=-5, max_value=3),
@@ -5387,7 +5387,7 @@ class TestPass6BBugToPropertySuites:
         assert math.isfinite(res.final_wealth)
         assert res.final_wealth == pytest.approx(expected_w, rel=1e-11)
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         n_pad=st.integers(min_value=1, max_value=4),
         same_session=st.booleans(),
@@ -5453,7 +5453,7 @@ class TestPass6BBugToPropertySuites:
             )
         assert_zero_drift_disabled(o2[:, :1, :], o1, label="prop_pass6b_trailing_pad_zero_drift")
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         n_det=st.integers(min_value=1, max_value=4),
         scale=st.sampled_from([1.0, 0.5, 0.25, 0.125]),
@@ -5471,7 +5471,7 @@ class TestPass6BBugToPropertySuites:
         assert np.isfinite(r_t).all()
         assert math.isfinite(j_t[0]) and j_t[0] == pytest.approx(val, rel=1e-12)
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         offset=st.integers(min_value=1, max_value=100),
     )
@@ -6042,7 +6042,7 @@ class TestPass7BSSAClosures:
                 max_horizon_sessions=1,
             )
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         scale_exp=st.integers(min_value=-200, max_value=200),
     )
@@ -6069,7 +6069,7 @@ class TestPass7BSSAClosures:
         assert dsr1.observed_max_sr == pytest.approx(dsr0.observed_max_sr, rel=1e-12, abs=0.0)
         assert dsr1.p_value == pytest.approx(dsr0.p_value, abs=1e-12)
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         p_exp=st.integers(min_value=-200, max_value=-10),
     )
@@ -6087,7 +6087,7 @@ class TestPass7BSSAClosures:
         )
         assert val == pytest.approx(math.ldexp(1.0, 2 * p_exp), rel=1e-14, abs=0.0)
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         shift_exp=st.integers(min_value=40, max_value=53),
     )
@@ -6102,7 +6102,7 @@ class TestPass7BSSAClosures:
         fz = fz0_loss(-base, -base, -base, p_tail=0.05, l_min=-base)
         assert fz.min_shifted_es == 1.0 and fz.mean_loss == 0.0
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         v_future=st.floats(min_value=-50.0, max_value=50.0, allow_nan=False, allow_infinity=False),
         n_pad=st.integers(min_value=28, max_value=36),
@@ -6814,7 +6814,7 @@ class TestPass8BSSAClosures:
                 label="pass8b_p2_19_overflow",
             )
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         shift_exp=st.integers(min_value=40, max_value=53),
         split_idx=st.integers(min_value=1, max_value=4),
@@ -6834,7 +6834,7 @@ class TestPass8BSSAClosures:
             float(w_one.variance(ddof=1)), rel=1e-13, abs=0.0
         )
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         p_exp=st.integers(min_value=100, max_value=600),
         w_exp=st.integers(min_value=0, max_value=300),
@@ -6857,7 +6857,7 @@ class TestPass8BSSAClosures:
         )
         assert val == pytest.approx(math.ldexp(1.0, exp_total), rel=1e-14, abs=0.0)
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         mag_exp=st.integers(min_value=100, max_value=1020),
     )
@@ -7506,7 +7506,7 @@ class TestPass9BSSAClosures:
             )
         assert o_lead.shape == (1, 4) and torch.isfinite(o_lead).all()
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         scale_exp=st.integers(min_value=-700, max_value=400),
     )
@@ -7517,7 +7517,7 @@ class TestPass9BSSAClosures:
         assert float(acf[0]) == pytest.approx(-0.75, rel=1e-12)
         assert sharpe_hac_se(r, lags=0) == pytest.approx(1.0 / math.sqrt(3.0), rel=1e-12)
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         n_trials_exp=st.integers(min_value=1, max_value=52),
     )
@@ -7533,7 +7533,7 @@ class TestPass9BSSAClosures:
         expected_p = -math.expm1(float(m_trials) * math.log1p(-p1))
         assert res.p_value == pytest.approx(expected_p, rel=1e-6, abs=0.0)
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         exp_k=st.integers(min_value=200, max_value=512),
     )
@@ -8029,7 +8029,7 @@ class TestPass10BSSAClosures:
                 era_ids=np.array([0.5, 1.5], dtype=np.float64),  # type: ignore[arg-type]
             )
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         future_mag=st.sampled_from([0.0, 1e30, float(torch.finfo(torch.float32).max)]),
     )
@@ -8057,7 +8057,7 @@ class TestPass10BSSAClosures:
             ob = mod(x_fut, ts_avail_ns=ts, decision_ts_ns=ts, force_dense=True)
         assert float((oa[0, 0] - ob[0, 0]).abs().max().item()) == 0.0
 
-    @settings(max_examples=25, derandomize=True, deadline=None)
+    @settings(max_examples=25, derandomize=True, deadline=None, database=None)
     @given(
         k_err=st.integers(min_value=0, max_value=10),
         exp_d=st.integers(min_value=-1074, max_value=-1010),
@@ -8075,7 +8075,7 @@ class TestPass10BSSAClosures:
         else:
             assert float(stats.beta.logsf(u, k_err + 1, n_tot - k_err)) <= math.log(d)
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         scale_exp=st.integers(min_value=-600, max_value=600),
     )
@@ -8088,7 +8088,7 @@ class TestPass10BSSAClosures:
         assert scaled.sr_per_period == pytest.approx(base.sr_per_period, rel=1e-12)
         assert scaled.sharpe_lo == pytest.approx(base.sharpe_lo, rel=1e-12)
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         mult=st.integers(min_value=1, max_value=15),
     )
@@ -8632,7 +8632,7 @@ class TestPass11BSSAClosures:
             white_rc_test(arr_mm, block_length=1.0, n_bootstrap=100, seed=7)
             romano_wolf_stepm(arr_mm, block_length=1.0, n_bootstrap=100, seed=7)
 
-    @settings(max_examples=15, derandomize=True, deadline=None)
+    @settings(max_examples=15, derandomize=True, deadline=None, database=None)
     @given(
         scale_exp=st.sampled_from([-1070, -600, -100, 0, 100, 600, 1020]),
     )
@@ -8660,7 +8660,7 @@ class TestPass11BSSAClosures:
         assert np.array_equal(rw1.adjusted_p_values, rw0.adjusted_p_values)
         assert np.array_equal(rw1.rejected, rw0.rejected)
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         m_rows=st.sampled_from([3, 5, 6, 7, 9, 10, 11]),
         k_err_blocks=st.integers(min_value=1, max_value=3),
@@ -8723,7 +8723,7 @@ class TestPass11BSSAClosures:
                 sc, err, [0.5], session_ids=s_ids, effective_horizon_sessions=1
             ).feasible
 
-    @settings(max_examples=12, derandomize=True, deadline=None)
+    @settings(max_examples=12, derandomize=True, deadline=None, database=None)
     @given(
         sign_fut=st.sampled_from([-1.0, 1.0]),
         use_sparse=st.booleans(),
@@ -8774,7 +8774,7 @@ class TestPass11BSSAClosures:
         assert bool(torch.isfinite(xb.grad[:, :4]).all())
         assert float((xb.grad[:, :4] - ga).abs().max().item()) == 0.0
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         s_exp=st.integers(min_value=100, max_value=308),
         s_sign=st.sampled_from([-1.0, 1.0]),
@@ -9075,7 +9075,7 @@ class TestPass12BSSAClosures:
             with pytest.raises(ValueError, match="atom location"):
                 dsr_eo(1.0, n_trials=1, sr_se=1.0, discrete_atoms=[(bad_loc, 0.5)])
 
-    @settings(max_examples=12, derandomize=True, deadline=None)
+    @settings(max_examples=12, derandomize=True, deadline=None, database=None)
     @given(
         bad_dt=st.sampled_from([torch.bfloat16, torch.float16, torch.int32, torch.bool]),
         enabled_flag=st.booleans(),
@@ -9114,7 +9114,7 @@ class TestPass12BSSAClosures:
                 enabled=enabled_flag,
             )
 
-    @settings(max_examples=15, derandomize=True, deadline=None)
+    @settings(max_examples=15, derandomize=True, deadline=None, database=None)
     @given(
         bad_idx=st.integers(min_value=0, max_value=29),
         sentinel=st.sampled_from([-(1 << 63), (1 << 63) - 1]),
@@ -9140,7 +9140,7 @@ class TestPass12BSSAClosures:
         with pytest.raises(ValueError, match="sentinel"):
             sc.fit(np.ones((30, 2), dtype=np.float64), session_ids=sess, val_start_session=25)
 
-    @settings(max_examples=20, derandomize=True, deadline=None)
+    @settings(max_examples=20, derandomize=True, deadline=None, database=None)
     @given(
         s_exp=st.sampled_from([1, 50, 100, 200, 308]),
         k_exp=st.sampled_from([1, 50, 110, 200, 308]),
@@ -9161,7 +9161,7 @@ class TestPass12BSSAClosures:
         assert math.isfinite(res.dsr_blp_classic) and 0.0 <= res.dsr_blp_classic <= 1.0
         assert not math.isnan(res.gumbel_mu_loc)
 
-    @settings(max_examples=12, derandomize=True, deadline=None)
+    @settings(max_examples=12, derandomize=True, deadline=None, database=None)
     @given(
         mag_exp=st.sampled_from([155, 200, 300, 308]),
     )
@@ -9295,7 +9295,7 @@ class TestPass13BSSAClosures:
             with pytest.raises(ValueError, match="Invalid default bootstrap"):
                 StatCertificationEngineV15(default_block_length=bad_bl)
 
-    @settings(max_examples=15, derandomize=True, deadline=None)
+    @settings(max_examples=15, derandomize=True, deadline=None, database=None)
     @given(
         pow_exp=st.integers(min_value=60, max_value=300),
     )
@@ -9308,7 +9308,7 @@ class TestPass13BSSAClosures:
         r_one = dsr_ls(big, 10, n_obs=100, skew=big, kurtosis=5.0)
         assert r_one.sr_se == pytest.approx(math.sqrt(1.0 / 99.0), rel=1e-12)
 
-    @settings(max_examples=12, derandomize=True, deadline=None)
+    @settings(max_examples=12, derandomize=True, deadline=None, database=None)
     @given(
         scale_exp=st.sampled_from([-300, -100, 0, 100, 200, 300]),
         dim=st.integers(min_value=1, max_value=6),

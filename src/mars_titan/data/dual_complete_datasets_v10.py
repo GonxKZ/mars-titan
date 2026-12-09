@@ -595,13 +595,38 @@ def build_two_complete_datasets_v10(
     return report
 
 
+def _resolve_nonneg_cap(
+    explicit_val: int | None,
+    *,
+    env_var: str,
+    name: str,
+) -> int:
+    """Resolve an optional non-negative cap (`0` = uncapped; explicit `0` overrides env)."""
+    if explicit_val is None:
+        raw_env = os.environ.get(env_var, "0").strip()
+        try:
+            parsed = int(raw_env) if raw_env else 0
+        except ValueError as exc:
+            raise ValueError(
+                f"{env_var} must be an integer >= 0 (0 = uncapped), got {raw_env!r}"
+            ) from exc
+        if parsed < 0:
+            raise ValueError(f"{env_var} must be >= 0 (0 = uncapped), got {parsed}")
+        return parsed
+    if isinstance(explicit_val, bool) or not isinstance(explicit_val, int):
+        raise TypeError(f"{name} must be strict int or None, got {type(explicit_val).__name__}")
+    if explicit_val < 0:
+        raise ValueError(f"{name} must be >= 0 (0 = uncapped), got {explicit_val}")
+    return explicit_val
+
+
 def prepend_continuous_century_to_splits(
     splits: dict[str, Any],
     century_pt_path: Path | str,
     *,
     market: str,
-    max_pre_sessions: int = 1200,
-    max_assets_per_session: int = 0,
+    max_pre_sessions: int | None = None,
+    max_assets_per_session: int | None = None,
 ) -> dict[str, Any]:
     """Seamlessly prepend real pre-2000 (US 1926-1999) / pre-2006 (CN 1990-2005)
     sessions directly onto `splits['train']` WITH ZERO CUT AT 2000.
@@ -613,6 +638,17 @@ def prepend_continuous_century_to_splits(
     - Keeps unobserved historical modalities strictly 0.0 with `modality_mask = False`
       (ZERO synthetic fabrication, ZERO post-cut leakage).
     """
+    eff_max_sessions = _resolve_nonneg_cap(
+        max_pre_sessions,
+        env_var="MARS_TITAN_MAX_PRE2000_SESSIONS",
+        name="max_pre_sessions",
+    )
+    cap_assets = _resolve_nonneg_cap(
+        max_assets_per_session,
+        env_var="MARS_TITAN_MAX_PRE2000_ASSETS",
+        name="max_assets_per_session",
+    )
+
     mkt = str(market).strip().upper()
     cut_date = "2000-01-01" if mkt == "US" else "2006-01-01"
     pt_p = Path(century_pt_path)
@@ -636,34 +672,44 @@ def prepend_continuous_century_to_splits(
     first_modern_day = int(raw_d0.item()) if isinstance(raw_d0, torch.Tensor) else int(raw_d0)
 
     epoch_ref = datetime.date(1970, 1, 1)
+    cut_day = (datetime.date.fromisoformat(cut_date) - epoch_ref).days
     eligible: list[tuple[int, dict[str, Any]]] = []
     for s in raw_sessions:
         d_str = str(s.get("date", ""))[:10]
         if d_str >= cut_date or d_str >= PRE_2024_DATE:
             raise ValueError(f"Century temporal leak in {pt_p}: date={d_str!r} >= {cut_date!r}")
         if "day_int" in s:
-            d_int = int(s["day_int"])
+            raw_di = s["day_int"]
+            if isinstance(raw_di, bool):
+                raise TypeError(f"Century session day_int in {pt_p} cannot be bool")
+            d_int = int(raw_di.item()) if isinstance(raw_di, torch.Tensor) else int(raw_di)
         else:
             y_i, m_i, d_i = (int(p) for p in d_str.split("-"))
             d_int = (datetime.date(y_i, m_i, d_i) - epoch_ref).days
-        if d_int < first_modern_day and d_int < PRE_2024_EPOCH_DAY:
+        if d_int >= PRE_2024_EPOCH_DAY or d_int >= cut_day:
+            raise ValueError(
+                f"Century temporal leak in {pt_p}: day_int={d_int} >= "
+                f"min(cut_day={cut_day}, PRE_2024_EPOCH_DAY={PRE_2024_EPOCH_DAY})"
+            )
+        if d_int < first_modern_day:
             eligible.append((d_int, s))
 
     if not eligible:
         return splits
 
     # Keep final 252 trading days before 2000-01-01 unbroken so 1999-12-31 flows into 2000-01-03!
-    # D12 fix: handle tail_keep == 0 (when max_pre_sessions < 3) so eligible[-0:] never returns all!
-    if max_pre_sessions > 0 and len(eligible) > max_pre_sessions:
-        tail_keep = min(252, max_pre_sessions // 3)
-        head_budget = max(0, max_pre_sessions - tail_keep)
+    # D12 fix: handle tail_keep == 0 (when eff_max_sessions < 3) so eligible[-0:] never returns all!
+    # Full-dataset uncapped mode (`eff_max_sessions == 0`): keep 100% of ALL eligible sessions!
+    if eff_max_sessions > 0 and len(eligible) > eff_max_sessions:
+        tail_keep = min(252, eff_max_sessions // 3)
+        head_budget = max(0, eff_max_sessions - tail_keep)
         if tail_keep > 0:
             head_pool = eligible[:-tail_keep]
             stride = max(1, len(head_pool) // max(1, head_budget))
             chosen = head_pool[::stride][:head_budget] + eligible[-tail_keep:]
         else:
-            stride = max(1, len(eligible) // max_pre_sessions)
-            chosen = eligible[::stride][:max_pre_sessions]
+            stride = max(1, len(eligible) // eff_max_sessions)
+            chosen = eligible[::stride][:eff_max_sessions]
     else:
         chosen = eligible
 
@@ -687,10 +733,19 @@ def prepend_continuous_century_to_splits(
     # Canonical asset_id continuity map: stocks present in modern universe keep their EXACT ID!
     modern_tickers = [str(t) for t in (splits.get("tickers") or [])]
     tick_to_id: dict[str, int] = {t: i for i, t in enumerate(modern_tickers)}
-    next_hist_id = max(10_000, len(modern_tickers) + 100)
-    cap_assets = int(max_assets_per_session)
-    if cap_assets <= 0:
-        cap_assets = int(os.environ.get("MARS_TITAN_MAX_PRE2000_ASSETS", "0"))
+    modern_max_aid = int(splits.get("n_assets") or 0) - 1
+    probe_modern = [first_modern]
+    if isinstance(splits["train"], list) and len(splits["train"]) > 1:
+        probe_modern.append(splits["train"][-1])
+    for m_sess in probe_modern:
+        raw_mod_aids = m_sess.get("asset_ids")
+        if isinstance(raw_mod_aids, torch.Tensor) and raw_mod_aids.numel() > 0:
+            modern_max_aid = max(modern_max_aid, int(raw_mod_aids.max().item()))
+        elif raw_mod_aids is not None:
+            arr_mod_aids = np.asarray(raw_mod_aids, dtype=np.int64).reshape(-1)
+            if arr_mod_aids.size > 0:
+                modern_max_aid = max(modern_max_aid, int(arr_mod_aids.max()))
+    next_hist_id = max(10_000, len(modern_tickers) + 100, modern_max_aid + 1)
 
     # Locate v10 regime channels inside physics_v4 (tail: daily_v9_regime + daily_v9_asset)
     # and align BY EXACT COLUMN NAME (never hardcoding 10!) so deduped cols never shift slots!
@@ -723,6 +778,8 @@ def prepend_continuous_century_to_splits(
                 reg_col_pairs.append((k - len(cent_reg_names), v10_reg_start + r9_dim - n_fb + k))
 
     pre_sessions: list[dict[str, torch.Tensor]] = []
+    dropped_assets_total = 0
+    max_active_assets = 0
     for d_int, s in chosen:
         x_np = np.nan_to_num(
             np.asarray(
@@ -744,15 +801,17 @@ def prepend_continuous_century_to_splits(
         raw_assets = s.get("assets")
         if isinstance(raw_assets, list) and len(raw_assets) == len(fin):
             act_assets = [str(raw_assets[k]) for k in np.nonzero(fin)[0].tolist()]
-            # D03 fix: strictly ZERO-LOOKAHEAD cross-section cap (NEVER prioritize modern_set
-            # future survivors!). Deterministically sort by ticker symbol alone.
+            # Only apply positive-cap override when caller explicitly requested cap_assets > 0;
+            # uncapped full-dataset mode (`cap_assets == 0`) keeps 100% of ALL canonical assets!
             if cap_assets > 0 and len(act_assets) > cap_assets:
+                dropped_assets_total += len(act_assets) - cap_assets
                 det_pairs = sorted((tk, idx) for idx, tk in enumerate(act_assets))
                 keep_idx = sorted(idx for _, idx in det_pairs[:cap_assets])
                 x_np = x_np[keep_idx]
                 y_np = y_np[keep_idx]
                 act_assets = [act_assets[idx] for idx in keep_idx]
             n_a, in_d = x_np.shape
+            max_active_assets = max(max_active_assets, int(n_a))
             aids = np.empty(n_a, dtype=np.int64)
             for idx_a, tk in enumerate(act_assets):
                 aid = tick_to_id.get(tk)
@@ -763,10 +822,13 @@ def prepend_continuous_century_to_splits(
                 aids[idx_a] = aid
         else:
             if cap_assets > 0 and len(x_np) > cap_assets:
+                dropped_assets_total += len(x_np) - cap_assets
                 x_np = x_np[:cap_assets]
                 y_np = y_np[:cap_assets]
             n_a, in_d = x_np.shape
-            aids = np.arange(10_000, 10_000 + n_a, dtype=np.int64)
+            max_active_assets = max(max_active_assets, int(n_a))
+            aids = np.arange(next_hist_id, next_hist_id + n_a, dtype=np.int64)
+            next_hist_id += int(n_a)
 
         # 1. Prices (7d real: ret_1d, mom_5d, mom_21d, mom_63d, mom_252d, vol_21d, vol_63d)
         px = np.zeros((n_a, px_dim), dtype=np.float32)
@@ -852,4 +914,10 @@ def prepend_continuous_century_to_splits(
     splits["continuous_century_prepended"] = int(len(pre_sessions))
     splits["continuous_century_min_day"] = int(pre_sessions[0]["day_int"].item())
     splits["continuous_century_max_day"] = int(pre_sessions[-1]["day_int"].item())
+    splits["continuous_century_uncapped_sessions"] = bool(eff_max_sessions == 0)
+    splits["continuous_century_uncapped_assets"] = bool(cap_assets == 0)
+    splits["continuous_century_dropped_assets_count"] = int(dropped_assets_total)
+    splits["continuous_century_total_eligible_sessions"] = int(len(eligible))
+    splits["continuous_century_max_active_assets"] = int(max_active_assets)
+    splits["n_assets"] = max(int(splits.get("n_assets") or 0), int(max_active_assets))
     return splits

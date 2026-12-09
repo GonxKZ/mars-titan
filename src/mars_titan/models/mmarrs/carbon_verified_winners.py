@@ -549,15 +549,12 @@ class WhitenedOrthoAlphaHead(nn.Module):
             )
             col_mass_b.scatter_add_(0, idx_r, a_valid)
             pool_w = torch.where(vp_col, a_valid / col_mass_b[p_safe].clamp_min(1e-6), 0.0)
-            idx_d = p_safe.unsqueeze(-1).expand(n_assets, self.hidden_dim)
-            lm_list: list[Tensor] = []
-            for ri in range(self.n_landmarks):
-                lm_r = torch.zeros(
-                    (_FM8_NUM_BUCKETS, self.hidden_dim), device=device, dtype=torch.float64
-                )
-                lm_r.scatter_add_(0, idx_d, pool_w[:, ri : ri + 1] * v_valid)
-                lm_list.append(lm_r)
-            lm_b = torch.stack(lm_list, dim=1)  # [128, R, D]
+            rd_dim = self.n_landmarks * self.hidden_dim
+            pv_flat = (pool_w.unsqueeze(-1) * v_valid.unsqueeze(1)).reshape(n_assets, rd_dim)
+            idx_rd = p_safe.unsqueeze(-1).expand(n_assets, rd_dim)
+            lm_flat = torch.zeros((_FM8_NUM_BUCKETS, rd_dim), device=device, dtype=torch.float64)
+            lm_flat.scatter_add_(0, idx_rd, pv_flat)
+            lm_b = lm_flat.view(_FM8_NUM_BUCKETS, self.n_landmarks, self.hidden_dim)  # [128, R, D]
             gram_brr = torch.bmm(lm_b, lm_b.transpose(-1, -2))  # [128, R, R]
             tr_b = gram_brr.diagonal(dim1=-2, dim2=-1).mean(dim=-1).clamp_min(1e-5)  # [128]
             wg64 = w_gain.to(dtype=torch.float64)
@@ -583,9 +580,7 @@ class WhitenedOrthoAlphaHead(nn.Module):
                 lm_eff = (1.0 - ns_a) * lm_w + ns_a * lm_ns
             else:
                 lm_eff = lm_w
-            agg_d = torch.zeros((n_assets, self.hidden_dim), device=device, dtype=torch.float64)
-            for ri in range(self.n_landmarks):
-                agg_d = agg_d + a_valid[:, ri : ri + 1] * lm_eff[p_safe, ri, :]
+            agg_d = torch.bmm(a_valid.unsqueeze(1), lm_eff[p_safe]).squeeze(1)
             msg = F.linear(
                 agg_d.to(dtype=calc_dt),
                 self.whiten_v_out.weight.to(device=device, dtype=calc_dt),
@@ -3368,12 +3363,13 @@ def attach_f2_algebraic_adapter(
 
 
 class _SparseTopKSwiGLUDispatch(torch.autograd.Function):
-    """Zero-sync, memory-lean grouped-per-expert cuBLAS Top-K SwiGLU dispatch.
+    """Zero-sync, batched 3D `torch.bmm` Top-K SwiGLU dispatch (0 Python expert loops).
 
-    Eliminates `rw_g.index_select(0, e_ch)` weight replication (`75.6 GB -> ~48 MB`, `>1,500x`
-    less HBM traffic at `N=6,000, D=512`) and `index_add_` outer-product allocations while
-    keeping `O(N * K * d_ff)` saved backward memory, `0` host-device syncs, and `< 1e-6` exact
-    parity vs dense expert reference (even under duplicate `topk_idx`).
+    Eliminates `rw_g.index_select(0, e_ch)` weight replication (`75.6 GB -> ~48 MB` at
+    `N=6,000, D=512`), `index_add_` outer-product allocations, and 8..12-expert Python `torch.mm`
+    loops (`72 -> 0` `aten.mm`, `6` batched `aten.bmm`) while keeping `O(N * K * d_ff)` saved
+    backward memory (`O(E * N * K * max(D, d_ff))` transient backward workspace), `0` host-device
+    syncs, `0` cross-expert `NaN` bleed, and `< 1e-6` exact parity (incl. duplicate `topk_idx`).
     """
 
     @staticmethod
@@ -3390,20 +3386,25 @@ class _SparseTopKSwiGLUDispatch(torch.autograd.Function):
         n_experts = rw_g.shape[0]
         d_ff = rw_g.shape[-1]
 
-        out = h.new_zeros((n_assets, k_top, d_hid))
-        g_pre = h.new_zeros((n_assets, k_top, d_ff))
-        u_val = h.new_zeros((n_assets, k_top, d_ff))
-
         if n_assets > 0:
-            for e in range(n_experts):
-                m_e = (topk_idx == e).unsqueeze(-1)  # [N, K, 1] bool
-                gp_e = torch.mm(h, rw_g[e])  # [N, d_ff]
-                uv_e = torch.mm(h, rw_u[e])  # [N, d_ff]
-                act_e = F.silu(gp_e) * uv_e
-                out_e = torch.mm(act_e, rw_d[e])  # [N, D]
-                out = torch.where(m_e, out_e.unsqueeze(1), out)
-                g_pre = torch.where(m_e, gp_e.unsqueeze(1), g_pre)
-                u_val = torch.where(m_e, uv_e.unsqueeze(1), u_val)
+            h_b = h.unsqueeze(0).expand(n_experts, n_assets, d_hid)
+            rw_gu = torch.cat([rw_g, rw_u], dim=-1)  # [E, D, 2 * d_ff]
+            gu_all = torch.bmm(h_b, rw_gu)  # [E, N, 2 * d_ff]
+            gp_all = gu_all[:, :, :d_ff]
+            uv_all = gu_all[:, :, d_ff:]
+            act_all = F.silu(gp_all) * uv_all
+            out_all = torch.bmm(act_all, rw_d)  # [E, N, D]
+
+            idx_kn = topk_idx.transpose(0, 1)  # [K, N]
+            idx_d = idx_kn.unsqueeze(-1).expand(k_top, n_assets, d_hid)
+            idx_f = idx_kn.unsqueeze(-1).expand(k_top, n_assets, d_ff)
+            out = torch.gather(out_all, 0, idx_d).transpose(0, 1).contiguous()
+            g_pre = torch.gather(gp_all, 0, idx_f).transpose(0, 1).contiguous()
+            u_val = torch.gather(uv_all, 0, idx_f).transpose(0, 1).contiguous()
+        else:
+            out = h.new_zeros((0, k_top, d_hid))
+            g_pre = h.new_zeros((0, k_top, d_ff))
+            u_val = h.new_zeros((0, k_top, d_ff))
 
         ctx.save_for_backward(h, topk_idx, rw_g, rw_u, rw_d, g_pre, u_val)
         return out
@@ -3414,8 +3415,9 @@ class _SparseTopKSwiGLUDispatch(torch.autograd.Function):
         grad_out: Tensor,
     ) -> tuple[Tensor | None, None, Tensor | None, Tensor | None, Tensor | None]:
         h, topk_idx, rw_g, rw_u, rw_d, g_pre, u_val = ctx.saved_tensors
-        n_assets = h.shape[0]
+        n_assets, d_hid = h.shape
         n_experts = rw_g.shape[0]
+        d_ff = rw_g.shape[-1]
 
         need_h = bool(ctx.needs_input_grad[0])
         need_g = bool(ctx.needs_input_grad[2])
@@ -3429,32 +3431,46 @@ class _SparseTopKSwiGLUDispatch(torch.autograd.Function):
 
         if n_assets > 0:
             go = grad_out.contiguous()
-            for e in range(n_experts):
-                m_e_f = (topk_idx == e).to(dtype=h.dtype).unsqueeze(-1)  # [N, K, 1]
-                m_cnt = m_e_f.sum(dim=1).clamp_min(1.0)  # [N, 1] (handles even duplicate topk_idx)
-                go_e = (go * m_e_f).sum(dim=1)  # [N, D]
-                gp_e = (g_pre * m_e_f).sum(dim=1) / m_cnt  # [N, d_ff]
-                uv_e = (u_val * m_e_f).sum(dim=1) / m_cnt  # [N, d_ff]
+            e_grid = torch.arange(n_experts, device=h.device, dtype=topk_idx.dtype).view(
+                n_experts, 1, 1
+            )
+            m_enk_bool = topk_idx.unsqueeze(0) == e_grid  # [E, N, K] bool
+            m_enk = m_enk_bool.to(dtype=h.dtype)
+            m_cnt = m_enk.sum(dim=2, keepdim=True).clamp_min(1.0)  # [E, N, 1]
+            m_enk_b4 = m_enk_bool.unsqueeze(-1)  # [E, N, K, 1] bool
 
-                sig_e = torch.sigmoid(gp_e)
-                silu_e = gp_e * sig_e
-                act_e = silu_e * uv_e
+            go_all = torch.where(m_enk_b4, go.unsqueeze(0), 0.0).sum(dim=2)  # [E, N, D]
+            gp_all = torch.where(m_enk_b4, g_pre.unsqueeze(0), 0.0).sum(dim=2) / m_cnt
+            uv_all = torch.where(m_enk_b4, u_val.unsqueeze(0), 0.0).sum(dim=2) / m_cnt
 
-                if grad_rw_d is not None:
-                    grad_rw_d[e] = torch.mm(act_e.T, go_e)
+            sig_all = torch.sigmoid(gp_all)
+            silu_all = gp_all * sig_all
+            act_all = silu_all * uv_all
 
-                if need_h or need_g or need_u:
-                    d_act = torch.mm(go_e, rw_d[e].T)
-                    d_uv = d_act * silu_e
-                    dsilu_e = sig_e * (1.0 + gp_e * (1.0 - sig_e))
-                    d_gp = d_act * uv_e * dsilu_e
+            if need_d:
+                grad_rw_d = torch.bmm(act_all.transpose(1, 2), go_all)
 
-                    if grad_h is not None:
-                        grad_h = grad_h + torch.mm(d_gp, rw_g[e].T) + torch.mm(d_uv, rw_u[e].T)
-                    if grad_rw_g is not None:
-                        grad_rw_g[e] = torch.mm(h.T, d_gp)
-                    if grad_rw_u is not None:
-                        grad_rw_u[e] = torch.mm(h.T, d_uv)
+            if need_h or need_g or need_u:
+                d_act = torch.bmm(go_all, rw_d.transpose(1, 2))
+                d_uv = d_act * silu_all
+                dsilu_all = sig_all * (1.0 + gp_all * (1.0 - sig_all))
+                d_gp = d_act * uv_all * dsilu_all
+                d_gu = torch.cat([d_gp, d_uv], dim=-1)  # [E, N, 2 * d_ff]
+
+                if need_h:
+                    rw_gu_t = torch.cat([rw_g, rw_u], dim=-1).transpose(1, 2)
+                    grad_h = torch.bmm(d_gu, rw_gu_t).sum(dim=0)
+
+                if need_g or need_u:
+                    h_bt = h.transpose(0, 1).unsqueeze(0).expand(n_experts, d_hid, n_assets)
+                    if need_g and need_u:
+                        grad_gu = torch.bmm(h_bt, d_gu)
+                        grad_rw_g = grad_gu[:, :, :d_ff].contiguous()
+                        grad_rw_u = grad_gu[:, :, d_ff:].contiguous()
+                    elif need_g:
+                        grad_rw_g = torch.bmm(h_bt, d_gp)
+                    else:
+                        grad_rw_u = torch.bmm(h_bt, d_uv)
 
         return grad_h, None, grad_rw_g, grad_rw_u, grad_rw_d
 

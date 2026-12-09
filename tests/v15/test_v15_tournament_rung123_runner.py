@@ -2377,7 +2377,7 @@ def test_p1_9_b7_quality_gates_pt_c_vs_pt_b_sft_c_mpiw_and_rl_seed44_gate() -> N
 # ---------------------------------------------------------------------------
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     scale_exp=st.integers(min_value=-30, max_value=30),
     n_blocks=st.sampled_from([4, 6, 8, 10]),
@@ -2402,7 +2402,7 @@ def test_prop_cscv_pbo_bounds_and_positive_scale_invariance(
     assert abs(res_base.median_logit - res_scaled.median_logit) <= 1e-12
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     shock_mult=st.floats(min_value=-1e4, max_value=1e4, allow_nan=False, allow_infinity=False),
     shock_add=st.floats(min_value=-1e3, max_value=1e3, allow_nan=False, allow_infinity=False),
@@ -2465,7 +2465,7 @@ def test_prop_zero_copy_store_exact_fm8_and_prefix_invariance(
     assert h_a == h_b
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     dec_days_before_1970=st.integers(min_value=1, max_value=10_000),
     lead_days=st.integers(min_value=1, max_value=10_000),
@@ -2497,7 +2497,7 @@ def test_prop_pre1970_unmatured_labels_never_leak(
     assert len(chunks) == 0
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     width=st.sampled_from([128, 256, 512, 768, 1024, 1280, 2048]),
     depth=st.integers(min_value=1, max_value=16),
@@ -2530,7 +2530,7 @@ def test_prop_vram_budget_never_underestimates_physical_fp32_activations(
     assert bud.within_hard_cap_42gib == (bud.slot_peak_vram_gib <= 42.0)
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(reported_k=st.integers(min_value=1, max_value=100))
 def test_prop_trial_ledger_forbids_all_post_hoc_k_shrinkage(reported_k: int) -> None:
     reg = CanonicalTournamentRegistry.build_canonical()
@@ -2542,7 +2542,7 @@ def test_prop_trial_ledger_forbids_all_post_hoc_k_shrinkage(reported_k: int) -> 
         assert ledger.assert_honest_k_denominator(reported_k) == reported_k
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     bad_parallel=st.one_of(
         st.integers(min_value=-10, max_value=0), st.integers(min_value=3, max_value=64)
@@ -2562,7 +2562,7 @@ def test_prop_max_parallel_hard_cap_always_fails_closed(bad_parallel: int) -> No
         )
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(offset_ns=st.integers(min_value=0, max_value=10 * 365 * NS_PER_DAY))
 def test_prop_mode_a_store_rejects_all_mode_b_timestamps(offset_ns: int) -> None:
     store = ZeroCopySessionStore(

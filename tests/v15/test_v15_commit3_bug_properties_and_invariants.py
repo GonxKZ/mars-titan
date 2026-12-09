@@ -110,9 +110,9 @@ FM8_US_STOCK = encode_fm8_partition_id(MarketId.US_EQ, InstrumentType.SINGLE_STO
 FM8_CN_STOCK = encode_fm8_partition_id(MarketId.CN_A, InstrumentType.SINGLE_STOCK_CN)
 FM8_CRYPTO_SPOT = encode_fm8_partition_id(MarketId.CRYPTO_24X7, InstrumentType.CRYPTO_SPOT)
 
-FAST_SETTINGS = settings(derandomize=True, max_examples=20, deadline=None)
-MED_SETTINGS = settings(derandomize=True, max_examples=10, deadline=None)
-HEAVY_SETTINGS = settings(derandomize=True, max_examples=5, deadline=None)
+FAST_SETTINGS = settings(derandomize=True, max_examples=20, deadline=None, database=None)
+MED_SETTINGS = settings(derandomize=True, max_examples=10, deadline=None, database=None)
+HEAVY_SETTINGS = settings(derandomize=True, max_examples=5, deadline=None, database=None)
 
 _CACHED_SOA_BRIDGE: rsb.V15RolloutSoABridge | None = None
 _CACHED_REG: trr.CanonicalTournamentRegistry | None = None

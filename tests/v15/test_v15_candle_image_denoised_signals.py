@@ -389,7 +389,7 @@ def test_exact_zero_prefix_truncation_invariance_cascade_and_renderer() -> None:
     assert (img_full[: t_cut + 1] - img_trunc).abs().max().item() == 0.0
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     t_len=st.integers(min_value=14, max_value=45),
     cut_frac=st.floats(min_value=0.3, max_value=0.8),
@@ -521,7 +521,7 @@ def test_exact_zero_fm8_cross_market_isolation_fwd_and_bwd() -> None:
         assert (g_base - g_mut).abs().max().item() == 0.0, f"FM-8 param grad bleed in {k}"
 
 
-@settings(max_examples=15, derandomize=True, deadline=None)
+@settings(max_examples=15, derandomize=True, deadline=None, database=None)
 @given(
     scale_cn=st.floats(min_value=0.05, max_value=50.0),
     shift_h=st.floats(min_value=-20.0, max_value=20.0),
@@ -606,7 +606,7 @@ def test_exact_price_scale_invariance_images_geometry_and_bridge(scale_factor: f
     assert (b1.hidden_out - b2.hidden_out).abs().max().item() <= 1e-6
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     scale_exp=st.floats(min_value=-6.0, max_value=6.0),
     w_bars=st.sampled_from([5, 20]),
@@ -733,7 +733,7 @@ def test_close_only_1926_era_zero_hallucinated_wicks_and_volume() -> None:
             assert p.grad.abs().max().item() == 0.0, f"Non-zero grad on ERA_ABSENT in {p_name}"
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     seed=st.integers(min_value=1, max_value=5000),
     close_only=st.booleans(),
@@ -1376,7 +1376,7 @@ def test_p1_1_ce_denoise_2_flat_bar_floor_suppresses_rounding_dust_and_micro_dri
         assert float(o_tiny.grad.detach().abs().max().item()) < 100.0
 
 
-@settings(max_examples=15, derandomize=True, deadline=None)
+@settings(max_examples=15, derandomize=True, deadline=None, database=None)
 @given(
     dust_bp=st.floats(min_value=1e-9, max_value=5e-7),
     price_scale=st.floats(min_value=1.0, max_value=1000.0),
@@ -1491,7 +1491,7 @@ def test_p1_3_close_only_1926_gap_and_rolling_left_pad_polarity() -> None:
     assert float(slot2.max().item()) <= 0.5 + 1e-6
 
 
-@settings(max_examples=15, derandomize=True, deadline=None)
+@settings(max_examples=15, derandomize=True, deadline=None, database=None)
 @given(gap_idx=st.integers(min_value=1, max_value=4))
 def test_hypothesis_p1_3_monotone_rising_close_only_never_negative(gap_idx: int) -> None:
     prices = [100.0 * (1.05**i) for i in range(7)]

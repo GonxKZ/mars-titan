@@ -288,9 +288,9 @@ def test_f04_sentinel_minus_one_rejected_everywhere(seed: int) -> None:
 
     torch.manual_seed(seed)
     # 1) align_by_asset_ids & MMARRSTitan._align_vector_by_asset_ids
-    prev_ids = torch.tensor([-1, 10, 20, (1 << 62) - 1], dtype=torch.int64)
+    prev_ids = torch.tensor([-1, 10, 20, 1 << 62], dtype=torch.int64)
     prev_vals = torch.tensor([777.0, 1.5, -2.5, 999.0], dtype=torch.float32)
-    cur_ids = torch.tensor([10, 99, -1, (1 << 62) - 1], dtype=torch.int64)
+    cur_ids = torch.tensor([10, 99, -1, 1 << 62], dtype=torch.int64)
     aligned, matched = align_by_asset_ids(cur_ids, prev_ids, prev_vals)
     assert matched.tolist() == [True, False, False, False]
     assert aligned.tolist() == pytest.approx([1.5, 0.0, 0.0, 0.0])
@@ -331,7 +331,7 @@ def test_f04_sentinel_minus_one_rejected_everywhere(seed: int) -> None:
         "last_h": torch.full((4, 4), 2.0, dtype=torch.float32),
     }
     rolled = s6._where_tree_step_gated(torch.tensor(False), new_d, old_d)
-    assert rolled["last_asset_ids"].tolist() == [10, 20, (1 << 62) - 1, (1 << 62) - 1]
+    assert rolled["last_asset_ids"].tolist() == [10, 20, 1 << 62, 1 << 62]
 
 
 # ---------------------------------------------------------------------------

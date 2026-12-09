@@ -136,12 +136,8 @@ def test_rmt_mp_denoise_zero_future_mutation_drift(method: str, exclude_current:
     assert r_base.n_signal_factors == r_mut.n_signal_factors
 
     # Also verify full-rank rolling causal feature matrix denoiser has 0.000e+00 future drift
-    feat_base = rmt_denoise_feature_matrix_causal_fp64(
-        base, window=80, min_obs=40, method=method
-    )
-    feat_mut = rmt_denoise_feature_matrix_causal_fp64(
-        mut, window=80, min_obs=40, method=method
-    )
+    feat_base = rmt_denoise_feature_matrix_causal_fp64(base, window=80, min_obs=40, method=method)
+    feat_mut = rmt_denoise_feature_matrix_causal_fp64(mut, window=80, min_obs=40, method=method)
     assert feat_base.shape == base.shape
     assert _max_abs_diff_exact(feat_base[: t_split + 1], feat_mut[: t_split + 1]) == 0.0
 
@@ -256,9 +252,7 @@ def test_stale_quotes_and_roll_bounce_zero_future_mutation_drift() -> None:
         == 0.0
     )
     assert (
-        _max_abs_diff_exact(
-            rb_base.lag1_autocov[: t_split + 1], rb_mut.lag1_autocov[: t_split + 1]
-        )
+        _max_abs_diff_exact(rb_base.lag1_autocov[: t_split + 1], rb_mut.lag1_autocov[: t_split + 1])
         == 0.0
     )
 
@@ -299,8 +293,9 @@ def test_rmt_mp_rank3_spectral_recovery_psd_and_trace_preservation() -> None:
         # Top-3 factor eigenvalues recovered cleanly (> lambda_+) and bulk shrunk < lambda_+
         assert np.all(res.denoised_eigenvalues[:3] > res.lambda_plus)
         assert float(np.max(res.denoised_eigenvalues[3:])) < res.lambda_plus
-        rel_spike_err = np.abs(res.denoised_eigenvalues[:3] - res.raw_eigenvalues[:3]) / (
-            res.raw_eigenvalues[:3]
+        rel_spike_err = (
+            np.abs(res.denoised_eigenvalues[:3] - res.raw_eigenvalues[:3])
+            / (res.raw_eigenvalues[:3])
         )
         assert float(np.max(rel_spike_err)) < 0.08
 
@@ -1514,9 +1509,9 @@ def test_p0_17_shuffled_validation_and_panel_identity_boundaries_fail_closed() -
     )
     stacked_y = 0.35 * stacked_x[:, 1] + 0.70 * rng.normal(0.0, 1.0, size=stacked_sess.size)
     with pytest.raises(ValueError, match="requires explicit asset_ids"):
-        ZeroNoisePurifierPipelineV15(
-            gate_config=cfg, allow_anonymous_single_asset=True
-        ).fit_purged(stacked_x, stacked_y, stacked_sess, val_start_session=130)
+        ZeroNoisePurifierPipelineV15(gate_config=cfg, allow_anonymous_single_asset=True).fit_purged(
+            stacked_x, stacked_y, stacked_sess, val_start_session=130
+        )
 
     # WITH asset_ids, asset 10 (~1.0) and asset 20 (~1000.0) are isolated with 0.0 cross-asset bleed
     pipe_2d = ZeroNoisePurifierPipelineV15(
@@ -1562,9 +1557,9 @@ def test_p0_17_shuffled_validation_and_panel_identity_boundaries_fail_closed() -
     sess_3d = np.arange(80, dtype=np.int64)
     aids_3d_ok = np.array([1, 2, 3, 4], dtype=np.int64)
     with pytest.raises(ValueError, match="requires explicit asset_ids"):
-        ZeroNoisePurifierPipelineV15(
-            gate_config=cfg, allow_anonymous_single_asset=True
-        ).fit_purged(x_3d, y_3d, sess_3d, val_start_session=60)
+        ZeroNoisePurifierPipelineV15(gate_config=cfg, allow_anonymous_single_asset=True).fit_purged(
+            x_3d, y_3d, sess_3d, val_start_session=60
+        )
 
     pipe_3d = ZeroNoisePurifierPipelineV15(gate_config=cfg)
     pipe_3d.fit_purged(x_3d, y_3d, sess_3d, val_start_session=60, asset_ids=aids_3d_ok)
@@ -1592,9 +1587,7 @@ def test_p0_17_shuffled_validation_and_panel_identity_boundaries_fail_closed() -
     x_rep = x_3d.copy()
     x_rep[:40, 0, :] = 1.0 + rng.normal(0.0, 0.05, size=(40, 2))
     x_rep[40:, 0, :] = 1000.0 + rng.normal(0.0, 0.05, size=(40, 2))
-    pipe_reset = ZeroNoisePurifierPipelineV15(
-        gate_config=cfg, on_3d_identity_change="reset"
-    )
+    pipe_reset = ZeroNoisePurifierPipelineV15(gate_config=cfg, on_3d_identity_change="reset")
     pipe_reset.fit_purged(x_rep, y_3d, sess_3d, val_start_session=60, asset_ids=aids_swap)
     out_rep_base = pipe_reset.transform_causal(x_rep, session_ids=sess_3d, asset_ids=aids_swap)
     x_rep_mut = x_rep.copy()
@@ -1854,7 +1847,7 @@ def test_p1_22_future_mutation_probe_detects_finite_to_inf_and_opposite_inf_flip
 # ---------------------------------------------------------------------------
 
 
-@settings(derandomize=True, max_examples=40, deadline=None)
+@settings(derandomize=True, max_examples=40, deadline=None, database=None)
 @given(
     t_len=st.integers(min_value=6, max_value=18),
     inv_idx=st.integers(min_value=0, max_value=16),
@@ -1920,7 +1913,7 @@ def test_prop_p0_17_clock_monotonicity_uint64_nat_and_padding_sentinel_rejection
         )
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     t_len=st.integers(min_value=12, max_value=24),
     split_frac=st.floats(min_value=0.30, max_value=0.70),
@@ -1981,7 +1974,7 @@ def test_prop_p0_17_asset_identity_reset_and_causal_zero_bleed(
     assert _max_abs_diff_exact(res_base[: k + 1], res_fut[: k + 1]) == 0.0
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     t_len=st.integers(min_value=5, max_value=14),
     n_assets=st.integers(min_value=2, max_value=16),
@@ -2022,7 +2015,7 @@ def test_prop_p1_19_rmt_centered_df_mass_psd_full_rank_trace_and_shift_scale_inv
     assert float(np.max(np.abs(res.corr_denoised - res_aff.corr_denoised))) <= 1e-9
 
 
-@settings(derandomize=True, max_examples=40, deadline=None)
+@settings(derandomize=True, max_examples=40, deadline=None, database=None)
 @given(
     n_obs=st.integers(min_value=16, max_value=36),
     exp_pow2=st.integers(min_value=-1074, max_value=950),
@@ -2078,7 +2071,7 @@ def test_prop_p1_20_kpss_adf_full_ieee_scale_subnormal_to_huge_and_shift_invaria
     assert adf_test_fp64(np.full(n_obs, c_val), fixed_lag=1, regression=regression).t_stat == 0.0
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     era_mkt_h=st.sampled_from(
         [
@@ -2249,7 +2242,7 @@ def test_prop_p1_21_empirical_coverage_bounds_seal_tamper_and_downsampling(
     assert not tampered.is_verifier_authenticated(expected_key=(era, mkt, dom, h_code))
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     token=st.sampled_from(
         [
@@ -2293,7 +2286,7 @@ def test_prop_pass1a_p1_1_horizon_alias_idempotence_and_pre1992_closure(token: o
             )
 
 
-@settings(derandomize=True, max_examples=32, deadline=None)
+@settings(derandomize=True, max_examples=32, deadline=None, database=None)
 @given(
     cls_base=st.sampled_from(["finite", "nan", "posinf", "neginf"]),
     cls_mut=st.sampled_from(["finite", "nan", "posinf", "neginf"]),
@@ -2329,7 +2322,7 @@ def test_prop_p1_22_ieee_special_value_probe_all_16_class_pairs(
         assert drifts[0] == 0.0
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     d_val=st.floats(min_value=0.0, max_value=1.0),
     t_len=st.integers(min_value=14, max_value=28),
@@ -2372,7 +2365,7 @@ def test_prop_ffd_homogeneity_d0_d1_and_causal_prefix_invariance(
     assert _max_abs_diff_exact(f_base[: t_cut + 1], f_fut[: t_cut + 1]) == 0.0
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     t_len=st.integers(min_value=14, max_value=24),
     window=st.integers(min_value=5, max_value=9),
@@ -2421,7 +2414,7 @@ def test_prop_hampel_affine_equivariance_and_soft_clip_bounds(
         ) > 0.0
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     t_len=st.integers(min_value=12, max_value=28),
     flat_pos=st.integers(min_value=2, max_value=20),
@@ -2460,20 +2453,22 @@ def test_prop_stale_quote_and_roll_bounce_algebraic_bounds_and_causality(
     fin_sp = np.isfinite(roll.effective_spread)
     if bool(np.any(fin_sp)):
         assert bool(np.all(roll.effective_spread[fin_sp] >= 0.0))
-        assert float(
-            np.max(
-                np.abs(
-                    roll.bounce_half_spread[fin_sp] - 0.5 * roll.effective_spread[fin_sp]
+        assert (
+            float(
+                np.max(
+                    np.abs(roll.bounce_half_spread[fin_sp] - 0.5 * roll.effective_spread[fin_sp])
                 )
             )
-        ) <= 1e-15
+            <= 1e-15
+        )
     fin_sh = np.isfinite(roll.noise_variance_share)
     if bool(np.any(fin_sh)):
         assert bool(np.all(roll.noise_variance_share[fin_sh] >= 0.0))
         assert bool(np.all(roll.noise_variance_share[fin_sh] <= 1.0))
     roll_fut = estimate_roll_bid_ask_bounce_causal_fp64(px_fut, window=6, min_obs=4)
-    assert _max_abs_diff_exact(
-        roll.effective_spread[: t_cut + 1], roll_fut.effective_spread[: t_cut + 1]
-    ) == 0.0
-
-
+    assert (
+        _max_abs_diff_exact(
+            roll.effective_spread[: t_cut + 1], roll_fut.effective_spread[: t_cut + 1]
+        )
+        == 0.0
+    )

@@ -2116,7 +2116,7 @@ def test_prop_prefix_causality_and_fp64_identities_hypothesis(market: str) -> No
     from hypothesis import given, settings
     from hypothesis import strategies as st
 
-    @settings(derandomize=True, max_examples=12, deadline=None)
+    @settings(derandomize=True, max_examples=12, deadline=None, database=None)
     @given(
         seed=st.integers(min_value=1, max_value=10_000),
         scale_exp=st.integers(min_value=-3, max_value=5),
@@ -2221,7 +2221,7 @@ def test_prop_duckdb_permutation_and_jump_parity_hypothesis(tmp_path: Path) -> N
     from hypothesis import given, settings
     from hypothesis import strategies as st
 
-    @settings(derandomize=True, max_examples=15, deadline=None)
+    @settings(derandomize=True, max_examples=15, deadline=None, database=None)
     @given(
         seed=st.integers(min_value=1, max_value=50_000),
         jump_idx=st.integers(min_value=2, max_value=12),
@@ -2339,7 +2339,7 @@ def test_prop_daily_tod_append_invariance_and_mode_a_boundary_hypothesis() -> No
         "US", iso_to_epoch_day("2023-03-01"), iso_to_epoch_day("2023-05-01")
     )[:30]
 
-    @settings(derandomize=True, max_examples=15, deadline=None)
+    @settings(derandomize=True, max_examples=15, deadline=None, database=None)
     @given(
         seed=st.integers(min_value=1, max_value=20_000),
         extra_days=st.integers(min_value=1, max_value=6),
@@ -2380,7 +2380,7 @@ def test_prop_daily_tod_append_invariance_and_mode_a_boundary_hypothesis() -> No
     _check_tod()
 
     # 3. Mode A boundary & malformed bar-end duration property (P0-4)
-    @settings(derandomize=True, max_examples=20, deadline=None)
+    @settings(derandomize=True, max_examples=20, deadline=None, database=None)
     @given(
         bad_dur_ms=st.integers(min_value=-5000, max_value=120_000).filter(
             lambda x: x not in (59_999, 60_000)
@@ -3379,7 +3379,7 @@ def test_prop_pass2c_multi_rg_numpy_duckdb_parity_and_dup_jump_hypothesis(tmp_pa
     from hypothesis import given, settings
     from hypothesis import strategies as st
 
-    @settings(derandomize=True, max_examples=12, deadline=None)
+    @settings(derandomize=True, max_examples=12, deadline=None, database=None)
     @given(
         seed=st.integers(min_value=1, max_value=30_000),
         n_rgs=st.integers(min_value=2, max_value=4),
@@ -3500,7 +3500,7 @@ def test_prop_pass2c_crypto_truncation_all_cols_and_strict_lt_tod_hypothesis() -
 
     from mars_titan.v15.data_pipeline.intraday_1m_rescue import session_open_ts_ns
 
-    @settings(derandomize=True, max_examples=12, deadline=None)
+    @settings(derandomize=True, max_examples=12, deadline=None, database=None)
     @given(
         seed=st.integers(min_value=1, max_value=20_000),
         cutoff=st.integers(min_value=5, max_value=45),
@@ -3552,7 +3552,7 @@ def test_prop_pass2c_crypto_truncation_all_cols_and_strict_lt_tod_hypothesis() -
     _check()
 
     # Universal strict `<` Crypto TOD clock property across arbitrary consecutive/gapped UTC days
-    @settings(derandomize=True, max_examples=12, deadline=None)
+    @settings(derandomize=True, max_examples=12, deadline=None, database=None)
     @given(
         n_days=st.integers(min_value=4, max_value=10),
         gap_at=st.integers(min_value=1, max_value=8),
@@ -4449,7 +4449,7 @@ def test_prop_pass3c_canonical_order_and_boundary_attribution_hypothesis(tmp_pat
     t_1559 = int(dt.datetime.fromisoformat(f"{d_iso}T19:59:00+00:00").timestamp()) * 1_000_000_000
     case_counter = [0]
 
-    @settings(derandomize=True, max_examples=12, deadline=None)
+    @settings(derandomize=True, max_examples=12, deadline=None, database=None)
     @given(
         perm=st.permutations(["A", "B", "C", "D"]),
         prices=st.lists(
@@ -4508,7 +4508,7 @@ def test_prop_pass3c_midnight_tod_sparse_rollup_and_mode_b_isolation_hypothesis(
     from hypothesis import given, settings
     from hypothesis import strategies as st
 
-    @settings(derandomize=True, max_examples=12, deadline=None)
+    @settings(derandomize=True, max_examples=12, deadline=None, database=None)
     @given(
         first_vol=st.one_of(
             st.floats(min_value=1e-12, max_value=1e-8, allow_nan=False, allow_infinity=False),
@@ -4553,7 +4553,7 @@ def test_prop_pass3c_midnight_tod_sparse_rollup_and_mode_b_isolation_hypothesis(
 
     _check_midnight_inv()
 
-    @settings(derandomize=True, max_examples=12, deadline=None)
+    @settings(derandomize=True, max_examples=12, deadline=None, database=None)
     @given(
         early_slots=st.lists(
             st.integers(min_value=0, max_value=3), min_size=1, max_size=3, unique=True
@@ -5267,7 +5267,7 @@ def test_prop_pass4c_default_rollup_gap_tod_and_multichunk_duckdb_hypothesis(
     from mars_titan.v15.data_pipeline.intraday_1m_rescue import _rescue_single_1m_parquet_duckdb
 
     # Property 1: Default causal_multiscale_rollup (session_complete=None) never backdates bkt 0!
-    @settings(derandomize=True, max_examples=12, deadline=None)
+    @settings(derandomize=True, max_examples=12, deadline=None, database=None)
     @given(
         early_slots=st.lists(
             st.integers(min_value=0, max_value=3), min_size=1, max_size=3, unique=True
@@ -5316,7 +5316,7 @@ def test_prop_pass4c_default_rollup_gap_tod_and_multichunk_duckdb_hypothesis(
     t_0930 = int(dt.datetime.fromisoformat(f"{d_iso}T13:30:00+00:00").timestamp()) * 1_000_000_000
     t_1559 = int(dt.datetime.fromisoformat(f"{d_iso}T19:59:00+00:00").timestamp()) * 1_000_000_000
 
-    @settings(derandomize=True, max_examples=12, deadline=None)
+    @settings(derandomize=True, max_examples=12, deadline=None, database=None)
     @given(
         pxs=st.lists(
             st.floats(min_value=10.0, max_value=500.0, allow_nan=False, allow_infinity=False),

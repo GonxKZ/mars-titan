@@ -42,6 +42,8 @@ from .frontier_modules_sota import (
     MissingnessAwareSetModalityFusion,
     ObservedSlotEncoder,
     PolarAlphaHead,
+    _resolve_modality_mask_bool_zero_sync,
+    align_by_asset_ids,
 )
 from .granular_heads import MultiHorizonGranularHead
 from .hypergraph_hrr import (
@@ -76,10 +78,17 @@ class _FM8BoundHeadProxy(nn.Module):
     keys when used transiently inside `MMARRSTitan.forward_session`.
     """
 
-    def __init__(self, head: MultiHorizonGranularHead, fm8_ids: torch.Tensor) -> None:
+    def __init__(
+        self,
+        head: MultiHorizonGranularHead,
+        fm8_ids: torch.Tensor,
+        *,
+        single_part_legacy_parity: bool = True,
+    ) -> None:
         super().__init__()
         object.__setattr__(self, "_head", head)
         object.__setattr__(self, "_fm8_ids", fm8_ids)
+        object.__setattr__(self, "_single_part_legacy_parity", bool(single_part_legacy_parity))
         self.training = bool(head.training)
 
     def forward(
@@ -90,11 +99,12 @@ class _FM8BoundHeadProxy(nn.Module):
         fm8_partition_ids: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         pids = self._fm8_ids if fm8_partition_ids is None else fm8_partition_ids
+        sp_parity = bool(object.__getattribute__(self, "_single_part_legacy_parity"))
         return self._head(
             h,
             exposures=exposures,
             fm8_partition_ids=pids,
-            single_part_legacy_parity=True,
+            single_part_legacy_parity=sp_parity,
         )
 
     def train(self, mode: bool = True) -> _FM8BoundHeadProxy:
@@ -202,10 +212,65 @@ class _FM8BoundHeadProxy(nn.Module):
         return getattr(head, name)
 
     def __deepcopy__(self, memo: dict[int, object]) -> _FM8BoundHeadProxy:
-        return _FM8BoundHeadProxy(copy.deepcopy(self._head, memo), self._fm8_ids.clone())
+        sp_parity = bool(object.__getattribute__(self, "_single_part_legacy_parity"))
+        return _FM8BoundHeadProxy(
+            copy.deepcopy(self._head, memo),
+            self._fm8_ids.clone(),
+            single_part_legacy_parity=sp_parity,
+        )
 
     def __reduce__(self) -> tuple[object, tuple[object, object]]:
         return (_FM8BoundHeadProxy, (self._head, self._fm8_ids))
+
+
+class _FM8BoundVerifierProxy(nn.Module):
+    """Zero-sync `nn.Module` wrapper binding `fm8_partition_ids` on `FinancialEnergyVerifier`."""
+
+    def __init__(self, verifier: FinancialEnergyVerifier, fm8_ids: torch.Tensor) -> None:
+        super().__init__()
+        object.__setattr__(self, "_verifier", verifier)
+        object.__setattr__(self, "_fm8_ids", fm8_ids)
+        self.training = bool(verifier.training)
+
+    def forward(
+        self,
+        pred: dict[str, torch.Tensor],
+        *,
+        exposures: torch.Tensor | None = None,
+        ood_energy: torch.Tensor | None = None,
+        horizon_mask: torch.Tensor | None = None,
+        fm8_partition_ids: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        pids = self._fm8_ids if fm8_partition_ids is None else fm8_partition_ids
+        return self._verifier(
+            pred,
+            exposures=exposures,
+            ood_energy=ood_energy,
+            horizon_mask=horizon_mask,
+            fm8_partition_ids=pids,
+        )
+
+    def __getattr__(self, name: str) -> object:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        try:
+            ver = object.__getattribute__(self, "_verifier")
+        except AttributeError as exc:
+            raise AttributeError(name) from exc
+        return getattr(ver, name)
+
+    def __deepcopy__(self, memo: dict[int, object]) -> _FM8BoundVerifierProxy:
+        return _FM8BoundVerifierProxy(copy.deepcopy(self._verifier, memo), self._fm8_ids.clone())
+
+
+def _align_prev_state_by_asset_ids(
+    prev_state: torch.Tensor,
+    prev_asset_ids: torch.Tensor,
+    cur_asset_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Zero-sync 1D/2D state alignment by 62-bit `asset_uid in [0, (1 << 62) - 1]` (`CX-06`)."""
+    aligned, _ = align_by_asset_ids(cur_asset_ids, prev_asset_ids, prev_state)
+    return aligned
 
 
 # Mapeo de los IDs canónicos de Familia 3 en `tfm_catalog.py` a `VARIATION_REGISTRY`
@@ -675,10 +740,12 @@ class MMARRSTitan(nn.Module):
         v_sorted = prev_vec[sort_idx]
         pos = torch.searchsorted(p_sorted, c_ids)
         pos_safe = pos.clamp(max=p_sorted.shape[0] - 1)
+        p_real = (p_sorted >= 0) & (p_sorted < _ASSET_ID_SENTINEL)
         matched = (
             (c_ids >= 0)
-            & (c_ids < ((1 << 62) - 1))
+            & (c_ids < _ASSET_ID_SENTINEL)
             & (pos < p_sorted.shape[0])
+            & p_real[pos_safe]
             & (p_sorted[pos_safe] == c_ids)
         )
         return torch.where(matched, v_sorted[pos_safe], torch.zeros_like(v_sorted[pos_safe]))
@@ -707,11 +774,25 @@ class MMARRSTitan(nn.Module):
         present_row_mask: torch.Tensor | None = None,
         active_cols: torch.Tensor | None = None,
         fm8_partition_ids: torch.Tensor | None = None,
+        single_part_legacy_parity: bool = True,
     ) -> torch.Tensor:
         """Higiene transversal sin syncs: canal dual [z, g_rank] v2 o rango gaussiano/zscore v1."""
         is_fin = torch.isfinite(x)
+        vp_row: torch.Tensor | None = None
+        ps_row: torch.Tensor | None = None
+        if fm8_partition_ids is not None and x.shape[0] > 0:
+            from .granular_heads import _prepare_fm8_buckets
+
+            _, vp_row, ps_row = _prepare_fm8_buckets(fm8_partition_ids, int(x.shape[0]), x.device)
         if present_row_mask is not None:
-            row_m = present_row_mask.to(device=x.device, dtype=torch.bool).unsqueeze(-1)
+            row_m: torch.Tensor | None = present_row_mask.to(
+                device=x.device, dtype=torch.bool
+            ).unsqueeze(-1)
+            if vp_row is not None:
+                row_m = row_m & vp_row.unsqueeze(-1)
+            valid_mask = is_fin & row_m
+        elif vp_row is not None:
+            row_m = vp_row.unsqueeze(-1)
             valid_mask = is_fin & row_m
         else:
             row_m = None
@@ -765,20 +846,23 @@ class MMARRSTitan(nn.Module):
                 _z_part = fm8_partitioned_zscore_clip(
                     clean, fm8_partition_ids=fm8_partition_ids, mask=valid_mask, clip_val=8.0
                 )
-                _p_dev = fm8_partition_ids.to(device=clean.device)
-                _p_single = (_p_dev == _p_dev[0]).all()
-                _z_single = fused_cross_sectional_zscore_clip(
-                    torch.where(_p_single, clean, torch.zeros_like(clean)),
-                    clip_val=8.0,
-                    use_triton=True,
-                )
-                clean = torch.where(_p_single, _z_single, _z_part)
+                if single_part_legacy_parity and vp_row is not None and ps_row is not None:
+                    _p_single = vp_row.all() & (ps_row == ps_row[:1]).all()
+                    _z_single = fused_cross_sectional_zscore_clip(
+                        torch.where(_p_single, clean, torch.zeros_like(clean)),
+                        clip_val=8.0,
+                        use_triton=True,
+                    )
+                    clean = torch.where(_p_single, _z_single, _z_part)
+                else:
+                    clean = _z_part
             else:
                 clean = fused_cross_sectional_zscore_clip(clean, clip_val=8.0, use_triton=True)
             if row_m is not None:
                 clean = torch.where(valid_mask, clean, torch.zeros_like(clean))
         if preserve_nonfinite:
-            clean = torch.where(is_fin, clean, x)
+            keep_nf2 = ((~is_fin) & row_m) if row_m is not None else (~is_fin)
+            clean = torch.where(keep_nf2, x, clean)
         return clean
 
     def _encode_modalities(
@@ -787,25 +871,35 @@ class MMARRSTitan(nn.Module):
         *,
         fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Codifica las 5 modalidades + precios con aislamiento seguro ante ausentes."""
+        """Codifica las 5 modalidades + precios con aislamiento seguro ante ausentes (`CX-01`)."""
         prices_raw = batch["prices"]
         n_assets = prices_raw.shape[0]
         device, dtype = prices_raw.device, prices_raw.dtype
         c = self.config
+        explicit_batch_fm8 = isinstance(batch.get("fm8_partition_ids"), torch.Tensor) or isinstance(
+            batch.get("fm8_partition_id"), torch.Tensor
+        )
+        single_part_legacy_parity = not explicit_batch_fm8
 
-        mask = batch.get("modality_mask")
-        if mask is None:
-            mask = torch.ones((n_assets, 5), device=device, dtype=dtype)
+        raw_mode = batch.get("modality_mask_mode", "auto")
+        mm_mode = str(raw_mode) if isinstance(raw_mode, str) else "auto"
+        mask_raw = batch.get("modality_mask")
+        if mask_raw is None:
             mask_bool = torch.ones((n_assets, 5), device=device, dtype=torch.bool)
-        elif mask.dtype in (torch.int8, torch.int16, torch.int32, torch.int64):
-            # F-10: Preserve STALE_PIT == 0 for signed-int tri-state EraTag masks {-1, 0, +1}
-            m_i = mask.to(device=device)
-            is_tri = (m_i < 0).any()
-            mask_bool = torch.where(is_tri, m_i >= 0, m_i > 0)
-            mask = mask_bool.to(dtype=dtype)
         else:
-            mask = mask.to(device=device, dtype=dtype)
-            mask_bool = mask > 0.5
+            mask_bool_full = _resolve_modality_mask_bool_zero_sync(
+                mask_raw, device=device, calc_dt=dtype, mode=mm_mode
+            )
+            if mask_bool_full.ndim == 2 and int(mask_bool_full.shape[1]) == 6:
+                mask_bool = mask_bool_full[:, :5]
+            else:
+                mask_bool = mask_bool_full
+        if fm8_partition_ids is not None and n_assets > 0:
+            from .granular_heads import _prepare_fm8_buckets
+
+            _, vp_m, _ = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+            mask_bool = mask_bool & vp_m.unsqueeze(-1)
+        mask = mask_bool.to(dtype=dtype)
 
         def _get(key: str, dim: int) -> torch.Tensor:
             val = batch.get(key)
@@ -817,13 +911,20 @@ class MMARRSTitan(nn.Module):
         # Preservar NaN en precios presentes (`SessionHealthGate`), aislando ausentes (`mask==0`)
         prices_t = prices_raw.to(device=device, dtype=dtype)
         prices_masked = torch.where(mask_bool[:, 0:1], prices_t, torch.zeros_like(prices_t))
-        pp_kw = {"fm8_partition_ids": fm8_partition_ids} if fm8_partition_ids is not None else {}
+        pp_kw: dict[str, object] = (
+            {
+                "fm8_partition_ids": fm8_partition_ids,
+                "single_part_legacy_parity": single_part_legacy_parity,
+            }
+            if fm8_partition_ids is not None
+            else {}
+        )
         prices_in = self._preprocess_cross_section(
             prices_masked,
             apply_gaussian_rank=True,
             preserve_nonfinite=True,
             present_row_mask=mask_bool[:, 0] if c.use_dual_level_rank_input else None,
-            **pp_kw,
+            **pp_kw,  # type: ignore[arg-type]
         )
         if isinstance(self.enc_fundamentals, ObservedSlotEncoder):
             f_raw = batch.get("fundamentals")
@@ -842,7 +943,7 @@ class MMARRSTitan(nn.Module):
                 fund_masked,
                 apply_gaussian_rank=True,
                 present_row_mask=mask_bool[:, 1],
-                **pp_kw,
+                **pp_kw,  # type: ignore[arg-type]
             )
         # Macro es constante entre activos en la sesión -> NO aplicar rango gaussiano transversal
         if isinstance(self.enc_macro, ObservedSlotEncoder):
@@ -856,9 +957,12 @@ class MMARRSTitan(nn.Module):
                     torch.zeros((n_assets, c.macro_dim), device=device, dtype=dtype),
                 )
         else:
-            macro_in = _get("macro", c.macro_dim)
-        news_in = _get("news", c.news_dim)
-        charts_in = _get("charts", c.charts_dim)
+            macro_raw = _get("macro", c.macro_dim)
+            macro_in = torch.where(mask_bool[:, 2:3], macro_raw, torch.zeros_like(macro_raw))
+        news_raw = _get("news", c.news_dim)
+        news_in = torch.where(mask_bool[:, 3:4], news_raw, torch.zeros_like(news_raw))
+        charts_raw = _get("charts", c.charts_dim)
+        charts_in = torch.where(mask_bool[:, 4:5], charts_raw, torch.zeros_like(charts_raw))
 
         m0 = self.enc_prices(prices_in)
         m1 = self.enc_fundamentals(fund_in)
@@ -899,6 +1003,10 @@ class MMARRSTitan(nn.Module):
             and v15_factors is not None
             and bool(getattr(v15_factor_bridge, "enabled", True))
         )
+        explicit_batch_fm8 = isinstance(batch.get("fm8_partition_ids"), torch.Tensor) or isinstance(
+            batch.get("fm8_partition_id"), torch.Tensor
+        )
+        single_part_parity = not explicit_batch_fm8
         v15_fm8_ids: torch.Tensor | None = None
         if v15_active or v15_bridge_active:
             from mars_titan.v15.tier_b.intra_family_deep_coupling import (
@@ -925,6 +1033,11 @@ class MMARRSTitan(nn.Module):
         n_assets = mod_tokens.shape[0]
         device, dtype = mod_tokens.device, mod_tokens.dtype
         c = self.config
+        vp_sess: torch.Tensor | None = None
+        if v15_fm8_ids is not None and n_assets > 0:
+            from .granular_heads import _prepare_fm8_buckets
+
+            _, vp_sess, _ = _prepare_fm8_buckets(v15_fm8_ids, n_assets, device)
 
         phys_raw = batch.get("physics_v4")
         if phys_raw is None:
@@ -938,14 +1051,40 @@ class MMARRSTitan(nn.Module):
             p_cols = batch.get("physics_rank_cols")
             if not isinstance(p_cols, torch.Tensor):
                 p_cols = getattr(self, "_physics_rank_cols", None)
-            phys_kw = {"fm8_partition_ids": v15_fm8_ids} if v15_fm8_ids is not None else {}
+            mm_for_phys = batch.get("modality_mask")
+            phys_row_mask: torch.Tensor | None = None
+            if (
+                isinstance(mm_for_phys, torch.Tensor)
+                and mm_for_phys.ndim == 2
+                and int(mm_for_phys.shape[0]) == n_assets
+                and int(mm_for_phys.shape[1]) == 6
+            ):
+                raw_mode_p = batch.get("modality_mask_mode", "auto")
+                mm_mode_p = str(raw_mode_p) if isinstance(raw_mode_p, str) else "auto"
+                phys_row_mask = _resolve_modality_mask_bool_zero_sync(
+                    mm_for_phys[:, 5], device=device, calc_dt=dtype, mode=mm_mode_p
+                )
+            phys_t = phys_raw.to(device=device, dtype=dtype)
+            if phys_row_mask is not None:
+                phys_t = torch.where(phys_row_mask.unsqueeze(-1), phys_t, torch.zeros_like(phys_t))
+            phys_kw: dict[str, object] = (
+                {
+                    "fm8_partition_ids": v15_fm8_ids,
+                    "single_part_legacy_parity": single_part_parity,
+                }
+                if v15_fm8_ids is not None
+                else {}
+            )
             phys_in = self._preprocess_cross_section(
-                phys_raw.to(device=device, dtype=dtype),
+                phys_t,
                 apply_gaussian_rank=True,
+                present_row_mask=phys_row_mask,
                 active_cols=p_cols,
-                **phys_kw,
+                **phys_kw,  # type: ignore[arg-type]
             )
         phys_emb = self.enc_physics(phys_in)
+        if vp_sess is not None:
+            phys_emb = torch.where(vp_sess.unsqueeze(-1), phys_emb, torch.zeros_like(phys_emb))
 
         ctx = batch.get("high_snr_context")
         if ctx is None:
@@ -953,6 +1092,8 @@ class MMARRSTitan(nn.Module):
         else:
             ctx = ctx.to(device=device, dtype=dtype)
             ctx = torch.where(torch.isfinite(ctx), ctx, torch.zeros_like(ctx))
+            if vp_sess is not None:
+                ctx = torch.where(vp_sess.unsqueeze(-1), ctx, torch.zeros_like(ctx))
 
         regime_vec = batch.get("regime_vec")
         if regime_vec is None:
@@ -980,10 +1121,13 @@ class MMARRSTitan(nn.Module):
                     (csum_b / ccnt_b.clamp_min(1.0))[ps_r].to(dtype=dtype),
                     torch.zeros_like(ctx),
                 )
-                single_p = ((ccnt_b.squeeze(-1) > 0.5).sum() <= 1) & vp_r.all()
-                regime_vec = torch.where(
-                    single_p, ctx.mean(dim=0).unsqueeze(0).expand_as(ctx), reg_fm8
-                )
+                if single_part_parity:
+                    single_p = ((ccnt_b.squeeze(-1) > 0.5).sum() <= 1) & vp_r.all()
+                    regime_vec = torch.where(
+                        single_p, ctx.mean(dim=0).unsqueeze(0).expand_as(ctx), reg_fm8
+                    )
+                else:
+                    regime_vec = reg_fm8
             else:
                 regime_vec = ctx.mean(dim=0)
         else:
@@ -1075,6 +1219,8 @@ class MMARRSTitan(nn.Module):
         # Bypass técnico TabM (P1-1) + z-score clip Blackwell (P0-7)
         if self.enc_tabm_skip is not None:
             x0 = x0 + self.enc_tabm_skip(torch.cat([prices_in, phys_in], dim=-1))
+        if vp_sess is not None:
+            x0 = torch.where(vp_sess.unsqueeze(-1), x0, torch.zeros_like(x0))
         if c.use_fused_blackwell_kernels and n_assets >= 2:
             if v15_fm8_ids is not None:
                 from mars_titan.v15.tier_b.intra_family_deep_coupling import (
@@ -1082,16 +1228,22 @@ class MMARRSTitan(nn.Module):
                 )
 
                 _z_part = fm8_partitioned_zscore_clip(
-                    x0, fm8_partition_ids=v15_fm8_ids, clip_val=8.0
-                )
-                _p_dev = v15_fm8_ids.to(device=x0.device)
-                _p_single = (_p_dev == _p_dev[0]).all()
-                _z_single = fused_cross_sectional_zscore_clip(
-                    torch.where(_p_single, x0, torch.zeros_like(x0)),
+                    x0,
+                    fm8_partition_ids=v15_fm8_ids,
+                    mask=vp_sess.unsqueeze(-1) if vp_sess is not None else None,
                     clip_val=8.0,
-                    use_triton=True,
                 )
-                x0 = x0 + 0.05 * torch.where(_p_single, _z_single, _z_part)
+                if single_part_parity and vp_sess is not None:
+                    _p_dev = v15_fm8_ids.to(device=x0.device)
+                    _p_single = vp_sess.all() & (_p_dev == _p_dev[:1]).all()
+                    _z_single = fused_cross_sectional_zscore_clip(
+                        torch.where(_p_single, x0, torch.zeros_like(x0)),
+                        clip_val=8.0,
+                        use_triton=True,
+                    )
+                    x0 = x0 + 0.05 * torch.where(_p_single, _z_single, _z_part)
+                else:
+                    x0 = x0 + 0.05 * _z_part
             else:
                 x0 = x0 + 0.05 * fused_cross_sectional_zscore_clip(
                     x0, clip_val=8.0, use_triton=True
@@ -1163,7 +1315,16 @@ class MMARRSTitan(nn.Module):
                     elif v15_context is not None:
                         v15_extra_kw["v15_context"] = v15_context
             head_eff: object = (
-                _FM8BoundHeadProxy(self.head, v15_fm8_ids) if v15_fm8_ids is not None else self.head
+                _FM8BoundHeadProxy(
+                    self.head, v15_fm8_ids, single_part_legacy_parity=single_part_parity
+                )
+                if v15_fm8_ids is not None
+                else self.head
+            )
+            verifier_eff: object = (
+                _FM8BoundVerifierProxy(self.verifier, v15_fm8_ids)
+                if v15_fm8_ids is not None
+                else self.verifier
             )
             if c.cognitive_use_context_engineer:
                 h_acc, step_hiddens, cog_diag = self.cognitive_core(
@@ -1214,7 +1375,7 @@ class MMARRSTitan(nn.Module):
                     h_final,
                     ctx,
                     head=head_eff,  # type: ignore[arg-type]
-                    verifier=self.verifier,
+                    verifier=verifier_eff,  # type: ignore[arg-type]
                     exposures=exposures,
                     ood_energy=ood_energy,
                     horizon_mask=horizon_mask,
@@ -1305,7 +1466,9 @@ class MMARRSTitan(nn.Module):
                     elif v15_bridge_active and v15_context is not None:
                         v15_loop_kw["v15_context"] = v15_context
                 head_eff_l: object = (
-                    _FM8BoundHeadProxy(self.head, v15_fm8_ids)
+                    _FM8BoundHeadProxy(
+                        self.head, v15_fm8_ids, single_part_legacy_parity=single_part_parity
+                    )
                     if v15_fm8_ids is not None
                     else self.head
                 )
@@ -1354,15 +1517,22 @@ class MMARRSTitan(nn.Module):
                         strict_fp32=True,
                     )
                 head_eff_r: object = (
-                    _FM8BoundHeadProxy(self.head, v15_fm8_ids)
+                    _FM8BoundHeadProxy(
+                        self.head, v15_fm8_ids, single_part_legacy_parity=single_part_parity
+                    )
                     if v15_fm8_ids is not None
                     else self.head
+                )
+                verifier_eff_r: object = (
+                    _FM8BoundVerifierProxy(self.verifier, v15_fm8_ids)
+                    if v15_fm8_ids is not None
+                    else self.verifier
                 )
                 loop_out = self.recursive_core(
                     x0_loop,
                     ctx,
                     head=head_eff_r,  # type: ignore[arg-type]
-                    verifier=self.verifier,
+                    verifier=verifier_eff_r,  # type: ignore[arg-type]
                     exposures=exposures,
                     ood_energy=ood_energy,
                     horizon_mask=horizon_mask,
@@ -1371,6 +1541,10 @@ class MMARRSTitan(nn.Module):
                 )
             pred = loop_out["final_pred"]
             final_hidden = loop_out["final_hidden"]
+            if vp_sess is not None and isinstance(final_hidden, torch.Tensor):
+                final_hidden = torch.where(
+                    vp_sess.unsqueeze(-1), final_hidden, torch.zeros_like(final_hidden)
+                )
             step_outputs = loop_out["step_outputs"]
             energy = loop_out["energy"]
             diag = dict(loop_out["diagnostics"])

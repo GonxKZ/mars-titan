@@ -198,9 +198,33 @@ def test_session_ltt_gate_does_not_leak_evaluation_and_supports_block_testing():
     gate2 = val.SessionLTTGate.fit(g_cal, ic_cal, target_reliability=0.90, delta=0.05)
     assert gate1.chosen_threshold == gate2.chosen_threshold
 
-    # Prueba por bloques no solapados de 5 sesiones
+    # Prueba por bloques no solapados de 5 sesiones con control finito Hoeffding-Bentkus sobre
+    # indicadores de sesión (Neyman-Pearson: con n=200 / K<=28 bloques y Holm m=6, incluso 100%
+    # aciertos bajo bloques Bernoulli(0.85) tiene 0.85^28 = 0.01056 > 0.05/6 = 0.00833; n=800
+    # provee suficientes bloques independientes para certificar fiabilidad por sesión >= 0.85).
+    g_blk = rng.uniform(0.0, 1.0, size=800)
+    ic_blk = np.where(
+        g_blk > 0.3,
+        0.06 + 0.03 * rng.standard_normal(800),
+        -0.02 + 0.05 * rng.standard_normal(800),
+    )
     gate_blk = val.SessionLTTGate.fit(
-        g_cal, ic_cal, target_reliability=0.85, delta=0.05, block_size=5
+        g_blk, ic_blk, target_reliability=0.85, delta=0.05, block_size=5
     )
     assert gate_blk.chosen_threshold is not None
     assert gate_blk.block_size == 5
+
+    # Contraejemplo CE-10a: serie i.i.d. con 58.64% de fiabilidad por sesión y media positiva
+    # NUNCA debe certificarse al 90% por inflación CLT de medias de bloque (block_size=256).
+    rng_ce = np.random.default_rng(42)
+    m_subtarget = np.where(rng_ce.random(8000) < 0.58, 0.05, -0.03)
+    gate_sub = val.SessionLTTGate.fit(
+        np.ones(8000, dtype=np.float64),
+        m_subtarget,
+        thresholds=(0.5,),
+        margin=0.0,
+        target_reliability=0.90,
+        delta=0.05,
+        block_size=256,
+    )
+    assert gate_sub.chosen_threshold is None

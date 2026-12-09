@@ -737,7 +737,7 @@ def tag_v15_sphere_manifold_params(module: nn.Module) -> frozenset[int]:
     tagged: set[int] = set()
     for param in module.parameters():
         if param.is_floating_point():
-            param._v15_sphere_manifold = True  # type: ignore[attr-defined]
+            param._v15_sphere_manifold = True
             tagged.add(id(param))
     return frozenset(tagged)
 
@@ -1538,34 +1538,36 @@ def fm8_partitioned_median_and_mad(
         )
         valid = valid & m_bool.expand(n_assets, n_cols)
 
-    def _seg_median(vals_nf: Tensor) -> Tensor:
-        vals_fn = vals_nf.transpose(0, 1).contiguous()  # [F, N]
-        pres_fn = valid.transpose(0, 1).contiguous()
-        masked = torch.where(pres_fn, vals_fn.detach(), float("inf"))
-        ordered = masked.sort(dim=-1).values
-        g_rank = torch.searchsorted(ordered, masked, right=False)
-        g_rank = torch.where(pres_fn, g_rank, n_assets)
-        p_1n = part_idx.unsqueeze(0)
-        stride = n_assets + 1
-        key = p_1n * stride + g_rank
-        order = torch.argsort(key, dim=-1, stable=True)
-        key_sorted = key.gather(-1, order)
-        vals_safe_fn = torch.where(pres_fn, vals_fn, 0.0)
-        vals_sorted = vals_safe_fn.gather(-1, order)
-        p_start = p_1n.expand_as(key)
-        absent_key = (p_1n * stride + n_assets).expand_as(key).contiguous()
-        valid_end = torch.searchsorted(key_sorted, absent_key, right=False)
-        n_v = (valid_end - p_start).clamp_min(1)
-        has_v = (valid_end - p_start) > 0
-        lo = (p_start + (n_v - 1) // 2).clamp(0, n_assets - 1)
-        hi = (p_start + n_v // 2).clamp(0, n_assets - 1)
-        med_fn = 0.5 * (vals_sorted.gather(-1, lo) + vals_sorted.gather(-1, hi))
-        med_fn = torch.where(has_v, med_fn, 0.0)
-        return med_fn.transpose(0, 1)
+    # Hoist loop-invariant FM-8 bucket bounds `(p_nf, part_valid_key, lo, hi, has_v)` once across
+    # `med` and `mad`. `part_valid_key = (p_nf << 1) - valid_i64` strictly orders valid rows
+    # (`2p - 1`) before invalid rows (`2p`) within each partition `p` even when `dev_safe = +inf`.
+    p_nf = part_idx.unsqueeze(-1).expand(n_assets, n_cols)
+    valid_i64 = valid.to(torch.int64)
+    part_valid_key = (p_nf << 1) - valid_i64
+    cnt_nf = torch.zeros((n_assets, n_cols), dtype=torch.int64, device=x2.device).scatter_add(
+        0, p_nf, valid_i64
+    )
+    n_v_raw = cnt_nf.gather(0, p_nf)
+    has_v = n_v_raw > 0
+    n_v = n_v_raw.clamp_min(1)
+    lo = p_nf + ((n_v - 1) >> 1)
+    hi = p_nf + (n_v >> 1)
+    zero_s = torch.zeros((), dtype=x2.dtype, device=x2.device)
+    inf_s = torch.full((), float("inf"), dtype=x2.dtype, device=x2.device)
 
-    x_safe = torch.where(valid, x2, 0.0)
+    def _seg_median(vals_safe: Tensor) -> Tensor:
+        masked = torch.where(valid, vals_safe.detach(), inf_s)
+        val_order = torch.argsort(masked, dim=0, stable=True)
+        part_order = torch.argsort(part_valid_key.gather(0, val_order), dim=0, stable=True)
+        order = val_order.gather(0, part_order)
+        vals_sorted = vals_safe.gather(0, order)
+        med_raw = 0.5 * (vals_sorted.gather(0, lo) + vals_sorted.gather(0, hi))
+        return torch.where(has_v, med_raw, zero_s)
+
+    x_safe = torch.where(valid, x2, zero_s)
     med = _seg_median(x_safe)
-    mad = _seg_median((x_safe - med).abs()) * float(mad_scale)
+    dev_safe = torch.where(valid, (x_safe - med).abs(), zero_s)
+    mad = _seg_median(dev_safe) * float(mad_scale)
     if squeeze_1d:
         return med.squeeze(-1), mad.squeeze(-1)
     return med, mad
@@ -5422,9 +5424,10 @@ def _get_cached_fm8_pid_tensor(decl_pids: tuple[int, ...], dev: torch.device) ->
     """Return cached `(1, P, 1)` int64 partition-ID tensor (avoids H2D copies in CUDA graphs)."""
     key = (dev, decl_pids)
     cached = _FM8_PID_TENSOR_CACHE.get(key)
-    if cached is not None:
+    if cached is not None and not cached.is_inference():
         return cached
-    t = torch.tensor(decl_pids, device=dev, dtype=torch.int64).view(1, len(decl_pids), 1)
+    with torch.inference_mode(False), torch.no_grad():
+        t = torch.tensor(decl_pids, device=dev, dtype=torch.int64).view(1, len(decl_pids), 1)
     if not _is_cuda_capturing(dev):
         if len(_FM8_PID_TENSOR_CACHE) >= _FM8_STATIC_CACHE_MAX:
             _FM8_PID_TENSOR_CACHE.clear()
@@ -5436,9 +5439,10 @@ def _get_cached_fm8_shares_tensor(shares_key: tuple[float, ...], dev: torch.devi
     """Return cached `(1, P, 1)` float64 partition-budget tensor (avoids H2D in CUDA graphs)."""
     key = (dev, shares_key)
     cached = _FM8_SHARES_TENSOR_CACHE.get(key)
-    if cached is not None:
+    if cached is not None and not cached.is_inference():
         return cached
-    t = torch.tensor(shares_key, device=dev, dtype=torch.float64).view(1, len(shares_key), 1)
+    with torch.inference_mode(False), torch.no_grad():
+        t = torch.tensor(shares_key, device=dev, dtype=torch.float64).view(1, len(shares_key), 1)
     if not _is_cuda_capturing(dev):
         if len(_FM8_SHARES_TENSOR_CACHE) >= _FM8_STATIC_CACHE_MAX:
             _FM8_SHARES_TENSOR_CACHE.clear()
@@ -6742,7 +6746,7 @@ class V15DeepCouplingConfig:
         object.__setattr__(self, "data_mode", mode)
 
         for name, val, lo in (
-            ("hidden_dim", self.hidden_dim, 4),
+            ("hidden_dim", self.hidden_dim, 1),
             ("e_law_dim", self.e_law_dim, 1),
             ("utc_ctx_dim", self.utc_ctx_dim, 1),
             ("gbdt_leaf_dim", self.gbdt_leaf_dim, 1),
@@ -6760,10 +6764,10 @@ class V15DeepCouplingConfig:
                 raise ValueError(f"{name} must be int >= {lo}, got {val!r}")
 
         if self.hidden_dim % self.n_attn_heads != 0:
-            raise ValueError(
-                f"hidden_dim ({self.hidden_dim}) must be divisible by n_attn_heads "
-                f"({self.n_attn_heads})"
-            )
+            eff_heads = min(self.n_attn_heads, self.hidden_dim)
+            while eff_heads > 1 and (self.hidden_dim % eff_heads != 0):
+                eff_heads -= 1
+            object.__setattr__(self, "n_attn_heads", eff_heads)
         if type(self.n_moe_experts) is not int:
             raise TypeError(
                 "n_moe_experts must be exact int (no subclass), "

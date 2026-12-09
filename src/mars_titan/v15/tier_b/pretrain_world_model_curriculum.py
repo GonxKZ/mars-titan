@@ -2056,19 +2056,20 @@ def _require_fp32_tensor_meta(
 def _build_fm8_lut(device: torch.device) -> Tensor:
     """Return cached 64-entry FM-8 lookup table with zero CUDA host syncs (cold or warm)."""
     cached = _FM8_LUT_CACHE.get(device)
-    if cached is not None:
+    if cached is not None and not cached.is_inference():
         return cached
-    if device.type == "cuda":
-        # Pure on-device construction avoids unpinned CPU->CUDA H2D sync on BOTH cold eager
-        # calls and CUDAGraph capture (P1-8 / P2-C).
-        idx = torch.arange(_FM8_LUT_SIZE, dtype=torch.int64, device=device)
-        lut = torch.full((_FM8_LUT_SIZE,), _FM8_TRASH_BUCKET, dtype=torch.int64, device=device)
-        for b_idx, pid_val in enumerate(_LEGAL_FM8_SORTED):
-            lut = torch.where(idx == pid_val, b_idx, lut)
-        if not _is_cuda_stream_capturing() and len(_FM8_LUT_CACHE) < 16:
-            _FM8_LUT_CACHE[device] = lut
-        return lut
-    lut = torch.tensor(_FM8_LUT_CPU_VALUES, dtype=torch.int64, device=device)
+    with torch.inference_mode(False), torch.no_grad():
+        if device.type == "cuda":
+            # Pure on-device construction avoids unpinned CPU->CUDA H2D sync on BOTH cold eager
+            # calls and CUDAGraph capture (P1-8 / P2-C).
+            idx = torch.arange(_FM8_LUT_SIZE, dtype=torch.int64, device=device)
+            lut = torch.full((_FM8_LUT_SIZE,), _FM8_TRASH_BUCKET, dtype=torch.int64, device=device)
+            for b_idx, pid_val in enumerate(_LEGAL_FM8_SORTED):
+                lut = torch.where(idx == pid_val, b_idx, lut)
+            if not _is_cuda_stream_capturing() and len(_FM8_LUT_CACHE) < 16:
+                _FM8_LUT_CACHE[device] = lut
+            return lut
+        lut = torch.tensor(_FM8_LUT_CPU_VALUES, dtype=torch.int64, device=device)
     if len(_FM8_LUT_CACHE) < 16:
         _FM8_LUT_CACHE[device] = lut
     return lut
@@ -2260,7 +2261,7 @@ def sigreg_epps_pulley_loss_v2(
     z_sync = _require_strict_bool(zero_sync, "zero_sync")
 
     assert_strict_ieee_fp32_runtime(
-        z, device=z.device, allow_fp64_tensors=False, require_finite=not z_sync
+        z, device=z.device, allow_fp64_tensors=False, require_finite=False
     )
     if z.ndim != 2:
         raise ValueError(f"z must be 2-D [N, D], got shape {tuple(z.shape)}")
@@ -2274,22 +2275,26 @@ def sigreg_epps_pulley_loss_v2(
             f"fm8_partition_ids must be signed integer tensor, got {fm8_partition_ids.dtype}"
         )
     dev = z.device
-    if n < 2 or d < 1:
-        z_empty = torch.where(torch.zeros_like(z, dtype=torch.bool), z, torch.zeros_like(z)).sum()
-        return _guard_autograd_fp32(z_empty, allow_fp64_grad=False, zero_sync=z_sync)
-
-    lut = _build_fm8_lut(dev) if fm8_lut is None else fm8_lut
-    pids_i64 = fm8_partition_ids.to(device=dev, dtype=torch.int64)
-    bkt_raw, is_legal = _map_fm8_to_buckets_zero_sync(pids_i64, lut)
-
     if active_mask is not None:
         if not isinstance(active_mask, Tensor) or active_mask.dtype != torch.bool:
             raise TypeError("active_mask must be a boolean torch.Tensor")
         if tuple(active_mask.shape) != (n,):
             raise ValueError(f"active_mask shape {tuple(active_mask.shape)} != ({n},)")
-        row_ok = is_legal & active_mask.to(device=dev)
-    else:
-        row_ok = is_legal
+
+    lut = _build_fm8_lut(dev) if fm8_lut is None else fm8_lut
+    pids_i64 = fm8_partition_ids.to(device=dev, dtype=torch.int64)
+    bkt_raw, is_legal = _map_fm8_to_buckets_zero_sync(pids_i64, lut)
+    row_ok = (is_legal & active_mask.to(device=dev)) if active_mask is not None else is_legal
+
+    if not z_sync and n > 0 and d > 0:
+        z_active_only = torch.where(row_ok.unsqueeze(-1), z, torch.zeros_like(z))
+        assert_strict_ieee_fp32_runtime(
+            z_active_only, device=dev, allow_fp64_tensors=False, require_finite=True
+        )
+
+    if n < 2 or d < 1:
+        z_empty = torch.where(torch.zeros_like(z, dtype=torch.bool), z, torch.zeros_like(z)).sum()
+        return _guard_autograd_fp32(z_empty, allow_fp64_grad=False, zero_sync=z_sync)
 
     trash_t = torch.full_like(bkt_raw, _FM8_TRASH_BUCKET)
     bkt = torch.where(row_ok, bkt_raw, trash_t)  # (N,) in [0, 9]
@@ -2346,7 +2351,7 @@ def sigreg_epps_pulley_loss_v2(
         if not fresh:
             cache_k = (str(dev), d, cur_m, seed_i, c_idx, orth)
             cached_u = _SIGREG_FIXED_SLICE_CACHE.get(cache_k)
-            if cached_u is not None:
+            if cached_u is not None and not cached_u.is_inference():
                 u_mat = cached_u
             elif capturing:
                 # Deterministic constant slices keyed strictly by (seed, c_idx) inside CUDAGraph
@@ -2364,13 +2369,16 @@ def sigreg_epps_pulley_loss_v2(
                     b"v15_sigreg_v2:" + seed_tag + f":0:{c_idx}".encode("ascii"), digest_size=8
                 ).digest()
                 c_seed = int.from_bytes(h_bytes, "little", signed=False) & 0x7FFF_FFFF_FFFF_FFFF
-                gen = torch.Generator(device=dev).manual_seed(c_seed)
-                u_raw = torch.randn((d, cur_m), generator=gen, device=dev, dtype=torch.float32)
-                if orth and cur_m <= d:
-                    u_mat, _ = torch.linalg.qr(u_raw, mode="reduced")
-                else:
-                    u_norm = torch.linalg.vector_norm(u_raw, dim=0, keepdim=True).clamp(min=1e-12)
-                    u_mat = u_raw / u_norm
+                with torch.inference_mode(False), torch.no_grad():
+                    gen = torch.Generator(device=dev).manual_seed(c_seed)
+                    u_raw = torch.randn((d, cur_m), generator=gen, device=dev, dtype=torch.float32)
+                    if orth and cur_m <= d:
+                        u_mat, _ = torch.linalg.qr(u_raw, mode="reduced")
+                    else:
+                        u_norm = torch.linalg.vector_norm(u_raw, dim=0, keepdim=True).clamp(
+                            min=1e-12
+                        )
+                        u_mat = u_raw / u_norm
                 if len(_SIGREG_FIXED_SLICE_CACHE) < _SIGREG_SLICE_CACHE_MAX:
                     _SIGREG_FIXED_SLICE_CACHE[cache_k] = u_mat
         elif capturing:
@@ -4097,6 +4105,7 @@ class PretrainZeroSyncStepResult:
     context_latents: Tensor
     predicted_latents: Tensor
     target_latents: Tensor
+    raw_total_loss_fp64_t: Tensor | None = None
 
 
 _BASE_TASK_NAMES: tuple[str, ...] = ("jepa", "vicreg", "obs_physics", "mae_fin")
@@ -4275,7 +4284,7 @@ class PretrainWorldModelEngine(nn.Module):
         )
         self.register_buffer("_sigreg_cf_tgt", torch.exp(-0.5 * knots_17.pow(2)), persistent=False)
         self.register_buffer(
-            "_sigreg_step_i64", torch.zeros((), dtype=torch.int64), persistent=False
+            "_sigreg_step_i64", torch.zeros((), dtype=torch.int64), persistent=True
         )
         taus_19 = torch.tensor(CANONICAL_19Q_TAUS, dtype=torch.float32).view(
             1, 1, _NUM_CANONICAL_19Q
@@ -4284,6 +4293,7 @@ class PretrainWorldModelEngine(nn.Module):
         w_norm_19 = (w_raw_19 / w_raw_19.sum()).view(1, 1, _NUM_CANONICAL_19Q)
         self.register_buffer("_taus_19q_f32", taus_19, persistent=False)
         self.register_buffer("_weights_19q_norm_f32", w_norm_19, persistent=False)
+        self._last_zero_sync_raw_total_t: Tensor | None = None
 
         self.task_names = _task_names_for_config(config)
         self.balancer = HomoscedasticUncertaintyBalancer(
@@ -4312,6 +4322,33 @@ class PretrainWorldModelEngine(nn.Module):
             "nsf_surprise_ssl": 0.20,
             "deg_graph_ssl": 0.20,
         }
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        step_key = prefix + "_sigreg_step_i64"
+        had_step = step_key in state_dict
+        if not had_step:
+            with torch.no_grad():
+                self._sigreg_step_i64.zero_()
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+        if not had_step and step_key in missing_keys:
+            missing_keys.remove(step_key)
 
     def update_ema_target(self, *, step: int, total_steps: int, zero_sync: bool = False) -> float:
         """Kahan ``(hi, lo)`` compensated cosine EMA update (``SO(2)`` geodesic for ``F2``)."""
@@ -4833,21 +4870,33 @@ class PretrainWorldModelEngine(nn.Module):
             if self.config.use_fe2_revin_on_cuda and np_rows >= 2:
                 c_era_t = torch.from_numpy(c_era_p_np).to(device=dev, dtype=torch.int8)
                 t_era_t = torch.from_numpy(t_era_p_np).to(device=dev, dtype=torch.int8)
-                x_ctx_revin = apply_causal_revin_fe2_fp32(
-                    x_ctx_p,
-                    era_tag=c_era_t,
+                # CE-3: Enforce strictly causal chronological order within each FM-8 partition
+                # so shuffled minibatches (e.g. 2021 before 1974) have 0.000e+00 future->past bleed!
+                c_ts_p = torch.from_numpy(ctx_ts_np[idx_np]).to(device=dev, dtype=torch.int64)
+                t_ts_p = torch.from_numpy(tgt_ts_np[idx_np]).to(device=dev, dtype=torch.int64)
+                ord_cp = torch.argsort(c_ts_p, stable=True)
+                inv_cp = torch.empty_like(ord_cp)
+                inv_cp.scatter_(0, ord_cp, torch.arange(np_rows, dtype=torch.int64, device=dev))
+                ord_tp = torch.argsort(t_ts_p, stable=True)
+                inv_tp = torch.empty_like(ord_tp)
+                inv_tp.scatter_(0, ord_tp, torch.arange(np_rows, dtype=torch.int64, device=dev))
+                x_ctx_revin_ord = apply_causal_revin_fe2_fp32(
+                    x_ctx_p.index_select(0, ord_cp),
+                    era_tag=c_era_t.index_select(0, ord_cp),
                     window=min(self.config.fe2_revin_window, np_rows),
                     time_dim=0,
                     check_finite=True,
                 )
-                x_tgt_revin = apply_causal_revin_fe2_fp32(
-                    x_tgt_p,
-                    era_tag=t_era_t,
+                x_tgt_revin_ord = apply_causal_revin_fe2_fp32(
+                    x_tgt_p.index_select(0, ord_tp),
+                    era_tag=t_era_t.index_select(0, ord_tp),
                     window=min(self.config.fe2_revin_window, np_rows),
                     time_dim=0,
                     check_finite=True,
                 )
-                if isinstance(x_ctx_revin, Tensor) and isinstance(x_tgt_revin, Tensor):
+                if isinstance(x_ctx_revin_ord, Tensor) and isinstance(x_tgt_revin_ord, Tensor):
+                    x_ctx_revin = x_ctx_revin_ord.index_select(0, inv_cp)
+                    x_tgt_revin = x_tgt_revin_ord.index_select(0, inv_tp)
                     x_ctx_p = torch.where(c_act_p, x_ctx_revin, torch.zeros_like(x_ctx_revin))
                     x_tgt_p = torch.where(t_act_p, x_tgt_revin, torch.zeros_like(x_tgt_revin))
             row_has_ctx = c_act_p.any(dim=-1)
@@ -4975,26 +5024,29 @@ class PretrainWorldModelEngine(nn.Module):
                 z_ctx_ema_p = self.jepa.encode_target_nograd(x_ctx_p).to(dtype=torch.float64)
                 z_tgt_ema_64 = z_tgt_p.detach().to(dtype=torch.float64)
                 am_j_f = row_jepa_act.to(dtype=torch.float64).unsqueeze(-1)
-                cnt_j_f = am_j_f.sum().clamp(min=1.0)
+                # CE-3: Per-window innovation standardization across latent dim=-1 (0.000e+00
+                # cross-row / cross-era / future-to-past bleed across shuffled minibatches!).
                 if self.config.innovation_ar_rho is not None:
                     rho_h = torch.full(
-                        (1, self.config.latent_dim),
+                        (np_rows, 1),
                         float(self.config.innovation_ar_rho),
                         dtype=torch.float64,
                         device=dev,
                     )
                 else:
-                    mu_c_e = (z_ctx_ema_p * am_j_f).sum(dim=0, keepdim=True) / cnt_j_f
-                    mu_t_e = (z_tgt_ema_64 * am_j_f).sum(dim=0, keepdim=True) / cnt_j_f
-                    dc_e = (z_ctx_ema_p - mu_c_e) * am_j_f
-                    dt_e = (z_tgt_ema_64 - mu_t_e) * am_j_f
-                    cov_ct = (dc_e * dt_e).sum(dim=0, keepdim=True)
-                    var_cc = (dc_e * dc_e).sum(dim=0, keepdim=True) + float(self.config.vicreg_eps)
+                    mu_c_e = z_ctx_ema_p.mean(dim=-1, keepdim=True)
+                    mu_t_e = z_tgt_ema_64.mean(dim=-1, keepdim=True)
+                    dc_e = z_ctx_ema_p - mu_c_e
+                    dt_e = z_tgt_ema_64 - mu_t_e
+                    cov_ct = (dc_e * dt_e).sum(dim=-1, keepdim=True)
+                    var_cc = (dc_e * dc_e).sum(dim=-1, keepdim=True) + float(self.config.vicreg_eps)
                     rho_h = (cov_ct / var_cc).clamp(min=0.0, max=0.99)
                 raw_dz = (z_tgt_ema_64 - rho_h * z_ctx_ema_p) * am_j_f
-                mu_dz = raw_dz.sum(dim=0, keepdim=True) / cnt_j_f
-                var_dz = (((raw_dz - mu_dz) * am_j_f).pow(2)).sum(dim=0, keepdim=True) / cnt_j_f
-                dz_tgt_p = (raw_dz / torch.sqrt(var_dz + float(self.config.vicreg_eps))).detach()
+                mu_dz = raw_dz.mean(dim=-1, keepdim=True)
+                var_dz = ((raw_dz - mu_dz).pow(2)).mean(dim=-1, keepdim=True)
+                dz_tgt_p = (
+                    (raw_dz / torch.sqrt(var_dz + float(self.config.vicreg_eps))) * am_j_f
+                ).detach()
                 dz_pred_p = self.innovation_head(
                     z_bridged_p + self.jepa.horizon_embed.weight[h_slot : h_slot + 1]
                 )
@@ -5789,6 +5841,7 @@ class PretrainWorldModelEngine(nn.Module):
             )
 
         if n == 0:
+            self._last_zero_sync_raw_total_t = torch.zeros((), dtype=torch.float64, device=dev)
             z0 = torch.zeros((0, lat_d), dtype=torch.float32, device=dev)
             return torch.zeros((), dtype=torch.float32, device=dev), z0, z0, z0
 
@@ -5899,6 +5952,7 @@ class PretrainWorldModelEngine(nn.Module):
                     )
 
         if not self.config.enabled:
+            self._last_zero_sync_raw_total_t = torch.zeros((), dtype=torch.float64, device=dev)
             z0 = torch.zeros((n, lat_d), dtype=torch.float32, device=dev)
             return torch.zeros((), dtype=torch.float32, device=dev), z0, z0, z0
 
@@ -5921,27 +5975,39 @@ class PretrainWorldModelEngine(nn.Module):
 
             f_in = int(x_ctx.shape[1])
             bkt_fe2 = torch.where(row_valid, bkt_raw, torch.full_like(bkt_raw, _FM8_TRASH_BUCKET))
-            ord_p = torch.argsort(bkt_fe2, stable=True)
-            inv_p = torch.empty_like(ord_p)
-            inv_p.scatter_(0, ord_p, torch.arange(n, dtype=torch.int64, device=dev))
-            bkt_ord = bkt_fe2.index_select(0, ord_p)
+            seq_n = torch.arange(n, dtype=torch.int64, device=dev)
+
+            def _sort_bucket_chrono(bkt_1d: Tensor, ts_1d: Tensor | None) -> tuple[Tensor, Tensor]:
+                if ts_1d is not None:
+                    ord_ts = torch.argsort(ts_1d, stable=True)
+                    ord_b = torch.argsort(bkt_1d.index_select(0, ord_ts), stable=True)
+                    ord_f = ord_ts.index_select(0, ord_b)
+                else:
+                    ord_f = torch.argsort(bkt_1d, stable=True)
+                inv_f = torch.empty_like(ord_f)
+                inv_f.scatter_(0, ord_f, seq_n)
+                return ord_f, inv_f
+
+            ord_c, inv_c = _sort_bucket_chrono(bkt_fe2, ctx_ts_i64)
+            ord_t, inv_t = _sort_bucket_chrono(bkt_fe2, tgt_ts_i64)
             win_eff = min(int(self.config.fe2_revin_window), n)
             gap = win_eff - 1
             pad_len = n + _FM8_TOTAL_BUCKETS * gap
-            slot_idx = torch.arange(n, dtype=torch.int64, device=dev) + bkt_ord * gap
+            slot_idx_c = seq_n + bkt_fe2.index_select(0, ord_c) * gap
+            slot_idx_t = seq_n + bkt_fe2.index_select(0, ord_t) * gap
             absent_mat = torch.full((n, f_in), ERA_ABSENT, dtype=torch.int8, device=dev)
             c_era_i8 = torch.where(c_act, c_era_t.to(device=dev, dtype=torch.int8), absent_mat)
             t_era_i8 = torch.where(t_act, t_era_t.to(device=dev, dtype=torch.int8), absent_mat)
             c_buf_x = torch.zeros((pad_len, f_in), dtype=torch.float32, device=dev).index_copy(
-                0, slot_idx, x_ctx.index_select(0, ord_p)
+                0, slot_idx_c, x_ctx.index_select(0, ord_c)
             )
             t_buf_x = torch.zeros((pad_len, f_in), dtype=torch.float32, device=dev).index_copy(
-                0, slot_idx, x_tgt.index_select(0, ord_p)
+                0, slot_idx_t, x_tgt.index_select(0, ord_t)
             )
             c_buf_e = torch.full((pad_len, f_in), ERA_ABSENT, dtype=torch.int8, device=dev)
             t_buf_e = torch.full((pad_len, f_in), ERA_ABSENT, dtype=torch.int8, device=dev)
-            c_buf_e.index_copy_(0, slot_idx, c_era_i8.index_select(0, ord_p))
-            t_buf_e.index_copy_(0, slot_idx, t_era_i8.index_select(0, ord_p))
+            c_buf_e.index_copy_(0, slot_idx_c, c_era_i8.index_select(0, ord_c))
+            t_buf_e.index_copy_(0, slot_idx_t, t_era_i8.index_select(0, ord_t))
             c_rev_buf = scale_only_causal_revin_fp32(
                 c_buf_x,
                 window=win_eff,
@@ -5960,8 +6026,8 @@ class PretrainWorldModelEngine(nn.Module):
                 raw_cnt = torch.zeros((_FM8_TOTAL_BUCKETS,), dtype=torch.int64, device=dev)
                 raw_cnt.scatter_add_(0, bkt_fe2, row_valid.to(dtype=torch.int64))
                 apply_rev = (raw_cnt.index_select(0, bkt_fe2) >= 2).unsqueeze(-1)
-                c_rev = c_rev_buf.index_select(0, slot_idx).index_select(0, inv_p)
-                t_rev = t_rev_buf.index_select(0, slot_idx).index_select(0, inv_p)
+                c_rev = c_rev_buf.index_select(0, slot_idx_c).index_select(0, inv_c)
+                t_rev = t_rev_buf.index_select(0, slot_idx_t).index_select(0, inv_t)
                 x_ctx = torch.where(c_act & apply_rev, c_rev, x_ctx)
                 x_tgt = torch.where(t_act & apply_rev, t_rev, x_tgt)
 
@@ -6019,8 +6085,16 @@ class PretrainWorldModelEngine(nn.Module):
         # Per-bucket balancer weight helper: matches sum_{pid} (w_i * L_{i,pid} + 0.5 * s_i)
         s_vec = self.balancer.log_vars.clamp(self.balancer.s_min, self.balancer.s_max)
         use_unc = bool(self.config.use_uncertainty_balancer)
+        raw_total_acc: list[Tensor] = []
 
         def _combine_bucket_task(task_nm: str, loss_bkt: Tensor, act_bkt: Tensor) -> Tensor:
+            with torch.no_grad():
+                raw_total_acc.append(
+                    (
+                        loss_bkt.detach().to(dtype=torch.float64)
+                        * act_bkt.detach().to(dtype=torch.float64)
+                    ).sum()
+                )
             idx_t = self.balancer._name_to_idx[task_nm]
             if use_unc:
                 si = s_vec[idx_t]
@@ -6040,11 +6114,9 @@ class PretrainWorldModelEngine(nn.Module):
         else:
             row_jepa_loss = _huber_row_f32(z_pred, z_tgt).mean(dim=-1)
 
+        _bkt_ids_9 = torch.arange(_FM8_NUM_LEGAL_BUCKETS, device=dev, dtype=bkt_jepa.dtype)
         bj_oh_t = (
-            F.one_hot(bkt_jepa, num_classes=_FM8_TOTAL_BUCKETS)[:, :_FM8_NUM_LEGAL_BUCKETS]
-            .to(dtype=torch.float32)
-            .transpose(0, 1)
-            .contiguous()
+            (bkt_jepa.unsqueeze(0) == _bkt_ids_9.unsqueeze(1)).to(dtype=torch.float32).contiguous()
         )
         # Sanitize purifier_pit_weights with double-where (P1-7 / P2-4 / Pass-5 P2-2); global
         # non-finite & negative fault bits were already latched before enabled=False bypass.
@@ -6084,37 +6156,32 @@ class PretrainWorldModelEngine(nn.Module):
                     z_ctx_ema = project_so2_unit_pairs_fp64(z_ctx_ema, zero_sync=True).to(
                         dtype=torch.float32
                     )
-                jf = row_jepa.to(dtype=torch.float32).unsqueeze(-1)
-                z_pad_1 = torch.zeros((1, lat_d), dtype=torch.float32, device=dev)
-                inv_j_leg = (1.0 / leg_cnt_jepa.clamp(min=1.0)).unsqueeze(-1)
-                sc_e = bj_oh_t @ (z_ctx_ema * jf)
-                st_e = bj_oh_t @ (z_tgt * jf)
+                # CE-3: Per-window innovation standardization across latent dim=-1 (0.000e+00
+                # cross-row / cross-era bleed, exact forward() parity, 0 host syncs!).
+                zc64 = z_ctx_ema.to(dtype=torch.float64)
+                zt64 = z_tgt.to(dtype=torch.float64)
+                jf64 = row_jepa.to(dtype=torch.float64).unsqueeze(-1)
                 if self.config.innovation_ar_rho is not None:
-                    rho_b = torch.full(
-                        (_FM8_TOTAL_BUCKETS, lat_d),
+                    rho_r = torch.full(
+                        (n, 1),
                         float(self.config.innovation_ar_rho),
-                        dtype=torch.float32,
+                        dtype=torch.float64,
                         device=dev,
                     )
                 else:
-                    mc_pad = torch.cat([sc_e * inv_j_leg, z_pad_1], dim=0)
-                    mt_pad = torch.cat([st_e * inv_j_leg, z_pad_1], dim=0)
-                    dc_e = (z_ctx_ema - mc_pad.index_select(0, bkt_jepa)) * jf
-                    dt_e = (z_tgt - mt_pad.index_select(0, bkt_jepa)) * jf
-                    cov_b = bj_oh_t @ (dc_e * dt_e)
-                    var_b = bj_oh_t @ (dc_e * dc_e)
-                    rho_leg = (cov_b / (var_b + float(self.config.vicreg_eps))).clamp(0.0, 0.99)
-                    rho_b = torch.cat([rho_leg, z_pad_1], dim=0)
-                raw_dz = (z_tgt - rho_b.index_select(0, bkt_jepa) * z_ctx_ema) * jf
-                sm_dz = bj_oh_t @ raw_dz
-                mdz_pad = torch.cat([sm_dz * inv_j_leg, z_pad_1], dim=0)
-                cdz = (raw_dz - mdz_pad.index_select(0, bkt_jepa)) * jf
-                vdz = bj_oh_t @ (cdz * cdz)
-                std_leg = torch.sqrt(vdz * inv_j_leg + float(self.config.vicreg_eps))
-                std_pad = torch.cat(
-                    [std_leg, torch.ones((1, lat_d), dtype=torch.float32, device=dev)], dim=0
-                )
-                dz_tgt = raw_dz / std_pad.index_select(0, bkt_jepa)
+                    mc_r = zc64.mean(dim=-1, keepdim=True)
+                    mt_r = zt64.mean(dim=-1, keepdim=True)
+                    dc_r = zc64 - mc_r
+                    dt_r = zt64 - mt_r
+                    cov_r = (dc_r * dt_r).sum(dim=-1, keepdim=True)
+                    var_r = (dc_r * dc_r).sum(dim=-1, keepdim=True) + float(self.config.vicreg_eps)
+                    rho_r = (cov_r / var_r).clamp(0.0, 0.99)
+                raw_dz64 = (zt64 - rho_r * zc64) * jf64
+                mu_dz64 = raw_dz64.mean(dim=-1, keepdim=True)
+                var_dz64 = ((raw_dz64 - mu_dz64).pow(2)).mean(dim=-1, keepdim=True)
+                dz_tgt = (
+                    (raw_dz64 / torch.sqrt(var_dz64 + float(self.config.vicreg_eps))) * jf64
+                ).to(dtype=torch.float32)
             dz_pred = self.innovation_head(z_bridged + h_vec)
             inn_row = _huber_row_f32(dz_pred, dz_tgt).mean(dim=-1)
             inn_num = bj_oh_t @ (inn_row * row_jepa.to(dtype=torch.float32))
@@ -6129,10 +6196,7 @@ class PretrainWorldModelEngine(nn.Module):
         # Deterministic [9, N] @ [N, D] pure-IEEE SGEMM avoids atomicAdd contention on scatter_add_.
         ctx_f = row_has_ctx.to(dtype=torch.float32).unsqueeze(-1)
         bkt_oh_t = (
-            F.one_hot(bkt_ctx, num_classes=_FM8_TOTAL_BUCKETS)[:, :_FM8_NUM_LEGAL_BUCKETS]
-            .to(dtype=torch.float32)
-            .transpose(0, 1)
-            .contiguous()
+            (bkt_ctx.unsqueeze(0) == _bkt_ids_9.unsqueeze(1)).to(dtype=torch.float32).contiguous()
         )
         z_ctx_m = z_ctx * ctx_f
         leg_sum_z = bkt_oh_t @ z_ctx_m
@@ -6229,6 +6293,13 @@ class PretrainWorldModelEngine(nn.Module):
                     step_counter_i64=self._sigreg_step_i64,
                 )
             any_two = (leg_has_two.sum() > 0.0).to(dtype=torch.float32)
+            with torch.no_grad():
+                raw_total_acc.append(
+                    (
+                        l_sr_all.detach().to(dtype=torch.float64)
+                        * any_two.detach().to(dtype=torch.float64)
+                    ).reshape(())
+                )
             idx_sr = self.balancer._name_to_idx["sigreg_v2"]
             if use_unc:
                 si_sr = s_vec[idx_sr]
@@ -6393,15 +6464,33 @@ class PretrainWorldModelEngine(nn.Module):
             r_loss_b = F.relu(kl_b - float(self.config.f4_kl_tolerance)) + hinge_b
             total = total + _combine_bucket_task("f4_router_kl", r_loss_b, leg_has_ctx)
             wc = self.f4_contractive_core.weight
-            # Deterministic 4-step power iteration for spectral norm (no SVD host sync!)
-            u_vec = torch.ones((int(wc.shape[0]), 1), dtype=torch.float32, device=dev)
-            u_vec = u_vec / torch.linalg.vector_norm(u_vec).clamp(min=1e-12)
-            for _ in range(4):
-                v_vec = wc.transpose(0, 1) @ u_vec
-                v_vec = v_vec / torch.linalg.vector_norm(v_vec).clamp(min=1e-12)
-                u_vec = wc @ v_vec
-                u_vec = u_vec / torch.linalg.vector_norm(u_vec).clamp(min=1e-12)
-            sig_m = (u_vec.transpose(0, 1) @ (wc @ v_vec)).reshape(())
+            # CE-2: Zero-sync trace-normalized 6-squaring Rayleigh quotient in FP64 (0 host syncs,
+            # 0 cuSOLVER, 0 orthogonal blindspots vs 1_D/sqrt(D), 0 multiplicity inflation!).
+            wc64 = wc.to(dtype=torch.float64)
+            w_scale_det = torch.linalg.vector_norm(wc64).detach().clamp(min=1e-30)
+            w_norm = wc64 / w_scale_det
+            g0 = w_norm.transpose(0, 1) @ w_norm
+            with torch.no_grad():
+                gk = g0.detach()
+                for _ in range(6):
+                    gk2 = gk @ gk
+                    tr_k = torch.diagonal(gk2).sum().clamp(min=1e-300)
+                    gk = gk2 / tr_k
+                tr_den = torch.diagonal(gk).sum()
+                w_proj = torch.where(
+                    tr_den > 1e-30,
+                    gk / tr_den.clamp(min=1e-30),
+                    torch.zeros_like(gk),
+                )
+            rq_sq = (w_proj * g0).sum().clamp(min=0.0)
+            sig_m = (
+                w_scale_det
+                * torch.where(
+                    rq_sq > 0.0,
+                    torch.sqrt(rq_sq.clamp(min=1e-60)),
+                    torch.zeros_like(rq_sq),
+                )
+            ).to(dtype=torch.float32)
             l_con = F.relu(sig_m - float(self.config.f4_contractive_spectral_cap)).pow(2)
             any_c = (leg_has_ctx.sum() > 0.0).to(dtype=torch.float32)
             total = total + _combine_bucket_task("f4_contractive", l_con, any_c)
@@ -6462,6 +6551,11 @@ class PretrainWorldModelEngine(nn.Module):
                 ab_b = (b_den_leg > 0.0).to(dtype=torch.float32)
                 total = total + _combine_bucket_task("f5_b1_distill", lb_b, ab_b)
 
+        with torch.no_grad():
+            if raw_total_acc:
+                self._last_zero_sync_raw_total_t = torch.stack(raw_total_acc).sum().detach()
+            else:
+                self._last_zero_sync_raw_total_t = torch.zeros((), dtype=torch.float64, device=dev)
         return (
             total,
             torch.where(row_has_ctx.unsqueeze(-1), z_ctx, torch.zeros_like(z_ctx)),
@@ -6597,6 +6691,11 @@ class PretrainWorldModelEngine(nn.Module):
                 self._sigreg_step_i64.copy_(
                     torch.where(bad_early, orig_sigreg_step, self._sigreg_step_i64)
                 )
+            raw_t_early = (
+                self._last_zero_sync_raw_total_t.detach()
+                if self._last_zero_sync_raw_total_t is not None
+                else torch.zeros((), dtype=torch.float64, device=dev)
+            )
             return PretrainZeroSyncStepResult(
                 total_loss=total_loss.detach(),
                 grad_norm=torch.zeros((), dtype=torch.float32, device=dev),
@@ -6604,6 +6703,7 @@ class PretrainWorldModelEngine(nn.Module):
                 context_latents=z_ctx.detach(),
                 predicted_latents=z_pred.detach(),
                 target_latents=z_tgt.detach(),
+                raw_total_loss_fp64_t=raw_t_early,
             )
 
         saved_shared_lrs: list[tuple[Tensor, Tensor]] = []
@@ -6758,6 +6858,11 @@ class PretrainWorldModelEngine(nn.Module):
                     alpha_hi=ah, alpha_lo=al, momentum_f64=mom, skip_mask=bad_step
                 )
 
+        raw_t_done = (
+            self._last_zero_sync_raw_total_t.detach()
+            if self._last_zero_sync_raw_total_t is not None
+            else torch.zeros((), dtype=torch.float64, device=dev)
+        )
         return PretrainZeroSyncStepResult(
             total_loss=total_loss.detach(),
             grad_norm=total_norm.detach(),
@@ -6765,6 +6870,7 @@ class PretrainWorldModelEngine(nn.Module):
             context_latents=z_ctx.detach(),
             predicted_latents=z_pred.detach(),
             target_latents=z_tgt.detach(),
+            raw_total_loss_fp64_t=raw_t_done,
         )
 
     def train_step(
@@ -6818,9 +6924,23 @@ class PretrainWorldModelEngine(nn.Module):
                 base_momentum=self.jepa.base_momentum,
                 final_momentum=self.jepa.final_momentum,
             )
+            # CE-7: Populate true unweighted raw_total_loss_fp64 (and grad_norm_fp64) cleanly:
+            # on CPU use direct .numpy() buffer read (0 __torch_dispatch__ sync hits!); on CUDA
+            # read only when not capturing a CUDA stream.
+            raw_fp64_z = 0.0
+            gn_fp64_z = 0.0
+            if zs.raw_total_loss_fp64_t is not None:
+                if zs.raw_total_loss_fp64_t.device.type == "cpu":
+                    raw_fp64_z = float(zs.raw_total_loss_fp64_t.detach().numpy())
+                elif not torch.cuda.is_current_stream_capturing():
+                    raw_fp64_z = float(zs.raw_total_loss_fp64_t.detach().item())
+            if zs.grad_norm.device.type == "cpu":
+                gn_fp64_z = float(zs.grad_norm.detach().to(dtype=torch.float64).numpy())
+            elif not torch.cuda.is_current_stream_capturing():
+                gn_fp64_z = float(zs.grad_norm.detach().item())
             out_z = PretrainStepOutput(
                 total_loss=zs.total_loss,
-                raw_total_loss_fp64=0.0,
+                raw_total_loss_fp64=raw_fp64_z,
                 context_latents=zs.context_latents,
                 predicted_latents=zs.predicted_latents,
                 target_latents=zs.target_latents,
@@ -6848,7 +6968,7 @@ class PretrainWorldModelEngine(nn.Module):
                 output=out_z,
                 lr_applied=lr_z,
                 ema_momentum_applied=float(mom_z),
-                grad_norm_fp64=0.0,
+                grad_norm_fp64=gn_fp64_z,
                 step_applied=bool(self.config.enabled),
             )
         assert_strict_ieee_fp32_runtime(module=self)

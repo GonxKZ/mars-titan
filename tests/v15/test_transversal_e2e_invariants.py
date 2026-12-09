@@ -1879,7 +1879,7 @@ def test_exp_neg_q32_golden_vectors_and_stratified_ulp_parity() -> None:
 # ---------------------------------------------------------------------------
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     seed=st.integers(min_value=1, max_value=10_000),
     c_l1_bps=st.floats(min_value=0.0, max_value=50.0, allow_nan=False, allow_infinity=False),
@@ -1925,7 +1925,7 @@ def test_property_fredholm_kkt_generalized_kink_optimality_and_neutrality(
     assert float(np.max(np.sum(np.abs(sol.W), axis=1))) <= gross_cap + 1e-12
 
 
-@settings(derandomize=True, max_examples=60, deadline=None)
+@settings(derandomize=True, max_examples=60, deadline=None, database=None)
 @given(
     x1=st.integers(min_value=0, max_value=34 * LN2_Q32),
     delta=st.integers(min_value=0, max_value=4 * LN2_Q32),
@@ -1953,7 +1953,7 @@ def test_property_exp_neg_q32_monotonicity_ulp_and_zero_bit_parity(
     assert abs(y2_cpp - exact_exp_neg_q32_decimal(x2)) <= 1
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     price=st.floats(min_value=5.0, max_value=500.0, allow_nan=False, allow_infinity=False),
     alpha_bps=st.floats(min_value=150.0, max_value=600.0, allow_nan=False, allow_infinity=False),

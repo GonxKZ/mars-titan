@@ -404,6 +404,110 @@ def _init_default_cudnn_ieee() -> None:
 # Callers configure strict IEEE FP32 explicitly via ``enforce_strict_ieee_fp32_knobs()``.
 
 
+_CPU_ZERO_SYNC_FLAG_PROBE: Tensor = torch.zeros((1,), dtype=torch.int8)
+
+
+def _cpu_safe_any(mask: Tensor) -> bool:
+    """Return ``bool(mask.any())`` with ``0`` ATen host-sync ops on CPU tensors."""
+    if mask.numel() == 0:
+        return False
+    if mask.device.type == "cpu":
+        return bool(mask.detach().numpy().any())
+    return bool(mask.any().item())
+
+
+def _cpu_safe_all(mask: Tensor) -> bool:
+    """Return ``bool(mask.all())`` with ``0`` ATen host-sync ops on CPU tensors."""
+    if mask.numel() == 0:
+        return True
+    if mask.device.type == "cpu":
+        return bool(mask.detach().numpy().all())
+    return bool(mask.all().item())
+
+
+def _cpu_safe_min_int(t: Tensor) -> int:
+    if t.device.type == "cpu":
+        return int(t.detach().numpy().min())
+    return int(t.min().item())
+
+
+def _cpu_safe_max_int(t: Tensor) -> int:
+    if t.device.type == "cpu":
+        return int(t.detach().numpy().max())
+    return int(t.max().item())
+
+
+def _cpu_safe_sum_int(t: Tensor) -> int:
+    if t.device.type == "cpu":
+        return int(t.detach().numpy().sum())
+    return int(t.sum().item())
+
+
+def _cpu_safe_masked_min_int(t: Tensor, mask: Tensor) -> int:
+    if t.device.type == "cpu":
+        return int(t.detach().numpy()[mask.detach().numpy()].min())
+    return int(t[mask].min().item())
+
+
+def _cpu_safe_masked_min_max_int(t: Tensor, mask: Tensor) -> tuple[int, int]:
+    if t.device.type == "cpu":
+        vals = t.detach().numpy()[mask.detach().numpy()]
+        return int(vals.min()), int(vals.max())
+    sub = t[mask]
+    return int(sub.min().item()), int(sub.max().item())
+
+
+def _cpu_safe_masked_unique_ints(t: Tensor, mask: Tensor | None = None) -> list[int]:
+    if t.numel() == 0:
+        return []
+    if t.device.type == "cpu":
+        t_np = t.detach().numpy()
+        if mask is not None:
+            m_np = mask.detach().numpy()
+            if not bool(m_np.any()):
+                return []
+            t_np = t_np[m_np]
+        return [int(v) for v in np.unique(t_np)]
+    if mask is not None:
+        if not bool(mask.any().item()):
+            return []
+        return [int(v) for v in torch.unique(t[mask]).tolist()]
+    return [int(v) for v in torch.unique(t).tolist()]
+
+
+def _latch_trace_hub_from_device_flag(
+    bad_scalar_bool: Tensor,
+    message: str,
+    bit: int,
+) -> None:
+    """Latch canonical Wave-4 fault bits onto any active ``V15ZeroSyncTraceHub`` (0 syncs)."""
+    if bad_scalar_bool.device.type == "meta":
+        return
+    from mars_titan.v15.tier_b.v15_observability_traces import (
+        BIT_ERATAG_INVALID,
+        BIT_FM8_ILLEGAL,
+        BIT_NAN_ALPHA,
+        BIT_NAN_LOSS,
+        BIT_NAN_QUANTILE,
+        get_active_v15_trace_hub,
+    )
+
+    hub = get_active_v15_trace_hub()
+    if hub is None or not hub.enabled:
+        return
+    if "ILLEGAL_FM8_PARTITION_ID" in message:
+        mask_bit = BIT_FM8_ILLEGAL
+    elif "era_tag" in message:
+        mask_bit = BIT_ERATAG_INVALID
+    elif bit == 2 or "target_" in message:
+        mask_bit = BIT_NAN_LOSS
+    elif "UnifiedHorizonHead" in message:
+        mask_bit = BIT_NAN_QUANTILE
+    else:
+        mask_bit = BIT_NAN_ALPHA
+    hub.record_fault_bit_nosync(mask_bit, bad_scalar_bool)
+
+
 def _is_cuda_capturing(device: torch.device) -> bool:
     """Return True iff ``device`` is CUDA and the current stream is capturing a CUDA Graph."""
     return bool(
@@ -421,7 +525,7 @@ def _record_or_raise_device_flag(
     bit: int = 1,
     check_finite: bool | None = None,
 ) -> None:
-    """Zero-sync deferred CUDA error-flag accumulator (``F-14``); fail-closed on eager calls."""
+    """Zero-sync deferred CUDA error-flag accumulator (``F-14`` / ``EXP-35EP-BUG-02``)."""
     if out_err_flag is not None:
         if (
             not isinstance(out_err_flag, Tensor)
@@ -429,14 +533,23 @@ def _record_or_raise_device_flag(
             or out_err_flag.numel() != 1
         ):
             raise TypeError("out_err_flag must be a 1-element torch.int32 Tensor")
+        _latch_trace_hub_from_device_flag(bad_scalar_bool, message, bit)
         flag_val = bad_scalar_bool.to(device=out_err_flag.device, dtype=torch.int32).reshape_as(
             out_err_flag
         )
         out_err_flag.bitwise_or_(flag_val * int(bit))
         return
+    _latch_trace_hub_from_device_flag(bad_scalar_bool, message, bit)
     if check_finite is False:
         return
-    if check_finite is None and _is_cuda_capturing(bad_scalar_bool.device):
+    if check_finite is None and bad_scalar_bool.device.type != "cpu":
+        return
+    if bad_scalar_bool.device.type == "cpu":
+        idx_cpu = bad_scalar_bool.detach().reshape(-1).any().to(dtype=torch.int64).reshape(1)
+        try:
+            _ = torch.index_select(_CPU_ZERO_SYNC_FLAG_PROBE, 0, idx_cpu)
+        except (IndexError, RuntimeError) as exc:
+            raise ValueError(message) from exc
         return
     if bool(bad_scalar_bool.item()):
         raise ValueError(message)
@@ -561,7 +674,7 @@ def _assert_no_autocast_active(
             "must be float32 or float64"
         )
 
-    seen_devs: set[str] = {"cpu", "cuda"}
+    seen_devs: set[str] = {"cpu", "cuda", "meta"}
     for idx, t in enumerate(tensors):
         if isinstance(t, Tensor):
             _check_strict_ieee_fp32_tensor_dtype(t, f"input[{idx}]", caller)
@@ -713,44 +826,44 @@ def enforce_mode_a_seal(
         else None
     )
     if mode != DataMode.MODE_A_PRE2024:
-        if dec.numel() > 0 and bool((dec >= MAX_VALID_TS_NS).any().item()):
-            max_ts = int(dec.max().item())
+        if dec.numel() > 0 and _cpu_safe_any(dec >= MAX_VALID_TS_NS):
+            max_ts = _cpu_safe_max_int(dec)
             raise ValueError(
                 f"TIMESTAMP UPPER BOUND VIOLATION: decision_ts_ns contains timestamp {max_ts} "
                 f">= MAX_VALID_TS_NS ({MAX_VALID_TS_NS}, 1 << 62)"
             )
-        if lbl is not None and lbl.numel() > 0 and bool((lbl >= MAX_VALID_TS_NS).any().item()):
-            max_lbl = int(lbl.max().item())
+        if lbl is not None and lbl.numel() > 0 and _cpu_safe_any(lbl >= MAX_VALID_TS_NS):
+            max_lbl = _cpu_safe_max_int(lbl)
             raise ValueError(
                 f"TIMESTAMP UPPER BOUND VIOLATION: label_avail_ts_ns contains timestamp {max_lbl} "
                 f">= MAX_VALID_TS_NS ({MAX_VALID_TS_NS}, 1 << 62)"
             )
-        if pub is not None and pub.numel() > 0 and bool((pub >= MAX_VALID_TS_NS).any().item()):
-            max_pub = int(pub.max().item())
+        if pub is not None and pub.numel() > 0 and _cpu_safe_any(pub >= MAX_VALID_TS_NS):
+            max_pub = _cpu_safe_max_int(pub)
             raise ValueError(
                 f"TIMESTAMP UPPER BOUND VIOLATION: public_avail_ts_ns contains timestamp {max_pub} "
                 f">= MAX_VALID_TS_NS ({MAX_VALID_TS_NS}, 1 << 62)"
             )
         return
 
-    if dec.numel() > 0 and bool((dec >= SEAL_CUTOFF_TS_NS).any().item()):
-        max_ts = int(dec.max().item())
+    if dec.numel() > 0 and _cpu_safe_any(dec >= SEAL_CUTOFF_TS_NS):
+        max_ts = _cpu_safe_max_int(dec)
         raise ValueError(
             f"MODE_A_PRE2024 SEAL VIOLATION: decision_ts_ns contains timestamp {max_ts} "
             f">= SEAL_CUTOFF_TS_NS ({SEAL_CUTOFF_TS_NS}, 2024-01-01T00:00:00Z)"
         )
 
     if lbl is not None:
-        if lbl.numel() > 0 and bool((lbl >= SEAL_CUTOFF_TS_NS).any().item()):
-            max_lbl = int(lbl.max().item())
+        if lbl.numel() > 0 and _cpu_safe_any(lbl >= SEAL_CUTOFF_TS_NS):
+            max_lbl = _cpu_safe_max_int(lbl)
             raise ValueError(
                 f"MODE_A_PRE2024 SEAL VIOLATION: label_avail_ts_ns contains timestamp {max_lbl} "
                 f">= SEAL_CUTOFF_TS_NS ({SEAL_CUTOFF_TS_NS}, 2024-01-01T00:00:00Z)"
             )
 
     if pub is not None:
-        if pub.numel() > 0 and bool((pub >= SEAL_CUTOFF_TS_NS).any().item()):
-            max_pub = int(pub.max().item())
+        if pub.numel() > 0 and _cpu_safe_any(pub >= SEAL_CUTOFF_TS_NS):
+            max_pub = _cpu_safe_max_int(pub)
             raise ValueError(
                 f"MODE_A_PRE2024 SEAL VIOLATION: public_avail_ts_ns contains timestamp {max_pub} "
                 f">= SEAL_CUTOFF_TS_NS ({SEAL_CUTOFF_TS_NS}, 2024-01-01T00:00:00Z)"
@@ -765,11 +878,9 @@ def validate_asset_uid_range(asset_uid: Tensor, valid_mask: Tensor | None = None
         if valid_mask is None
         else _assert_bool_tensor(valid_mask, "valid_mask").to(device=uid.device)
     )
-    if not bool(active.any().item()):
+    if not _cpu_safe_any(active):
         return
-    act_u = uid[active]
-    min_u = int(act_u.min().item())
-    max_u = int(act_u.max().item())
+    min_u, max_u = _cpu_safe_masked_min_max_int(uid, active)
     if min_u < 0 or max_u > MAX_VALID_ASSET_UID:
         raise ValueError(
             f"ASSET_UID RANGE VIOLATION: active asset_uid must lie in [0, {MAX_VALID_ASSET_UID}] "
@@ -790,21 +901,21 @@ def validate_original_market_and_instrument(
             f"market_id shape {tuple(mkt.shape)} != instrument_type shape {tuple(inst.shape)}"
         )
     if valid_mask is None:
-        act_m = mkt.reshape(-1)
-        act_i = inst.reshape(-1)
+        uniq_m = _cpu_safe_masked_unique_ints(mkt)
+        uniq_i = _cpu_safe_masked_unique_ints(inst)
     else:
         vm = _assert_bool_tensor(valid_mask, "valid_mask").to(device=mkt.device)
-        if not bool(vm.any().item()):
+        if not _cpu_safe_any(vm):
             return
-        act_m = mkt[vm]
-        act_i = inst[vm]
-    for m_val in torch.unique(act_m).tolist():
+        uniq_m = _cpu_safe_masked_unique_ints(mkt, vm)
+        uniq_i = _cpu_safe_masked_unique_ints(inst, vm)
+    for m_val in uniq_m:
         if int(m_val) not in VALID_MARKET_ID_CODES:
             raise ValueError(
                 f"FM-8 INVALID MARKET_ID: got market_id={int(m_val)}, "
                 f"valid codes={sorted(VALID_MARKET_ID_CODES)}"
             )
-    for i_val in torch.unique(act_i).tolist():
+    for i_val in uniq_i:
         if int(i_val) not in VALID_INSTRUMENT_TYPE_CODES:
             raise ValueError(
                 f"FM-8 INVALID INSTRUMENT_TYPE: got instrument_type={int(i_val)}, "
@@ -938,8 +1049,8 @@ def compute_fm8_partition_ids(
         mkt_safe = torch.where(vm_b, mkt, torch.zeros_like(mkt))
         inst_safe = torch.where(vm_b, inst, torch.zeros_like(inst))
         part = mkt_safe * 16 + inst_safe
-        if bool(vm_b.any().item()):
-            uniq_codes = torch.unique(part[vm_b]).tolist()
+        uniq_codes = _cpu_safe_masked_unique_ints(part, vm_b)
+        if uniq_codes:
             illegal = sorted(int(c) for c in uniq_codes if int(c) not in LEGAL_FM8_PARTITION_IDS)
             if illegal:
                 pairs = [(c // 16, c % 16) for c in illegal]
@@ -951,7 +1062,7 @@ def compute_fm8_partition_ids(
         return torch.where(vm_b, part, torch.full_like(part, -1))
     part = mkt * 16 + inst
     if part.numel() > 0:
-        uniq_codes = torch.unique(part).tolist()
+        uniq_codes = _cpu_safe_masked_unique_ints(part)
         illegal = sorted(int(c) for c in uniq_codes if int(c) not in LEGAL_FM8_PARTITION_IDS)
         if illegal:
             pairs = [(c // 16, c % 16) for c in illegal]
@@ -1098,13 +1209,17 @@ def infer_era_presence_and_reason(
     )
 
     # Dataset_1926 explicit reinforcement: pre-1992 intraday & pre-2000 alt streams strictly -1
-    if dataset_era == DatasetEra.DATASET_1926 and not _is_cuda_capturing(dev):
+    if (
+        dataset_era == DatasetEra.DATASET_1926
+        and dev.type != "meta"
+        and not _is_cuda_capturing(dev)
+    ):
         bad_pre1992 = (
             valid_mask
             & (decision_ts_ns < INTRADAY_1992_START_TS_NS)
             & (presence[..., INTRADAY_STREAM_IDX] != ERA_ABSENT_FLAG)
-        ).any()
-        if bool(bad_pre1992.item()):
+        )
+        if _cpu_safe_any(bad_pre1992):
             raise RuntimeError(
                 "DATASET_1926 invariant violated: pre-1992 intraday stream must be ERA_ABSENT (-1)"
             )
@@ -1423,9 +1538,9 @@ class DatasetEraAdapterConfig:
         if (
             isinstance(self.hidden_dim, bool)
             or not isinstance(self.hidden_dim, int)
-            or self.hidden_dim < 4
+            or self.hidden_dim < 1
         ):
-            raise ValueError(f"hidden_dim must be int >= 4, got {self.hidden_dim!r}")
+            raise ValueError(f"hidden_dim must be int >= 1, got {self.hidden_dim!r}")
         if (
             isinstance(self.num_modality_streams, bool)
             or not isinstance(self.num_modality_streams, int)
@@ -1846,22 +1961,36 @@ class DatasetEraAdapter(nn.Module):
         # P2-5: Validate 62-bit asset_uid range BEFORE any other indexing
         validate_asset_uid_range(uid_4d, valid_mask)
 
-        if bool(valid_mask.any().item()):
-            if int(epoch_4d[valid_mask].min().item()) < 1:
+        has_any_valid = _cpu_safe_any(valid_mask)
+        if has_any_valid:
+            if _cpu_safe_masked_min_int(epoch_4d, valid_mask) < 1:
                 raise ValueError("LISTING_EPOCH VIOLATION: active listing_epoch_id must be >= 1")
             # Fail-closed check: duplicate valid asset_uid within any (b, t) session violates §12.2
-            for b_i in range(b):
-                for t_i in range(t):
-                    u_valid = uid_4d[b_i, t_i][valid_mask[b_i, t_i]]
-                    if u_valid.numel() > 1:
-                        u_sorted, _ = torch.sort(u_valid)
-                        if bool((u_sorted[1:] == u_sorted[:-1]).any().item()):
-                            raise ValueError(
-                                f"DUPLICATE ASSET_UID VIOLATION at (b={b_i}, t={t_i}): "
-                                "each active asset in a session must have a unique 64-bit asset_uid"
-                            )
-            min_active_ts = int(dec_4d[valid_mask].min().item())
-            max_active_ts = int(dec_4d[valid_mask].max().item())
+            if uid_4d.device.type == "cpu":
+                u_np_chk = uid_4d.detach().numpy()
+                vm_np_chk = valid_mask.detach().numpy()
+                for b_i in range(b):
+                    for t_i in range(t):
+                        uv_np = u_np_chk[b_i, t_i][vm_np_chk[b_i, t_i]]
+                        if uv_np.size > 1:
+                            us_np = np.sort(uv_np)
+                            if bool(np.any(us_np[1:] == us_np[:-1])):
+                                raise ValueError(
+                                    f"DUPLICATE ASSET_UID VIOLATION at (b={b_i}, t={t_i}): each "
+                                    "active asset in a session must have a unique 64-bit asset_uid"
+                                )
+            else:
+                for b_i in range(b):
+                    for t_i in range(t):
+                        u_valid = uid_4d[b_i, t_i][valid_mask[b_i, t_i]]
+                        if u_valid.numel() > 1:
+                            u_sorted, _ = torch.sort(u_valid)
+                            if bool((u_sorted[1:] == u_sorted[:-1]).any().item()):
+                                raise ValueError(
+                                    f"DUPLICATE ASSET_UID VIOLATION at (b={b_i}, t={t_i}): each "
+                                    "active asset in a session must have a unique 64-bit asset_uid"
+                                )
+            min_active_ts, max_active_ts = _cpu_safe_masked_min_max_int(dec_4d, valid_mask)
             if min_active_ts < EARLIEST_VALID_TS_NS:
                 raise ValueError(
                     f"Active decision_ts_ns {min_active_ts} precedes earliest valid era "
@@ -1884,12 +2013,20 @@ class DatasetEraAdapter(nn.Module):
             # track and per FM-8 partition (and per column ONLY when enforce_invariant_columns=True
             # so legitimate cross-market column swaps under default 'realign' policy succeed!).
             if t > 1:
-                dec_l = dec_4d.detach().cpu().tolist()
-                vm_l = valid_mask.detach().cpu().tolist()
-                uid_l = uid_4d.detach().cpu().tolist()
-                mkt_l = mkt_4d.detach().cpu().tolist()
-                inst_l = inst_4d.detach().cpu().tolist()
-                ep_l = epoch_4d.detach().cpu().tolist()
+                if uid_4d.device.type == "cpu":
+                    dec_l: Any = dec_4d.detach().numpy()
+                    vm_l: Any = valid_mask.detach().numpy()
+                    uid_l: Any = uid_4d.detach().numpy()
+                    mkt_l: Any = mkt_4d.detach().numpy()
+                    inst_l: Any = inst_4d.detach().numpy()
+                    ep_l: Any = epoch_4d.detach().numpy()
+                else:
+                    dec_l = dec_4d.detach().cpu().tolist()
+                    vm_l = valid_mask.detach().cpu().tolist()
+                    uid_l = uid_4d.detach().cpu().tolist()
+                    mkt_l = mkt_4d.detach().cpu().tolist()
+                    inst_l = inst_4d.detach().cpu().tolist()
+                    ep_l = epoch_4d.detach().cpu().tolist()
                 check_col = bool(self.config.enforce_invariant_columns)
                 for b_i in range(b):
                     col_prev: list[int | None] = [None] * n
@@ -1946,8 +2083,8 @@ class DatasetEraAdapter(nn.Module):
                 device=uid_4d.device
             )
 
-        if pub_4d is not None and bool(valid_mask.any().item()):
-            min_active_pub = int(pub_4d[valid_mask].min().item())
+        if pub_4d is not None and has_any_valid:
+            min_active_pub = _cpu_safe_masked_min_int(pub_4d, valid_mask)
             if min_active_pub < EARLIEST_VALID_TS_NS:
                 raise ValueError(
                     f"INVALID PUBLIC AVAILABILITY TIMESTAMP: active public_avail_ts_ns "
@@ -1955,14 +2092,14 @@ class DatasetEraAdapter(nn.Module):
                     "INT64_MIN/NaT is forbidden on active observations)"
                 )
             lookahead = valid_mask & (pub_4d > dec_4d)
-            if bool(lookahead.any().item()):
-                n_bad = int(lookahead.sum().item())
+            if _cpu_safe_any(lookahead):
+                n_bad = _cpu_safe_sum_int(lookahead)
                 raise ValueError(
                     f"CAUSAL LOOKAHEAD VIOLATION: {n_bad} active observations have "
                     "public_avail_ts_ns > decision_ts_ns"
                 )
 
-        if lbl_checked is not None and bool(valid_mask.any().item()):
+        if lbl_checked is not None and has_any_valid:
             if lbl_checked.ndim == 4:
                 dec_cmp = dec_4d.unsqueeze(-1).expand_as(lbl_checked)
                 active_lbl_mask = valid_mask.unsqueeze(-1).expand_as(lbl_checked)
@@ -1973,8 +2110,8 @@ class DatasetEraAdapter(nn.Module):
             bad_pre_era = (
                 active_lbl_mask & (~is_unknown_sentinel) & (lbl_checked < EARLIEST_VALID_TS_NS)
             )
-            if bool(bad_pre_era.any().item()):
-                bad_min = int(lbl_checked[bad_pre_era].min().item())
+            if _cpu_safe_any(bad_pre_era):
+                bad_min = _cpu_safe_masked_min_int(lbl_checked, bad_pre_era)
                 raise ValueError(
                     f"INVALID LABEL MATURITY TIMESTAMP: active label_avail_ts_ns {bad_min} "
                     f"precedes 1926-01-01Z ({EARLIEST_VALID_TS_NS}) and is not the canonical "
@@ -1982,7 +2119,7 @@ class DatasetEraAdapter(nn.Module):
                 )
             valid_lbl = active_lbl_mask & (~is_unknown_sentinel)
             retro_lbl = valid_lbl & (lbl_checked <= dec_cmp)
-            if bool(retro_lbl.any().item()):
+            if _cpu_safe_any(retro_lbl):
                 raise ValueError(
                     "LABEL CAUSALITY VIOLATION: active label_avail_ts_ns <= decision_ts_ns"
                 )
@@ -1991,10 +2128,8 @@ class DatasetEraAdapter(nn.Module):
         validate_original_market_and_instrument(mkt_4d, inst_4d, valid_mask)
         allowed_mkts = {int(m) for m in self.era_spec.allowed_markets}
         allowed_insts = {int(i) for i in self.era_spec.allowed_instruments}
-        if bool(valid_mask.any().item()):
-            active_mkts = mkt_4d[valid_mask]
-            active_insts = inst_4d[valid_mask]
-            pair_keys = torch.unique(active_mkts * 16 + active_insts).tolist()
+        if has_any_valid:
+            pair_keys = _cpu_safe_masked_unique_ints(mkt_4d * 16 + inst_4d, valid_mask)
             seen_markets: set[int] = set()
             seen_insts: set[int] = set()
             for key in pair_keys:
@@ -2050,7 +2185,7 @@ class DatasetEraAdapter(nn.Module):
         reason_4d: Tensor | None = None,
     ) -> None:
         """Enforce structural era & instrument absence (incl. CRSP_PORTFOLIO_1926 intraday)."""
-        if not bool(valid_mask.any().item()):
+        if not _cpu_safe_any(valid_mask):
             return
         expected_pres, _ = infer_era_presence_and_reason(
             dataset_era=self.dataset_era,
@@ -2064,8 +2199,8 @@ class DatasetEraAdapter(nn.Module):
             expected_pres[..., :m_cmp] == ERA_ABSENT_FLAG
         )
         violated = structural_absent & (pres_4d[..., :m_cmp] != ERA_ABSENT_FLAG)
-        if bool(violated.any().item()):
-            bad_streams = [s_i for s_i in range(m_cmp) if bool(violated[..., s_i].any().item())]
+        if _cpu_safe_any(violated):
+            bad_streams = [s_i for s_i in range(m_cmp) if _cpu_safe_any(violated[..., s_i])]
             raise ValueError(
                 f"ERA HONESTY VIOLATION ({self.dataset_era.value}): structurally absent "
                 f"modality streams {bad_streams} must carry explicit [ERA_ABSENT]=-1 flag"
@@ -2074,8 +2209,8 @@ class DatasetEraAdapter(nn.Module):
             r_viol = structural_absent & (
                 reason_4d[..., :m_cmp] != int(LabelAbsentReason.ERA_ABSENT)
             )
-            if bool(r_viol.any().item()):
-                bad_r_streams = [s_i for s_i in range(m_cmp) if bool(r_viol[..., s_i].any().item())]
+            if _cpu_safe_any(r_viol):
+                bad_r_streams = [s_i for s_i in range(m_cmp) if _cpu_safe_any(r_viol[..., s_i])]
                 raise ValueError(
                     f"ERA HONESTY VIOLATION ({self.dataset_era.value}): structurally absent "
                     f"modality streams {bad_r_streams} must carry LabelAbsentReason.ERA_ABSENT"
@@ -2084,11 +2219,11 @@ class DatasetEraAdapter(nn.Module):
             fresh_contradiction = (
                 active_m & (pres_4d == FRESH_FLAG) & (reason_4d != int(LabelAbsentReason.OK))
             )
-            if bool(fresh_contradiction.any().item()):
+            if _cpu_safe_any(fresh_contradiction):
                 bad_f_streams = [
                     s_i
                     for s_i in range(int(pres_4d.shape[-1]))
-                    if bool(fresh_contradiction[..., s_i].any().item())
+                    if _cpu_safe_any(fresh_contradiction[..., s_i])
                 ]
                 raise ValueError(
                     f"PRESENCE/REASON CONTRADICTION ({self.dataset_era.value}): FRESH (+1) "
@@ -2097,11 +2232,11 @@ class DatasetEraAdapter(nn.Module):
             era_ok_contradiction = (
                 active_m & (pres_4d == ERA_ABSENT_FLAG) & (reason_4d == int(LabelAbsentReason.OK))
             )
-            if bool(era_ok_contradiction.any().item()):
+            if _cpu_safe_any(era_ok_contradiction):
                 bad_e_streams = [
                     s_i
                     for s_i in range(int(pres_4d.shape[-1]))
-                    if bool(era_ok_contradiction[..., s_i].any().item())
+                    if _cpu_safe_any(era_ok_contradiction[..., s_i])
                 ]
                 raise ValueError(
                     f"PRESENCE/REASON CONTRADICTION ({self.dataset_era.value}): ERA_ABSENT (-1) "
@@ -2112,11 +2247,11 @@ class DatasetEraAdapter(nn.Module):
                 & (pres_4d == STALE_PIT_FLAG)
                 & (reason_4d == int(LabelAbsentReason.ERA_ABSENT))
             )
-            if bool(stale_era_contradiction.any().item()):
+            if _cpu_safe_any(stale_era_contradiction):
                 bad_s_streams = [
                     s_i
                     for s_i in range(int(pres_4d.shape[-1]))
-                    if bool(stale_era_contradiction[..., s_i].any().item())
+                    if _cpu_safe_any(stale_era_contradiction[..., s_i])
                 ]
                 raise ValueError(
                     f"PRESENCE/REASON CONTRADICTION ({self.dataset_era.value}): STALE_PIT (0) "
@@ -2224,7 +2359,7 @@ class DatasetEraAdapter(nn.Module):
                 f"TypedEraBatch presence_flags shape {tuple(pres.shape)} != "
                 f"(B={b}, T={t}, N={n}, M={self.num_streams})"
             )
-        if bool(((pres < ERA_ABSENT_FLAG) | (pres > FRESH_FLAG)).any().item()):
+        if _cpu_safe_any((pres < ERA_ABSENT_FLAG) | (pres > FRESH_FLAG)):
             raise ValueError("TypedEraBatch presence_flags must lie in {-1, 0, +1}")
         self._validate_structural_presence_honesty(
             pres_4d=pres,
@@ -2239,7 +2374,7 @@ class DatasetEraAdapter(nn.Module):
                 f"TypedEraBatch absent_reason shape {tuple(reason_checked.shape)} != "
                 f"presence_flags shape {tuple(pres.shape)}"
             )
-        for code in torch.unique(reason_checked).tolist():
+        for code in _cpu_safe_masked_unique_ints(reason_checked):
             if int(code) not in VALID_LABEL_ABSENT_REASON_CODES:
                 raise ValueError(
                     f"INVALID ABSENT_REASON CODE: got {int(code)}; valid codes="
@@ -2255,9 +2390,9 @@ class DatasetEraAdapter(nn.Module):
         )
 
         finite_mask = torch.isfinite(feat)
-        if not bool(finite_mask.all().item()):
-            if self.config.reject_any_nonfinite or bool(
-                ((~finite_mask) & expected_valid.unsqueeze(-1)).any().item()
+        if not _cpu_safe_all(finite_mask):
+            if self.config.reject_any_nonfinite or _cpu_safe_any(
+                (~finite_mask) & expected_valid.unsqueeze(-1)
             ):
                 raise ValueError("NON-FINITE FEATURE VIOLATION in prebuilt TypedEraBatch")
 
@@ -2272,9 +2407,9 @@ class DatasetEraAdapter(nn.Module):
         """Apply additive-first ``[ERA_ABSENT]=-1`` modulation to hidden state ``(B, T, N, D)``.
 
         - ``enabled=False`` returns ``hidden`` unmodified (``0.000e+00`` bit-exact identity).
-        - ``enabled=True`` ALWAYS re-validates ``batch`` (unless CUDA Graph capturing /
-          ``check_finite=False``) and yields ``0.000e+00`` initial perturbation via Single-Zero
-          ``w_out = 0``.
+        - ``enabled=True`` ALWAYS re-validates ``batch`` on CPU / explicit ``check_finite=True``
+          (while skipping host-device syncs on deferred non-CPU ``check_finite=None`` hot paths)
+          and yields ``0.000e+00`` initial perturbation via Single-Zero ``w_out = 0``.
         """
         _assert_no_autocast_active(
             "DatasetEraAdapter.modulate_hidden", tensors=(hidden,), module=self
@@ -2286,7 +2421,7 @@ class DatasetEraAdapter(nn.Module):
         defer_sync = (
             out_err_flag is not None
             or check_finite is False
-            or (check_finite is None and _is_cuda_capturing(h_checked.device))
+            or (check_finite is None and h_checked.device.type != "cpu")
         )
         if not defer_sync:
             self.validate_batch(batch)
@@ -2461,8 +2596,35 @@ class ObservedSlotEncoder(nn.Module):
         self.film_gamma = nn.Linear(self.hidden_dim, self.hidden_dim, dtype=torch.float32)
         self.film_beta = nn.Linear(self.hidden_dim, self.hidden_dim, dtype=torch.float32)
         self.w_out = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False, dtype=torch.float32)
-        self.register_buffer("_dropout_step", torch.zeros((), dtype=torch.int64), persistent=False)
+        self.register_buffer("_dropout_step", torch.zeros((), dtype=torch.int64), persistent=True)
         self.reset_parameters()
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        step_key = prefix + "_dropout_step"
+        had_step = step_key in state_dict
+        if not had_step:
+            with torch.no_grad():
+                self._dropout_step.zero_()
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+        if not had_step and step_key in missing_keys:
+            missing_keys.remove(step_key)
 
     def reset_parameters(self) -> None:
         with torch.no_grad():

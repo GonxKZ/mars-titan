@@ -27,7 +27,8 @@ from .blackwell_kernels import fused_neuromod_update
 from .hardware_blackwell import fused_pt1_huber_gate_update
 
 _BANK_KEYS: tuple[str, ...] = ("fast", "fast_mom", "medium", "slow")
-_ASSET_ID_SENTINEL: int = (1 << 62) - 1
+# CX-06: Separate sentinel (1 << 62) strictly above MAX_VALID_ASSET_UID = (1 << 62) - 1
+_ASSET_ID_SENTINEL: int = 1 << 62
 _DEFAULT_MAX_ASSET_TABLE: int = 32768
 
 
@@ -57,8 +58,9 @@ def _merge_asset_table_lru(
         else torch.full((), 2, device=device, dtype=torch.long)
     )
 
-    # C4-LEARN-P1-4: Remap PADDING_ASSET_UID (-1) and any negative/out-of-range ID to
-    # suffix sentinel so padding rows NEVER enter the persistent LRU asset bank as real assets.
+    # C4-LEARN-P1-4 / CX-06: Upcast signed-int asset_ids safely to int64 before full_like sentinel
+    # and remap PADDING_ASSET_UID (-1) / out-of-range IDs to suffix sentinel (1 << 62).
+    cur_ids = cur_ids.to(device=device, dtype=torch.long).reshape(-1)
     cur_real_mask = (cur_ids >= 0) & (cur_ids < _ASSET_ID_SENTINEL)
     cur_ids_safe = torch.where(cur_real_mask, cur_ids, torch.full_like(cur_ids, _ASSET_ID_SENTINEL))
 

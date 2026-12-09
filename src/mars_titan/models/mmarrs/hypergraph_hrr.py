@@ -735,7 +735,11 @@ class HolographicBrain3L(nn.Module):
         """Transforma `[N, M, D]` respetando `modality_mask [N, M]` (aislamiento `NaN` seguro)."""
         _assert_strict_fp32_hrr(mod_tokens, modality_mask, regime_vec, rmt_loadings)
         n_assets, n_mod, d_model = mod_tokens.shape
-        mask_bool = modality_mask.to(device=mod_tokens.device) > 0.5
+        from .frontier_modules_sota import _resolve_modality_mask_bool_zero_sync
+
+        mask_bool = _resolve_modality_mask_bool_zero_sync(
+            modality_mask, device=mod_tokens.device, calc_dt=torch.float32, mode="auto"
+        )
         if fm8_partition_ids is not None:
             from .granular_heads import _prepare_fm8_buckets
 

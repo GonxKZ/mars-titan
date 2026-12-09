@@ -2678,7 +2678,7 @@ class ZeroCopySessionStore:
             )
             n_slab = int(slab.decision_ts_ns.shape[0])
             if bool(np.all(mask)):
-                rows = np.arange(n_slab, dtype=np.int32)
+                rows = np.arange(n_slab, dtype=np.int64)
                 slab_id_parts.append(np.full(n_slab, s_idx, dtype=np.int32))
                 row_id_parts.append(rows)
                 dec_parts.append(slab.decision_ts_ns)
@@ -2689,20 +2689,20 @@ class ZeroCopySessionStore:
             rows_nz = np.nonzero(mask)[0]
             if rows_nz.size == 0:
                 continue
-            rows_i32 = rows_nz.astype(np.int32, copy=False)
-            slab_id_parts.append(np.full(rows_i32.size, s_idx, dtype=np.int32))
-            row_id_parts.append(rows_i32)
-            dec_parts.append(slab.decision_ts_ns[rows_i32])
-            sess_parts.append(slab.session_id[rows_i32])
-            fm8_parts.append(slab.fm8_partition_id[rows_i32])
-            uid_parts.append(slab.asset_uid[rows_i32])
+            rows_i64 = rows_nz.astype(np.int64, copy=False)
+            slab_id_parts.append(np.full(rows_i64.size, s_idx, dtype=np.int32))
+            row_id_parts.append(rows_i64)
+            dec_parts.append(slab.decision_ts_ns[rows_i64])
+            sess_parts.append(slab.session_id[rows_i64])
+            fm8_parts.append(slab.fm8_partition_id[rows_i64])
+            uid_parts.append(slab.asset_uid[rows_i64])
 
         if not row_id_parts:
             empty_i32 = np.empty(0, dtype=np.int32)
             empty_i64 = np.empty(0, dtype=np.int64)
             empty_i32.setflags(write=False)
             empty_i64.setflags(write=False)
-            res_empty = (empty_i32, empty_i32, empty_i64, empty_i64)
+            res_empty = (empty_i32, empty_i64, empty_i64, empty_i64)
             if len(self._sorted_index_cache) >= 16:
                 self._sorted_index_cache.pop(next(iter(self._sorted_index_cache)))
             self._sorted_index_cache[cache_key] = res_empty

@@ -1825,8 +1825,11 @@ class DistributionalSafeIQL(BaseSafeRLAgent):
             cfg.state_dim, cfg.action_dim, cfg.hidden_dim, cfg.n_quantiles
         )
         self.q_cost_tgt.load_state_dict(self.q_cost.state_dict())
-        # Primal-dual safety Lagrangian multiplier lambda_safe = softplus(log_lagrange)
-        self.log_lagrange = nn.Parameter(torch.full((), -1.5, dtype=torch.float32))
+        # Primal-dual safety Lagrangian multiplier lambda_safe >= 0 in [0.0, 20.0]
+        # Direct projected non-negative parameterization achieves exact KKT complementary
+        # slackness (lambda_safe == 0.0 when strictly feasible) and reaches full 20.0 ceiling.
+        init_lam = math.log1p(math.exp(-1.5))
+        self.lagrange_safe = nn.Parameter(torch.full((), init_lam, dtype=torch.float32))
 
         self.actor_opt = torch.optim.AdamW(
             list(self.encoder.parameters()) + list(self.actor.parameters()),
@@ -1840,6 +1843,35 @@ class DistributionalSafeIQL(BaseSafeRLAgent):
             + list(self.v_net.parameters()),
             lr=cfg.lr,
             weight_decay=cfg.weight_decay,
+        )
+
+    def current_lambda_safe(self) -> torch.Tensor:
+        """Return projected non-negative CVaR Lagrangian multiplier in `[0.0, 20.0]`."""
+        return self.lagrange_safe.detach().clamp(0.0, 20.0)
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        legacy_key = f"{prefix}log_lagrange"
+        new_key = f"{prefix}lagrange_safe"
+        if legacy_key in state_dict and new_key not in state_dict:
+            legacy_val = state_dict.pop(legacy_key)
+            state_dict[new_key] = F.softplus(legacy_val.to(dtype=torch.float32)).clamp(0.0, 20.0)
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
         )
 
     @torch.no_grad()
@@ -1932,10 +1964,10 @@ class DistributionalSafeIQL(BaseSafeRLAgent):
 
         # 3) Primal-Dual CVaR-95 Lagrangian Safe AWR Policy Extraction
         with torch.no_grad():
-            cvar_cost = self._cvar_upper_tail(self.q_cost_tgt(s, a))
-            lam_safe = F.softplus(self.log_lagrange).clamp(0.0, 20.0)
+            cvar_cost_data = self._cvar_upper_tail(self.q_cost_tgt(s, a))
+            lam_safe = self.current_lambda_safe()
             adv_raw = q_min_t - v_pred.detach()
-            adv_safe = adv_raw - lam_safe * (cvar_cost - float(self.cfg.cvar_cost_limit))
+            adv_safe = adv_raw - lam_safe * (cvar_cost_data - float(self.cfg.cvar_cost_limit))
             adv_std = adv_safe.std(unbiased=False).clamp_min(1e-4)
             adv_norm = (adv_safe - adv_safe.mean()) / adv_std
             awr_w = torch.exp((float(self.cfg.awr_beta) * adv_norm).clamp(-10.0, 10.0)).clamp(
@@ -1956,11 +1988,14 @@ class DistributionalSafeIQL(BaseSafeRLAgent):
         )
         self.actor_opt.step()
 
-        # Dual ascent on log_lagrange (zero host syncs)
+        # Projected dual ascent on live policy pi(s) CVaR constraint (zero host syncs)
         with torch.no_grad():
-            cvar_excess = (cvar_cost.mean() - float(self.cfg.cvar_cost_limit)).clamp(-2.0, 2.0)
-            self.log_lagrange.data.add_(float(self.cfg.lagrangian_lr) * cvar_excess).clamp_(
-                -4.0, 3.0
+            feat_pi = self.encoder(s)
+            mu_pi, _ = self.actor.dist_params(feat_pi)
+            cvar_cost_pi = self._cvar_upper_tail(self.q_cost_tgt(s, mu_pi))
+            cvar_excess = (cvar_cost_pi.mean() - float(self.cfg.cvar_cost_limit)).clamp(-2.0, 2.0)
+            self.lagrange_safe.data.add_(float(self.cfg.lagrangian_lr) * cvar_excess).clamp_(
+                0.0, 20.0
             )
         self._soft_update_targets()
 
@@ -1980,7 +2015,7 @@ class DistributionalSafeIQL(BaseSafeRLAgent):
             td_error=td_err,
             policy_entropy=entropy.mean().detach(),
             kl_to_ref=kl_ref.mean().detach(),
-            lambda_safe=F.softplus(self.log_lagrange).detach(),
+            lambda_safe=self.current_lambda_safe(),
             nan_flag=nan_flag,
         )
 
@@ -2776,10 +2811,11 @@ class DistributionalSafeSAC(BaseSafeRLAgent):
         )
         self.q_cost_tgt.load_state_dict(self.q_cost.state_dict())
 
-        # Auto-tuned entropy temperature alpha = exp(log_alpha) & safety multiplier
+        # Auto-tuned entropy temperature alpha = exp(log_alpha) & projected safety multiplier
         self.log_alpha = nn.Parameter(torch.full((), -2.0, dtype=torch.float32))
         self.target_entropy = -0.5 * float(cfg.action_dim)
-        self.log_lagrange = nn.Parameter(torch.full((), -1.5, dtype=torch.float32))
+        init_lam = math.log1p(math.exp(-1.5))
+        self.lagrange_safe = nn.Parameter(torch.full((), init_lam, dtype=torch.float32))
 
         self.actor_opt = torch.optim.AdamW(
             list(self.encoder.parameters()) + list(self.actor.parameters()),
@@ -2794,6 +2830,35 @@ class DistributionalSafeSAC(BaseSafeRLAgent):
             weight_decay=cfg.weight_decay,
         )
         self.alpha_opt = torch.optim.Adam([self.log_alpha], lr=cfg.lr)
+
+    def current_lambda_safe(self) -> torch.Tensor:
+        """Return projected non-negative CVaR Lagrangian multiplier in `[0.0, 20.0]`."""
+        return self.lagrange_safe.detach().clamp(0.0, 20.0)
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        legacy_key = f"{prefix}log_lagrange"
+        new_key = f"{prefix}lagrange_safe"
+        if legacy_key in state_dict and new_key not in state_dict:
+            legacy_val = state_dict.pop(legacy_key)
+            state_dict[new_key] = F.softplus(legacy_val.to(dtype=torch.float32)).clamp(0.0, 20.0)
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
 
     @torch.no_grad()
     def _soft_update_targets(self) -> None:
@@ -2870,7 +2935,7 @@ class DistributionalSafeSAC(BaseSafeRLAgent):
         mu_act = self.actor.action_bound * torch.tanh(mu_u / self.actor.action_bound)
         q_pi = torch.minimum(self.q1(s, a_pi).mean(dim=-1), self.q2(s, a_pi).mean(dim=-1))
         cvar_pi = self._cvar_upper_tail(self.q_cost(s, a_pi))
-        lam_safe = F.softplus(self.log_lagrange).detach().clamp(0.0, 20.0)
+        lam_safe = self.current_lambda_safe()
         kl_ref = self._kl_to_reference(mu_act, log_std_pi)
         actor_loss = (alpha * lp_pi - q_pi + lam_safe * cvar_pi).mean() + float(
             self.cfg.kl_ref_beta
@@ -2883,7 +2948,7 @@ class DistributionalSafeSAC(BaseSafeRLAgent):
         )
         self.actor_opt.step()
 
-        # 3) Auto-tuned entropy temperature alpha & dual safety multiplier
+        # 3) Auto-tuned entropy temperature alpha & projected dual safety multiplier
         alpha_loss = -(self.log_alpha * (lp_pi.detach() + self.target_entropy)).mean()
         self.alpha_opt.zero_grad(set_to_none=True)
         alpha_loss.backward()
@@ -2893,8 +2958,8 @@ class DistributionalSafeSAC(BaseSafeRLAgent):
             cvar_excess = (cvar_pi.detach().mean() - float(self.cfg.cvar_cost_limit)).clamp(
                 -2.0, 2.0
             )
-            self.log_lagrange.data.add_(float(self.cfg.lagrangian_lr) * cvar_excess).clamp_(
-                -4.0, 3.0
+            self.lagrange_safe.data.add_(float(self.cfg.lagrangian_lr) * cvar_excess).clamp_(
+                0.0, 20.0
             )
         self._soft_update_targets()
 
@@ -2914,7 +2979,7 @@ class DistributionalSafeSAC(BaseSafeRLAgent):
             policy_entropy=entropy.mean().detach(),
             kl_to_ref=kl_ref.mean().detach(),
             alpha=self.log_alpha.exp().detach(),
-            lambda_safe=F.softplus(self.log_lagrange).detach(),
+            lambda_safe=self.current_lambda_safe(),
             nan_flag=nan_flag,
         )
 

@@ -3029,7 +3029,7 @@ def test_pass3_p2_2_p2_3_p2_4_isolation_readonly_rot_and_reject_mode_escape(
 # ---------------------------------------------------------------------------
 
 
-@settings(derandomize=True, max_examples=50)
+@settings(derandomize=True, max_examples=50, database=None)
 @given(
     offsets=st.lists(
         st.integers(min_value=-1000, max_value=1000).map(lambda k: float(2 * k)),
@@ -3053,7 +3053,7 @@ def test_prop_welford_shift_1e16_exact_against_fraction(offsets: list[float]) ->
     )
 
 
-@settings(derandomize=True, max_examples=50)
+@settings(derandomize=True, max_examples=50, database=None)
 @given(
     xs=st.lists(
         st.floats(min_value=-1e6, max_value=1e6, allow_nan=False, allow_infinity=False),
@@ -3080,7 +3080,7 @@ def test_prop_welford_parallel_merge_matches_single_pass(
     assert left.max == full.max
 
 
-@settings(derandomize=True, max_examples=40)
+@settings(derandomize=True, max_examples=40, database=None)
 @given(
     xs=st.lists(
         st.floats(min_value=-1e4, max_value=1e4, allow_nan=False, allow_infinity=False),
@@ -3100,7 +3100,7 @@ def test_prop_quantile_sketch_monotone_and_bounded(xs: list[float], qs: list[flo
         assert a <= b
 
 
-@settings(derandomize=True, max_examples=40)
+@settings(derandomize=True, max_examples=40, database=None)
 @given(
     n_entries=st.integers(min_value=1, max_value=6),
     byte_seed=st.integers(min_value=0, max_value=100_000),
@@ -3129,7 +3129,7 @@ def test_prop_ledger_single_bit_flip_always_detected(
     assert res.first_bad_line is not None and 1 <= res.first_bad_line <= n_entries + 1
 
 
-@settings(derandomize=True, max_examples=50)
+@settings(derandomize=True, max_examples=50, database=None)
 @given(
     pairs=st.lists(
         st.tuples(
@@ -3159,7 +3159,7 @@ def test_prop_canonical_json_key_order_invariant_and_strict(
     assert set(parsed.keys()) == set(d_fwd.keys())
 
 
-@settings(derandomize=True, max_examples=40)
+@settings(derandomize=True, max_examples=40, database=None)
 @given(
     secret_key=st.sampled_from(["api_key", "token", "password", "client_secret", "private_key"]),
     secret_val=st.text(
@@ -3176,7 +3176,7 @@ def test_prop_secret_redaction_never_leaks_plaintext(secret_key: str, secret_val
     assert '"n_tokens":128' in dumped
 
 
-@settings(derandomize=True, max_examples=40)
+@settings(derandomize=True, max_examples=40, database=None)
 @given(
     logits_rows=st.lists(
         st.lists(
@@ -3199,7 +3199,7 @@ def test_prop_moe_entropy_and_gini_bounds(logits_rows: list[list[float]]) -> Non
     assert sum(rep["expert_shares"]) == pytest.approx(1.0, abs=1e-12)
 
 
-@settings(derandomize=True, max_examples=40)
+@settings(derandomize=True, max_examples=40, database=None)
 @given(
     angles=st.lists(
         st.floats(min_value=-1e4, max_value=1e4, allow_nan=False, allow_infinity=False),
@@ -3218,7 +3218,7 @@ def test_prop_so2_exact_rotations_have_near_zero_drift(angles: list[float]) -> N
     assert rep["reflection_count"] == 0
 
 
-@settings(derandomize=True, max_examples=40)
+@settings(derandomize=True, max_examples=40, database=None)
 @given(
     raw_q=st.lists(
         st.floats(min_value=-100.0, max_value=100.0, allow_nan=False, allow_infinity=False),
@@ -3239,7 +3239,7 @@ def test_prop_19q_crossing_detector_exact(raw_q: list[float], swap_idx: int) -> 
         assert r_bad["quantile_crossing_alert"] is True
 
 
-@settings(derandomize=True, max_examples=50)
+@settings(derandomize=True, max_examples=50, database=None)
 @given(
     smalls=st.lists(
         st.floats(min_value=-100.0, max_value=100.0, allow_nan=False, allow_infinity=False),
@@ -3261,7 +3261,7 @@ def test_prop_welford_alternating_cancellation_exact(smalls: list[float], huge_e
     assert float((Fraction(hi) + Fraction(lo)) - exact_mean) == pytest.approx(0.0, abs=1e-15)
 
 
-@settings(derandomize=True, max_examples=40)
+@settings(derandomize=True, max_examples=40, database=None)
 @given(
     secret_key=st.sampled_from(
         [

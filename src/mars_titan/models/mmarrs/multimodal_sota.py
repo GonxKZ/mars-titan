@@ -401,7 +401,12 @@ class CrossModalConflictFusion(nn.Module):
         device, orig_dtype = mod_tokens.device, mod_tokens.dtype
 
         # 1) Aislamiento bit a bit de modalidades ausentes ANTES de cualquier cálculo
-        mask_bool = modality_mask.to(device=device) > 0.5  # [N, M]
+        # (soporta V15 EraTag tri-estado {-1, 0=STALE_PIT activo, +1=FRESH} y binario legado)
+        from .frontier_modules_sota import _resolve_modality_mask_bool_zero_sync
+
+        mask_bool = _resolve_modality_mask_bool_zero_sync(
+            modality_mask, device=device, calc_dt=torch.float32, mode="auto"
+        )  # [N, M]
         mask_f32 = mask_bool.to(dtype=torch.float32)
         zeros_tok = torch.zeros_like(mod_tokens)
         clean_tokens = torch.where(mask_bool.unsqueeze(-1), mod_tokens, zeros_tok)
@@ -686,7 +691,11 @@ class SelfSupervisedMultimodalAlignmentLoss(nn.Module):
         """Reconstruye cada modalidad `m` estrictamente desde las demás modalidades `j != m`."""
         n_assets = mod_tokens.shape[0]
         device, orig_dtype = mod_tokens.device, mod_tokens.dtype
-        mask_bool = modality_mask.to(device=device) > 0.5
+        from .frontier_modules_sota import _resolve_modality_mask_bool_zero_sync
+
+        mask_bool = _resolve_modality_mask_bool_zero_sync(
+            modality_mask, device=device, calc_dt=torch.float32, mode="auto"
+        )
         mask_f32 = mask_bool.to(torch.float32)
 
         zeros_tok = torch.zeros_like(mod_tokens)
@@ -759,7 +768,11 @@ class SelfSupervisedMultimodalAlignmentLoss(nn.Module):
         if w_ssl < 0.0:
             raise ValueError("ssl_weight debe ser no negativo")
         device = mod_tokens.device
-        mask_bool = modality_mask.to(device=device) > 0.5
+        from .frontier_modules_sota import _resolve_modality_mask_bool_zero_sync
+
+        mask_bool = _resolve_modality_mask_bool_zero_sync(
+            modality_mask, device=device, calc_dt=torch.float32, mode="auto"
+        )
         mask_f32 = mask_bool.to(torch.float32)
         clean_tokens = torch.where(
             mask_bool.unsqueeze(-1), mod_tokens, torch.zeros_like(mod_tokens)

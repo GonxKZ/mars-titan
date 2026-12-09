@@ -2894,7 +2894,7 @@ def test_pass2a_p012_p12_p13_p14_p15_astra_counterexamples() -> None:
 # ===========================================================================
 
 
-@settings(max_examples=40, deadline=None, derandomize=True)
+@settings(max_examples=40, deadline=None, derandomize=True, database=None)
 @given(
     p_prev=st.floats(min_value=10.0, max_value=500.0, allow_nan=False, allow_infinity=False),
     div_frac=st.floats(min_value=0.005, max_value=0.25, allow_nan=False, allow_infinity=False),
@@ -2919,7 +2919,7 @@ def test_hypothesis_ex_div_equity_conservation_zero_femto(
     assert led.total_equity_femto({uid: p_ex}) - eq0 == 0
 
 
-@settings(max_examples=50, deadline=None, derandomize=True)
+@settings(max_examples=50, deadline=None, derandomize=True, database=None)
 @given(
     slack=st.floats(min_value=1e-4, max_value=1.0, allow_nan=False, allow_infinity=False),
     b=st.floats(min_value=1e-4, max_value=10.0, allow_nan=False, allow_infinity=False),
@@ -2939,7 +2939,7 @@ def test_hypothesis_indifference_capacity_surplus_equations(
     assert abs(sp_mg) <= 1e-12 * max(1.0, slack)
 
 
-@settings(max_examples=50, deadline=None, derandomize=True)
+@settings(max_examples=50, deadline=None, derandomize=True, database=None)
 @given(
     z=st.floats(min_value=-20.0, max_value=20.0, allow_nan=False, allow_infinity=False),
     alpha=st.floats(min_value=0.05, max_value=5.0, allow_nan=False, allow_infinity=False),
@@ -2969,7 +2969,7 @@ def test_hypothesis_prox_32_box_first_order_optimality(
     assert viol <= 1e-12 * max(1.0, abs(z))
 
 
-@settings(max_examples=25, deadline=None, derandomize=True)
+@settings(max_examples=25, deadline=None, derandomize=True, database=None)
 @given(
     q_seq=st.integers(min_value=0, max_value=2**60),
     side=st.sampled_from([-1, 0, 1]),
@@ -3133,7 +3133,7 @@ def test_pass3a_p01_market_independent_perp_only_uid_us_vs_cn() -> None:
         detect_panel_perp_only_symbols(p_bad_meta)
 
 
-@settings(max_examples=25, deadline=None, derandomize=True)
+@settings(max_examples=25, deadline=None, derandomize=True, database=None)
 @given(
     us_drop_idx=st.integers(min_value=0, max_value=4),
     cn_drop_idx=st.integers(min_value=0, max_value=4),
@@ -3327,7 +3327,7 @@ def test_pass3a_p02_shifted_legacy_store_block_augmenter_and_fail_closed(tmp_pat
         aug_no_remap(st.get(0))
 
 
-@settings(max_examples=40, deadline=None, derandomize=True)
+@settings(max_examples=40, deadline=None, derandomize=True, database=None)
 @given(
     n_eq=st.integers(min_value=1, max_value=200),
     n_cry=st.integers(min_value=1, max_value=100),
@@ -3416,7 +3416,7 @@ def test_pass3a_p03_crypto_causal_targets_zero_vol_exit_and_flat_bar() -> None:
     assert bool(np.isnan(out["target_y"][-1]).all())
 
 
-@settings(max_examples=20, deadline=None, derandomize=True)
+@settings(max_examples=20, deadline=None, derandomize=True, database=None)
 @given(
     zero_vol_positions=st.lists(
         st.tuples(st.integers(min_value=50, max_value=89), st.integers(min_value=0, max_value=2)),
@@ -3559,7 +3559,7 @@ def test_pass3a_p011_calendar_fail_closed_and_direct_horizon_spec_attestation(
     assert ok_spec.is_matured is True
 
 
-@settings(max_examples=25, deadline=None, derandomize=True)
+@settings(max_examples=25, deadline=None, derandomize=True, database=None)
 @given(
     hid=st.sampled_from(
         [
@@ -3754,7 +3754,7 @@ def test_pass3a_p12_mt15_finite_only_wire_rejects_qnan_bytes() -> None:
         decode_mt15_ticket(bytes(tampered))
 
 
-@settings(max_examples=30, deadline=None, derandomize=True)
+@settings(max_examples=30, deadline=None, derandomize=True, database=None)
 @given(
     side=st.sampled_from([-1, 0, 1]),
     p_active=st.floats(min_value=0.01, max_value=1e6, allow_nan=False, allow_infinity=False),
@@ -3854,7 +3854,7 @@ def test_pass3a_p14_exact_rational_farkas_nearly_parallel_counterexample() -> No
     assert c_big_box.is_valid is False
 
 
-@settings(max_examples=40, deadline=None, derandomize=True)
+@settings(max_examples=40, deadline=None, derandomize=True, database=None)
 @given(
     exp_eps=st.integers(min_value=10, max_value=48),
     x1=st.floats(min_value=-1e3, max_value=1e3, allow_nan=False, allow_infinity=False),
@@ -3920,7 +3920,7 @@ def test_pass3a_p15_checked_i64_split_overflow_atomic_retry() -> None:
     assert cil == 0 and led.position_micro(GOLDEN_UID_A) == (1 << 61)
 
 
-@settings(max_examples=40, deadline=None, derandomize=True)
+@settings(max_examples=40, deadline=None, derandomize=True, database=None)
 @given(
     qty_micro=st.integers(min_value=-(1 << 63), max_value=(1 << 63) - 1),
     num=st.integers(min_value=1, max_value=10),
@@ -3998,7 +3998,7 @@ def test_pass3a_p120_post_exit_dlret_missing_survivor_clock_and_int64_min_mask()
     assert m_log.tolist() == [False, False, True]
 
 
-@settings(max_examples=40, deadline=None, derandomize=True)
+@settings(max_examples=40, deadline=None, derandomize=True, database=None)
 @given(
     ts_list=st.lists(
         st.one_of(
@@ -4294,7 +4294,7 @@ def test_pass4a_p07_high_snr_context_strict_pit_zeroed(tmp_path: Path) -> None:
     assert bool((clean["high_snr_context"][:, 0] == 0.0).all())
 
 
-@settings(max_examples=30, deadline=None, derandomize=True)
+@settings(max_examples=30, deadline=None, derandomize=True, database=None)
 @given(
     cape=st.floats(min_value=-1e4, max_value=1e4, allow_nan=False, allow_infinity=False),
     other=st.floats(min_value=-1e4, max_value=1e4, allow_nan=False, allow_infinity=False),
@@ -4910,7 +4910,7 @@ def test_pass4a_2a_p13_preexisting_overlay_rollback_and_post_commit_cleanup_safe
     assert torch.equal(lazy_reader.get(0)["asset_ids"], s0_before)
 
 
-@settings(max_examples=8, deadline=None, derandomize=True)
+@settings(max_examples=8, deadline=None, derandomize=True, database=None)
 @given(
     fault_point=st.sampled_from(
         ["mid_overlay_derivs", "pin_block", "tag_century", "replace_manifest"]
@@ -5475,7 +5475,7 @@ def test_pass5a_5a_p04_and_5a_p05_glitch_next_entry_and_quarantined_ols_exclusio
     assert float(out_s["target_y"][65, 1]) == pytest.approx(0.0, abs=1e-6)
 
 
-@settings(max_examples=20, deadline=None, derandomize=True)
+@settings(max_examples=20, deadline=None, derandomize=True, database=None)
 @given(
     glitch_idx=st.integers(min_value=66, max_value=74),
     glitch_mult=st.floats(min_value=4.5, max_value=20.0, allow_nan=False, allow_infinity=False),
@@ -5628,7 +5628,7 @@ def test_pass5a_5a_p11_farkas_returned_fp64_certificate_always_reverifies() -> N
     assert ok_ref is True
 
 
-@settings(max_examples=12, deadline=None, derandomize=True)
+@settings(max_examples=12, deadline=None, derandomize=True, database=None)
 @given(factor_k=st.integers(min_value=3, max_value=19))
 def test_prop_5a_p11_unbounded_farkas_cert_always_reverifies_exact(factor_k: int) -> None:
     """#1694 + 5A-P1-1: Every certified infeasible Fredholm Farkas ray re-verifies in Fraction."""
@@ -6271,7 +6271,7 @@ def test_pass6a_2a_p13_and_6a_p21_reproducible_hash_and_helper_rollback(
     assert not (r_c / "store" / "US" / "century" / "chunk_00000" / "is_crypto.npy").exists()
 
 
-@settings(max_examples=12, deadline=None, derandomize=True)
+@settings(max_examples=12, deadline=None, derandomize=True, database=None)
 @given(
     u_dtype_idx=st.integers(min_value=0, max_value=3),
     exp_k=st.integers(min_value=1020, max_value=1023),
@@ -6910,7 +6910,7 @@ def test_pass7a_p120_7a_p11_and_6a_p11_mixed_seq_calendar_and_farkas_rank() -> N
         )
 
 
-@settings(max_examples=12, deadline=None, derandomize=True)
+@settings(max_examples=12, deadline=None, derandomize=True, database=None)
 @given(
     u_idx=st.integers(min_value=0, max_value=3),
     bad_val_idx=st.integers(min_value=0, max_value=3),
@@ -7772,7 +7772,7 @@ def test_pass8a_mt15_types_indiff_corp_horizon_fredholm_closures(tmp_path: Path)
     assert sol_cancel.status != FredholmStatus.NEUTRALITY_INFEASIBLE_TRAPPED_INVENTORY
 
 
-@settings(max_examples=12, deadline=None, derandomize=True)
+@settings(max_examples=12, deadline=None, derandomize=True, database=None)
 @given(
     whole_exp=st.integers(min_value=10, max_value=18),
     femto_lsb=st.integers(min_value=1, max_value=999),
@@ -8567,7 +8567,7 @@ def test_pass9a_p0_contracts_mt15_corp_horizon_fredholm_registry(tmp_path: Path)
         )
 
 
-@settings(max_examples=12, deadline=None, derandomize=True)
+@settings(max_examples=12, deadline=None, derandomize=True, database=None)
 @given(
     pad_zeros=st.integers(min_value=10, max_value=80),
     neut_delta=st.integers(min_value=1, max_value=100),
@@ -9320,7 +9320,7 @@ def test_pass10a_p1_mt15_indiff_corp_horizon_crypto_and_merge_retries(tmp_path: 
     assert rep_one["n_equity_tickers"] == 1 and rep_one["n_crypto_tickers"] == 1
 
 
-@settings(max_examples=12, deadline=None, derandomize=True)
+@settings(max_examples=12, deadline=None, derandomize=True, database=None)
 @given(
     delta_int=st.integers(min_value=1, max_value=500),
     neg_exp=st.integers(min_value=12, max_value=22),
@@ -9985,7 +9985,7 @@ def test_pass11a_p1_6_to_p1_9_and_p2_1_indifference_calendar_dlret_bool_guards()
             FxAndCurrencyPayload(**fx_kw)  # type: ignore[arg-type]
 
 
-@settings(max_examples=20, deadline=None, derandomize=True)
+@settings(max_examples=20, deadline=None, derandomize=True, database=None)
 @given(
     scale_exp=st.integers(min_value=-6, max_value=20),
     gam_val=st.floats(min_value=0.0, max_value=25.0, allow_nan=False, allow_infinity=False),

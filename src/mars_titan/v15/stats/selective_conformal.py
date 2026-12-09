@@ -38,7 +38,7 @@ def _as_unmasked_f64(val: object, name: str) -> np.ndarray:
     if isinstance(val, (bool, np.bool_, np.timedelta64, np.datetime64)):
         raise TypeError(f"{name} must be real numeric, got {type(val).__name__}")
     raw = np.asarray(val)
-    if raw.dtype.kind in ("m", "M", "c", "U", "S", "V"):
+    if raw.dtype.kind in ("b", "O", "m", "M", "c", "U", "S", "V"):
         raise TypeError(f"{name} requires real numeric dtype, got {raw.dtype}")
     return np.asarray(raw, dtype=np.float64)
 
@@ -2326,6 +2326,10 @@ class CAOCRCController:
         self.n_explored: int = 0
         self.last_ipw_weight: float = 0.0
         self.ipw_weight_sum: float = 0.0
+        self._ipw_loss_sum: float = 0.0
+        self._matured_selected_count: int = 0
+        self._ipw_risk_ema: float | None = None
+        self._pre_relax_ceiling: float = self.threshold
         self.threshold_history: list[float] = [self.threshold]
 
     def drain_matured(self, current_ts_ns: int) -> int:
@@ -2355,27 +2359,72 @@ class CAOCRCController:
                 weight = 1.0 / item.include_prob
                 self.last_ipw_weight = weight
                 self.ipw_weight_sum += weight
+                self._ipw_loss_sum += weight * item.loss
+                self._matured_selected_count += 1
+                self._ipw_risk_ema = (
+                    item.loss
+                    if self._ipw_risk_ema is None
+                    else (0.85 * self._ipw_risk_ema + 0.15 * item.loss)
+                )
                 # DR-SCRC Horvitz-Thompson target-policy indicator 1[s_t >= lambda]:
-                # E[1[selected_t] * (1[s_t >= lambda] / pi_t) * (loss_t - alpha)]
-                # = 1[s_t >= lambda] * (loss_t - alpha), preventing 1/pi_t threshold explosions
-                # on explored abstentions (s_t < lambda) while staying unbiased under delay D > 0.
-                in_target = (
-                    (item.score >= self.threshold)
-                    if (item.score is not None)
-                    else (item.include_prob >= 1.0 - 1e-12)
-                )
-                grad = (weight * (item.loss - self.alpha)) if in_target else 0.0
-                self.threshold = float(
-                    np.clip(
-                        self.threshold + self.step_size * grad,
-                        self.threshold_min,
-                        self.threshold_max,
+                # - Direct target-policy selections at emission (pi_t == 1.0 => weight == 1.0)
+                #   always apply their bounded unit-weight update (preventing absorbing locks at
+                #   threshold_max=1.0 under delayed out-of-order maturity).
+                # - Randomized explorations (pi_t < 1.0) apply 1/pi_t IPW ONLY when inside the
+                #   current target set {s_t >= lambda}, preventing 1/pi_t threshold explosions on
+                #   explored abstentions while restoring any prior coverage relaxation if toxic!
+                is_explored = item.include_prob < (1.0 - 1e-12)
+                if not is_explored:
+                    in_target = True
+                else:
+                    in_target = (
+                        (item.score >= self.threshold) if (item.score is not None) else False
                     )
-                )
+                if in_target:
+                    grad = weight * (item.loss - self.alpha)
+                    self.threshold = float(
+                        np.clip(
+                            self.threshold + self.step_size * grad,
+                            self.threshold_min,
+                            self.threshold_max,
+                        )
+                    )
+                    self._pre_relax_ceiling = max(self._pre_relax_ceiling, self.threshold)
+                elif (
+                    self.target_min_coverage > 0.0
+                    and self.coverage_relax_rate > 0.0
+                    and item.loss > self.alpha
+                    and self.threshold < self._pre_relax_ceiling
+                ):
+                    # CE-4: Never ignore explored toxic failures after relaxing threshold below
+                    # _pre_relax_ceiling; restore back toward ceiling with unit-scale step.
+                    restore_step = (
+                        self.step_size * self.coverage_relax_rate * (item.loss - self.alpha)
+                    )
+                    self.threshold = float(
+                        np.clip(
+                            min(self._pre_relax_ceiling, self.threshold + restore_step),
+                            self.threshold_min,
+                            self.threshold_max,
+                        )
+                    )
             else:
-                # Coverage-aware gentle relaxation ONLY when abstaining below coverage floor.
+                # CE-4: Lexicographic risk dominance over target_min_coverage — ONLY relax
+                # threshold for coverage when matured IPW risk evidence confirms risk <= alpha!
                 running_cov = self.n_selected / float(max(1, self.n_decisions))
-                if running_cov < self.target_min_coverage:
+                emp_ipw_risk = (
+                    (self._ipw_loss_sum / self.ipw_weight_sum)
+                    if self.ipw_weight_sum > 0.0
+                    else float("inf")
+                )
+                risk_safe_to_relax = (
+                    self._matured_selected_count >= 1
+                    and self._ipw_risk_ema is not None
+                    and self._ipw_risk_ema <= self.alpha
+                    and emp_ipw_risk <= self.alpha
+                )
+                if running_cov < self.target_min_coverage and risk_safe_to_relax:
+                    self._pre_relax_ceiling = max(self._pre_relax_ceiling, self.threshold)
                     self.threshold = float(
                         np.clip(
                             self.threshold - self.step_size * self.coverage_relax_rate * self.alpha,
@@ -2577,9 +2626,24 @@ def evaluate_selective_regime(
     sc = _as_unmasked_f64(scores, "scores")
     if isinstance(correct, np.ma.MaskedArray):
         raise TypeError("correct must not be a numpy.ma.MaskedArray (masked entries forbidden)")
-    ok = np.asarray(correct, dtype=np.bool_)
-    if sc.ndim != 1 or sc.shape != ok.shape or sc.size == 0:
+    raw_ok = np.asarray(correct)
+    if sc.ndim != 1 or raw_ok.ndim != 1 or sc.shape != raw_ok.shape or sc.size == 0:
         raise ValueError("scores and correct must be non-empty 1-D arrays of equal length")
+    if not bool(np.isfinite(sc).all()):
+        raise ValueError("scores must contain only finite values (NaN/Inf forbidden)")
+    if raw_ok.dtype == np.bool_:
+        ok = raw_ok
+    elif raw_ok.dtype.kind in ("i", "u"):
+        if not bool(np.all((raw_ok == 0) | (raw_ok == 1))):
+            raise ValueError("correct must contain only finite binary values in {0, 1} or bool")
+        ok = raw_ok == 1
+    elif raw_ok.dtype.kind == "f":
+        c_f64 = np.asarray(raw_ok, dtype=np.float64)
+        if not (bool(np.isfinite(c_f64).all()) and bool(np.all((c_f64 == 0.0) | (c_f64 == 1.0)))):
+            raise ValueError("correct must contain only finite binary values in {0, 1} or bool")
+        ok = c_f64 == 1.0
+    else:
+        raise TypeError(f"correct requires bool or real numeric binary dtype, got {raw_ok.dtype}")
     thresh_f = float(threshold)
     pw_f = float(payoff_win)
     pl_f = float(payoff_loss)

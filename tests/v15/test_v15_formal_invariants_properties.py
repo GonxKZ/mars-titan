@@ -123,9 +123,9 @@ def _activate_terminal_weight(
 
 
 # Fast, deterministic Hypothesis profiles (derandomize=True for -n 8 reproducibility)
-FAST_SETTINGS = settings(derandomize=True, max_examples=24, deadline=None)
-MED_SETTINGS = settings(derandomize=True, max_examples=12, deadline=None)
-HEAVY_SETTINGS = settings(derandomize=True, max_examples=5, deadline=None)
+FAST_SETTINGS = settings(derandomize=True, max_examples=24, deadline=None, database=None)
+MED_SETTINGS = settings(derandomize=True, max_examples=12, deadline=None, database=None)
+HEAVY_SETTINGS = settings(derandomize=True, max_examples=5, deadline=None, database=None)
 
 
 # ---------------------------------------------------------------------------
@@ -1467,7 +1467,7 @@ class TestExactArithmeticConservationProperties:
         exact_f = math.exp(-float(x_q32) / float(1 << 32)) * float(1 << 32)
         assert abs(float(y0) - exact_f) <= 1.5
 
-    @settings(derandomize=True, max_examples=3, deadline=None)
+    @settings(derandomize=True, max_examples=3, deadline=None, database=None)
     @given(
         n_divs=st.integers(min_value=66, max_value=69),
         div_px_cents=st.integers(min_value=1, max_value=50),

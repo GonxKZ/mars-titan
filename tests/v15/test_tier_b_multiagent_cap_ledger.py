@@ -1590,7 +1590,7 @@ def test_pillar2_differential_fp64_dfl_capacity_jpc_and_rfc9162_merkle() -> None
         assert verify_rfc9162_consistency_proof(m_size, n_tot, roots[m_size - 1], final_root, cons)
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     order_qty=st.integers(min_value=-50_000, max_value=50_000),
     tape_ofi=st.integers(min_value=-100_000, max_value=100_000),
@@ -1629,7 +1629,7 @@ def test_pillar3_hypothesis_multiagent_0bit_parity(
     assert dig_c == dig_p
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     a1=st.floats(min_value=1e4, max_value=1e7, allow_nan=False, allow_infinity=False),
     mult=st.floats(min_value=1.5, max_value=1e4, allow_nan=False, allow_infinity=False),
@@ -1676,7 +1676,7 @@ def test_pillar3_hypothesis_capacity_monotonicity_and_bounds(
                 assert a.routed_notional_base <= min(a.q_marg, a.q_max) + 1e-6
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     n_leaves=st.integers(min_value=1, max_value=16),
     seed_int=st.integers(min_value=0, max_value=10_000),
@@ -2752,7 +2752,7 @@ def test_pass1b_p0_b4_8_and_p1_b4_14_15_17_ood_feasible_ltt_scaled_wwz_and_sessi
 # ===========================================================================
 # GROUP G: Permanent Bug-to-Property & Implicit-Invariant Hypothesis Suite (#1694)
 # ===========================================================================
-@settings(max_examples=30, derandomize=True, deadline=None)
+@settings(max_examples=30, derandomize=True, deadline=None, database=None)
 @given(
     streak_init=st.sampled_from([0, 1, 50, 999_999, 1_000_000, (1 << 32) - 2, (1 << 32) - 1]),
     order_qty=st.integers(min_value=-20_000, max_value=20_000),
@@ -2842,7 +2842,7 @@ def test_prop_pass1b_native_ma_causality_streak_step_and_rollback(
     assert obs.tape_ofi_micro[0] is None
 
 
-@settings(max_examples=40, derandomize=True, deadline=None)
+@settings(max_examples=40, derandomize=True, deadline=None, database=None)
 @given(
     n=st.integers(min_value=2, max_value=5),
     market_neutral=st.booleans(),
@@ -2975,7 +2975,7 @@ def test_prop_pass1b_dfl_kkt_projection_optimality_and_cvar_axioms(
     assert float(out_ow.net_returns[0, 0].item()) <= 1e-14
 
 
-@settings(max_examples=40, derandomize=True, deadline=None)
+@settings(max_examples=40, derandomize=True, deadline=None, database=None)
 @given(
     aum=st.floats(min_value=1e4, max_value=1e10, allow_nan=False, allow_infinity=False),
     alpha_bps=st.floats(min_value=15.0, max_value=150.0, allow_nan=False, allow_infinity=False),
@@ -3052,7 +3052,7 @@ def test_prop_pass1b_capacity_waterfilling_budget_symmetry_and_causality(
         router.route_capital([cands[0], cands[0]], aum)
 
 
-@settings(max_examples=35, derandomize=True, deadline=None)
+@settings(max_examples=35, derandomize=True, deadline=None, database=None)
 @given(
     nonce=st.integers(min_value=0, max_value=(1 << 256) - 1),
     neg_nonce=st.integers(min_value=-(1 << 128), max_value=-1),
@@ -3972,7 +3972,7 @@ def test_pass2b_ledger_p0_b4_4_5_6_7_new_p1_b4_4_and_ood_p1_b4_14_15_new_p1_b4_3
     assert rep_z.online_wwz_latched_rejection_step is None
 
 
-@settings(max_examples=35, derandomize=True, deadline=None)
+@settings(max_examples=35, derandomize=True, deadline=None, database=None)
 @given(
     aum=st.sampled_from([105.49, 1_000.0, 100_000.0, 1_234_567.89]),
     cap_frac=st.sampled_from([0.40, 0.75, 0.90, 1.0]),
@@ -4045,7 +4045,7 @@ def test_prop_pass2b_capacity_exact_breakpoint_waterfilling_and_fsum(
         assert qs[hi_idx] >= qs[hi_idx + 1] - 1e-12
 
 
-@settings(max_examples=30, derandomize=True, deadline=None)
+@settings(max_examples=30, derandomize=True, deadline=None, database=None)
 @given(
     offset_exp=st.sampled_from([0, 15, 20, 30]),
     outlier_sign=st.sampled_from([-1.0, 1.0]),
@@ -4099,7 +4099,7 @@ def test_prop_pass2b_dfl_centered_projection_extreme_cvar_and_psd_ow(
     assert float(out_ow.net_returns.sum().item()) <= 1e-14
 
 
-@settings(max_examples=30, derandomize=True, deadline=None)
+@settings(max_examples=30, derandomize=True, deadline=None, database=None)
 @given(
     lw_init=st.floats(min_value=-50.0, max_value=690.0, allow_nan=False, allow_infinity=False),
     e_seq_kind=st.sampled_from(["zero_then_inf", "inf_then_zero", "finite_stay_finite"]),
@@ -5378,7 +5378,7 @@ def test_pass3b_p0_b4_new1_p1_b4_14_new_p1_b4_3_p2_b4_new3_ood_witnesses() -> No
     assert abs(rep_att.online_wwz_guarded_state.wealth - 20.75) <= 1e-9
 
 
-@settings(max_examples=30, derandomize=True, deadline=None)
+@settings(max_examples=30, derandomize=True, deadline=None, database=None)
 @given(
     y_exp=st.sampled_from([-18, -16, -12, -8, -4, -1]),
     aum=st.sampled_from([10_000.0, 100_000.0, 1_000_000.0]),
@@ -5426,7 +5426,7 @@ def test_prop_pass3b_p0_b4_1_waterfilling_ultra_tiny_impact_full_deployment(
         assert 0.0 <= d.routed_notional_base <= cap_frac * aum * (1.0 + 1e-12)
 
 
-@settings(max_examples=35, derandomize=True, deadline=None)
+@settings(max_examples=35, derandomize=True, deadline=None, database=None)
 @given(
     case_kind=st.sampled_from(["singleton", "ce_b4_2", "ce_b4_3_k1", "ce_b4_3_k2", "near_int"]),
     p_tail=st.sampled_from([1e-250, 0.2499999999999, 0.5 - 1e-14, 0.5, 0.75]),
@@ -5460,7 +5460,7 @@ def test_prop_pass3b_smooth_cvar_independent_upper_bound_and_simplex_grad(
         assert float(y.detach().item()) <= ub
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     scale_exp=st.sampled_from([0, 50, 150, 307]),
     neg_exp=st.sampled_from([0, 50, 150, 307]),
@@ -5482,7 +5482,7 @@ def test_prop_pass3b_kkt_extreme_spread_finite_forward_and_backward(
     assert abs(float(w.sum().item()) - tgt) <= 1e-9
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     es_exp=st.sampled_from([-1022, -800, -400, -50, -5]),
     lw_base=st.sampled_from([0.0, 680.0, 691.0, 709.0]),
@@ -6235,7 +6235,7 @@ def test_pass4b_ood_observed_horizon_empty_schedule_log_drawdown_and_timedelta()
     assert rep_unatt.wwz26_guarded.rejected is False
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     a_exp=st.sampled_from([-250, -200, -100, -20, -6]),
     b_zero=st.booleans(),
@@ -6664,7 +6664,7 @@ def test_pass5b_p1_3_p2_2_ledger_v1_exec_clk_mod256_and_strict_jsonl_types(tmp_p
             )
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     p_exp=st.sampled_from([-1074, -1060, -1030, -500, -10]),
     tau_exp=st.sampled_from([-100, 0, 100, 290]),
@@ -7127,7 +7127,7 @@ def test_pass6b_p1_2_smooth_cvar_complement_p_tail_near_one() -> None:
     assert abs(y_hi - y_eq) <= 1e-10 and abs(y_eq - y_lo) <= 1e-10
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     q_exp=st.sampled_from([53, 50, 45, 30, 10, 2]),
     tau_exp=st.sampled_from([-100, 0, 20, 100, 290]),
@@ -7666,7 +7666,7 @@ def test_pass7b_new_p1_1_and_p2_1_p2_2_ieee_dtype_and_defensive_hygiene() -> Non
             DifferentiableDFLPortfolioLayer(**bad_hp)
 
 
-@settings(max_examples=20, derandomize=True, deadline=None)
+@settings(max_examples=20, derandomize=True, deadline=None, database=None)
 @given(
     tail_scale_exp=st.sampled_from([-150, -50, -16, -15, 0]),
     p_val=st.sampled_from([0.5, 0.5 + math.ldexp(1.0, -53), 0.6, 0.7]),

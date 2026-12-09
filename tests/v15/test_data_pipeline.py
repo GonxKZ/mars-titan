@@ -641,8 +641,22 @@ def test_quantmind_v15_antiflood_preserves_primaries_and_gate_qm4() -> None:
     # 150 noisy FNSPID/FinMultiTime flood events on BPYPO with distinct vocabulary so
     # both SimHash dedup AND per-source burst quarantine (>50 cap) are exercised!
     vocab = [
-        "alpha", "beta", "gamma", "delta", "omega", "copper", "solar", "freight",
-        "tariff", "yield", "credit", "retail", "timber", "energy", "cloud", "chip",
+        "alpha",
+        "beta",
+        "gamma",
+        "delta",
+        "omega",
+        "copper",
+        "solar",
+        "freight",
+        "tariff",
+        "yield",
+        "credit",
+        "retail",
+        "timber",
+        "energy",
+        "cloud",
+        "chip",
     ]
     for i in range(150):
         w1 = vocab[i % len(vocab)]
@@ -1083,18 +1097,15 @@ def test_real_v15_clean_data_layer_manifest_seal_and_coverage() -> None:
     assert "shiller_cape_revised_proxy_pit4m" in rev_proxy.columns
 
     # 6. P2-1: Compare computed SHA-256 against independently recorded .sha256 sidecar digests!
-    assert (
-        hashlib.sha256(audit_path.read_bytes()).hexdigest()
-        == _read_recorded_sha256(REAL_CLEAN_LAYER / "audit_summary.sha256")
+    assert hashlib.sha256(audit_path.read_bytes()).hexdigest() == _read_recorded_sha256(
+        REAL_CLEAN_LAYER / "audit_summary.sha256"
     )
-    assert (
-        hashlib.sha256((mode_a_root / "audit_summary.json").read_bytes()).hexdigest()
-        == _read_recorded_sha256(mode_a_root / "audit_summary.sha256")
-    )
-    assert (
-        hashlib.sha256((mode_a_root / "manifest_sha256.json").read_bytes()).hexdigest()
-        == _read_recorded_sha256(mode_a_root / "manifest_sha256.sha256")
-    )
+    assert hashlib.sha256(
+        (mode_a_root / "audit_summary.json").read_bytes()
+    ).hexdigest() == _read_recorded_sha256(mode_a_root / "audit_summary.sha256")
+    assert hashlib.sha256(
+        (mode_a_root / "manifest_sha256.json").read_bytes()
+    ).hexdigest() == _read_recorded_sha256(mode_a_root / "manifest_sha256.sha256")
     assert manifest["modeA_pre2024"]["manifest_sha256"] == sha256_file(
         mode_a_root / "manifest_sha256.json"
     )
@@ -1600,9 +1611,9 @@ def test_p1_8_and_p2_2_causal_intraday_8ch_median_tod_and_n_slices_14() -> None:
         rep = run_gate_a_positive_control_detector(build_causal_intraday_traj_v3, n_slices=ns)
         assert rep.passed is True and rep.max_morning_abs_diff == 0.0
         rep8 = run_gate_a_positive_control_detector(
-            lambda n_s, cnt, o, h, lo, c, v, vw: build_causal_intraday_traj_v15_8ch(
-                n_s, cnt, o, h, lo, c, v, vw
-            ).features,
+            lambda n_s, cnt, o, h, lo, c, v, vw: (
+                build_causal_intraday_traj_v15_8ch(n_s, cnt, o, h, lo, c, v, vw).features
+            ),
             n_slices=ns,
         )
         assert rep8.passed is True and rep8.max_morning_abs_diff == 0.0
@@ -2064,9 +2075,7 @@ def test_p1_18_and_p1_19_quantmind_clocks_seal_carry_instrument_and_macro_scope(
 
 def test_p2_5_loo_centered_moments_catastrophic_cancellation() -> None:
     """P2-5: Centered Chan/Pebay LOO moments recover exact 1.58113883e-10 without cancellation!"""
-    r = np.array(
-        [0.1, 0.1 - 2e-10, 0.1 - 1e-10, 0.1, 0.1 + 1e-10, 0.1 + 2e-10], dtype=np.float64
-    )
+    r = np.array([0.1, 0.1 - 2e-10, 0.1 - 1e-10, 0.1, 0.1 + 1e-10, 0.1 + 2e-10], dtype=np.float64)
     w = np.ones(6, dtype=np.float64)
     valid = np.ones(6, dtype=bool)
     f_ret, f_vol, status = compute_loo_return_and_vol_1d(r, w, valid, min_peers=5)
@@ -2121,9 +2130,7 @@ def test_pass2a_p0_7_shiller_exact_120d_and_century_tape_strict_pit_exclusion(
 
     # Opt-in revised proxy mode DOES populate century_shiller_cape_z
     st_opt: dict[str, object] = {}
-    reg_opt = _regime_frame(
-        dates, lake, "US", st_opt, tmp_path, include_revised_shiller_proxy=True
-    )
+    reg_opt = _regime_frame(dates, lake, "US", st_opt, tmp_path, include_revised_shiller_proxy=True)
     assert st_opt["shiller_cape_excluded_strict_pit"] is False
     assert float(np.abs(reg_opt["century_shiller_cape_z"].to_numpy()).max()) > 0.0
 
@@ -2218,9 +2225,12 @@ def test_pass2a_p0_10_loo_downdate_cancellation_fail_closed_and_peer_fallback() 
     """P0-10: Astra witness [1.0, 0.1, 0.1+-1e-10, 0.1+-2e-10] fails closed without peers."""
     expected_std = math.sqrt(2.5) * 1e-10
     for shift in (0.0, 100.0):
-        r = np.array(
-            [1.0, 0.1, 0.1 + 1e-10, 0.1 - 1e-10, 0.1 + 2e-10, 0.1 - 2e-10], dtype=np.float64
-        ) + shift
+        r = (
+            np.array(
+                [1.0, 0.1, 0.1 + 1e-10, 0.1 - 1e-10, 0.1 + 2e-10, 0.1 - 2e-10], dtype=np.float64
+            )
+            + shift
+        )
         w = np.ones(6, dtype=np.float64)
         valid = np.ones(6, dtype=bool)
         st = compute_session_loo_sufficient_stats(r, w, valid)
@@ -2561,8 +2571,6 @@ def test_pass2a_2a_p1_2_audit_mode_a_fail_closed_empty_and_stale(tmp_path: Path)
         required_rel_paths={"fresh.parquet", "missing_required.parquet"},
     )
     assert aud_miss["seal_passed"] is False
-
-
 
 
 # ===========================================================================
@@ -3007,7 +3015,7 @@ def test_pass3a_3a_p2_1_mode_b_gate_rejects_date_only_and_naive_timestamps(
 # ===========================================================================
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     bad_flag=st.sampled_from(["False", "false", "0", "no", "f", "", "unknown", None, False, 0]),
     good_val=st.floats(min_value=50.0, max_value=500.0, allow_nan=False, allow_infinity=False),
@@ -3033,7 +3041,7 @@ def test_prop_p0_8_strict_pit_bool_and_provenance_fail_closed(
     assert _align_pit_cpi_or_fx(dec_ts, df_bad, strict_pit_only=True) is None
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     peer_rets=st.lists(
         st.floats(min_value=-0.5, max_value=0.5, allow_nan=False, allow_infinity=False),
@@ -3080,7 +3088,7 @@ def test_prop_p0_10_loo_zero_self_bleed_and_cancellation_guard(
         assert rec["presence_i8"] == PRESENCE_STALE_PIT
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     scale=st.sampled_from([0.0, 1e-10, 1e-4, 1e-2, 1.0, 100.0]),
     k=st.integers(min_value=2, max_value=5),
@@ -3112,7 +3120,7 @@ def test_prop_3a_p1_2_qis_trace_psd_and_low_trace_status(scale: float, k: int, s
         assert 0.0 < float(ar["absorption_ratio_cov"]) <= 1.0 + 1e-12
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     plan_off=st.integers(min_value=0, max_value=300),
     notice_off=st.one_of(st.none(), st.integers(min_value=0, max_value=300)),
@@ -3146,7 +3154,7 @@ def test_prop_p1_10_eastmoney_dividend_clock_monotonicity_and_null_quarantine(
         assert str(clean["avail_date"].iloc[0]) > max_known
 
 
-@settings(derandomize=True, max_examples=40, deadline=None)
+@settings(derandomize=True, max_examples=40, deadline=None, database=None)
 @given(
     market_alias=st.sampled_from(["US", "US_EQ", "CN", "CN_A", "CRYPTO", "CRYPTO_24X7"]),
     crypto_perp=st.booleans(),
@@ -3186,9 +3194,10 @@ def test_prop_p1_18_19_quantmind_uid_parity_and_local_civil_cutoff(
                 session_cutoff_ts_ns=np.array([cutoff], dtype=np.int64),
             )
             assert csr.asset_uids is not None and len(csr.asset_uids) == 1
-            assert int(csr.asset_uids[0]) == build_crypto_asset_descriptor(
-                ticker, is_perp_only=False
-            ).asset_uid
+            assert (
+                int(csr.asset_uids[0])
+                == build_crypto_asset_descriptor(ticker, is_perp_only=False).asset_uid
+            )
         else:
             with pytest.raises(ValueError, match="contradicts civil date"):
                 compute_quantmind_causal_v15_csr(
@@ -3217,9 +3226,7 @@ def test_prop_p1_18_19_quantmind_uid_parity_and_local_civil_cutoff(
     prev_cutoff = (
         _ts_ns("2023-06-02T13:30:00Z") if canon_mkt == "US" else _ts_ns("2023-06-02T01:30:00Z")
     )
-    ev_pub = (
-        _ts_ns("2023-06-02T15:00:00Z") if canon_mkt == "US" else _ts_ns("2023-06-02T03:00:00Z")
-    )
+    ev_pub = _ts_ns("2023-06-02T15:00:00Z") if canon_mkt == "US" else _ts_ns("2023-06-02T03:00:00Z")
     base_utc = _ts_ns("2023-06-05T00:00:00Z")
     cutoff = base_utc + shift_hours * 3600 * 1_000_000_000
     in_local_day = (4 <= shift_hours < 28) if canon_mkt == "US" else (-8 <= shift_hours < 16)
@@ -3255,7 +3262,7 @@ def test_prop_p1_18_19_quantmind_uid_parity_and_local_civil_cutoff(
             )
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     present_flags=st.lists(st.booleans(), min_size=2, max_size=6),
     v_level=st.floats(min_value=8.0, max_value=80.0, allow_nan=False, allow_infinity=False),
@@ -3301,7 +3308,7 @@ def test_prop_p1_17_vix1d_post_inception_fresh_iff_same_day_quote(
             assert np.isnan(comp["vix_ts_9d_1d"].iloc[i])
 
 
-@settings(derandomize=True, max_examples=40, deadline=None)
+@settings(derandomize=True, max_examples=40, deadline=None, database=None)
 @given(
     raw_slots=st.lists(st.integers(min_value=0, max_value=12), min_size=2, max_size=7),
     vol_scale=st.sampled_from([1e-13, 1.0, 1e4]),
@@ -3348,7 +3355,7 @@ def test_prop_3a_p1_3_causal_intraday_sparse_slot_and_future_invariance(
     assert np.array_equal(r1.features[:-1], r2.features[:-1])
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     year=st.integers(min_value=1871, max_value=2025),
     month=st.integers(min_value=1, max_value=12),
@@ -3378,15 +3385,13 @@ def test_prop_shiller_pit4m_120d_lag_and_mode_a_seal(year: int, month: int) -> N
         assert len(df_a) == 0 and len(df_b) == 1
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     day=st.integers(min_value=1, max_value=28),
     hour=st.integers(min_value=0, max_value=23),
     tz_suffix=st.sampled_from(["", "+02:00", "-05:00", "Z", "+00:00"]),
 )
-def test_prop_3a_p2_1_mode_b_utc_timestamp_grammar(
-    day: int, hour: int, tz_suffix: str
-) -> None:
+def test_prop_3a_p2_1_mode_b_utc_timestamp_grammar(day: int, hour: int, tz_suffix: str) -> None:
     """Property 3A-P2-1: Only strict UTC ISO-8601 instants ('Z' or '+00:00') match gate regex."""
     import importlib.util
 
@@ -3530,9 +3535,10 @@ def test_pass4a_p1_19_and_p1_18_crypto_default_uid_us_join_and_market_aliases() 
     )
     assert csr_cr.asset_uids is not None and len(csr_cr.asset_uids) == 1
     assert int(csr_cr.asset_uids[0]) == 0x24737FFECE03EF38
-    assert int(csr_cr.asset_uids[0]) == build_crypto_asset_descriptor(
-        "BTCUSDT", is_perp_only=False
-    ).asset_uid
+    assert (
+        int(csr_cr.asset_uids[0])
+        == build_crypto_asset_descriptor("BTCUSDT", is_perp_only=False).asset_uid
+    )
 
     # 2. Exact Astra witness: US catalog SINGLE_STOCK_US joins with event EQUITY_CS!
     epoch0 = dt.date(1970, 1, 1)
@@ -3972,7 +3978,7 @@ def test_pass4a_2a_p1_2_and_4a_p1_2_missing_eastmoney_and_atomic_staging(
     assert not list(out_root.glob(".staging_modeA_*"))
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     bad_ts=st.integers(min_value=np.iinfo(np.int64).min, max_value=MIN_VALID_TS_NS - 1),
     val=st.floats(min_value=-1e4, max_value=1e4, allow_nan=False, allow_infinity=False),
@@ -3986,7 +3992,7 @@ def test_prop_4a_p0_1_sentinel_avail_ts_always_rejected(bad_ts: int, val: float)
     assert np.isnan(out_v[0]) and np.isnan(out_age[0])
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     ofi_seq=st.lists(
         st.floats(min_value=-100.0, max_value=100.0, allow_nan=False, allow_infinity=False),
@@ -4141,9 +4147,7 @@ def test_pass5a_p0_8_p0_9_p1_19_4a_p0_1_pit_cpi_century_qm_and_unsigned_clocks(
     with pytest.raises(SealViolationError, match="unsigned"):
         assert_mode_a_sealed(pd.DataFrame({"obs_date": ["2023-06-05"], "avail_ts_ns": u64_max}))
     with pytest.raises(SealViolationError, match="null/NaT|non-signed-integer"):
-        assert_mode_a_sealed(
-            pd.DataFrame({"obs_date": ["2023-06-05"], "avail_ts_ns": [np.nan]})
-        )
+        assert_mode_a_sealed(pd.DataFrame({"obs_date": ["2023-06-05"], "avail_ts_ns": [np.nan]}))
 
 
 def test_pass5a_5a_p0_1_5a_p0_2_5a_p0_3_5a_p0_4_zero_leak_witnesses(tmp_path: Path) -> None:
@@ -4170,9 +4174,7 @@ def test_pass5a_5a_p0_1_5a_p0_2_5a_p0_3_5a_p0_4_zero_leak_witnesses(tmp_path: Pa
 
     # 2. 5A-P0-2: 21 ETH-only sessions -> vol_pk_21d_ann[20] == 0.229481764 BEFORE & AFTER
     # appending first BTCUSDT row on session 22 (0.000e+00 retroactive drift!).
-    dates_21 = [
-        (dt.date(2023, 1, 1) + dt.timedelta(days=i)).isoformat() for i in range(21)
-    ]
+    dates_21 = [(dt.date(2023, 1, 1) + dt.timedelta(days=i)).isoformat() for i in range(21)]
     rows_eth = [
         {
             "symbol": "ETHUSDT",
@@ -4236,9 +4238,7 @@ def test_pass5a_5a_p0_1_5a_p0_2_5a_p0_3_5a_p0_4_zero_leak_witnesses(tmp_path: Pa
         ],
         dtype=np.int64,
     )
-    cut = np.array(
-        [_ts_ns("2023-06-02T13:30:00Z"), _ts_ns("2023-06-05T13:30:00Z")], dtype=np.int64
-    )
+    cut = np.array([_ts_ns("2023-06-02T13:30:00Z"), _ts_ns("2023-06-05T13:30:00Z")], dtype=np.int64)
     t_ev = _ts_ns("2023-06-02T15:00:00Z")
     ev_fomc_stock = CausalNewsEventV15(
         event_id="fomc_stock_only",
@@ -4397,9 +4397,7 @@ def test_pass5a_p1_17_3a_p1_3_4a_p1_3_5a_p1_1_to_7_edge_witnesses(tmp_path: Path
     r_am = np.full((t_am, 1), 1e-15, dtype=np.float64)
     dv_am = np.ones((t_am, 1), dtype=np.float64)
     r_am[0, 0] = 64.0
-    am_res = compute_amihud_illiquidity(
-        r_am, dv_am, np.ones((t_am, 1), dtype=bool), window=21
-    )
+    am_res = compute_amihud_illiquidity(r_am, dv_am, np.ones((t_am, 1), dtype=bool), window=21)
     expected_am = math.log1p(1e-15 * 1e6)
     assert float(am_res["mkt_amihud_median"][21]) == pytest.approx(expected_am, rel=1e-9)
 
@@ -4662,7 +4660,7 @@ def test_pass5a_2a_p1_2_4a_p1_1_4a_p1_2_cli_canonical_fx_and_atomic_rollback(
     assert not list(out_root.glob(".backup_modeA_*"))
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     u_ts=st.integers(min_value=0, max_value=(1 << 64) - 1),
 )
@@ -4676,7 +4674,7 @@ def test_prop_pass5a_4a_p0_1_unsigned_clocks_always_rejected(u_ts: int) -> None:
         assert_mode_a_sealed(pd.DataFrame({"obs_date": ["2023-06-05"], "avail_ts_ns": u_arr}))
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     year=st.integers(min_value=2023, max_value=2029),
     month=st.integers(min_value=1, max_value=12),
@@ -4700,7 +4698,7 @@ def test_prop_pass5a_5a_p0_1_buybacks_shmrslt_invariance(year: int, month: int, 
     pd.testing.assert_frame_equal(c0, c1)
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     log10_scale=st.floats(min_value=-12.0, max_value=307.0, allow_nan=False, allow_infinity=False),
 )
@@ -4720,14 +4718,12 @@ def test_prop_pass5a_3a_p1_3_extreme_volume_log_scale_invariance(log10_scale: fl
     assert int(res.presence_i8[1, 3]) == PRESENCE_FRESH
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     spike=st.floats(min_value=10.0, max_value=1e6, allow_nan=False, allow_infinity=False),
     small=st.floats(min_value=1e-15, max_value=1e-10, allow_nan=False, allow_infinity=False),
 )
-def test_prop_pass5a_5a_p1_1_amihud_post_spike_window_recovery(
-    spike: float, small: float
-) -> None:
+def test_prop_pass5a_5a_p1_1_amihud_post_spike_window_recovery(spike: float, small: float) -> None:
     """Property 5A-P1-1: Once a huge earlier spike exits the 21d window, Amihud recovers exact."""
     r = np.full((22, 1), small, dtype=np.float64)
     r[0, 0] = spike
@@ -5130,7 +5126,7 @@ def test_pass6a_p1_and_p2_closures(tmp_path: Path) -> None:
     assert float(v_ext[0]) == 42.0 and float(age_ext[0]) > 150_000.0
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     av_ts=st.integers(min_value=MIN_VALID_TS_NS, max_value=np.iinfo(np.int64).max - 1),
     delta_ns=st.integers(min_value=0, max_value=10**18),
@@ -5149,7 +5145,7 @@ def test_prop_pass6a_6a_p2_3_asof_age_always_nonnegative_full_int64_range(
     assert math.isfinite(float(age_out[0])) and float(age_out[0]) >= 0.0
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     log10_vol=st.floats(min_value=-12.0, max_value=308.0, allow_nan=False, allow_infinity=False),
 )
@@ -5743,7 +5739,7 @@ def test_pass7a_p1_and_p2_closures_all_sixteen_witnesses(
     assert "DGS10" in ser_bound and "ROGUE_UNSIGNED" not in ser_bound
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     px_val=st.floats(min_value=1e-6, max_value=1e9, allow_nan=False, allow_infinity=False),
     w=st.integers(min_value=2, max_value=12),
@@ -5756,7 +5752,7 @@ def test_prop_pass7a_6a_p1_3_constant_price_never_above_own_mean(px_val: float, 
     assert float(bd[f"pct_above_ma{w}"].iloc[-1]) == 0.0
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     day_offset=st.integers(min_value=0, max_value=12_500),
 )
@@ -6024,7 +6020,7 @@ def test_pass8a_all_six_p1_and_six_p2_closures(tmp_path: Path) -> None:
     assert len(clean_null) == 0 and rep_null.rows_output == 0
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     cur_v=st.floats(min_value=-1e12, max_value=1e12, allow_nan=False, allow_infinity=False),
     win_vals=st.lists(

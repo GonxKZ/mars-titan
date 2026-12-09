@@ -594,15 +594,15 @@ def _as_strict_int64_array(
 
 
 def _validate_fm8_partitions_1d(raw: Any, n_assets: int) -> np.ndarray:
-    """Validate 1D ``FM-8`` partition IDs strictly against the 9 legal canonical codes."""
+    """Validate 1D ``FM-8`` partition IDs against the 9 legal canonical codes plus ``-1`` PAD."""
     arr = _as_strict_int64_array(raw, "fm8_partition_ids", expected_shape=(n_assets,))
     if arr.size > 0:
         uniq = set(arr.tolist())
-        illegal = uniq - LEGAL_FM8_PARTITION_IDS
+        illegal = uniq - LEGAL_FM8_PARTITION_IDS - {-1}
         if illegal:
             raise ValueError(
                 f"ILLEGAL_FM8_PARTITION_ID: {sorted(illegal)} not in legal set "
-                f"{sorted(LEGAL_FM8_PARTITION_IDS)}"
+                f"{sorted(LEGAL_FM8_PARTITION_IDS)} (or -1 PAD)"
             )
     return arr
 
@@ -1658,6 +1658,9 @@ def causal_rmt_rie_cross_sectional_denoise_fp64(
     t_len, n_assets = arr.shape
     part_ids = _validate_fm8_partitions_1d(fm8_partition_ids, n_assets)
     tags = _validate_era_tags(era_tags, (t_len, n_assets), "era_tags")
+    if bool(np.any(part_ids == -1)):
+        tags = tags.copy()
+        tags[:, part_ids == -1] = AVAIL_ERA_ABSENT
     if timestamps_ns is not None:
         _validate_timestamps_ns(
             timestamps_ns,
@@ -1696,7 +1699,7 @@ def causal_rmt_rie_cross_sectional_denoise_fp64(
     sigma_sq_out = np.zeros((t_len, n_assets), dtype=np.float64)
     last_corr: dict[int, np.ndarray] = {}
 
-    unique_parts = sorted(set(part_ids.tolist()))
+    unique_parts = [p for p in sorted(set(part_ids.tolist())) if p != -1]
     for pid in unique_parts:
         cols = np.flatnonzero(part_ids == pid)
         m_p = int(cols.size)
@@ -2272,10 +2275,16 @@ def causal_modwt_bayes_shrink_fp64(
     was_1d = arr.ndim == 1
     x2 = arr[:, None] if was_1d else arr
     t_len, n_cols = x2.shape
-    if fm8_partition_ids is not None:
+    part_ids_m = (
         _validate_fm8_partitions_1d(fm8_partition_ids, n_cols)
+        if fm8_partition_ids is not None
+        else None
+    )
     tags = _validate_era_tags(era_tags, arr.shape, "era_tags")
     tags2 = tags[:, None] if was_1d else tags
+    if part_ids_m is not None and bool(np.any(part_ids_m == -1)):
+        tags2 = tags2.copy()
+        tags2[:, part_ids_m == -1] = AVAIL_ERA_ABSENT
     if timestamps_ns is not None:
         _validate_timestamps_ns(
             timestamps_ns,
@@ -2741,11 +2750,17 @@ def causal_huber_kalman_state_space_fp64(
     was_1d = arr.ndim == 1
     y2 = arr[:, None] if was_1d else arr
     t_len, n_cols = y2.shape
-    if fm8_partition_ids is not None:
+    part_ids_k = (
         _validate_fm8_partitions_1d(fm8_partition_ids, n_cols)
+        if fm8_partition_ids is not None
+        else None
+    )
     tags = _validate_era_tags(era_tags, arr.shape, "era_tags")
     ages = _validate_staleness_ages(staleness_age, arr.shape, "staleness_age")
     tags2 = tags[:, None] if was_1d else tags
+    if part_ids_k is not None and bool(np.any(part_ids_k == -1)):
+        tags2 = tags2.copy()
+        tags2[:, part_ids_k == -1] = AVAIL_ERA_ABSENT
     ages2 = ages[:, None] if was_1d else ages
     if timestamps_ns is not None:
         _validate_timestamps_ns(
@@ -2997,6 +3012,9 @@ def causal_inverse_noise_weights_fp64(
     t_len, n_assets = c_arr.shape
     part_ids = _validate_fm8_partitions_1d(fm8_partition_ids, n_assets)
     tags = _validate_era_tags(era_tags, (t_len, n_assets), "era_tags")
+    if bool(np.any(part_ids == -1)):
+        tags = tags.copy()
+        tags[:, part_ids == -1] = AVAIL_ERA_ABSENT
     ages = _validate_staleness_ages(staleness_age, (t_len, n_assets), "staleness_age")
     if timestamps_ns is not None:
         _validate_timestamps_ns(
@@ -3030,6 +3048,8 @@ def causal_inverse_noise_weights_fp64(
         w_id = np.where(valid_close, 1.0, 0.0)
         if normalize_mode == "sum_to_one":
             for pid in sorted(set(part_ids.tolist())):
+                if pid == -1:
+                    continue
                 cols = np.flatnonzero(part_ids == pid)
                 for t in range(t_len):
                     act = valid_close[t, cols]
@@ -3181,6 +3201,8 @@ def causal_inverse_noise_weights_fp64(
     weights = np.zeros((t_len, n_assets), dtype=np.float64)
 
     for pid in sorted(set(part_ids.tolist())):
+        if pid == -1:
+            continue
         cols = np.flatnonzero(part_ids == pid)
         for t in range(t_len):
             act_local = np.flatnonzero(valid_close[t, cols])
@@ -3520,6 +3542,9 @@ def causal_james_stein_shrinkage_fp64(
     part_ids = _validate_fm8_partitions_1d(fm8_partition_ids, n_assets)
     tags = _validate_era_tags(era_tags, arr.shape, "era_tags")
     tags2 = tags[None, :] if was_1d else tags
+    if bool(np.any(part_ids == -1)):
+        tags2 = tags2.copy()
+        tags2[:, part_ids == -1] = AVAIL_ERA_ABSENT
 
     valid_var = np.isfinite(v2) & (v2 >= 0.0)
     if bool(np.any((tags2 != AVAIL_ERA_ABSENT) & np.isfinite(v2) & (v2 < 0.0))):
@@ -3581,6 +3606,8 @@ def causal_james_stein_shrinkage_fp64(
     ratio = np.ones((t_len, n_assets), dtype=np.float64)
 
     for pid in sorted(set(part_ids.tolist())):
+        if pid == -1:
+            continue
         cols = np.flatnonzero(part_ids == pid)
         for t in range(t_len):
             act = np.flatnonzero(valid2[t, cols])
@@ -4001,6 +4028,9 @@ def causal_cross_modal_consensus_denoise_fp64(
     )
     part_ids = _validate_fm8_partitions_1d(fm8_partition_ids, n_assets)
     tags = _validate_era_tags(era_tags, (t_len, n_assets, n_mod), "era_tags")
+    if bool(np.any(part_ids == -1)):
+        tags = tags.copy()
+        tags[:, part_ids == -1, :] = AVAIL_ERA_ABSENT
     ages = _validate_staleness_ages(staleness_age, (t_len, n_assets, n_mod), "staleness_age")
     if timestamps_ns is not None:
         _validate_timestamps_ns(
@@ -4080,6 +4110,8 @@ def causal_cross_modal_consensus_denoise_fp64(
 
     # Strictly isolated per-FM-8 partition and per-asset 50%-breakdown consensus fusion
     for pid in sorted(set(part_ids.tolist())):
+        if pid == -1:
+            continue
         cols = np.flatnonzero(part_ids == pid)
         for t in range(t_len):
             for g_i in cols:
@@ -4470,6 +4502,8 @@ def _impute_zero_var_per_partition_fp64(
     out = nv.copy()
     t_len = out.shape[0]
     for pid in sorted(set(part_ids.tolist())):
+        if pid == -1:
+            continue
         cols = np.flatnonzero(part_ids == pid)
         for t in range(t_len):
             act = cols[active_mask[t, cols]]
@@ -4649,6 +4683,11 @@ class V15CausalDenoisingPipeline(nn.Module):
         t_len, n_assets = arr.shape
         part_ids = _validate_fm8_partitions_1d(fm8_partition_ids, n_assets)
         tags = _validate_era_tags(era_tags, (t_len, n_assets), "era_tags")
+        pad_cols = part_ids == -1
+        has_pad_cols = bool(np.any(pad_cols))
+        if has_pad_cols:
+            tags = tags.copy()
+            tags[:, pad_cols] = AVAIL_ERA_ABSENT
         ages = _validate_staleness_ages(staleness_age, (t_len, n_assets), "staleness_age")
         s_arr, s_tags, s_ages, c_px = self._validate_optional_inputs(
             t_len=t_len,
@@ -4666,6 +4705,9 @@ class V15CausalDenoisingPipeline(nn.Module):
             matured_at_ts_ns=matured_at_ts_ns,
             decision_cutoff_ts_ns=decision_cutoff_ts_ns,
         )
+        if has_pad_cols and s_tags is not None:
+            s_tags = s_tags.copy()
+            s_tags[:, pad_cols, :] = AVAIL_ERA_ABSENT
 
         raw_valid = (tags != AVAIL_ERA_ABSENT) & np.isfinite(arr)
         if not cfg.enabled:
@@ -4677,8 +4719,11 @@ class V15CausalDenoisingPipeline(nn.Module):
                     "shape": [t_len, n_assets],
                 }
             )
+            den_disabled = arr.copy()
+            if has_pad_cols:
+                den_disabled[:, pad_cols] = 0.0
             return V15CausalDenoisingNumpyOutput(
-                denoised_fp64=arr.copy(),
+                denoised_fp64=den_disabled,
                 residual_noise_fp64=np.zeros_like(arr),
                 jump_shock_zscore_fp64=np.zeros_like(arr),
                 shock_mask=np.zeros((t_len, n_assets), dtype=np.bool_),
@@ -4726,6 +4771,9 @@ class V15CausalDenoisingPipeline(nn.Module):
                 _FP64_SAFE_MAX,
             )
             cur_ages = np.where(cur_tags == AVAIL_STALE_PIT, w_age, 0.0)
+            if has_pad_cols:
+                cur_tags[:, pad_cols] = AVAIL_ERA_ABSENT
+                cur_ages[:, pad_cols] = 0.0
 
         # Normalize non-finite observations (NaN/±Inf with era_tags=None or STALE_PIT) into
         # AVAIL_ERA_ABSENT (-1) so MODWT+Kalman blending, RMT, James-Stein, and precision weights
@@ -4965,8 +5013,11 @@ class V15CausalDenoisingPipeline(nn.Module):
 
         dev = sig_t.device
         t_len, n_assets = sig_t.shape
-        _validate_fm8_partitions_1d(fm8_partition_ids, n_assets)
+        part_ids_f = _validate_fm8_partitions_1d(fm8_partition_ids, n_assets)
         tags_np = _validate_era_tags(era_tags, (t_len, n_assets), "era_tags")
+        if bool(np.any(part_ids_f == -1)):
+            tags_np = tags_np.copy()
+            tags_np[:, part_ids_f == -1] = AVAIL_ERA_ABSENT
         if not self.config.enabled:
             _validate_staleness_ages(staleness_age, (t_len, n_assets), "staleness_age")
             self._validate_optional_inputs(

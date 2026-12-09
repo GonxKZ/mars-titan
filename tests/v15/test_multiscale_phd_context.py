@@ -186,9 +186,9 @@ def test_hawkes_recursion_parity_vs_naive_o_t2_seconds_and_ns() -> None:
         times_sec, marks_big, taus_sec=DEFAULT_HAWKES_TAUS_SEC, baseline_mu=mu, alphas=alphas
     )
     scale_r = max(1.0, float(np.max(np.abs(ref_big["kernel_state_post"]))))
-    rel_err_big = float(
-        np.max(np.abs(fast_big["kernel_state_pre"] - ref_big["kernel_state_pre"]))
-    ) / scale_r
+    rel_err_big = (
+        float(np.max(np.abs(fast_big["kernel_state_pre"] - ref_big["kernel_state_pre"]))) / scale_r
+    )
     assert rel_err_big <= 1e-14, f"high-scale rel_err={rel_err_big:.3e}"
     assert float(np.max(np.abs(fast_big["intensity_pre"] - ref_big["intensity_pre"]))) <= 1e-12
 
@@ -459,9 +459,7 @@ def test_cross_market_utc_timezone_strict_causality() -> None:
         dtype=np.int64,
     )
 
-    base = cross_asset_causal_lead_lag_fp64(
-        vals, avail_2d, dec_ts, same_universe_loo=False
-    )
+    base = cross_asset_causal_lead_lag_fp64(vals, avail_2d, dec_ts, same_universe_loo=False)
     assert base["peer_count"][0, 0] == 1
     assert abs(float(base["lead_shock"][0, 0]) - 0.01) <= 1e-14
     assert base["peer_count"][1, 0] == 1
@@ -473,16 +471,12 @@ def test_cross_market_utc_timezone_strict_causality() -> None:
     vals_mut = vals.copy()
     vals_mut[0, 1] = 999.0
     vals_mut[1, :] = -999.0
-    mut = cross_asset_causal_lead_lag_fp64(
-        vals_mut, avail_2d, dec_ts, same_universe_loo=False
-    )
+    mut = cross_asset_causal_lead_lag_fp64(vals_mut, avail_2d, dec_ts, same_universe_loo=False)
     assert float(np.max(np.abs(base["lead_shock"][:2] - mut["lead_shock"][:2]))) == 0.0
     # And mutating ONLY day2 (after 01:30 UTC) leaves decision 2 unchanged!
     vals_mut2 = vals.copy()
     vals_mut2[1, :] = -999.0
-    mut2 = cross_asset_causal_lead_lag_fp64(
-        vals_mut2, avail_2d, dec_ts, same_universe_loo=False
-    )
+    mut2 = cross_asset_causal_lead_lag_fp64(vals_mut2, avail_2d, dec_ts, same_universe_loo=False)
     assert float(abs(base["lead_shock"][2, 0] - mut2["lead_shock"][2, 0])) == 0.0
 
 
@@ -1657,7 +1651,7 @@ class _PropSpoofStrEnum(StrEnum):
     MODE_B = "MODE_B_LIVE_T0"
 
 
-@settings(derandomize=True, max_examples=35, deadline=None)
+@settings(derandomize=True, max_examples=35, deadline=None, database=None)
 @given(
     year=st.integers(min_value=1926, max_value=2023),
     day_of_year=st.integers(min_value=0, max_value=364),
@@ -1759,7 +1753,7 @@ def test_prop_p0_15_data_mode_coercion_era_year_and_clock_wrap_seal(
         )
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     year=st.integers(min_value=1926, max_value=2023),
     day_off=st.integers(min_value=0, max_value=300),
@@ -1812,7 +1806,7 @@ def test_prop_p0_16_event_calendar_future_record_invariance(
             assert float(np.max(np.abs(a[fin] - b[fin]))) == 0.0
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     year=st.integers(min_value=1993, max_value=2023),
     day_off=st.integers(min_value=20, max_value=300),
@@ -1867,7 +1861,7 @@ def test_prop_p1_17_2b_p0_3_daily_clock_blinding_all_12_horizons(
     assert np.array_equal(ra.presence_mask, rb.presence_mask)
 
 
-@settings(derandomize=True, max_examples=40, deadline=None)
+@settings(derandomize=True, max_examples=40, deadline=None, database=None)
 @given(
     bkt_exp=st.integers(min_value=-100, max_value=40),
     raw_fracs=st.lists(
@@ -1961,7 +1955,7 @@ def test_prop_p1_18_bvc_volume_clock_exact_conservation_and_zero_promotion(
     assert list(r_adapt["completed_buckets_cum"].tolist()) == [0, 1 if split_k == 2 else 0]
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     vals=st.lists(
         st.one_of(
@@ -2007,7 +2001,7 @@ def test_prop_p2_1_bns_no_nan_compression_and_extreme_scale_invariance(
             assert abs(rv_t - sum_rs) <= 1e-13 * max(1.0, rv_t)
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     start_year=st.integers(min_value=1926, max_value=2010),
     gaps_ns=st.lists(
@@ -2075,7 +2069,7 @@ def test_prop_p2_2_hawkes_recursion_parity_linearity_and_1ns_precision(
     assert post_d == 0.0
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     n_src=st.integers(min_value=2, max_value=5),
     target_pos=st.integers(min_value=0, max_value=4),
@@ -2104,12 +2098,20 @@ def test_prop_p2_3_cross_asset_loo_zero_self_bleed_and_peer_permutation(
     weights_shock[:, tgt] = 1e8
 
     res_a = cross_asset_causal_lead_lag_fp64(
-        vals, avail, avail, source_weights=weights,
-        target_asset_indices=np.array([tgt], dtype=np.int64), same_universe_loo=True,
+        vals,
+        avail,
+        avail,
+        source_weights=weights,
+        target_asset_indices=np.array([tgt], dtype=np.int64),
+        same_universe_loo=True,
     )
     res_b = cross_asset_causal_lead_lag_fp64(
-        vals_shock, avail, avail, source_weights=weights_shock,
-        target_asset_indices=np.array([tgt], dtype=np.int64), same_universe_loo=True,
+        vals_shock,
+        avail,
+        avail,
+        source_weights=weights_shock,
+        target_asset_indices=np.array([tgt], dtype=np.int64),
+        same_universe_loo=True,
     )
     assert float(np.max(np.abs(res_a["lead_shock"] - res_b["lead_shock"]))) == 0.0
     assert float(np.max(np.abs(res_a["peer_abs_shock"] - res_b["peer_abs_shock"]))) == 0.0
@@ -2118,8 +2120,12 @@ def test_prop_p2_3_cross_asset_loo_zero_self_bleed_and_peer_permutation(
     perm = rng.permutation(n_src)
     new_tgt = int(np.where(perm == tgt)[0][0])
     res_p = cross_asset_causal_lead_lag_fp64(
-        vals[:, perm], avail, avail, source_weights=weights[:, perm],
-        target_asset_indices=np.array([new_tgt], dtype=np.int64), same_universe_loo=True,
+        vals[:, perm],
+        avail,
+        avail,
+        source_weights=weights[:, perm],
+        target_asset_indices=np.array([new_tgt], dtype=np.int64),
+        same_universe_loo=True,
     )
     assert float(np.max(np.abs(res_a["lead_shock"] - res_p["lead_shock"]))) <= 1e-12
 
@@ -2127,12 +2133,15 @@ def test_prop_p2_3_cross_asset_loo_zero_self_bleed_and_peer_permutation(
     for bad in (-1, n_src, n_src + 5):
         with pytest.raises(ValueError, match="same_universe_loo"):
             cross_asset_causal_lead_lag_fp64(
-                vals, avail, avail,
-                target_asset_indices=np.array([bad], dtype=np.int64), same_universe_loo=True,
+                vals,
+                avail,
+                avail,
+                target_asset_indices=np.array([bad], dtype=np.int64),
+                same_universe_loo=True,
             )
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     xs=st.lists(
         st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False),
@@ -2184,7 +2193,7 @@ def test_prop_implicit_welford_shift_scale_invariance_and_lps_additivity(
             assert a == b
 
 
-@settings(derandomize=True, max_examples=25, deadline=None)
+@settings(derandomize=True, max_examples=25, deadline=None, database=None)
 @given(
     year=st.integers(min_value=1926, max_value=1991),
     day_off=st.integers(min_value=6, max_value=360),
@@ -2232,7 +2241,7 @@ def test_prop_implicit_router_pre1992_era_absent_and_stateless_idempotence(
         assert float(np.max(np.abs(r1.tensor))) == 0.0
 
 
-@settings(derandomize=True, max_examples=40, deadline=None)
+@settings(derandomize=True, max_examples=40, deadline=None, database=None)
 @given(
     vols_raw=st.lists(
         st.one_of(
@@ -2625,7 +2634,7 @@ def test_pass7b_all_8_p2_regressions() -> None:
         MultiScaleContextRouter(hawkes_taus_sec=(1.0,))
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     open_hour=st.integers(min_value=1, max_value=23),
     elapsed_hours=st.integers(min_value=0, max_value=23),
@@ -2673,11 +2682,17 @@ def test_prop_pass7b_cross_midnight_timedelta_loo_hawkes_and_carry(
     av = np.array([_utc_ns(2023, 5, 1, 20, 0)], dtype=np.int64)
     ll1 = cross_asset_causal_lead_lag_fp64(
         np.array([[big, 1.0, 0.0, -big]], dtype=np.float64),
-        av, av, target_asset_indices=np.array([2], dtype=np.int64), same_universe_loo=True,
+        av,
+        av,
+        target_asset_indices=np.array([2], dtype=np.int64),
+        same_universe_loo=True,
     )
     ll2 = cross_asset_causal_lead_lag_fp64(
         np.array([[big, 1.0, -big, 0.0]], dtype=np.float64),
-        av, av, target_asset_indices=np.array([3], dtype=np.int64), same_universe_loo=True,
+        av,
+        av,
+        target_asset_indices=np.array([3], dtype=np.int64),
+        same_universe_loo=True,
     )
     assert float(ll1["lead_shock"][0, 0]) == float(ll2["lead_shock"][0, 0])
     assert abs(float(ll1["lead_shock"][0, 0]) - (1.0 / 3.0)) <= 1e-15
@@ -2763,10 +2778,7 @@ def test_pass8b_all_13_p1_regressions() -> None:
     assert int(bvc_alt["vpin_vc_presence_mask"][-1]) == ERA_FRESH
     # Exact oracle check against average of per-bar |2p - 1| for unit buckets
     expected_vpin_vc = float(
-        sum(
-            Fraction(abs(2.0 * float(bvc_alt["buy_prob"][t]) - 1.0)) for t in range(n_alt)
-        )
-        / n_alt
+        sum(Fraction(abs(2.0 * float(bvc_alt["buy_prob"][t]) - 1.0)) for t in range(n_alt)) / n_alt
     )
     assert abs(float(bvc_alt["vpin_volume_clock"][-1]) - expected_vpin_vc) <= 1e-15
 
@@ -3086,7 +3098,7 @@ def test_pass8b_all_15_p2_regressions() -> None:
         )
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     mark_exp=st.integers(min_value=-400, max_value=1000),
     decay_u=st.floats(min_value=0.0, max_value=900.0, allow_nan=False, allow_infinity=False),
@@ -3463,7 +3475,7 @@ def test_pass9b_all_8_p2_regressions() -> None:
     assert abs(float(res_fm1.tensor[h_1d_idx, fi_fd]) / w_fd - (-1095.0)) <= 1e-12
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     offset_exp=st.integers(min_value=40, max_value=53),
     step_val=st.floats(min_value=1.0, max_value=100.0, allow_nan=False, allow_infinity=False),
@@ -3730,7 +3742,7 @@ def test_pass10b_all_6_p2_regressions() -> None:
         )
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     base_exp=st.integers(min_value=50, max_value=60),
     lag_sec=st.integers(min_value=1, max_value=10),
@@ -3958,7 +3970,7 @@ def test_pass11b_all_4_p2_regressions() -> None:
     assert abs(_mul_exp_neg_fp64(1.0, -1.0) - math.e) <= 1e-14
 
 
-@settings(max_examples=25, derandomize=True, deadline=None)
+@settings(max_examples=25, derandomize=True, deadline=None, database=None)
 @given(
     u_mid=st.floats(min_value=740.0, max_value=760.0, allow_nan=False, allow_infinity=False),
     alpha_exp=st.integers(min_value=1000, max_value=1023),

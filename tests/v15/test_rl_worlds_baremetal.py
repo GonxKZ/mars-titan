@@ -2263,9 +2263,7 @@ def test_pass2b_future_l2_book_unvalued_holding_and_relist_reset_parity(
 
     # 2) 2B-P0-5: Exact Astra witness cash=900, qty=1@100, close=0 -> NAV stays 1000 (0% return!)
     held = [
-        AssetStateV3Py(
-            asset_uid=0x2B05, qty_micro=1 * QTY_MICRO_SCALE, market_id=V15_MARKET_US_EQ
-        )
+        AssetStateV3Py(asset_uid=0x2B05, qty_micro=1 * QTY_MICRO_SCALE, market_id=V15_MARKET_US_EQ)
     ]
     w_mark = WorldStepperV3(
         held,
@@ -2366,9 +2364,7 @@ def test_pass2b_future_l2_book_unvalued_holding_and_relist_reset_parity(
 def test_pass2b_p1_4_initial_account_reconciliation_and_prestep_conservation() -> None:
     """P1-4: Reconcile initial_account.nav_femto ALWAYS + pre-step conservation with holdings."""
     held = [
-        AssetStateV3Py(
-            asset_uid=0x1401, qty_micro=1 * QTY_MICRO_SCALE, market_id=V15_MARKET_US_EQ
-        )
+        AssetStateV3Py(asset_uid=0x1401, qty_micro=1 * QTY_MICRO_SCALE, market_id=V15_MARKET_US_EQ)
     ]
     # Supplying initial_account WITHOUT marks on non-zero inventory MUST raise!
     bad_acc_nomark = AccountStateV3Py(cash_femto=900 * FEMTO_SCALE, nav_femto=900 * FEMTO_SCALE)
@@ -3283,8 +3279,7 @@ def test_pass4b_p0_4_unkeyed_flat_ex_3b_p1_2_range_and_4b_p1_1_pre1970_book_pari
     )
     assert step_world_v3_py(c3, a_py, bar_unkeyed_ex, acc_py)[0] == V15_SIM_INVALID_ARGUMENT
     assert (
-        native_bridge.step_world_v3(c3, a_cc, bar_unkeyed_ex, acc_cc)[0]
-        == V15_SIM_INVALID_ARGUMENT
+        native_bridge.step_world_v3(c3, a_cc, bar_unkeyed_ex, acc_cc)[0] == V15_SIM_INVALID_ARGUMENT
     )
 
     # 2) 3B-P1-2: Settling 1001..1065 MUST NOT suppress unseen ID=1 or another currency!
@@ -3555,7 +3550,7 @@ def test_pass4b_p0_8_exact_floor_2b_p1_5_halted_resume_and_4b_p1_2_config_resume
 # --- #1694 Deterministic Hypothesis Bug-to-Property & Implicit-Invariant Suite ---
 
 
-@settings(derandomize=True, max_examples=60, deadline=None)
+@settings(derandomize=True, max_examples=60, deadline=None, database=None)
 @given(
     x_a=st.integers(min_value=0, max_value=34 * LN2_Q32),
     x_b=st.integers(min_value=0, max_value=34 * LN2_Q32),
@@ -3574,7 +3569,7 @@ def test_prop_exp_neg_q32_monotonic_1ulp_and_0bit_parity(
         assert abs(got - ref) <= 1
 
 
-@settings(derandomize=True, max_examples=40, deadline=None)
+@settings(derandomize=True, max_examples=40, deadline=None, database=None)
 @given(
     bad_val=st.one_of(
         st.integers(min_value=1 << 64, max_value=(1 << 66) + 99),
@@ -3626,7 +3621,7 @@ def test_prop_wire_range_overflow_rollback_and_bool_flag_parity(
     assert sha256_state_digest_py(ap2, accp2, trp2, bks_p) == dc2
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     base_id=st.integers(min_value=10, max_value=5000),
     unseen_low=st.integers(min_value=1, max_value=9),
@@ -3697,7 +3692,7 @@ def test_prop_dividend_idempotence_and_non_suppression(
         assert acc_cc.receivable_femto == 0 and a_cc[0].corp_event_history_count == 2
 
 
-@settings(derandomize=True, max_examples=50, deadline=None)
+@settings(derandomize=True, max_examples=50, deadline=None, database=None)
 @given(
     ts1=st.integers(min_value=-1_388_534_400_000_000_000, max_value=1_703_980_800_000_000_000),
     dt_fwd=st.integers(min_value=1, max_value=10_000_000_000),
@@ -3738,7 +3733,7 @@ def test_prop_book_pre1970_to_2023_monotonicity_and_future_slot_rejection(
     assert bk_p == snap and bk_c == snap
 
 
-@settings(derandomize=True, max_examples=50, deadline=None)
+@settings(derandomize=True, max_examples=50, deadline=None, database=None)
 @given(
     px_int=st.integers(min_value=20, max_value=500),
     div_int=st.integers(min_value=1, max_value=600),
@@ -3781,7 +3776,7 @@ def test_prop_ex_date_missing_close_zero_phantom_return(
         assert accc.nav_femto == nav0  # Exact 0 phantom return!
 
 
-@settings(derandomize=True, max_examples=80, deadline=None)
+@settings(derandomize=True, max_examples=80, deadline=None, database=None)
 @given(
     tp=st.one_of(
         st.floats(min_value=1e-6, max_value=10.0, allow_nan=False, allow_infinity=False),
@@ -4043,7 +4038,7 @@ def test_pass5b2_all_8_closures_exact_witnesses(
     assert w2.config.pnl_horizons == (1, 3, 7)
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     t0=st.sampled_from([-315_619_200_000_000_000, -1, 0, 1_700_000_000_000_000_000]),
     dt_back=st.integers(min_value=1, max_value=10_000),
@@ -4108,9 +4103,7 @@ def test_pass6b2_all_10_closures_exact_witnesses(
         )
     dec_huge_eq = RiskEnvelopeLaw.validate_triple_barrier_policy(tp_pct=10**400, sl_pct=10**400)
     assert dec_huge_eq.approved is True and dec_huge_eq.reward_risk_ratio == 1.0
-    dec_huge_lt = RiskEnvelopeLaw.validate_triple_barrier_policy(
-        tp_pct=10**400, sl_pct=10**400 + 1
-    )
+    dec_huge_lt = RiskEnvelopeLaw.validate_triple_barrier_policy(tp_pct=10**400, sl_pct=10**400 + 1)
     assert dec_huge_lt.approved is False
 
     # 2) 6B-P0-1: Non-bool allow_v15_selective_abstention="False" rejected fail-closed TypeError!
@@ -4250,9 +4243,7 @@ def test_pass6b2_all_10_closures_exact_witnesses(
     # 6) 5B-P1-2: Signed int64 overflow in pure-Python book_purge_crossed_overflow_py!
     bk_ok = FlatBookL2Py()
     assert book_purge_crossed_overflow_py(bk_ok, 100, 1 << 63) == V15_SIM_ARITH_OVERFLOW
-    assert (
-        native_bridge.book_purge_crossed_overflow(bk_ok, 100, 1 << 63) == V15_SIM_ARITH_OVERFLOW
-    )
+    assert native_bridge.book_purge_crossed_overflow(bk_ok, 100, 1 << 63) == V15_SIM_ARITH_OVERFLOW
     assert book_purge_crossed_overflow_py(bk_ok, 100, -(1 << 63) - 1) == V15_SIM_ARITH_OVERFLOW
 
     # 7) 6B-P1-1: Negative depleted_qty rejected fail-closed in C++20 & Python!
@@ -4265,9 +4256,9 @@ def test_pass6b2_all_10_closures_exact_witnesses(
         == V15_SIM_INVALID_ARGUMENT
     )
     assert (
-        native_bridge.book_query_and_deplete(
-            bk_neg, 1, 100 * PRICE_TICK_SCALE, 100, 0, Q32_ONE, 0
-        )[0]
+        native_bridge.book_query_and_deplete(bk_neg, 1, 100 * PRICE_TICK_SCALE, 100, 0, Q32_ONE, 0)[
+            0
+        ]
         == V15_SIM_INVALID_ARGUMENT
     )
     assert book_purge_crossed_overflow_py(bk_neg, 100 * PRICE_TICK_SCALE, 0) == (
@@ -4301,9 +4292,7 @@ def test_pass6b2_all_10_closures_exact_witnesses(
         )
     ]
     assert step_world_v3_py(cfg, a_max_ep, bar_relist, acc0)[0] == V15_SIM_ARITH_OVERFLOW
-    assert (
-        native_bridge.step_world_v3(cfg, a_max_ep, bar_relist, acc0)[0] == V15_SIM_ARITH_OVERFLOW
-    )
+    assert native_bridge.step_world_v3(cfg, a_max_ep, bar_relist, acc0)[0] == V15_SIM_ARITH_OVERFLOW
 
     # 9) 6B-P2-3: V14 positional order preserved in AntiRewardHackingConfig(0.65, 0.001)!
     cfg_pos = AntiRewardHackingConfig(0.65, 0.001)
@@ -4312,7 +4301,7 @@ def test_pass6b2_all_10_closures_exact_witnesses(
     assert cfg_pos.allow_v15_selective_abstention is False
 
 
-@settings(derandomize=True, max_examples=40, deadline=None)
+@settings(derandomize=True, max_examples=40, deadline=None, database=None)
 @given(
     num_a=st.integers(min_value=1, max_value=10_000),
     num_b=st.integers(min_value=1, max_value=10_000),
@@ -4402,9 +4391,7 @@ def test_pass7b_rl_all_13_closures_exact_witnesses(
         )
     dec_1024 = RiskEnvelopeLaw.validate_triple_barrier_policy(tp_pct=2**1024, sl_pct=2**1024)
     assert dec_1024.approved is True and dec_1024.reward_risk_ratio == 1.0
-    dec_1024_lt = RiskEnvelopeLaw.validate_triple_barrier_policy(
-        tp_pct=2**1024, sl_pct=2**1024 + 1
-    )
+    dec_1024_lt = RiskEnvelopeLaw.validate_triple_barrier_policy(tp_pct=2**1024, sl_pct=2**1024 + 1)
     assert dec_1024_lt.approved is False
 
     # 2) 7B-P0-1: Non-finite attainable_gross_floor [0.65, 0.65, 0.65, NaN] MUST FAIL audit!
@@ -4533,9 +4520,7 @@ def test_pass7b_rl_all_13_closures_exact_witnesses(
     bk_neg.depl_key[0] = make_depl_key(1, 100 * PRICE_TICK_SCALE)
     bk_neg.depl_qty_i64[0] = -1
     bk_neg.depl_ts_ns[0] = 0
-    assert (
-        book_peek_effective_level_py(bk_neg, 1, 100 * PRICE_TICK_SCALE, 100, 0, Q32_ONE) == -1
-    )
+    assert book_peek_effective_level_py(bk_neg, 1, 100 * PRICE_TICK_SCALE, 100, 0, Q32_ONE) == -1
     bar_i64min = [
         BarInputV3Py(
             open_px_i64=50 * PRICE_TICK_SCALE,
@@ -4602,11 +4587,11 @@ def test_pass7b_rl_all_13_closures_exact_witnesses(
     assert r_pos.allow_v15_selective_abstention is False
 
 
-@settings(derandomize=True, max_examples=40, deadline=None)
+@settings(derandomize=True, max_examples=40, deadline=None, database=None)
 @given(
     cap_micro=st.integers(min_value=1, max_value=250 * QTY_MICRO_SCALE),
     bit_exp=st.integers(min_value=1020, max_value=1400),
-    s_a=st.sampled_from([-0.0, 0.0, 2.0**-1074, -2.0**-1074]),
+    s_a=st.sampled_from([-0.0, 0.0, 2.0**-1074, -(2.0**-1074)]),
     s_b=st.sampled_from([-0.0, 0.0, 0.75, -0.75]),
 )
 def test_prop_pass7b_dd64_signed_zero_cn_sell_cap_and_exact_display(
@@ -4669,7 +4654,7 @@ def test_prop_pass7b_dd64_signed_zero_cn_sell_cap_and_exact_display(
     assert (abs(trc[0].exec_qty_micro) % lot) == 0
 
 
-@settings(derandomize=True, max_examples=20, deadline=None)
+@settings(derandomize=True, max_examples=20, deadline=None, database=None)
 @given(
     world_seed=st.integers(min_value=1, max_value=100_000),
     env_id=st.integers(min_value=0, max_value=255),
@@ -4926,7 +4911,7 @@ def test_pass8b_rl_all_12_closures_exact_witnesses(
     assert "SURGICAL V2 HARDENING" in doc_text and "N >= 10,370" in doc_text
 
 
-@settings(derandomize=True, max_examples=40, deadline=None)
+@settings(derandomize=True, max_examples=40, deadline=None, database=None)
 @given(
     cap_shares=st.integers(min_value=1, max_value=350),
     odd_exit=st.sampled_from([0, 1]),
@@ -5196,9 +5181,7 @@ def test_pass9b_rl_all_31_closures_exact_witnesses(
     # 10) 9B-P1-3: Signed canceling post_proj_violation_rate [1, -1, 0, 0] MUST fail!
     tr_viol = _base_trace()
     tr_viol["post_proj_violation_rate"] = torch.tensor([1.0, -1.0, 0.0, 0.0])
-    assert (
-        aud.audit_rollout_trace(tr_viol, rules=us_rules)["zero_leverage_violation_pass"] is False
-    )
+    assert aud.audit_rollout_trace(tr_viol, rules=us_rules)["zero_leverage_violation_pass"] is False
 
     # 11) 9B-P1-4: NaN in delisting_loss or any of 5 blocked/capped-volume fields -> nan_count > 0!
     for key in (
@@ -5275,9 +5258,7 @@ def test_pass9b_rl_all_31_closures_exact_witnesses(
     assert stp == V15_SIM_OK and stc == V15_SIM_OK
     assert sha256_state_digest_py(ap, accp, trp) == dc
     assert trp[0].exec_px_i64 == trc[0].exec_px_i64 == 11 * PRICE_TICK_SCALE
-    cfg_reuse = StepConfigV3Py(
-        decision_ts_ns=400, open_ts_ns=500, close_ts_ns=600, step_idx=0
-    )
+    cfg_reuse = StepConfigV3Py(decision_ts_ns=400, open_ts_ns=500, close_ts_ns=600, step_idx=0)
     assert step_world_v3_py(cfg_reuse, ap, b_cn, accp)[0] == V15_SIM_INVALID_ARGUMENT
     assert native_bridge.step_world_v3(cfg_reuse, ac, b_cn, accc)[0] == V15_SIM_INVALID_ARGUMENT
 
@@ -5329,9 +5310,7 @@ def test_pass9b_rl_all_31_closures_exact_witnesses(
         USEquityExchangeLaw.check_short_recall(
             world_seed=1, env_id=0, step_idx=0xFFFFFFFF, asset_uid=7, daily_recall_prob_ppb=100_000
         )
-    dec_snan = RiskEnvelopeLaw.validate_triple_barrier_policy(
-        tp_pct=Decimal("sNaN"), sl_pct=0.02
-    )
+    dec_snan = RiskEnvelopeLaw.validate_triple_barrier_policy(tp_pct=Decimal("sNaN"), sl_pct=0.02)
     assert dec_snan.approved is False and dec_snan.reason == "NON_FINITE_BARRIER"
 
     # 18) 9B-P1-14: Content-addressed .so cache filename (zero cross-worktree sidecar race)!
@@ -5376,7 +5355,7 @@ def test_pass9b_rl_all_31_closures_exact_witnesses(
     assert "`v1`/`v2` congelados" not in doc_txt
 
 
-@settings(derandomize=True, max_examples=30, deadline=None)
+@settings(derandomize=True, max_examples=30, deadline=None, database=None)
 @given(
     n_live=st.integers(min_value=2, max_value=8),
     r1=st.floats(min_value=-0.4, max_value=0.4, allow_nan=False, allow_infinity=False),
@@ -6161,7 +6140,7 @@ def test_pass10b_rl_all_38_closures_exact_witnesses(
     frac=st.floats(min_value=0.05, max_value=1.0, allow_nan=False, allow_infinity=False),
     n_intraday=st.integers(min_value=2, max_value=12),
 )
-@settings(max_examples=30, deadline=None, derandomize=True)
+@settings(max_examples=30, deadline=None, derandomize=True, database=None)
 def test_prop_pass10b_rl_invariants(
     caps: list[float],
     r_up: float,
@@ -6650,7 +6629,7 @@ def test_pass11b_rl_all_16_closures_exact_witnesses(
     entry_i=st.integers(min_value=5, max_value=50),
     lev_i=st.integers(min_value=2, max_value=20),
 )
-@settings(max_examples=30, deadline=None, derandomize=True)
+@settings(max_examples=30, deadline=None, derandomize=True, database=None)
 def test_prop_pass11b_rl_invariants(
     caps13: list[float],
     scores: list[float],
@@ -7055,7 +7034,7 @@ def test_pass12b_rl_final_closure_exact_witnesses() -> None:
     k_tail=st.integers(min_value=70, max_value=260),
     tail_frac=st.floats(min_value=0.02, max_value=0.30, allow_nan=False, allow_infinity=False),
 )
-@settings(max_examples=25, deadline=None, derandomize=True)
+@settings(max_examples=25, deadline=None, derandomize=True, database=None)
 def test_prop_pass12b_rl_invariants(
     caps14: list[float],
     tier_a: float,
