@@ -4392,7 +4392,65 @@ def _eval_split_and_collect_arrays(
             b_fwd = {k: v for k, v in b.items() if k not in ("target_valid_mask", "target_returns")}
             b_fwd["horizon_mask"] = causal_hm
             out = _forward_model(model, b_fwd, state)
+            _tb_ev = getattr(model, "v15_tierb_organ", None)
+            if _tb_ev is not None:
+                _fh_ev = out.get("final_hidden")
+                _al_ev = out.get("alpha")
+                if (
+                    isinstance(_fh_ev, torch.Tensor)
+                    and _fh_ev.ndim == 2
+                    and isinstance(_al_ev, torch.Tensor)
+                    and _al_ev.ndim == 2
+                ):
+                    _raw_ev = b_fwd.get("x_num")
+                    _fm8_ev = _resolve_session_fm8_tensor(b_fwd, int(_fh_ev.shape[0]))
+                    _fh_enr_ev, _ = _tb_ev.enrich_hidden(
+                        _fh_ev.float(),
+                        raw_features=_raw_ev if isinstance(_raw_ev, torch.Tensor) else None,
+                        fm8_partition_id=_fm8_ev,
+                        valid_mask=None,
+                    )
+                    out["final_hidden"] = _fh_enr_ev
+                    _cg_ev = getattr(model, "_v15_eval_graph_runner", None)
+                    if _cg_ev is not None and _al_ev.is_cuda:
+                        out["alpha"] = _cg_ev.run(
+                            ("tierb_refine", tuple(_al_ev.shape), tuple(_fh_ev.shape)),
+                            [_al_ev.float(), _fh_ev.float(), _fh_enr_ev],
+                            _tb_ev.refine_alpha,
+                        )
+                    else:
+                        out["alpha"] = _tb_ev.refine_alpha(
+                            _al_ev.float(), _fh_ev.float(), _fh_enr_ev
+                        )
             alpha = out["alpha"].detach().float()
+            _ov_ev = getattr(model, "v15_posttrain_overlay", None)
+            if _ov_ev is not None and alpha.ndim >= 1 and int(alpha.shape[0]) >= 2:
+                _a0_ov = alpha[:, 0] if alpha.ndim == 2 else alpha.reshape(-1)
+                _v_raw_ov = out.get("vol_pred")
+                _v0_ov = (
+                    (_v_raw_ov[:, 0] if _v_raw_ov.ndim == 2 else _v_raw_ov.reshape(-1))
+                    .detach()
+                    .float()
+                    .abs()
+                    .clamp_min(1e-3)
+                    if isinstance(_v_raw_ov, torch.Tensor)
+                    and int(_v_raw_ov.shape[0]) == int(_a0_ov.shape[0])
+                    else torch.full_like(_a0_ov, 0.02)
+                )
+                _sc_ov = torch.nan_to_num(_a0_ov / _v0_ov, nan=0.0, posinf=0.0, neginf=0.0)
+                _sc_c = _sc_ov - _sc_ov.mean()
+                _wb_ov = (_sc_c / _sc_c.abs().sum().clamp_min(1e-8)).clamp(-0.20, 0.20)
+                _wb_ov = _wb_ov - _wb_ov.mean()
+                _wb_ov = _wb_ov / _wb_ov.abs().sum().clamp_min(1e-8)
+                _az_ov = (_a0_ov - _a0_ov.mean()) / _a0_ov.std().clamp_min(1e-6)
+                _vz_ov = (_v0_ov - _v0_ov.mean()) / _v0_ov.std().clamp_min(1e-6)
+                _wp_ov = torch.zeros_like(_wb_ov)
+                _w_exec_ov, _ = _ov_ev(_wb_ov, _az_ov, _vz_ov, _wp_ov, noise=None)
+                alpha = alpha.clone()
+                if alpha.ndim == 2:
+                    alpha[:, 0] = _w_exec_ov.to(dtype=alpha.dtype)
+                else:
+                    alpha = _w_exec_ov.to(dtype=alpha.dtype)
             p0 = alpha[:, 0] if alpha.ndim == 2 else alpha
             nan_count_t = nan_count_t + (~torch.isfinite(p0)).sum()
             p_clean = torch.nan_to_num(p0, nan=0.0, posinf=0.0, neginf=0.0)
@@ -6442,8 +6500,44 @@ def run_super_champion_trial(
     wsd_warmup_frac: float = 0.05,
     wsd_cooldown_frac: float = 0.20,
     mup_base_width: int = 0,
+    v15_tierb_intelligence: bool = False,
+    v15_jepa_world_warmstart: bool = False,
+    v15_jepa_warmstart_epochs: int = 2,
+    v15_posttrain_sft_rl: bool = False,
+    v15_posttrain_mode: Literal["off", "sft", "rl", "sft_rl"] = "off",
+    v15_posttrain_rl_episodes: int = 8,
+    v15_blackwell_fastpath: bool = False,
+    v15_auto_hpo_sizing: bool = False,
+    v15_dataset_world: Literal["ds1", "ds2", "dual"] = "ds2",
 ) -> dict[str, Any]:
     """Train, validate, soup-select, evaluate, and emit canonical 20-key `.npz` for one champion."""
+    if type(v15_tierb_intelligence) is not bool:
+        raise TypeError(
+            "v15_tierb_intelligence must be strict bool, "
+            f"got {type(v15_tierb_intelligence).__name__}"
+        )
+    if type(v15_jepa_world_warmstart) is not bool:
+        raise TypeError(
+            "v15_jepa_world_warmstart must be strict bool, "
+            f"got {type(v15_jepa_world_warmstart).__name__}"
+        )
+    if type(v15_posttrain_sft_rl) is not bool:
+        raise TypeError(
+            f"v15_posttrain_sft_rl must be strict bool, got {type(v15_posttrain_sft_rl).__name__}"
+        )
+    if v15_posttrain_mode not in ("off", "sft", "rl", "sft_rl"):
+        raise ValueError(f"Invalid v15_posttrain_mode={v15_posttrain_mode!r}")
+    if type(v15_blackwell_fastpath) is not bool:
+        raise TypeError(
+            "v15_blackwell_fastpath must be strict bool, "
+            f"got {type(v15_blackwell_fastpath).__name__}"
+        )
+    if type(v15_auto_hpo_sizing) is not bool:
+        raise TypeError(
+            f"v15_auto_hpo_sizing must be strict bool, got {type(v15_auto_hpo_sizing).__name__}"
+        )
+    if v15_dataset_world not in ("ds1", "ds2", "dual"):
+        raise ValueError(f"Invalid v15_dataset_world={v15_dataset_world!r}")
     if type(v15_denoise_v2) is not bool:
         raise TypeError(f"v15_denoise_v2 must be strict bool, got {type(v15_denoise_v2).__name__}")
     if type(v15_wave3_arch) is not bool:
@@ -6693,6 +6787,50 @@ def run_super_champion_trial(
             "set optimizer_mode='muon_fp32_cwd' or disable enable_completedp/use_cautious_ortho"
         )
 
+    # Pillar 5: Resolve dataset-derived Auto-Sizing & muP/Complete(d)P HPO BEFORE rid_obj & model
+    auto_hpo_plan: Any = None
+    if v15_auto_hpo_sizing:
+        from mars_titan.v15.tier_b.v15_frontier_integration import (
+            resolve_v15_auto_hpo_and_sizing_plan,
+        )
+
+        _tr_peek = splits["train"]
+        _n_ass_p = max(
+            (int(s["target_returns"].shape[0]) for s in _tr_peek if "target_returns" in s),
+            default=256,
+        )
+        _ret_rows: list[np.ndarray] = []
+        _min_c = min(
+            (int(s["target_returns"].shape[0]) for s in _tr_peek[:32] if "target_returns" in s),
+            default=0,
+        )
+        if _min_c >= 4:
+            for _sr in _tr_peek[:32]:
+                _yr_t = _sr.get("target_returns")
+                if isinstance(_yr_t, torch.Tensor):
+                    _y0_np = (
+                        (_yr_t[:_min_c, 0] if _yr_t.ndim >= 2 else _yr_t[:_min_c])
+                        .detach()
+                        .cpu()
+                        .numpy()
+                    )
+                    _ret_rows.append(_y0_np)
+        _ret_sample = np.stack(_ret_rows, axis=0) if len(_ret_rows) >= 4 else None
+        auto_hpo_plan = resolve_v15_auto_hpo_and_sizing_plan(
+            str(spec.family),
+            dataset_world=v15_dataset_world,
+            market=market,
+            n_train_sessions=len(_tr_peek),
+            n_assets_peak=_n_ass_p,
+            phys_dim=int(splits.get("dims", {}).get("x_num", 64)),
+            returns_panel_sample=_ret_sample,
+            target_width_override=int(hidden_dim),
+        )
+        if base_lr_override <= 0.0:
+            spec = replace(spec, base_lr=float(auto_hpo_plan.base_lr))
+        if weight_decay_override < 0.0:
+            spec = replace(spec, weight_decay=float(auto_hpo_plan.weight_decay))
+
     rid_obj: dict[str, Any] = dict(
         champion_id=champion_id,
         regime=regime,
@@ -6779,6 +6917,15 @@ def run_super_champion_trial(
         wsd_warmup_frac=float(wsd_warmup_frac),
         wsd_cooldown_frac=float(wsd_cooldown_frac),
         mup_base_width=int(mup_base_width),
+        v15_tierb_intelligence=bool(v15_tierb_intelligence),
+        v15_jepa_world_warmstart=bool(v15_jepa_world_warmstart),
+        v15_jepa_warmstart_epochs=int(v15_jepa_warmstart_epochs),
+        v15_posttrain_sft_rl=bool(v15_posttrain_sft_rl),
+        v15_posttrain_mode=str(v15_posttrain_mode),
+        v15_posttrain_rl_episodes=int(v15_posttrain_rl_episodes),
+        v15_blackwell_fastpath=bool(v15_blackwell_fastpath),
+        v15_auto_hpo_sizing=bool(v15_auto_hpo_sizing),
+        v15_dataset_world=str(v15_dataset_world),
     )
     rid_payload = json.dumps(rid_obj, sort_keys=True, separators=(",", ":"))
     rid_hash = hashlib.sha256(rid_payload.encode("utf-8")).hexdigest()[:8]
@@ -6918,6 +7065,34 @@ def run_super_champion_trial(
             seed=int(seed),
             telemetry=v15_native_telemetry,
         )
+    # Pillar 1: Unified V15 Tier-B Intelligence Organ
+    tierb_organ: Any = None
+    if v15_tierb_intelligence:
+        from mars_titan.v15.tier_b.v15_frontier_integration import (
+            V15TierBIntelligenceConfig,
+            V15TierBIntelligenceOrgan,
+        )
+
+        _in_feat_d = int(splits.get("dims", {}).get("x_num", 0))
+        tierb_organ = V15TierBIntelligenceOrgan(
+            V15TierBIntelligenceConfig(
+                hidden_dim=int(hidden_dim),
+                in_feature_dim=_in_feat_d,
+                n_horizons=6,
+                family_id=_v15_fam_id,
+            )
+        ).to(device=dev, dtype=torch.float32)
+        model.v15_tierb_organ = tierb_organ
+        v15_native_telemetry["tierb_intelligence_enabled"] = True
+    if v15_blackwell_fastpath and is_cuda:
+        from mars_titan.v15.kernels.triton_v15_blackwell_hotpath import (
+            StrictIEEEFP32CUDAGraphRunner,
+        )
+
+        model._v15_eval_graph_runner = StrictIEEEFP32CUDAGraphRunner(warmup_iters=3, max_buckets=8)
+        v15_native_telemetry["blackwell_cuda_graph_runner_enabled"] = True
+    if auto_hpo_plan is not None:
+        v15_native_telemetry["auto_hpo_sizing_plan"] = auto_hpo_plan.to_dict()
     if eff_crypto_ckpt:
         _crypto_tel = load_crypto_pretrain_backbone_fm8_isolated(
             model, eff_crypto_ckpt, target_market=market
@@ -7307,6 +7482,46 @@ def run_super_champion_trial(
         if str(splits.get("enrichment_mode", "D2")) != "D0"
         else None
     )
+    # Pillar 1b: Strictly Mode-A Market-Physics JEPA warm-start on train_s ONLY (after featurizer)
+    if v15_jepa_world_warmstart and len(train_s) >= 4:
+        from mars_titan.v15.tier_b.v15_frontier_integration import (
+            run_v15_market_physics_jepa_warmstart,
+        )
+
+        def _jepa_hidden_fn(
+            sess_raw: Mapping[str, Any],
+            _m: nn.Module = model,
+            _feat: Any = featurizer,
+        ) -> torch.Tensor:
+            b_d = _normalize_dev_batch(
+                {
+                    k: (v.to(device=dev) if isinstance(v, torch.Tensor) else v)
+                    for k, v in sess_raw.items()
+                    if k
+                    not in ("target_valid_mask", "target_returns", "_loss_tv_row", "_loss_hm_2d")
+                }
+            )
+            if _feat is not None:
+                b_d = featurize_batch_preserving_slot_masks(_feat, b_d)
+            with blackwell_precision_context(bw_profile, device=dev):
+                out_j = _forward_model(_m, b_d, None)
+            fh_j = out_j.get("final_hidden")
+            if isinstance(fh_j, torch.Tensor):
+                return fh_j
+            a_j = out_j.get("alpha")
+            assert isinstance(a_j, torch.Tensor)
+            return a_j
+
+        _jepa_ws = run_v15_market_physics_jepa_warmstart(
+            model,
+            train_s,
+            forward_hidden_fn=_jepa_hidden_fn,
+            device=dev,
+            epochs=max(1, int(v15_jepa_warmstart_epochs)),
+            lr=min(float(spec.base_lr), 3e-4),
+            weight_decay=max(float(spec.weight_decay), 1e-4),
+        )
+        v15_native_telemetry["jepa_world_warmstart"] = _jepa_ws
     jepa_telemetry: dict[str, Any] = dict(
         pretrain_epochs_run=0,
         jepa_stop_reason=None,
@@ -7486,6 +7701,37 @@ def run_super_champion_trial(
 
             with torch.amp.autocast(device_type=dev.type, enabled=False):
                 aux = _collect_aux_losses(o_step, mod, y_train, horizon_mask=b_step["horizon_mask"])
+                # Pillar 1: Tier-B Organ + 0-ULP RankIC-invariant OrthogonalFM8DriftHead
+                if tierb_organ is not None:
+                    _fh_tb = o_step.get("final_hidden")
+                    _al_tb = o_step.get("alpha")
+                    if isinstance(_fh_tb, torch.Tensor) and _fh_tb.ndim == 2:
+                        _raw_f_tb = b_step.get("x_num")
+                        _fm8_tb = _resolve_session_fm8_tensor(b_step, int(_fh_tb.shape[0]))
+                        _fh_enr, _tb_h_aux = tierb_organ.enrich_hidden(
+                            _fh_tb.float(),
+                            raw_features=_raw_f_tb if isinstance(_raw_f_tb, torch.Tensor) else None,
+                            fm8_partition_id=_fm8_tb,
+                            valid_mask=tv_row,
+                        )
+                        o_step["final_hidden"] = _fh_enr
+                        aux.update(_tb_h_aux)
+                        if isinstance(_al_tb, torch.Tensor) and _al_tb.ndim == 2:
+                            _al_ref_tb = tierb_organ.refine_alpha(
+                                _al_tb.float(), _fh_tb.float(), _fh_enr
+                            )
+                            o_step["alpha"] = _al_ref_tb
+                            _pred_mu_tb, _tb_d_aux = tierb_organ.compute_orthogonal_drift_and_aux(
+                                _fh_enr,
+                                _al_ref_tb,
+                                y_train,
+                                valid_mask=tv_row,
+                                fm8_p_safe=_fm8_tb,
+                                fm8_valid_p=tv_row if _fm8_tb is not None else None,
+                                horizon_mask=b_step["horizon_mask"].float(),
+                            )
+                            o_step["pred_return"] = _pred_mu_tb
+                            aux.update(_tb_d_aux)
                 # CE-5a: Wire strictly proper UnifiedHorizonHead loss (CRPS_mix + Pinball +
                 # Telescoping + RuinBCE + RuinRecovery + AbstainBCE) into training step so
                 # UnifiedHorizonHead (including ruin_head & abstain_head) receives live gradient!
@@ -7974,7 +8220,21 @@ def run_super_champion_trial(
             ep_gnorm_cnt = torch.zeros((), device=dev, dtype=torch.float32)
             wd_chunks_in_ep = 0
 
-            dev_iter = _iter_dev_sessions(train_s, dev, bw_profile, preloaded_dev=pre_tr)
+            if v15_blackwell_fastpath and pre_tr is None and is_cuda:
+                from mars_titan.v15.kernels.triton_v15_blackwell_hotpath import (
+                    AsyncDoubleBufferedSessionPrefetcher,
+                )
+
+                _pin_bw = str(getattr(bw_profile, "target", "")) in ("sm_120", "sm_90")
+                dev_iter = (
+                    _normalize_dev_batch(b_pf)
+                    for b_pf in AsyncDoubleBufferedSessionPrefetcher(
+                        train_s, dev, pin_memory=_pin_bw
+                    )
+                )
+                v15_native_telemetry["blackwell_async_prefetch_enabled"] = True
+            else:
+                dev_iter = _iter_dev_sessions(train_s, dev, bw_profile, preloaded_dev=pre_tr)
             chunk_batches: list[dict[str, torch.Tensor]] = []
             chunk_weights: list[float] = []
             for s_idx, b_raw in enumerate(dev_iter):
@@ -8508,6 +8768,84 @@ def run_super_champion_trial(
 
     if hasattr(opt, "eval"):
         opt.eval()
+
+    # Pillar 2 (EXPLICITLY TOGGLEABLE): Post-Training SFT + Multi-Week RL inside WorldStepperV3
+    _eff_pt_mode: Literal["off", "sft", "rl", "sft_rl"] = (
+        ("sft_rl" if v15_posttrain_mode == "off" else v15_posttrain_mode)
+        if v15_posttrain_sft_rl
+        else "off"
+    )
+    if v15_posttrain_sft_rl and _eff_pt_mode != "off":
+        from mars_titan.v15.tier_b.v15_frontier_integration import (
+            V15PostTrainSFTRLConfig,
+            run_v15_toggleable_posttrain_sft_rl,
+        )
+
+        def _pt_predict_alpha_vol(
+            sess_raw: Mapping[str, Any], _m: nn.Module = model
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            b_d = _normalize_dev_batch(
+                {
+                    k: (v.to(device=dev) if isinstance(v, torch.Tensor) else v)
+                    for k, v in sess_raw.items()
+                    if k
+                    not in ("target_valid_mask", "target_returns", "_loss_tv_row", "_loss_hm_2d")
+                }
+            )
+            if featurizer is not None:
+                b_d = featurize_batch_preserving_slot_masks(featurizer, b_d)
+            with blackwell_precision_context(bw_profile, device=dev):
+                out_pt = _forward_model(_m, b_d, None)
+            _tb_pt = getattr(_m, "v15_tierb_organ", None)
+            if _tb_pt is not None:
+                _fh_pt = out_pt.get("final_hidden")
+                _al_pt = out_pt.get("alpha")
+                if (
+                    isinstance(_fh_pt, torch.Tensor)
+                    and _fh_pt.ndim == 2
+                    and isinstance(_al_pt, torch.Tensor)
+                    and _al_pt.ndim == 2
+                ):
+                    _raw_pt = b_d.get("x_num")
+                    _fm8_pt = _resolve_session_fm8_tensor(b_d, int(_fh_pt.shape[0]))
+                    _fh_enr_pt, _ = _tb_pt.enrich_hidden(
+                        _fh_pt.float(),
+                        raw_features=_raw_pt if isinstance(_raw_pt, torch.Tensor) else None,
+                        fm8_partition_id=_fm8_pt,
+                        valid_mask=None,
+                    )
+                    out_pt["alpha"] = _tb_pt.refine_alpha(
+                        _al_pt.float(), _fh_pt.float(), _fh_enr_pt
+                    )
+            a_pt = out_pt["alpha"].float()
+            v_pt = (
+                out_pt["vol_pred"].float()
+                if isinstance(out_pt.get("vol_pred"), torch.Tensor)
+                else torch.full_like(a_pt, 0.02)
+            )
+            return a_pt, v_pt
+
+        _pt_res = run_v15_toggleable_posttrain_sft_rl(
+            model,
+            train_s,
+            val_s,
+            predict_alpha_vol_fn=_pt_predict_alpha_vol,
+            config=V15PostTrainSFTRLConfig(
+                enabled=True,
+                mode=_eff_pt_mode,
+                rl_episodes=max(1, int(v15_posttrain_rl_episodes)),
+                min_gross_exposure=float(gross_floor),
+                seed=int(seed),
+            ),
+            device=dev,
+        )
+        model.v15_posttrain_overlay = _pt_res.get("overlay_module")
+        v15_native_telemetry["posttrain_sft_rl"] = {
+            k: v for k, v in _pt_res.items() if k not in ("overlay_state_dict", "overlay_module")
+        }
+    else:
+        model.v15_posttrain_overlay = None
+        v15_native_telemetry["posttrain_sft_rl"] = {"enabled": False, "mode": "off"}
 
     val_final = _eval_split_and_collect_arrays(
         model,
@@ -10652,6 +10990,27 @@ def run_production_campaign(args: argparse.Namespace) -> None:
                     wsd_warmup_frac=float(getattr(args, "wsd_warmup_frac", 0.05)),
                     wsd_cooldown_frac=float(getattr(args, "wsd_cooldown_frac", 0.20)),
                     mup_base_width=int(getattr(args, "mup_base_width", 0)),
+                    v15_tierb_intelligence=bool(
+                        getattr(args, "v15_tierb_intelligence", False)
+                        or getattr(args, "v15_frontier_all", False)
+                    ),
+                    v15_jepa_world_warmstart=bool(
+                        getattr(args, "v15_jepa_world_warmstart", False)
+                        or getattr(args, "v15_frontier_all", False)
+                    ),
+                    v15_jepa_warmstart_epochs=int(getattr(args, "v15_jepa_warmstart_epochs", 2)),
+                    v15_posttrain_sft_rl=bool(getattr(args, "v15_posttrain_sft_rl", False)),
+                    v15_posttrain_mode=str(getattr(args, "v15_posttrain_mode", "off")),  # type: ignore[arg-type]
+                    v15_posttrain_rl_episodes=int(getattr(args, "v15_posttrain_rl_episodes", 8)),
+                    v15_blackwell_fastpath=bool(
+                        getattr(args, "v15_blackwell_fastpath", False)
+                        or getattr(args, "v15_frontier_all", False)
+                    ),
+                    v15_auto_hpo_sizing=bool(
+                        getattr(args, "v15_auto_hpo_sizing", False)
+                        or getattr(args, "v15_frontier_all", False)
+                    ),
+                    v15_dataset_world=str(getattr(args, "v15_dataset_world", "ds2")),  # type: ignore[arg-type]
                 )
                 rid_payload = json.dumps(rid_obj, sort_keys=True, separators=(",", ":"))
                 rid_hash = hashlib.sha256(rid_payload.encode("utf-8")).hexdigest()[:8]
@@ -10754,6 +11113,27 @@ def run_production_campaign(args: argparse.Namespace) -> None:
                     wsd_warmup_frac=float(getattr(args, "wsd_warmup_frac", 0.05)),
                     wsd_cooldown_frac=float(getattr(args, "wsd_cooldown_frac", 0.20)),
                     mup_base_width=int(getattr(args, "mup_base_width", 0)),
+                    v15_tierb_intelligence=bool(
+                        getattr(args, "v15_tierb_intelligence", False)
+                        or getattr(args, "v15_frontier_all", False)
+                    ),
+                    v15_jepa_world_warmstart=bool(
+                        getattr(args, "v15_jepa_world_warmstart", False)
+                        or getattr(args, "v15_frontier_all", False)
+                    ),
+                    v15_jepa_warmstart_epochs=int(getattr(args, "v15_jepa_warmstart_epochs", 2)),
+                    v15_posttrain_sft_rl=bool(getattr(args, "v15_posttrain_sft_rl", False)),
+                    v15_posttrain_mode=str(getattr(args, "v15_posttrain_mode", "off")),  # type: ignore[arg-type]
+                    v15_posttrain_rl_episodes=int(getattr(args, "v15_posttrain_rl_episodes", 8)),
+                    v15_blackwell_fastpath=bool(
+                        getattr(args, "v15_blackwell_fastpath", False)
+                        or getattr(args, "v15_frontier_all", False)
+                    ),
+                    v15_auto_hpo_sizing=bool(
+                        getattr(args, "v15_auto_hpo_sizing", False)
+                        or getattr(args, "v15_frontier_all", False)
+                    ),
+                    v15_dataset_world=str(getattr(args, "v15_dataset_world", "ds2")),  # type: ignore[arg-type]
                 )
                 done_map[rec["record_id"]] = rec
                 if rec.get("npz_path"):
@@ -11226,6 +11606,72 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=int,
         default=16,
         help="Flush cadence in steps for V15ZeroSyncTraceHub ring buffer (default 16)",
+    )
+    ap.add_argument(
+        "--v15-tierb-intelligence",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Pillar-1 unified V15 Tier-B Intelligence Organ (CausalSignalPurifier + "
+            "DynamicEconomicGraph + DifferentiableObliviousTrees + OrthogonalRegimeMoE + "
+            "0-ULP RankIC-invariant OrthogonalFM8DriftHead; default False => 0-ULP legacy parity)"
+        ),
+    )
+    ap.add_argument(
+        "--v15-jepa-world-warmstart",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Pillar-1b strictly Mode-A Market-Physics JEPA warm-start on train split",
+    )
+    ap.add_argument("--v15-jepa-warmstart-epochs", type=int, default=2)
+    ap.add_argument(
+        "--v15-posttrain-sft-rl",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Pillar-2 TOGGLEABLE post-training SFT (DifferentiableKKT + CAGrad) + Multi-Week RL "
+            "(WorldStepperV3 + DrGRPO) with fail-closed validation rollback (default False = OFF)"
+        ),
+    )
+    ap.add_argument(
+        "--v15-posttrain-mode",
+        choices=("off", "sft", "rl", "sft_rl"),
+        default="off",
+        help="Pillar-2 toggleable post-training mode: off | sft | rl | sft_rl",
+    )
+    ap.add_argument("--v15-posttrain-rl-episodes", type=int, default=8)
+    ap.add_argument(
+        "--v15-blackwell-fastpath",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Pillar-3 pure-IEEE Blackwell fastpath (AsyncDoubleBufferedSessionPrefetcher + "
+            "StrictIEEEFP32CUDAGraphRunner + fused FP64 Triton CS-ZScore/Kurtosis; PTX .ftz.f32=0)"
+        ),
+    )
+    ap.add_argument(
+        "--v15-auto-hpo-sizing",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Pillar-5 dataset-derived Auto-Sizing (DS1 1926+ vs DS2 2000+) & zero-shot "
+            "muP+Complete(d)P HPO transfer via V15EffectiveInfoAutoSizer + HEBO"
+        ),
+    )
+    ap.add_argument(
+        "--v15-dataset-world",
+        choices=("ds1", "ds2", "dual"),
+        default="ds2",
+        help="Dataset world driving Pillar-5 auto-sizing (ds1=1926+, ds2=2000+, dual=both)",
+    )
+    ap.add_argument(
+        "--v15-frontier-all",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Enable Pillars 1 + 3 + 5 together while keeping Pillar 2 (--v15-posttrain-sft-rl) "
+            "independently toggleable"
+        ),
     )
     ap.add_argument(
         "--optimizer-mode",
@@ -13831,8 +14277,31 @@ def _update_rid_obj_v15_flags(
     wsd_warmup_frac: float = 0.05,
     wsd_cooldown_frac: float = 0.20,
     mup_base_width: int = 0,
+    v15_tierb_intelligence: bool = False,
+    v15_jepa_world_warmstart: bool = False,
+    v15_jepa_warmstart_epochs: int = 2,
+    v15_posttrain_sft_rl: bool = False,
+    v15_posttrain_mode: str = "off",
+    v15_posttrain_rl_episodes: int = 8,
+    v15_blackwell_fastpath: bool = False,
+    v15_auto_hpo_sizing: bool = False,
+    v15_dataset_world: str = "ds2",
 ) -> dict[str, Any]:
     """Append non-default V15 CLI flags to `rid_obj` without breaking legacy `rid_hash`."""
+    if bool(v15_tierb_intelligence):
+        rid_obj["v15_tierb_intelligence"] = True
+    if bool(v15_jepa_world_warmstart):
+        rid_obj["v15_jepa_world_warmstart"] = True
+        rid_obj["v15_jepa_warmstart_epochs"] = int(v15_jepa_warmstart_epochs)
+    if bool(v15_posttrain_sft_rl):
+        rid_obj["v15_posttrain_sft_rl"] = True
+        rid_obj["v15_posttrain_mode"] = str(v15_posttrain_mode)
+        rid_obj["v15_posttrain_rl_episodes"] = int(v15_posttrain_rl_episodes)
+    if bool(v15_blackwell_fastpath):
+        rid_obj["v15_blackwell_fastpath"] = True
+    if bool(v15_auto_hpo_sizing):
+        rid_obj["v15_auto_hpo_sizing"] = True
+        rid_obj["v15_dataset_world"] = str(v15_dataset_world)
     if bool(v15_native_mode):
         rid_obj["v15_native_mode"] = True
     if bool(v15_denoise_v2):
