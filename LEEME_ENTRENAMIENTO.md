@@ -55,8 +55,8 @@ Todas las mejoras de frontera tienen valor por defecto `False` / `off` (garantiz
   - `--v15-auto-hpo-sizing` / `--no-v15-auto-hpo-sizing` — Calcula automáticamente capacidad óptima, `base_lr`, `weight_decay`, `readout_lr_floor`, `readout_weight_decay` y candidatos `HEBO` antes de construir el modelo.
   - `--v15-dataset-world {ds1,ds2,dual}` — Selecciona si el dimensionado se ajusta a `DS1` (`1926+`), `DS2` (`2000+`) o `dual` (`DS1+DS2`).
 - **Atajo combinado:** `--v15-frontier-all` activa Pilares `1 + 3 + 5` de golpe dejando el **Pilar 2 (`--v15-posttrain-sft-rl`)** y **`ET-BLoM` (`--v15-expert-tied-loop`)** independientemente activables o desactivables.
-- **Variante `ET-BLoM` (Bucle de Bloque Intermedio `1+2` Pasadas con Expertos Compartidos para `F3` y `F5`):**
-  - `--v15-expert-tied-loop` / `--no-v15-expert-tied-loop` — Activa `ExpertTiedBlockLoopOrgan` (`1` pasada base + `2` pasadas extra del bloque intermedio, `n_passes=3`) + desacoplamiento por vuelta en `LoopedCrossAssetTransformer` y `_F3LoopedDCAAdapter` (expertos enrutados compartidos con mismo `data_ptr()`, atención `FM-8` determinista `0-sync` capturable en `CUDAGraph`, routers/normas independientes por vuelta, transición contractiva Triton `KM-RMSNorm` `4,61×` y cola *Cross-Factor Synthesis* sin bucle). Ahorra **`-53,1 %..-53,3 %`** de pesos VRAM frente a triplicar capas y combate el sobreajuste en entrenamientos largos (`30–50+` épocas).
+- **Variante `ET-BLoM` (Bucle de Bloque Intermedio Dinámico `1+2` Pasadas con Expertos Compartidos para `F3` y `F5`):**
+  - `--v15-expert-tied-loop` / `--no-v15-expert-tied-loop` — Activa `ExpertTiedBlockLoopOrgan` adaptando automáticamente el número de capas del bloque intermedio (`resolve_etblom_intermediate_layers(backbone_layers) ∈ [2, 8]`, funciona para cualquier profundidad calculada automáticamente desde `0` hasta `64+` sin errores) y ejecutándolo **`1` pasada base + `2` pasadas extra (`n_passes=3`)** + desacoplamiento por vuelta en `LoopedCrossAssetTransformer` y `_F3LoopedDCAAdapter` (expertos enrutados compartidos con mismo `data_ptr()`, atención `FM-8` determinista `0-sync` capturable en `CUDAGraph`, routers/normas independientes por vuelta, transición contractiva Triton `KM-RMSNorm` `4,61×` y cola *Cross-Factor Synthesis* sin bucle). Ahorra **`-53,1 %..-53,3 %`** de pesos VRAM frente a triplicar capas y combate el sobreajuste en entrenamientos largos (`30–50+` épocas).
 
 ### C. Observabilidad Extrema, Perfilado y Control de Épocas
 - `--v15-trace-observability --v15-trace-flush-every 16` — Activa `V15ZeroSyncTraceHub` (máscara de fallos 16-bit sin sincronizaciones, auditoría de `NaN`/cruces de cuantiles y trazas de dominancia de gradiente).
@@ -156,7 +156,7 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 PYTHONPATH=src python3 -m pytest -q -W error \
   tests/v15/test_w5_baremetal_learning_and_invariants_properties.py \
   tests/v15/test_v15_observability_traces.py
 ```
-Si las **`89/89`** pruebas pasan con `0` avisos (`-W error`), están certificados:
+Si las **`90/90`** pruebas pasan con `0` avisos (`-W error`), están certificados:
 - `IEEE FP32/FP64` exacto (`PTX .ftz.f32=0`, `0` `BF16`/`FP16`/`FP8`/`TF32`),
 - `0-ULP` aislamiento entre mercados `FM-8` (incluyendo filas `-1` PAD y `0` sincronizaciones host en `CUDAGraph`),
 - Sello *fail-closed* `Mode A < 2024-01-01` (rechazo automático ante datos `2024+` o sin fecha),

@@ -313,6 +313,19 @@ class _PerPassControlUnit(nn.Module):
         return 0.15 + 0.70 * torch.sigmoid(self.km_alpha_logit)
 
 
+def resolve_etblom_intermediate_layers(backbone_layers: int) -> int:
+    """Resolve safe intermediate block depth for ET-BLoM from ANY auto-sized `backbone_layers`.
+
+    Always returns an integer in `[2, 8]` so the middle reasoning block executes `1` base + `2`
+    extra passes cleanly regardless of whether the autosizer picked `0`, `1`, `2`, `6`, `12`, `24`,
+    or `64+` total layers (never fails on odd/small/huge depths).
+    """
+    n_l = int(backbone_layers)
+    if n_l < 4:
+        return 2
+    return max(2, min(8, n_l // 2))
+
+
 @dataclass(frozen=True)
 class ExpertTiedBlockLoopConfig:
     """Configuration for `ET-BLoM` (Expert-Tied Block-Looped Market Reasoning)."""
@@ -559,4 +572,5 @@ class ExpertTiedBlockLoopOrgan(nn.Module):
 __all__ = [
     "ExpertTiedBlockLoopConfig",
     "ExpertTiedBlockLoopOrgan",
+    "resolve_etblom_intermediate_layers",
 ]
