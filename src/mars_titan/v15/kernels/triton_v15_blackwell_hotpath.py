@@ -26,6 +26,7 @@ Strict IEEE-754 invariants:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
 import torch
@@ -347,6 +348,102 @@ if _TRITON_AVAILABLE:
         else:
             tl.store(out_ptr + idx_2d, x_inv, mask=mask_2d)
 
+    @triton.jit
+    def _triton_cs_zscore_kurtosis_fp64_kernel(
+        x_ptr,
+        mask_ptr,
+        z_out_ptr,
+        kurt_out_ptr,
+        std_out_ptr,
+        cnt_out_ptr,
+        n_rows,
+        n_cols,
+        kappa_excess_f64,
+        eps_var_f64,
+        out_is_fp32: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ) -> None:
+        """1-CTA-per-column pure-IEEE FP64 cross-sectional masked Z-score + STRATA excess kurtosis.
+
+        Replaces ~16 sequential PyTorch CUDA kernel launches (mean, var, rsqrt, zscore, z^4,
+        relu kurtosis) with ONE overflow-safe pure-IEEE FP64 pass (`PTX .ftz.f32=0`, 0 host syncs).
+        """
+        col = tl.program_id(0)
+        if col >= n_cols:
+            return
+
+        # Pass 1: count valid finite elements and find column amax for overflow-safe prescaling
+        cnt = tl.zeros((), dtype=tl.float64)
+        amax = tl.zeros((), dtype=tl.float64)
+        for row_start in range(0, n_rows, BLOCK_N):
+            offs_r = row_start + tl.arange(0, BLOCK_N)
+            m_r = offs_r < n_rows
+            idx = offs_r * n_cols + col
+            x_el = tl.load(x_ptr + idx, mask=m_r, other=0.0).to(tl.float64)
+            v_el = tl.load(mask_ptr + idx, mask=m_r, other=0) != 0
+            ok = m_r & v_el & (x_el == x_el) & (tl.abs(x_el) < float("inf"))
+            cnt += tl.sum(ok.to(tl.float64))
+            amax = tl.maximum(amax, tl.max(tl.where(ok, tl.abs(x_el), 0.0)))
+
+        scale = tl.maximum(amax, 1.0)
+        inv_scale = 1.0 / scale
+        has_two = cnt >= 2.0
+        cnt_safe = tl.where(has_two, cnt, 1.0)
+
+        # Pass 2: prescaled mean
+        sum_xs = tl.zeros((), dtype=tl.float64)
+        for row_start in range(0, n_rows, BLOCK_N):
+            offs_r = row_start + tl.arange(0, BLOCK_N)
+            m_r = offs_r < n_rows
+            idx = offs_r * n_cols + col
+            x_el = tl.load(x_ptr + idx, mask=m_r, other=0.0).to(tl.float64)
+            v_el = tl.load(mask_ptr + idx, mask=m_r, other=0) != 0
+            ok = m_r & v_el & (x_el == x_el) & (tl.abs(x_el) < float("inf"))
+            sum_xs += tl.sum(tl.where(ok, x_el * inv_scale, 0.0))
+        mean_s = tl.where(has_two, sum_xs / cnt_safe, 0.0)
+
+        # Pass 3: prescaled variance
+        sum_sq = tl.zeros((), dtype=tl.float64)
+        for row_start in range(0, n_rows, BLOCK_N):
+            offs_r = row_start + tl.arange(0, BLOCK_N)
+            m_r = offs_r < n_rows
+            idx = offs_r * n_cols + col
+            x_el = tl.load(x_ptr + idx, mask=m_r, other=0.0).to(tl.float64)
+            v_el = tl.load(mask_ptr + idx, mask=m_r, other=0) != 0
+            ok = m_r & v_el & (x_el == x_el) & (tl.abs(x_el) < float("inf"))
+            d_s = tl.where(ok, x_el * inv_scale - mean_s, 0.0)
+            sum_sq += tl.sum(d_s * d_s)
+
+        eps_s = eps_var_f64 * inv_scale * inv_scale
+        var_s = tl.where(has_two, sum_sq / cnt_safe, 0.0)
+        std_s = libdevice.sqrt(var_s + eps_s)
+        inv_std_s = tl.where(has_two & (std_s > 0.0), 1.0 / std_s, 0.0)
+
+        # Pass 4: write z-scores and accumulate 4th moment m4 = mean(z^4)
+        sum_z4 = tl.zeros((), dtype=tl.float64)
+        for row_start in range(0, n_rows, BLOCK_N):
+            offs_r = row_start + tl.arange(0, BLOCK_N)
+            m_r = offs_r < n_rows
+            idx = offs_r * n_cols + col
+            x_el = tl.load(x_ptr + idx, mask=m_r, other=0.0).to(tl.float64)
+            v_el = tl.load(mask_ptr + idx, mask=m_r, other=0) != 0
+            ok = m_r & v_el & (x_el == x_el) & (tl.abs(x_el) < float("inf"))
+            z_el = tl.where(ok & has_two, (x_el * inv_scale - mean_s) * inv_std_s, 0.0)
+            z2 = z_el * z_el
+            sum_z4 += tl.sum(z2 * z2)
+            if out_is_fp32:
+                tl.store(z_out_ptr + idx, z_el.to(tl.float32), mask=m_r)
+            else:
+                tl.store(z_out_ptr + idx, z_el, mask=m_r)
+
+        has_four = cnt >= 4.0
+        m4 = tl.where(has_four, sum_z4 / cnt_safe, 0.0)
+        kurt_ex = tl.where(has_four, tl.maximum(m4 - kappa_excess_f64, 0.0), 0.0)
+        std_full = tl.where(has_two, std_s * scale, 1.0)
+        tl.store(kurt_out_ptr + col, kurt_ex)
+        tl.store(std_out_ptr + col, std_full)
+        tl.store(cnt_out_ptr + col, cnt)
+
 
 def can_use_triton_agc(plist: list[Tensor]) -> bool:
     """Return True iff every parameter/grad in ``plist`` can run in the single-launch kernel."""
@@ -558,10 +655,379 @@ def fused_coupled_schulz_inverse_small_cuda(
     return m_out.reshape(mat.shape)
 
 
+class _FusedCSZScoreKurtosisFn(torch.autograd.Function):
+    """Exact pure-IEEE FP64 forward (Triton CUDA / CPU ref) + exact analytical FP64 backward."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        x: Tensor,
+        valid_mask: Tensor,
+        kappa_excess: float,
+        eps_var: float,
+    ) -> tuple[Tensor, Tensor]:
+        if x.ndim != 2:
+            raise ValueError(f"fused_cs_zscore_and_kurtosis_cuda expects 2D tensor, got {x.ndim}D")
+        x_2d = x.contiguous()
+        n_rows, n_cols = int(x_2d.shape[0]), int(x_2d.shape[1])
+        vm_raw = valid_mask.to(device=x.device, dtype=torch.bool)
+        if vm_raw.ndim == 1 and int(vm_raw.shape[0]) == n_rows:
+            vm_2d = vm_raw.unsqueeze(-1).expand(n_rows, n_cols).contiguous()
+        elif vm_raw.ndim == 2 and vm_raw.shape == (n_rows, 1):
+            vm_2d = vm_raw.expand(n_rows, n_cols).contiguous()
+        elif vm_raw.shape == x_2d.shape:
+            vm_2d = vm_raw.contiguous()
+        else:
+            raise ValueError(
+                f"valid_mask shape {tuple(vm_raw.shape)} incompatible with {tuple(x_2d.shape)}"
+            )
+
+        if (
+            _TRITON_AVAILABLE
+            and x_2d.is_cuda
+            and x_2d.dtype in (torch.float32, torch.float64)
+            and n_rows > 0
+            and n_cols > 0
+        ):
+            z_out = torch.empty_like(x_2d)
+            kurt_col = torch.empty((n_cols,), dtype=torch.float64, device=x_2d.device)
+            std_col = torch.empty((n_cols,), dtype=torch.float64, device=x_2d.device)
+            cnt_col = torch.empty((n_cols,), dtype=torch.float64, device=x_2d.device)
+            block_n = 256 if n_rows <= 256 else (512 if n_rows <= 512 else 1024)
+            _triton_cs_zscore_kurtosis_fp64_kernel[(n_cols,)](
+                x_2d,
+                vm_2d.to(dtype=torch.int8),
+                z_out,
+                kurt_col,
+                std_col,
+                cnt_col,
+                n_rows,
+                n_cols,
+                float(kappa_excess),
+                float(eps_var),
+                out_is_fp32=(x_2d.dtype == torch.float32),
+                BLOCK_N=block_n,
+                num_warps=4,
+                num_stages=1,
+                enable_reflect_ftz=False,
+            )
+            ok_2d = vm_2d & torch.isfinite(x_2d)
+        else:
+            x64 = x_2d.to(dtype=torch.float64)
+            ok_2d = vm_2d & torch.isfinite(x64)
+            ok_f = ok_2d.to(dtype=torch.float64)
+            cnt_col = ok_f.sum(dim=0)
+            has_two = cnt_col >= 2.0
+            cnt_safe = cnt_col.clamp_min(1.0)
+            x_clean = torch.where(ok_2d, x64, torch.zeros_like(x64))
+            amax = x_clean.abs().amax(dim=0)
+            scale = amax.clamp_min(1.0)
+            x_s = x_clean / scale.unsqueeze(0)
+            mean_s = torch.where(
+                has_two, (x_s * ok_f).sum(dim=0) / cnt_safe, torch.zeros_like(cnt_col)
+            )
+            d_s = torch.where(ok_2d, x_s - mean_s.unsqueeze(0), torch.zeros_like(x_s))
+            var_s = torch.where(
+                has_two, (d_s * d_s).sum(dim=0) / cnt_safe, torch.zeros_like(cnt_col)
+            )
+            eps_s = float(eps_var) / (scale * scale)
+            std_s = torch.sqrt(var_s + eps_s)
+            z64 = torch.where(
+                ok_2d & has_two.unsqueeze(0),
+                d_s / std_s.clamp_min(1e-300).unsqueeze(0),
+                torch.zeros_like(x64),
+            )
+            z_out = z64.to(dtype=x_2d.dtype)
+            has_four = cnt_col >= 4.0
+            m4 = torch.where(
+                has_four, (z64.pow(4) * ok_f).sum(dim=0) / cnt_safe, torch.zeros_like(cnt_col)
+            )
+            kurt_col = torch.where(
+                has_four, (m4 - float(kappa_excess)).clamp_min(0.0), torch.zeros_like(cnt_col)
+            )
+            std_col = torch.where(has_two, std_s * scale, torch.ones_like(cnt_col))
+
+        valid_cols = (cnt_col >= 4.0).to(dtype=torch.float64)
+        kurt_mean = (kurt_col * valid_cols).sum() / valid_cols.sum().clamp_min(1.0)
+        kurt_scalar = kurt_mean.to(dtype=x_2d.dtype)
+        ctx.save_for_backward(ok_2d, z_out.detach(), std_col, cnt_col, kurt_col)
+        return z_out, kurt_scalar
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any,
+        grad_z: Tensor | None,
+        grad_kurt: Tensor | None,
+    ) -> tuple[Tensor | None, None, None, None]:
+        ok_2d, z_saved, std_col, cnt_col, kurt_col = ctx.saved_tensors
+        z64 = z_saved.to(dtype=torch.float64)
+        ok_f = ok_2d.to(dtype=torch.float64)
+        has_two = (cnt_col >= 2.0).unsqueeze(0)
+        cnt_safe = cnt_col.clamp_min(1.0).unsqueeze(0)
+
+        g_tot = torch.zeros_like(z64)
+        if grad_z is not None:
+            g_tot = g_tot + torch.where(
+                ok_2d, grad_z.to(dtype=torch.float64), torch.zeros_like(z64)
+            )
+        if grad_kurt is not None:
+            valid_cols = (cnt_col >= 4.0).to(dtype=torch.float64)
+            n_val_cols = valid_cols.sum().clamp_min(1.0)
+            active_k = ((kurt_col > 0.0) & (cnt_col >= 4.0)).to(dtype=torch.float64)
+            gk_col = grad_kurt.to(dtype=torch.float64) * (active_k / n_val_cols)
+            g_tot = g_tot + ok_f * gk_col.unsqueeze(0) * (4.0 * (z64 * z64 * z64) / cnt_safe)
+
+        g_tot = torch.where(ok_2d & has_two, g_tot, torch.zeros_like(g_tot))
+        g_mean = g_tot.sum(dim=0, keepdim=True) / cnt_safe
+        gz_mean = (g_tot * z64).sum(dim=0, keepdim=True) / cnt_safe
+        has_pos_std = has_two & (std_col > 0.0).unsqueeze(0)
+        inv_std = torch.where(
+            has_pos_std, 1.0 / std_col.clamp_min(1e-300).unsqueeze(0), torch.zeros_like(cnt_safe)
+        )
+        dx64 = torch.where(
+            ok_2d & has_pos_std, (g_tot - g_mean - z64 * gz_mean) * inv_std, torch.zeros_like(z64)
+        )
+        return dx64.to(dtype=z_saved.dtype), None, None, None
+
+
+def fused_cs_zscore_and_kurtosis_cuda(
+    x: Tensor,
+    valid_mask: Tensor | None = None,
+    *,
+    kappa_excess: float = 3.0,
+    eps_var: float = 1e-12,
+) -> tuple[Tensor, Tensor]:
+    """Compute cross-sectional masked Z-scores + excess kurtosis in 1 pure-IEEE FP64 launch."""
+    if x.ndim == 1:
+        x_in = x.unsqueeze(-1)
+        vm = (
+            valid_mask.unsqueeze(-1)
+            if (valid_mask is not None and valid_mask.ndim == 1)
+            else (valid_mask if valid_mask is not None else torch.isfinite(x_in))
+        )
+        z_out, k_out = _FusedCSZScoreKurtosisFn.apply(x_in, vm, float(kappa_excess), float(eps_var))
+        return z_out.squeeze(-1), k_out
+    vm2 = valid_mask if valid_mask is not None else torch.isfinite(x)
+    return _FusedCSZScoreKurtosisFn.apply(x, vm2, float(kappa_excess), float(eps_var))
+
+
+def _transfer_mapping_to_device(
+    item: Mapping[str, Any],
+    device: torch.device,
+    *,
+    non_blocking: bool,
+    pin_cpu: bool,
+    record_on_stream: torch.cuda.Stream | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in item.items():
+        if isinstance(v, torch.Tensor):
+            if v.device == device:
+                out[k] = v
+            else:
+                src = (
+                    v.pin_memory()
+                    if (
+                        pin_cpu
+                        and device.type == "cuda"
+                        and v.device.type == "cpu"
+                        and not v.is_pinned()
+                    )
+                    else v
+                )
+                dst = src.to(device=device, non_blocking=non_blocking)
+                if record_on_stream is not None and dst.is_cuda:
+                    dst.record_stream(record_on_stream)
+                out[k] = dst
+        else:
+            out[k] = v
+    return out
+
+
+class AsyncDoubleBufferedSessionPrefetcher:
+    """Dedicated CUDA copy-stream double-buffered prefetcher overlapping H2D copy with compute.
+
+    Eliminates CPU->GPU stalls on discrete PCIe Blackwell GPUs (`RTX PRO 6000 sm_120`) and
+    unified-memory `DGX Spark (GB10 sm_121)` with zero numerical alteration (`0.000e+00` diff).
+    """
+
+    def __init__(
+        self,
+        sessions: Sequence[Mapping[str, Any]],
+        device: torch.device,
+        *,
+        pin_memory: bool = True,
+    ) -> None:
+        self.sessions = sessions
+        self.device = device
+        self.pin_memory = bool(pin_memory)
+        self.copy_stream: torch.cuda.Stream | None = (
+            torch.cuda.Stream(device=device)
+            if device.type == "cuda" and torch.cuda.is_available()
+            else None
+        )
+
+    def __len__(self) -> int:
+        return len(self.sessions)
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        n = len(self.sessions)
+        if n == 0:
+            return
+        if self.copy_stream is None:
+            for item in self.sessions:
+                yield _transfer_mapping_to_device(
+                    item, self.device, non_blocking=False, pin_cpu=False
+                )
+            return
+
+        compute_stream = torch.cuda.current_stream(self.device)
+        ready_ev: list[torch.cuda.Event] = [torch.cuda.Event(), torch.cuda.Event()]
+        bufs: list[dict[str, Any] | None] = [None, None]
+
+        def _enqueue(slot: int, idx: int) -> None:
+            assert self.copy_stream is not None
+            with torch.cuda.stream(self.copy_stream):
+                bufs[slot] = _transfer_mapping_to_device(
+                    self.sessions[idx],
+                    self.device,
+                    non_blocking=True,
+                    pin_cpu=self.pin_memory,
+                    record_on_stream=compute_stream,
+                )
+                ready_ev[slot].record(self.copy_stream)
+
+        _enqueue(0, 0)
+        for idx in range(n):
+            cur_slot = idx & 1
+            nxt_slot = cur_slot ^ 1
+            if idx + 1 < n:
+                _enqueue(nxt_slot, idx + 1)
+            compute_stream.wait_event(ready_ev[cur_slot])
+            batch = bufs[cur_slot]
+            assert batch is not None
+            yield batch
+            bufs[cur_slot] = None
+
+
+class StrictIEEEFP32CUDAGraphRunner:
+    """Shape-bucketed CUDA Graph runner enforcing strict IEEE FP32 (`allow_tf32=False`).
+
+    Captures fixed-shape GPU step/inference subgraphs after 3 side-stream warmups to eliminate
+    Python launch overhead on Blackwell (`sm_120`/`sm_121`), with automatic eager fallback when
+    running on CPU, encountering unsupported dynamic ops, or exceeding `max_buckets`.
+    """
+
+    def __init__(
+        self,
+        *,
+        warmup_iters: int = 3,
+        max_buckets: int = 8,
+        enabled: bool = True,
+    ) -> None:
+        self.warmup_iters = max(1, int(warmup_iters))
+        self.max_buckets = max(1, int(max_buckets))
+        self.enabled = bool(enabled)
+        self._graphs: dict[
+            Any, tuple[torch.cuda.CUDAGraph, tuple[Tensor, ...], Any, Callable[..., Any]]
+        ] = {}
+        self.captures: int = 0
+        self.replays: int = 0
+        self.eager_fallbacks: int = 0
+
+    @staticmethod
+    def _assert_strict_ieee_fp32_cuda() -> None:
+        if torch.backends.cuda.matmul.allow_tf32:
+            raise RuntimeError("StrictIEEEFP32CUDAGraphRunner requires allow_tf32=False on matmul")
+        if torch.backends.cudnn.allow_tf32:
+            raise RuntimeError("StrictIEEEFP32CUDAGraphRunner requires allow_tf32=False on cudnn")
+
+    @staticmethod
+    def _clone_tree(obj: Any) -> Any:
+        if isinstance(obj, torch.Tensor):
+            return obj.clone()
+        if isinstance(obj, tuple):
+            return tuple(StrictIEEEFP32CUDAGraphRunner._clone_tree(x) for x in obj)
+        if isinstance(obj, list):
+            return [StrictIEEEFP32CUDAGraphRunner._clone_tree(x) for x in obj]
+        if isinstance(obj, dict):
+            return {k: StrictIEEEFP32CUDAGraphRunner._clone_tree(v) for k, v in obj.items()}
+        return obj
+
+    def run(
+        self,
+        shape_key: Any,
+        inputs: Sequence[Tensor],
+        fn: Callable[..., Any],
+        *,
+        clone_output: bool = True,
+    ) -> Any:
+        """Execute stateless inference `fn(*inputs)` via CUDA Graph if eligible, else eager."""
+        in_tup = tuple(inputs)
+        if (
+            (not self.enabled)
+            or torch.is_grad_enabled()
+            or (not torch.cuda.is_available())
+            or (not in_tup)
+            or any((not t.is_cuda) for t in in_tup)
+        ):
+            self.eager_fallbacks += 1
+            return fn(*in_tup)
+
+        self._assert_strict_ieee_fp32_cuda()
+        fn_func = getattr(fn, "__func__", fn)
+        fn_self = getattr(fn, "__self__", None)
+        full_key = (
+            shape_key,
+            id(fn_func),
+            id(fn_self) if fn_self is not None else 0,
+            tuple((tuple(t.shape), t.dtype, t.device) for t in in_tup),
+        )
+        entry = self._graphs.get(full_key)
+        if entry is not None:
+            graph, static_in, static_out, _fn_ref = entry
+            for dst, src in zip(static_in, in_tup, strict=True):
+                dst.copy_(src)
+            graph.replay()
+            self.replays += 1
+            return self._clone_tree(static_out) if clone_output else static_out
+
+        if len(self._graphs) >= self.max_buckets:
+            self.eager_fallbacks += 1
+            return fn(*in_tup)
+
+        dev = in_tup[0].device
+        static_in = tuple(t.detach().clone().contiguous() for t in in_tup)
+        try:
+            s_cap = torch.cuda.Stream(device=dev)
+            s_cap.wait_stream(torch.cuda.current_stream(dev))
+            with torch.inference_mode(), torch.cuda.stream(s_cap):
+                for _ in range(self.warmup_iters):
+                    _ = fn(*static_in)
+            torch.cuda.current_stream(dev).wait_stream(s_cap)
+
+            graph = torch.cuda.CUDAGraph()
+            with torch.inference_mode(), torch.cuda.graph(graph, stream=s_cap):
+                static_out = fn(*static_in)
+            graph.replay()
+            self._graphs[full_key] = (graph, static_in, static_out, fn)
+            self.captures += 1
+            return self._clone_tree(static_out) if clone_output else static_out
+        except Exception:
+            self.eager_fallbacks += 1
+            return fn(*in_tup)
+
+    def clear(self) -> None:
+        self._graphs.clear()
+
+
 __all__ = [
+    "AsyncDoubleBufferedSessionPrefetcher",
+    "StrictIEEEFP32CUDAGraphRunner",
     "can_use_triton_agc",
     "fused_agc_multi_tensor_fp32",
     "fused_cap_psd_cov_fp64",
     "fused_coupled_schulz_inverse_small_cuda",
+    "fused_cs_zscore_and_kurtosis_cuda",
     "fused_gram_max_eig_power_iter_cuda",
 ]
