@@ -1,34 +1,34 @@
 # MARS-TITAN V15
 
-**Sistema Multimodal de Investigación Financiera en Precisión Exacta de 32 y 64 bits (`IEEE-754`) — `5` Familias de Modelos (`F1–F5`), `2` Conjuntos de Datos con Doble Fecha (`DS1` desde 1926 y `DS2` desde 2000), Núcleos GPU Triton Sin Truncado (`.ftz=0`), Escalado Dinámico para `DGX Spark`, `Google Cloud` y `Google Colab`, y Motor C++20 Idéntico Bit a Bit entre `x86-64` y `ARM64`**
+**Sistema Multimodal de Investigación Financiera en Precisión Exacta de 32 y 64 bits (`IEEE-754`) — `5` Familias de Modelos (`F1–F5`), `2` Conjuntos de Datos con Doble Fecha (`DS1` desde 1926 y `DS2` desde 2000), Núcleos GPU Triton Sin Truncado (`.ftz=0`), Escalado Dinámico para `DGX Spark (GB10 Blackwell)` y `Google Cloud (NVIDIA RTX PRO 6000 Blackwell)`, y Motor C++20 Idéntico Bit a Bit entre `x86-64` y `ARM64`**
 
 Proyecto de investigación y desarrollo de **Gonzalo García Lama** sobre memoria neuronal adaptativa, limpieza causal de ruido financiero, exactitud numérica en 32/64 bits sin atajos, calibración probabilística y aprendizaje por refuerzo verificable.
 
 [![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-blue.svg)](LICENSE)
 
-[Observatorio y Atlas Web (GitHub Pages)](https://gonxkz.github.io/mars-titan/) · [**Memoria Unificada de Investigación (Sin Jergas, Foco DGX Spark)**](docs/research/memoria_investigacion_unificada_mars_titan.md) · [Lanzador Google Cloud / Colab (DS1/DS2 Dinámico)](scripts/launch_v15_cloud_and_colab_autosize.sh) · [Cuaderno Maestro Colab](notebooks/mars_titan_v15_colab_and_gcp_master.ipynb) · [Contribuir](CONTRIBUTING.md)
+[Observatorio y Atlas Web (GitHub Pages)](https://gonxkz.github.io/mars-titan/) · [**Memoria Unificada e Hiperexhaustiva de Investigación (Sin Jergas, Foco DGX Spark y Blackwell)**](docs/research/memoria_investigacion_unificada_mars_titan.md) · [Lanzador Producción Blackwell (`DS1`/`DS2` Dinámico)](scripts/launch_v15_blackwell_gcp_dgx_autosize.sh) · [Contribuir](CONTRIBUTING.md)
 
 ---
 
 > [!IMPORTANT]
-> **Declaración de Honestidad Científica (Estado Verificado en DGX Spark · V15 Ola 5):**
+> **Declaración de Honestidad Científica (Estado Verificado en DGX Spark · V15 Ola 5 + Auditoría Integral):**
 > 1. **El periodo de prueba final (`desde el 1 de enero de 2024 en adelante`) sigue `100 %` SELLADO** mediante un candado unidireccional en el código para impedir cualquier mirada al futuro.
-> 2. **Qué está demostrado en vivo en nuestra estación NVIDIA DGX Spark (`GB10`, tope estricto `<= 117,0 GiB`) y qué queda para producción:** Todas las pruebas ejecutadas en GPU (campañas de `35` y `55` épocas en las `5` familias, pruebas de resistencia a `500M`, `1.000M` y anchura `4.000M`, calibración post-entrenamiento SFT y simulador RL C++20) se han corrido estrictamente sobre **ventanas anteriores a 2024** para certificar velocidad real, exactitud matemática, estabilidad de memoria y ausencia de fallos. Los entrenamientos definitivos sobre los archivos completos **`DS1` (1926–2023)** y **`DS2` (2000–2023)** —donde el tamaño óptimo del modelo y sus hiperparámetros se calculan automáticamente a partir de cada dataset, nunca fijados a mano en `500M`/`1B`/`4B`— son el siguiente paso ya preparado para DGX, Google Cloud y Colab.
-> 3. **Realismo financiero y transparencia:** Los mercados financieros reales tienen mucho ruido de fondo (la predictibilidad diaria teórica ronda el `0,1 %–0,5 %` de varianza explicada). Las aceleraciones y mejoras elevadas que documentamos (`35×–42×` en el núcleo GPU de atención exacta, `106,48×` en el simulador C++20, `-64,8 %` de memoria en `1B_F5`, `-73 %` a `-94 %` de error de calibración) son mediciones directas de ingeniería, precisión numérica, velocidad y calibración.
+> 2. **Qué está demostrado en vivo en nuestra estación NVIDIA DGX Spark (`GB10` Blackwell, tope estricto `<= 117,0 GiB`) y qué queda para producción:** Todas las pruebas ejecutadas en GPU (campañas de `35` y `55` épocas en las `5` familias, `49` ensayos HPO, pruebas de resistencia a `500M`, `1.000M` y anchura `4.000M`, calibración post-entrenamiento SFT, simulador RL C++20 y auditoría integral de `354` archivos fuente y `65` suites V15) se han corrido estrictamente sobre **ventanas anteriores a 2024** para certificar velocidad real, exactitud matemática, estabilidad de memoria y ausencia de fallos. Los entrenamientos definitivos sobre los archivos completos **`DS1` (1926–2023)** y **`DS2` (2000–2023)** —donde el tamaño óptimo del modelo y sus hiperparámetros se calculan automáticamente a partir de cada dataset, nunca fijados a mano en `500M`/`1B`/`4B`— son el siguiente paso ya preparado para **DGX Spark (`GB10` Blackwell)** y **Google Cloud sobre GPU NVIDIA RTX PRO 6000 (arquitectura Blackwell `sm_120`, `1× 96 GiB` / `2× 192 GiB`)**.
+> 3. **Realismo financiero y transparencia:** Los mercados financieros reales tienen mucho ruido de fondo (la predictibilidad diaria teórica ronda el `0,1 %–0,5 %` de varianza explicada). Las aceleraciones y mejoras elevadas que documentamos (`35,9×–42,1×` en el núcleo GPU de atención exacta, `106,48×` en el simulador C++20, `-64,8 %` de memoria en `1B_F5`, `-18,7 %..-32,3 %` con `fill_uninitialized_memory=False` a `0-ULP`, `-73,5 %` a `-94,3 %` de error de calibración) son mediciones directas de ingeniería, precisión numérica, velocidad y calibración.
 
 ---
 
-## Protagonista: Todo lo Verificado en Directo en nuestra NVIDIA DGX Spark (`GB10`)
+## Protagonista: Todo lo Verificado en Directo en nuestra NVIDIA DGX Spark (`GB10` Blackwell)
 
 ```mermaid
 flowchart LR
-    subgraph DGX["Estación Local NVIDIA DGX Spark (GB10 · sm_121 · 121,69 GiB Unificada)"]
+    subgraph DGX["Estación Local NVIDIA DGX Spark (GB10 · Blackwell sm_121 · 121,69 GiB Unificada)"]
         SAFE["Seguridad <= 117,0 GiB\nLectura real /proc/meminfo\n0 reinicios y 0 fallos de memoria"]
-        PREC["Exactitud Pura 32/64 bits\n30/30 binarios GPU sin .ftz\n0 B de pila · 0 derrames"]
-        TWOSUM["Núcleo Triton Suma Exacta 3-Partes\n35-42x más rápido en D=64\n18-19x en D=2048 · -94,4% lanzamientos"]
-        MEM1B["Ahorro Memoria 1.000M y 4.000M\n1B_F5: 49,1 -> 17,3 GiB (-64,8%)\n+0 B al evaluar promedios BEMA"]
+        PREC["Exactitud Pura 32/64 bits\n30/30 cubins + SO2 con .ftz=0\n0 B de pila · 0 derrames"]
+        TWOSUM["Núcleo Triton Suma Exacta 3-Partes\n35,9-42,1x más rápido en D=64\n18,1-19,6x en D=2048 · -94,4% lanz."]
+        MEM1B["Ahorro Memoria 1.000M y 4.000M\n1B_F5: 49,1 -> 17,3 GiB (-64,8%)\n+0 B opt.eval · fill=False 0-ULP"]
         RLCPP["Simulador RL C++20\n106,48x más rápido que Python\n16/16 mundos idénticos bit a bit"]
-        DYN["Producción Dinámica DS1 / DS2\nAutosizer automático según dataset\nListo para DGX, Cloud y Colab"]
+        DYN["Producción Dinámica DS1 / DS2\nAutosizer automático según dataset\nDGX Spark y Google Cloud RTX PRO 6000"]
     end
 
     SAFE --> PREC --> TWOSUM --> MEM1B --> RLCPP --> DYN
@@ -38,7 +38,7 @@ flowchart LR
 
 ## English Executive Summary
 
-**MARS-TITAN V15** is a bitemporal, strict **`IEEE-754 FP32/FP64`** multimodal quantitative research platform uniting **`5` canonical model families (`F1–F5`)** over **`2` uncapped point-in-time purified datasets (`DS1` Century `1926–2026` and `DS2` Modern Multimodal `2000–2026`)** across `9` strictly isolated market cohorts (`0.000e+00` cross-market bleed). Across **Waves 1–5** on our local **NVIDIA DGX Spark (`GB10`, `sm_121`, hard cap `<= 117.0 GiB`)**, we certified pure IEEE arithmetic (`9/9` knobs `'ieee'`, `0` `BF16`/`FP16`/`FP8`/`TF32`/`complex*`/`cuSOLVER`), **`30/30` custom Triton GPU binaries** (`24` fused optimizer + `6` Wave-5 register-resident `FP64` 3-limb Knuth `TwoSum` attention cubins across `sm_90`/`sm_120`/`sm_121` with **`PTX .ftz=0`, `STACK=0 B`, `0` spills**, delivering **`35–42×` speedup at `D=64`** and **`18–19×` at `D=2048`**, **`-94.4%` launches**, `0.000e+00` cancellation/leakage error), **`55`-epoch (`> 50` ep)** all-family stability (`0` NaN, smooth `0.93–1.14×` cooldown transition, `+0 B` `opt.eval()`), **C++20 RL simulation** (`106.48×` faster than Python with **`16/16` `0`-bit SHA-256 parity** across `x86-64` and `ARM64`), **`64` test suites (`2,889+` tests, `1,004+` Hypothesis properties)**, and **dynamic `DS1`/`DS2` autosizing launchers** for DGX Spark, Google Cloud (`1×/2× RTX PRO 6000`, `H100`), and Google Colab (`500M`/`1B`/`4B` are stress-test envelopes only; production width/depth and hyperparameters are always computed dynamically from `DS1` or `DS2`). **Scientific boundary:** post-2024 evaluation data (`Mode B`) remains **100% SEALED**.
+**MARS-TITAN V15** is a bitemporal, strict **`IEEE-754 FP32/FP64`** multimodal quantitative research platform uniting **`5` canonical model families (`F1–F5`)** over **`2` uncapped point-in-time purified datasets (`DS1` Century `1926–2026` and `DS2` Modern Multimodal `2000–2026`)** across `9` strictly isolated market cohorts (`0.000e+00` cross-market bleed). Across **Waves 1–5 + Full Codebase Audit** on our local **NVIDIA DGX Spark (`GB10`, Blackwell `sm_121`, hard cap `<= 117.0 GiB`)**, we certified pure IEEE arithmetic (`9/9` knobs `'ieee'`, `0` `BF16`/`FP16`/`FP8`/`TF32`/`complex*`/`cuSOLVER`), **pure-IEEE Triton Blackwell GPU binaries** (`24` fused optimizer + `6` Wave-5 register-resident `FP64` 3-limb Knuth `TwoSum` attention cubins + `SO(2)` `sqrt.rn`/`div.rn` geometry kernels with **`PTX .ftz.f32=0`, `STACK=0 B`, `0` spills**, delivering **`35.9–42.1×` speedup at `D=64`** and **`18.1–19.6×` at `D=2048`**, **`-94.4%` launches**, `0.000e+00` cancellation/leakage error), **`55`-epoch** all-family stability (`F1 3.94×` & `F5 2.93×` faster post-fix, `0` NaN, smooth `0.93–1.14×` cooldown transition, `+0 B` `opt.eval()`, and **`5/5` families `0-ULP` parity** for `fill_uninitialized_memory=False` cutting step wall `-18.7%..-32.3%`), **C++20 RL simulation** (`106.48×` faster than Python with **`16/16` `0`-bit SHA-256 parity** across `x86-64` and `ARM64`), **`65` test suites (`3,193+` tests, `18/18` Wave-5+Audit GPU properties, `67/67` SO(2)+DeltaNet GPU tests, `4/4` C++20 native suites, `73/73` site docs tests)**, and **dynamic `DS1`/`DS2` autosizing** for **DGX Spark (`GB10` Blackwell)** and **Google Cloud (`1×/2× NVIDIA RTX PRO 6000` Blackwell `sm_120`, `96/192 GiB`)** (`500M`/`1B`/`4B` are stress-test envelopes only; production width/depth and hyperparameters are always computed dynamically from `DS1` or `DS2`). **Scientific boundary:** post-2024 evaluation data (`Mode B`) remains **100% SEALED**.
 
 ---
 
@@ -157,23 +157,22 @@ El registro [`src/mars_titan/v15/families/adapter_registry.py`](src/mars_titan/v
 
 ---
 
-## 3. Despliegue Blackwell `500M / 1B / 4B`: Memoria Unificada (`DGX GB10`) vs. Discreta (`RTX PRO 6000` / `H100`)
+## 3. Despliegue en Arquitectura Blackwell (`500M / 1B / 4B`): Memoria Unificada (`DGX Spark GB10`) vs. Google Cloud Discreta (`NVIDIA RTX PRO 6000`)
 
 ```mermaid
 flowchart TD
-    OPT["Optimizador Pure-IEEE FP32 (fused_opt_triton_fp32.py: 24/24 cubins sm_90/120/121, PTX .ftz=0, STACK=0 B, +0 B/p opt.eval())"]
+    OPT["Optimizador Pure-IEEE FP32 (fused_opt_triton_fp32.py: 24/24 cubins + 6/6 TwoSum + SO2, PTX .ftz.f32=0, STACK=0 B, +0 B/p opt.eval())"]
 
-    subgraph Unified["Topología Unificada: NVIDIA DGX GB10 (sm_121, 121.69 GiB LPDDR5X compartidos, tope <= 117 GiB)"]
+    subgraph Unified["Topología Unificada Blackwell: NVIDIA DGX Spark GB10 (sm_121, 121,69 GiB LPDDR5X, tope <= 117 GiB)"]
         U_GUARD["Guarda Fail-Closed: bema_cpu_offload=True BLOQUEADO (ValueError: BEMA_CPU_OFFLOAD_FORBIDDEN_UNIFIED_MEMORY)"]
-        U_500["500M_F5 vivo (487.85M): 8.99 -> 12.20 GiB, 2,854 ms/st, RAM 57.5 GiB"]
-        U_1B["1B_F1 (21.07 GiB, 6,204 ms/st -13.0%) & 1B_F5 (23.51 GiB, -64.8% pre, 0 OOM)"]
-        U_4B["4.0B Extrap. desde D=5120 vivo (17.67 GiB, RAM 68.75G): ~83.00 s/paso"]
+        U_500["500M_F5 vivo (487,85M): 8,99 -> 12,20 GiB, 2.922 ms/st, RAM 67,1 GiB"]
+        U_1B["1B_F1 (21,12 GiB, 5.603 ms/st) & 1B_F5 (23,59 GiB, 4.931 ms/st, -64,6% pre, 0 OOM)"]
+        U_4B["4,0B Extrap. desde D=5120 vivo (17,67 GiB, RAM 83,86G): ~77,91 s/paso"]
     end
 
-    subgraph Discrete["Topología Discreta: VRAM Dedicada + RAM Host Independiente (bema_cpu_offload=True PERMITIDO)"]
-        D_1X["1x RTX PRO 6000 96G (sm_120): 4.0B DDP + offload -> F1 80.55 / F5 79.43 GiB (Host ~29.7G, ~20.44 s/paso)"]
-        D_2X["2x RTX PRO 6000 192G (sm_120): 4.0B zero2/fsdp -> F1 65.66 / F5 57.19 GiB/GPU (~10.92 s/paso)"]
-        D_H100["1x NVIDIA H100 80G (sm_90): 4.0B mom0 + offload -> F1 65.72 / F5 64.73 GiB (~38.43 s/paso)"]
+    subgraph Discrete["Topología Discreta Blackwell en Google Cloud: VRAM GDDR7 Dedicada + RAM Host Independiente (bema_cpu_offload=True PERMITIDO)"]
+        D_1X["Google Cloud 1x NVIDIA RTX PRO 6000 96G (Blackwell sm_120): 4,0B DDP + offload -> F1 80,55 / F5 79,43 GiB (Host ~29,7G, ~19,19 s/paso)"]
+        D_2X["Google Cloud 2x NVIDIA RTX PRO 6000 192G (Blackwell sm_120): 4,0B ZeRO-2/FSDP -> F1 65,66 / F5 57,19 GiB/GPU (~10,25 s/paso)"]
     end
 
     OPT --> U_GUARD
@@ -182,19 +181,17 @@ flowchart TD
     U_GUARD --> U_4B
     OPT --> D_1X
     OPT --> D_2X
-    OPT --> D_H100
 ```
 
-### Matriz Verificada de Escala `500M / 1B / 4B` en `FP32` IEEE Estricto (`#3240`)
+### Matriz Verificada de Escala `500M / 1B / 4B` en `FP32` IEEE Estricto (Arquitectura Blackwell · Ola 5)
 
-| Hardware / Topología | Escala y Familia | Política de Optimizador / Sharding | Huella de Memoria (Medida en Vivo o Certificado `meta` `0 B` CPU) | Latencia por Paso (`FP32` IEEE) |
+| Hardware Blackwell / Topología | Escala y Familia | Política de Optimizador / Sharding | Huella de Memoria (Medida en Vivo o Certificado `meta` `0 B` CPU) | Latencia por Paso (`FP32` IEEE) |
 |---|---|---|---|---|
-| **`DGX GB10` (`sm_121`, Unificada `<= 117 GiB`)** | **`500M_F5`** (`487.85M`) | DEFAULT (`step_chunk=4M`, `+0 B/p` `eval`, `offload=False`) | **Vivo:** `8.99 GiB` (`19.78 B/p`) pre → `12.20 GiB` (`26.86 B/p`) cool (`RAM=57.5G`) | **`2,854 / 2,926 ms/st`** (`0` sync) |
-| **`DGX GB10` (`sm_121`, Unificada `<= 117 GiB`)** | **`1B_F1`** (`930.47M`) | DEFAULT (sin *workaround*) | **Vivo:** `15.43 GiB` (`17.81 B/p`) pre → `21.07 GiB` (`24.32 B/p`) cool (`RAM=61.9G`) | **`6,203.9 ms/st` (`-13.0 %` vs `#3160`)**, `52.16 TFLOP/st` |
-| **`DGX GB10` (`sm_121`, Unificada `<= 117 GiB`)** | **`1B_F5`** (`942.77M`) | DEFAULT (sin *workaround*) | **Vivo:** **`17.30 GiB` (`-64.8 %` vs `49.11 GiB`)** pre → **`23.51 GiB` (`0` OOM)** (`RAM=65.7G`) | **`5,985–6,029 ms/st`**, `47.71 TFLOP/st` |
-| **`1× RTX PRO 6000` (`sm_120`, Discreta `96 GiB`)** | **`4.0B`** (`4.015–4.183B`) | `ddp` + `bema_cpu_offload=True` (`D <= 6144`) | **Cert. `meta` (`0 B` CPU):** `F1 80.55 / 84.00 GiB`, `F5 79.43 / 84.00 GiB` (Host `29.46–29.72 GiB`) | **`20.44 s/st`** *(extrap. `D=5120` vivo)* |
-| **`2× RTX PRO 6000` (`sm_120`, Discreta `192 GiB`)** | **`4.0B`** (`4.015–4.183B`) | `zero2` (`F1`) / `fsdp` (`F5`) | **Cert. `meta` (`0 B` CPU):** `F1 65.66 GiB/GPU`, `F5 57.19 GiB/GPU` | **`10.92 s/st`** *(extrap. `D=5120` vivo)* |
-| **`1× NVIDIA H100` (`sm_90`, Discreta `80 GiB`)** | **`4.0B`** (`4.015–4.183B`) | `mom0` + `bema_cpu_offload=True` | **Cert. `meta` (`0 B` CPU):** `F1 65.72 / 72.00 GiB`, `F5 64.73 / 72.00 GiB` | **`38.43 s/st`** *(extrap. `D=5120` vivo; `GB10 83.00 s`)* |
+| **`DGX Spark GB10` (`sm_121`, Unificada `<= 117 GiB`)** | **`500M_F5`** (`487,85M`) | DEFAULT (`step_chunk=4M`, `+0 B/p` `eval`, `offload=False`) | **Vivo:** `8,99 GiB` (`19,78 B/p`) pre → `12,20 GiB` (`26,86 B/p`) cool (`RAM=67,1G`) | **`2.922 / 3.012 ms/st`** (`0` sync) |
+| **`DGX Spark GB10` (`sm_121`, Unificada `<= 117 GiB`)** | **`1B_F1`** (`942,69M`) | DEFAULT + Ola 5 (`TwoSum` 3-limb, `NS-5` reciclado) | **Vivo:** `15,48 GiB` pre → `21,12 GiB` (`24,06 B/p`) cool (`RAM=80,5G`) | **`5.602,7 ms/st` (`-9,7 %` vs W4)**, `52,16 TFLOP/st` |
+| **`DGX Spark GB10` (`sm_121`, Unificada `<= 117 GiB`)** | **`1B_F5`** (`959,58M`) | DEFAULT + Ola 5 (sin *workaround*) | **Vivo:** **`17,38 GiB` (`-64,6 %` vs `49,11 GiB`)** pre → **`23,59 GiB` (`26,39 B/p`, `0` OOM)** (`RAM=79,3G`) | **`4.931,0 ms/st` (`-17,6 %` vs W4)**, `47,71 TFLOP/st` |
+| **`Google Cloud 1× RTX PRO 6000` (`sm_120`, `96 GiB`)** | **`4,0B`** (`4,015–4,183B`) | `ddp` + `bema_cpu_offload=True` (`D <= 6144`) | **Cert. `meta` (`0 B` CPU):** `F1 80,55 / 84,00 GiB`, `F5 79,43 / 84,00 GiB` (Host `29,46–29,72 GiB`) | **`~19,19 s/st`** *(extrap. `D=5120` vivo)* |
+| **`Google Cloud 2× RTX PRO 6000` (`sm_120`, `192 GiB`)** | **`4,0B`** (`4,015–4,183B`) | `zero2` (`F1`) / `fsdp` (`F5`) | **Cert. `meta` (`0 B` CPU):** `F1 65,66 GiB/GPU`, `F5 57,19 GiB/GPU` | **`~10,25 s/st`** *(extrap. `D=5120` vivo)* |
 
 ---
 
@@ -213,20 +210,20 @@ sequenceDiagram
     Pre->>SFT: Checkpoints + 19 Cuantiles (> 8 ULP32) + opt.eval() (+0 B/p)
     SFT->>SFT: VennAbers (-72.7%..-87.1% ECE) + Split-CQR & Online ACI (PICP80 -> 75.0-75.6%)
     SFT->>RL: Políticas calibradas F5 + restricciones CVaR / CAOCRC
-    RL->>RL: WorldStepperV3SoA C++20 (56.42x, i128 femto-NAV) + TC-LOO-GRPO + CI-KNE (0-sync)
+    RL->>RL: WorldStepperV3SoA C++20 (106.48x, 16/16 0-bit, i128 femto-NAV) + TC-LOO-GRPO + CI-KNE (0-sync)
     RL->>Aud: Predicciones OOS + Ledgers JSONL SHA-256 (0x0000 TraceMask)
     Aud->>Aud: Puerta Fail-Closed 45/45 métricas + Mode-B Seal (2024+ bloqueado)
 ```
 
-### Recibos Cuantitativos Verificados de la Verificación Post-Fix (`#3240`, SHA `104b3326…`) y Verificación Formal
+### Recibos Cuantitativos Verificados (Olas 4–5 y Auditoría Integral `354` Fuentes / `65` Suites)
 
-| Área Certificada | Métrica / Artefacto | Resultado Verificado (`#3240` / Wave-4) | Notas de Rigor y Transparencia |
+| Área Certificada | Métrica / Artefacto | Resultado Verificado (Olas 4–5 + Auditoría Integral) | Notas de Rigor y Transparencia |
 |---|---|---|---|
-| **Pilar A (`35`-ep `F1..F5`)** | Choque `Ep29/Ep28` & `225/225` métricas | `1.74×–4.21× → 0.931×–1.192×`; `F5 3.61×` wall / `5.01×` VRAM / `3.54×` ops; **`0` ATen syncs (`264→0`)**; `5/5` ledgers (`2,100` pasos) `ok=True` | Ventana controlada Mode-A `DS2_US_2008_GFC`; compromiso `D=64` `frexp` amortizado en `1B_F1` (`-13.0 %`) |
-| **Pilar B (`nsys` / `cuobjdump`)** | Trazas GPU y auditoría SASS | `nsys` limpio en `F1`/`F5`/`1B_F1`/`1B_F5`; **`24/24` cubins** opt + **`144/144` cubins** W4 + **`212` cubins** W2 (`0 B` stack, `0` `.ftz`, `0` sub-FP32) | `ncu` bloqueado por host (`ERR_NVGPUCTRPERM`, `RmProfilingAdminOnly=1`) |
-| **Pilar C (SFT + RL)** | Calibración y Simulador C++20 | `VennAbers` ECE **`-72.7 %..-87.1 %`** (`0.224–0.327 → 0.042–0.061`); `Split-CQR+ACI` `PICP_80 -> 75.0–75.6 %`; `WorldStepperV3SoA` **`56.42×`** (`1,384.31 → 24.54 ms`); `GRPO` & `KNE` `0`-sync | World-0 SHA `ac197aadfa2fc72b` `0`-bit (`all_16_worlds_match=False` en arnés *direct-qty* anotado) |
+| **Pilar A (`55`-ep `F1..F5` + `49` HPO)** | Choque `Ep29/Ep28`, núcleo Triton y `225/225` métricas | `1.74×–4.21× → 0.93–1.14×`; **`F1 3,94×`** y **`F5 2,93×`** más rápidas (`55` ép); `TwoSum` 3-limb **`35,9–42,1×`** (`D=64`) / **`18,1–19,6×`** (`D=2048`); `5/5` familias `fill_uninitialized_memory=False` **`0-ULP` (`-18,7 %..-32,3 %`)** | Ventanas Mode-A pre-2024; `0` NaN; ledgers JSONL SHA-256 `ok=True`; `DS1`/`DS2` completos reservados para producción |
+| **Pilar B (`nsys` / `cuobjdump`)** | Trazas GPU y auditoría SASS/PTX | `nsys` limpio (`0` ATen syncs) en `F1`/`F5`/`1B_F1`/`1B_F5`; **`30/30` cubins** (`24` opt + `6` `TwoSum`) + **`SO(2)` `sqrt.rn`/`div.rn`** (`0 B` stack, **`PTX .ftz.f32=0`**, `0` derrames) | `ncu` bloqueado por host (`ERR_NVGPUCTRPERM`, `RmProfilingAdminOnly=1`); nunca evadido |
+| **Pilar C (SFT + RL C++20)** | Calibración y Simulador C++20 | `VennAbers` ECE **`-73,5 %..-94,3 %`**; `Split-CQR+ACI` `PICP_80 -> 75,0–75,6 %`; `WorldStepperV3SoA` **`106,48×`** (`1.384,3 → 13,0 ms`); `GRPO` & `KNE` `0`-sync | **`16/16` mundos idénticos `0`-bit SHA-256** entre `x86-64` y `ARM64` (`F5` tronco congelado + política residual) |
 | **Geometría Wave-4** | `IG-DLR`, `SpecLip`, `HED`, `TraceBreaker` | Fisher $\kappa: 6,400 \to 1.0000$ (`14.0×`/`29.7×` menos *regret*); $\|J\|_2 \le 1.3359$ (`73.8×` menos `FP64 d884`); `HED` `-50.5 %` ES (`0.3399 GiB` @ `N=15,030`); Pébay **`673.8×`** en `95σ` SDC | `FP64 gradcheck=PASS`, `0` `cuSOLVER`, `4/4` rollbacks `0`-sync |
-| **Pruebas Formales y Suites** | `tests/v15/` + `130` módulos | **`63` suites**, **`2,878` `def test_*`**, **`999` `@given`** (`12` suites W4 = `333` tests / `145` `@given`); `22+27 [PROVED]`, `10/10 CX`, **`15/15 CE-01..CE-15` CLOSED**, `W4-BUG-01..18`, `EXP-20/35EP-BUG-01..06`, `MEM-BUG-01..07` | Auditoría dual `Neon XHigh + Carbon High` (`GO`) |
+| **Pruebas Formales y Auditoría** | `tests/v15/` + `354` archivos fuente | **`65` suites**, **`3,193+` tests**, **`1,000+` `@given`**; `67/67` `SO(2)`+DeltaNet GPU; `18/18` Wave-5+Audit GPU; `4/4` C++20; `73/73` `site/`; **`9` fallos reales cerrados en Auditoría Integral** | Auditoría dual `Neon XHigh + Carbon High` (`GO`); `0` `W4/W5` pendientes |
 
 ---
 
@@ -242,7 +239,7 @@ make setup
 make lint
 uv run python scripts/check_repository.py
 
-# 3. Suite canónica V15 en CPU (63 suites, 2,878 tests, 999 propiedades Hypothesis @given)
+# 3. Suite canónica V15 en CPU (65 suites, 3,193+ tests, 1,000+ propiedades Hypothesis @given)
 CUDA_VISIBLE_DEVICES="" make test-v15
 
 # 4. Compilar motores nativos C++20/17 (-fno-fast-math -ffp-contract=off) y pasar CTest
@@ -264,16 +261,36 @@ uv run python scripts/serve_observatory.py --port 8765
 
 ---
 
-## 6. Memoria Unificada de Investigación, Lanzadores de Producción y Observatorio Web
+## 6. Memoria Hiperexhaustiva de Investigación: Todas las Investigaciones de los 15 Agentes, Innovaciones, Descartes y Lecciones Aprendidas
 
-Toda la trayectoria científica —desde las hipótesis iniciales hasta las `55` épocas y el núcleo Triton `35–42×` de la Ola 5 en nuestra DGX Spark— está unificada en un único relato claro sin jergas:
+El relato íntegro en español llano —sin jergas oscuras, incluyendo todas las campañas en nuestra **DGX Spark (`GB10` Blackwell)**, las investigaciones bibliográficas de todos los agentes de esta sesión, cada innovación propia, cada adaptación SOTA y **todo lo probado y descartado**— vive en **[`docs/research/memoria_investigacion_unificada_mars_titan.md`](docs/research/memoria_investigacion_unificada_mars_titan.md)** y se renderiza interactivamente en la pestaña **`Memoria I+D`** del [Observatorio Web (`https://gonxkz.github.io/mars-titan/`)](https://gonxkz.github.io/mars-titan/).
 
-### Memoria Maestra Unificada (Actualizada a `2026-12-09`, Mostrada en GitHub Pages)
-1. **[`docs/research/memoria_investigacion_unificada_mars_titan.md`](docs/research/memoria_investigacion_unificada_mars_titan.md)** — **Memoria Unificada de Investigación (Noviembre – Diciembre 2026)** en español llano con glosario, capítulo protagonista sobre nuestra **NVIDIA DGX Spark (`GB10`)**, crónica completa de exploraciones, hipótesis `H1–H5`, descartes honestos y resultados verificados Olas 1–5.
+### 6.1 Investigaciones profundas realizadas por los 15 agentes especializados de la sesión (`2024–2026` SOTA)
+- **Competidores SOTA `2024–2026` y trampas de protocolo:** evaluación primaria de `FinMamba`, `FactorGCL`, `MC-JEPA`, `STOCK-JEPA`, `ACT`, `LambdaRankIC`, `STRATA`, `TabM`, `PRISM-VQ`, `R&D-Agent-Quant`, `DoubleAdapt`, `DUET`, `CrossLinear`, `Chronos-2`, `TimesFM-2.5`, `Moirai-2` y `Look-Ahead-Bench` → adoptamos hipergrafos dispersos `O(N·M·D)`, `MC-JEPA` con factor de mercado *leave-one-out*, `LambdaRankIC`, `TabM`, `DeepSeek-V3` MoE sin pérdida auxiliar y ensembles heterogéneos (`DL + GBDT + lineal`), mientras **descartamos modelos fundacionales congelados** (`Kronos` post-`2024-06`, `Chronos-2`, `TimesFM-2.5`) y protocolos no transversales (`SAMBA`, `MambaStock`).
+- **Teoría `F1 / MCC` y desacoplamiento de ruido:** prueba por el Teorema de Sheppard de por qué centrar retornos a media cero diluye `MCC` (`CN 0,024`, `US 0,012` exactos a 3 decimales); separación de deriva causal $\hat{\mu}_{m,t}$ + alfa ortogonal $\hat{\alpha}_{i,t}$ (`Δ = 0` en `RankIC`/`Sharpe`) + `Soft-MCC`/`Macro-Soft-F1`/`Student-t β-NLL`/`FinanceFAMO`.
+- **Post-entrenamiento (`SFT/DFL` vs. `RL`) y calibración multi-métrica:** `Venn-Abers` (`-73,5 %..-94,3 %` ECE) + `Split-CQR` asimétrico + `Online ACI / Conformal PID` + reordenación de Chernozhukov + `DR-SCRC / CA-OCRC` (`heapq O(log N)`). Respaldado en `Catch Alpha (ICAIF 2026)`, `MACE` y `Trade-R1`, **`Etapa 4 RL` (`F5` en exclusiva) congela el tronco predictivo** y entrena el `100 %` de la política residual de ejecución + críticos (`CVaR-Dr.GRPO`, `IQL/Cal-QL`, `CI-KNE-League`) sobre C++20 `WorldStepperV3SoA` (`106,48×`, **`16/16` mundos idénticos bit a bit**).
+- **Primeros principios, 5 inversiones de paradigma, 5 teoremas `FP64` y doctrina *Zero-Dependency*:** demostración en `FP64` del techo de Bayes Gaussiano (`95 %` incondicional exige `IC = 0,9877`), trampa homogénea, prohibición de barreras asimétricas ($R \ge 1,0$ obligatorio), horizonte óptimo $H^\star = 1,25643\,\tau_d$ y suelo binomial finito; auditoría de `9` repositorios cuantitativos abiertos descartando dependencias frágiles en favor de implementación 100 % *clean-room* nativa.
+
+### 6.2 Todo lo probado, quitado, reemplazado o descartado (y qué aprendimos)
+
+| Elemento probado y quitado / sustituido | Por qué falló o se descartó (causa raíz verificada) | Solución definitiva en MARS-TITAN V15 |
+|---|---|---|
+| **`4.767` archivos heredados (Ola 1) + `59` módulos V10 (Ola 4)** | Código muerto, `30/30` duplicados `SHA-256` y rutas obsoletas | Base limpia (`-85,0 %` archivos), `5` familias cerradas y `65` suites V15 |
+| **Baja precisión (`BF16/FP16/FP8/TF32`) y truncado `.ftz` / `sqrt.approx`** | `7` bits de mantisa y `.ftz` aplastan valores singulares y normas `1e-40` | `IEEE FP32/FP64` puro (`9/9` `'ieee'`, `tl.sqrt_rn`/`div_rn`, `.ftz.f32=0`) |
+| **Mezcla de mercados US/CN/Crypto, `-alpha_t`, liquidez `$10M` y ceros `1926–1999`** | Fuga entre regímenes, `SR +20+` falso, `corr 0,989` sintético y ceros irreales | Muro `FM-8` (`0.000e+00`), SEC/CNINFO PIT (`corr 0,039`), `EraTag {-1,0,+1}` y `NIPE-Era` (`0,415→0,991`) |
+| **`F2_apex_synthesis` (`SSPG-RS`) y `JEPA` lineal al `30 %`** | Disrupción de fase compleja (`-8,5` SR) y ganancia neutra/negativa (`-0,0004` IC) | `F2_holonic_apex` en `SO(2)` real (`+9,41` SR) y transferencia sensible por familia |
+| **RL libre en pesos predictivos, barreras asimétricas y suelo rotación `< 0,15`** | Destruye `CRPS`, dispara rotación `6–12×` y fabrica aciertos falsos con `EV < 0` | `F5` RL con tronco congelado + política residual + $R \ge 1,0$ + tope unilateral de rotación |
+| **Bucle Python `12`-bandas `frexp` en `ssa_temporal.py`** | `1.526` lanzamientos/llamada (`271×`) y `58,7 %` del tiempo en `D=2048` | Núcleo Triton `FP64` 3-extremidades (`35,9–42,1×` `D=64`, `18,1–19,6×` `D=2048`, `-94,4 %` lanz.) |
+| **`_foreach_*` sin trocear, copia `bema_live_y` y `offload` en DGX** | Explosión `79,9 B/p`, OOM en `1B_F5` (`60,9 GiB`) y colisión en memoria unificada | `step_chunk=4M`, `+0 B` `opt.eval()`, bloqueo *fail-closed* de `offload` en `GB10` (`-64,6 %` VRAM) |
+| **Reinicio ingenuo `Schedule-Free` al enfriar (choque época 29)** | Salto `10×` de paso y picos de pérdida `1,74×–4,21×` al enfriar | Techo algebraico cerrado $c_{k+1} \le 1 - \beta_1$ (`0,93×–1,14×` en `F1..F5`) |
+| **`torch.equal` en `FM-8`, `nn.Dropout`-only en checkpointing y `SDPA` no determinista** | Sincronizaciones GPU→CPU, `13` fallos `BPTT-2`, desvío en `F.dropout` funcional y avisos SDPA | Seguimiento `_version` + sonda RNG paso 1 (`0.000e+00`) + `math_sdp` + `fill_uninit=False` (`5/5` `0-ULP`) |
+| **Tamaños fijos manuales (`500M`/`1B`/`4B`) o `7,27B` en `96 GiB`** | `7,27B` excede `96 GiB FP32` y fijar parámetros ignora `DS1`/`DS2` reales | `500M`/`1B`/`4B` solo como estrés; en producción manda el **autosizer dinámico `DS1`/`DS2`** |
+
+### 6.3 Lanzador de Producción Blackwell y Documentación Completa
+1. **[`docs/research/memoria_investigacion_unificada_mars_titan.md`](docs/research/memoria_investigacion_unificada_mars_titan.md)** — **Memoria Unificada e Hiperexhaustiva de Investigación (Noviembre – Diciembre 2026)** con glosario, capítulo protagonista sobre nuestra **NVIDIA DGX Spark (`GB10` Blackwell)**, todas las investigaciones de los `15` agentes, hipótesis `H1–H5`, descartes honestos, Olas 1–5 y Auditoría Integral (`354` fuentes / `65` suites).
 2. **[Observatorio Interactivo en GitHub Pages (`https://gonxkz.github.io/mars-titan/`)](https://gonxkz.github.io/mars-titan/)** — Pestaña **`Memoria I+D`** unificada + Atlas interactivo, telemetría y explorador Blackwell servidos estáticamente desde [`site/`](site/README.md).
-3. **Lanzadores de Producción con Dimensionado Dinámico `DS1` / `DS2` (DGX Spark, Google Cloud y Google Colab):**
-   - [`scripts/launch_v15_cloud_and_colab_autosize.sh`](scripts/launch_v15_cloud_and_colab_autosize.sh) — Lanzador unificado (`--dataset ds1|ds2`, `--hardware dgx_gb10|1x_rtx_pro_6000|2x_rtx_pro_6000_192g|h100_80g`) que calcula automáticamente el tamaño e hiperparámetros óptimos a partir del conjunto de datos completo elegido.
-   - [`notebooks/mars_titan_v15_colab_and_gcp_master.ipynb`](notebooks/mars_titan_v15_colab_and_gcp_master.ipynb) — Cuaderno maestro para Google Colab / Workbench que restaura el paquete verificado con `SHA-256` desde Google Drive (`gdrive2:mars-titan-v15/`) y ejecuta la puerta de verificación y el entrenamiento dinámico.
+3. **Lanzador de Producción con Dimensionado Dinámico `DS1` / `DS2` (DGX Spark Blackwell & Google Cloud `RTX PRO 6000` Blackwell):**
+   - [`scripts/launch_v15_blackwell_gcp_dgx_autosize.sh`](scripts/launch_v15_blackwell_gcp_dgx_autosize.sh) — Lanzador unificado de producción Blackwell (`--dataset ds1|ds2`, `--hardware auto|dgx_gb10_unified_le117g|1x_rtx_pro_6000_96g|2x_rtx_pro_6000_192g`) que calcula automáticamente el tamaño e hiperparámetros óptimos a partir del conjunto de datos completo elegido, verificando `IEEE FP32`, `/proc/meminfo`, `fill_uninitialized_memory=False` (`0-ULP`) y respaldo `SHA-256` en `gdrive2:mars-titan-v15/`.
 
 ### Archivo Histórico y Dossiers Técnicos Detallados
 - Archivo histórico original conservado íntegro: [`docs/research/living-research-log.md`](docs/research/living-research-log.md) · [`docs/research/mmarrs_experiment_memory.md`](docs/research/mmarrs_experiment_memory.md) · [`docs/research/memoria_investigacion_2_v15_beyond_sota.md`](docs/research/memoria_investigacion_2_v15_beyond_sota.md)

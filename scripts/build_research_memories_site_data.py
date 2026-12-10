@@ -35,12 +35,15 @@ DOC_SPECS: tuple[dict[str, str], ...] = (
     {
         "id": "memoria_unificada",
         "short_label": "Memoria Unificada I+D",
-        "title": "Memoria Unificada de Investigación — MARS-TITAN (Noviembre – Diciembre 2026)",
+        "title": (
+            "Memoria Unificada e Hiperexhaustiva de Investigación — "
+            "MARS-TITAN (Noviembre – Diciembre 2026)"
+        ),
         "subtitle": (
-            "Relato único en español llano de toda la investigación: estación local "
-            "NVIDIA DGX Spark (GB10) en portada, hipótesis iniciales, descartes honestos "
-            "y evolución completa hasta V15 Ola 5 (55 épocas, núcleo Triton exacto 35-42x, "
-            "escalado dinámico desde DS1/DS2 y respaldo verificado en Google Drive)."
+            "Relato completo en español llano de toda la investigación: estación local "
+            "NVIDIA DGX Spark (GB10 Blackwell) y Google Cloud (RTX PRO 6000 Blackwell), "
+            "investigaciones de los 15 agentes, hipótesis H1-H5, todo lo probado y descartado, "
+            "innovaciones SOTA y propias hasta V15 Ola 5 + Auditoría Integral."
         ),
         "rel_path": "docs/research/memoria_investigacion_unificada_mars_titan.md",
         "repo_url": (
@@ -78,7 +81,7 @@ WAVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "Producción DS1/DS2",
-        re.compile(r"\b(?:google cloud|colab|autosizer|dinámico|gdrive2)\b", re.I),
+        re.compile(r"\b(?:google cloud|rtx pro 6000|blackwell|autosizer|dinámico|gdrive2)\b", re.I),
     ),
     (
         "Transparencia",
@@ -682,9 +685,9 @@ def build_milestones(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         ),
         (
             "produccion-ds1-ds2",
-            "DS1/DS2 Cloud",
-            "2026-12-09",
-            "Dimensionado dinámico desde DS1/DS2 para DGX, Google Cloud y Colab",
+            "DS1/DS2 Blackwell",
+            "2026-12-10",
+            "Dimensionado dinámico DS1/DS2 para DGX Spark y Google Cloud RTX PRO 6000 Blackwell",
             "memoria_unificada",
             r"Capítulo 7",
         ),

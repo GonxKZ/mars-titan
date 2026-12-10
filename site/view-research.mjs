@@ -670,7 +670,7 @@ function renderActiveDocument(ctx, { scrollToSection = "", animateFlip = false }
       el("div", { className: "empty research-empty", role: "status" }, [
         el("h3", { className: "h3", text: "Sin coincidencias en este documento" }),
         el("p", {
-          text: "Prueba con otro término en español llano (por ejemplo: DGX Spark, 55 épocas, Triton, BEMA, memoria unificada, Colab o C++20).",
+          text: "Prueba con otro término en español llano (por ejemplo: DGX Spark, 55 épocas, Triton, BEMA, memoria unificada, RTX PRO 6000 o C++20).",
         }),
         el("button", {
           type: "button",
