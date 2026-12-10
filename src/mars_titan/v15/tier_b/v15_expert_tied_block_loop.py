@@ -65,10 +65,30 @@ def _sanitize_fm8(
     return pid.clamp(0, _FM8_NUM_BUCKETS - 1), (vm & pid_ok)
 
 
+class _SharedAttnProjBank(nn.Module):
+    """Shared heavy Q/K/V/Out projections per layer `l` across passes (slashes extra-pass bloat)."""
+
+    def __init__(self, hidden_dim: int) -> None:
+        super().__init__()
+        self.hidden_dim = int(hidden_dim)
+        self.q_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        self.k_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        self.v_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        self.out_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        nn.init.orthogonal_(self.out_proj.weight, gain=0.2)
+
+
 class _FM8IsolatedLandmarkCrossAttn(nn.Module):
     """Per-pass O(N * R) cross-asset factor attention isolated per FM-8 partition (`0-ULP`)."""
 
-    def __init__(self, hidden_dim: int, *, n_landmarks: int = 8, n_heads: int = 4) -> None:
+    def __init__(
+        self,
+        hidden_dim: int,
+        *,
+        n_landmarks: int = 8,
+        n_heads: int = 4,
+        shared_proj_bank: _SharedAttnProjBank | None = None,
+    ) -> None:
         super().__init__()
         self.hidden_dim = int(hidden_dim)
         self.n_landmarks = max(2, int(n_landmarks))
@@ -80,33 +100,43 @@ class _FM8IsolatedLandmarkCrossAttn(nn.Module):
             torch.randn(self.n_landmarks, self.hidden_dim, dtype=torch.float32)
             * (1.0 / math.sqrt(self.hidden_dim))
         )
-        self.q_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
-        self.k_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
-        self.v_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
-        self.out_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
-        nn.init.orthogonal_(self.out_proj.weight, gain=0.2)
+        # Standalone creates local projections; inside ET-BLoM passes share layer `l`'s proj bank!
+        self._own_proj: _SharedAttnProjBank | None = (
+            _SharedAttnProjBank(self.hidden_dim) if shared_proj_bank is None else None
+        )
+        # Store non-owning reference outside _modules when shared to avoid duplicate parameters!
+        self._shared_proj_ref: list[_SharedAttnProjBank] = (
+            [shared_proj_bank] if shared_proj_bank is not None else []
+        )
+
+    def _proj(self) -> _SharedAttnProjBank:
+        if self._shared_proj_ref:
+            return self._shared_proj_ref[0]
+        assert self._own_proj is not None
+        return self._own_proj
 
     def _run_bucket_fp64(self, x_sub: Tensor) -> tuple[Tensor, Tensor]:
         n_s = int(x_sub.shape[0])
         h_cnt, d_h = self.n_heads, self.head_dim
         scale = 1.0 / math.sqrt(float(d_h))
+        pb = self._proj()
 
         # Step 1: Compress cross-section x_sub [N_s, D] -> R landmarks [R, D] in pure FP64
-        l_q = self.q_proj(self.landmarks).view(self.n_landmarks, h_cnt, d_h).to(torch.float64)
-        x_k = self.k_proj(x_sub).view(n_s, h_cnt, d_h).to(torch.float64)
-        x_v = self.v_proj(x_sub).view(n_s, h_cnt, d_h).to(torch.float64)
+        l_q = pb.q_proj(self.landmarks).view(self.n_landmarks, h_cnt, d_h).to(torch.float64)
+        x_k = pb.k_proj(x_sub).view(n_s, h_cnt, d_h).to(torch.float64)
+        x_v = pb.v_proj(x_sub).view(n_s, h_cnt, d_h).to(torch.float64)
 
         logits_1 = torch.einsum("rhd,nhd->hrn", l_q, x_k) * scale
         attn_1 = torch.softmax(logits_1.clamp(-30.0, 30.0), dim=-1)
         f_lat = torch.einsum("hrn,nhd->rhd", attn_1, x_v)  # [R, H, d_h]
 
         # Step 2: Broadcast refined cross-asset factor summary back to each asset [N_s, D]
-        x_q = self.q_proj(x_sub).view(n_s, h_cnt, d_h).to(torch.float64)
+        x_q = pb.q_proj(x_sub).view(n_s, h_cnt, d_h).to(torch.float64)
         logits_2 = torch.einsum("nhd,rhd->hnr", x_q, f_lat) * scale
         attn_2 = torch.softmax(logits_2.clamp(-30.0, 30.0), dim=-1)
         out = torch.einsum("hnr,rhd->nhd", attn_2, f_lat).reshape(n_s, self.hidden_dim)
         f_summary = f_lat.reshape(self.n_landmarks, self.hidden_dim).mean(dim=0)
-        return self.out_proj(out.to(dtype=x_sub.dtype)), f_summary.to(dtype=x_sub.dtype)
+        return pb.out_proj(out.to(dtype=x_sub.dtype)), f_summary.to(dtype=x_sub.dtype)
 
     def forward(
         self,
@@ -125,14 +155,15 @@ class _FM8IsolatedLandmarkCrossAttn(nn.Module):
         x_clean = torch.where(valid_mask.unsqueeze(-1), x, torch.zeros_like(x))
         h_cnt, d_h = self.n_heads, self.head_dim
         scale = 1.0 / math.sqrt(float(d_h))
+        pb = self._proj()
 
         if fm8_safe is None:
             # Zero-sync masked cross-asset landmark attention (CUDAGraph-safe!)
             vm_3d = valid_mask.view(1, 1, n_a)
             has_any = valid_mask.to(dtype=torch.int64).sum() >= 2
-            l_q = self.q_proj(self.landmarks).view(self.n_landmarks, h_cnt, d_h).to(torch.float64)
-            x_k = self.k_proj(x_clean).view(n_a, h_cnt, d_h).to(torch.float64)
-            x_v = self.v_proj(x_clean).view(n_a, h_cnt, d_h).to(torch.float64)
+            l_q = pb.q_proj(self.landmarks).view(self.n_landmarks, h_cnt, d_h).to(torch.float64)
+            x_k = pb.k_proj(x_clean).view(n_a, h_cnt, d_h).to(torch.float64)
+            x_v = pb.v_proj(x_clean).view(n_a, h_cnt, d_h).to(torch.float64)
             logits_1 = torch.einsum("rhd,nhd->hrn", l_q, x_k) * scale
             logits_1 = torch.where(
                 vm_3d, logits_1.clamp(-30.0, 30.0), torch.full_like(logits_1, -1e9)
@@ -141,11 +172,11 @@ class _FM8IsolatedLandmarkCrossAttn(nn.Module):
                 has_any, torch.softmax(logits_1, dim=-1), torch.zeros_like(logits_1)
             )
             f_lat = torch.einsum("hrn,nhd->rhd", attn_1, x_v)
-            x_q = self.q_proj(x_clean).view(n_a, h_cnt, d_h).to(torch.float64)
+            x_q = pb.q_proj(x_clean).view(n_a, h_cnt, d_h).to(torch.float64)
             logits_2 = (torch.einsum("nhd,rhd->hnr", x_q, f_lat) * scale).clamp(-30.0, 30.0)
             attn_2 = torch.softmax(logits_2, dim=-1)
             out_raw = torch.einsum("hnr,rhd->nhd", attn_2, f_lat).reshape(n_a, self.hidden_dim)
-            out_proj = self.out_proj(out_raw.to(dtype=x.dtype))
+            out_proj = pb.out_proj(out_raw.to(dtype=x.dtype))
             eff_row = valid_mask & has_any
             out_full = torch.where(eff_row.unsqueeze(-1), out_proj, torch.zeros_like(out_proj))
             f_sum = f_lat.reshape(self.n_landmarks, self.hidden_dim).mean(dim=0).to(dtype=x.dtype)
@@ -155,8 +186,7 @@ class _FM8IsolatedLandmarkCrossAttn(nn.Module):
             return out_full, sum_full
 
         # Strict per-FM-8 partition execution: ZERO host syncs (`0` unique/nonzero), 100%
-        # deterministic (pure DGEMM/einsum, no scatter_add_), CUDAGraph-capturable, and 0-ULP
-        # cross-market isolated across arbitrary int64 FM-8 partition IDs (all 9 FM-8 + 3 spare).
+        # deterministic, CUDAGraph-capturable, low peak VRAM, and NaN-isolated across markets!
         k_cap = min(12, n_a)
         pid_clean = torch.where(valid_mask, fm8_safe, torch.full_like(fm8_safe, -1))
         sorted_pid, order = torch.sort(pid_clean)
@@ -173,43 +203,42 @@ class _FM8IsolatedLandmarkCrossAttn(nn.Module):
         cohort_cnt = g_bool.to(dtype=torch.int64).sum(dim=1)
         g_active = g_bool & (cohort_cnt >= 2).unsqueeze(1)
         row_active = g_active.any(dim=0)
-        g_f64 = g_active.to(dtype=torch.float64)  # [K_cap, N]
 
-        l_q = self.q_proj(self.landmarks).view(self.n_landmarks, h_cnt, d_h).to(torch.float64)
-        x_k = self.k_proj(x_clean).view(n_a, h_cnt, d_h).to(torch.float64)
-        x_v = self.v_proj(x_clean).view(n_a, h_cnt, d_h).to(torch.float64)
+        l_q = pb.q_proj(self.landmarks).view(self.n_landmarks, h_cnt, d_h).to(torch.float64)
+        x_k = pb.k_proj(x_clean).view(n_a, h_cnt, d_h).to(torch.float64)
+        x_v = pb.v_proj(x_clean).view(n_a, h_cnt, d_h).to(torch.float64)
 
         logits_1 = (torch.einsum("rhd,nhd->nhr", l_q, x_k) * scale).clamp(-30.0, 30.0)
-        exp_l1 = torch.exp(logits_1 - 30.0) * row_active.to(dtype=torch.float64).view(n_a, 1, 1)
-        denom_c = torch.matmul(g_f64, exp_l1.reshape(n_a, -1)).reshape(
-            k_cap, h_cnt, self.n_landmarks
-        )
-        row_denom = torch.matmul(g_f64.transpose(0, 1), denom_c.reshape(k_cap, -1)).reshape(
-            n_a, h_cnt, self.n_landmarks
-        )
-        w_norm = torch.where(
-            row_active.view(n_a, 1, 1),
-            exp_l1 / row_denom.clamp_min(1e-300),
-            torch.zeros_like(exp_l1),
-        )  # [N, H, R]
-        # Per-cohort landmarks f_lat_c: [K_cap, R, H, d_h] via deterministic batched DGEMM
-        g_w = g_f64.view(k_cap, 1, 1, n_a) * w_norm.permute(1, 2, 0).unsqueeze(0)
-        f_lat_c = torch.matmul(g_w, x_v.permute(1, 0, 2).unsqueeze(0)).permute(0, 2, 1, 3)
+        exp_l1 = torch.exp(logits_1 - 30.0)
+        z_exp = torch.zeros_like(exp_l1)
+        z_xv = torch.zeros_like(x_v)
 
-        # Broadcast each cohort's f_lat_c ONLY to its own rows via deterministic DGEMM (0-ULP FM-8)
-        f_lat_row = torch.matmul(g_f64.transpose(0, 1), f_lat_c.reshape(k_cap, -1)).reshape(
-            n_a, self.n_landmarks, h_cnt, d_h
+        # Static k_cap <= 12 masked loop: ZERO cross-market `0.0 * NaN` leak & ~12x less temp VRAM!
+        f_lat_row = torch.zeros(
+            (n_a, self.n_landmarks, h_cnt, d_h), device=x.device, dtype=torch.float64
         )
-        x_q = self.q_proj(x_clean).view(n_a, h_cnt, d_h).to(torch.float64)
+        sum_full64 = torch.zeros((n_a, self.hidden_dim), device=x.device, dtype=torch.float64)
+        for c_idx in range(k_cap):
+            m_c = g_active[c_idx]
+            m_3d = m_c.view(n_a, 1, 1)
+            exp_c = torch.where(m_3d, exp_l1, z_exp)
+            denom_c = exp_c.sum(dim=0, keepdim=True).clamp_min(1e-300)
+            w_c = torch.where(m_3d, exp_c / denom_c, z_exp)
+            xv_c = torch.where(m_3d, x_v, z_xv)
+            f_lat_c = torch.einsum("nhr,nhd->rhd", w_c, xv_c)  # [R, H, d_h]
+            f_lat_row = torch.where(m_c.view(n_a, 1, 1, 1), f_lat_c.unsqueeze(0), f_lat_row)
+            f_sum_c = f_lat_c.reshape(self.n_landmarks, self.hidden_dim).mean(dim=0)
+            sum_full64 = torch.where(m_c.unsqueeze(-1), f_sum_c.unsqueeze(0), sum_full64)
+
+        x_q = pb.q_proj(x_clean).view(n_a, h_cnt, d_h).to(torch.float64)
         logits_2 = (torch.einsum("nhd,nrhd->hnr", x_q, f_lat_row) * scale).clamp(-30.0, 30.0)
         attn_2 = torch.softmax(logits_2, dim=-1)
         out_raw = torch.einsum("hnr,nrhd->nhd", attn_2, f_lat_row).reshape(n_a, self.hidden_dim)
-        out_proj = self.out_proj(out_raw.to(dtype=x.dtype))
+        out_proj = pb.out_proj(out_raw.to(dtype=x.dtype))
         out_full = torch.where(row_active.unsqueeze(-1), out_proj, torch.zeros_like(out_proj))
-
-        f_sum_c = f_lat_c.reshape(k_cap, self.n_landmarks, self.hidden_dim).mean(dim=1)
-        sum_full = torch.matmul(g_f64.transpose(0, 1), f_sum_c).to(dtype=x.dtype)
-        sum_full = torch.where(row_active.unsqueeze(-1), sum_full, torch.zeros_like(sum_full))
+        sum_full = torch.where(
+            row_active.unsqueeze(-1), sum_full64.to(dtype=x.dtype), torch.zeros_like(x)
+        )
         return out_full, sum_full
 
 
@@ -260,12 +289,17 @@ class _SharedRoutedExpertBank(nn.Module):
             dtype=h_norm.dtype
         )
 
-        # Two contiguous 3D einsums (high SM utilization on Blackwell, 0 Python loops over experts)
+        # Single fused 2D SGEMM for layer-1 across all experts + contiguous bmm for layer-2!
+        n_a = int(h_norm.shape[0])
+        w1_2d = self.routed_w1.permute(1, 0, 2).reshape(self.hidden_dim, self.n_routed * self.d_ff)
         e_hid = F.silu(
-            torch.einsum("nd,edf->nef", h_norm, self.routed_w1) + self.routed_b1.unsqueeze(0)
+            torch.matmul(h_norm, w1_2d).view(n_a, self.n_routed, self.d_ff)
+            + self.routed_b1.unsqueeze(0)
         )
-        e_out = torch.einsum("nef,efd->ned", e_hid, self.routed_w2) + self.routed_b2.unsqueeze(0)
-        routed = torch.einsum("ne,ned->nd", probs, e_out)
+        e_out = torch.bmm(e_hid.transpose(0, 1), self.routed_w2).transpose(
+            0, 1
+        ) + self.routed_b2.unsqueeze(0)
+        routed = (e_out * probs.unsqueeze(-1)).sum(dim=1)
         return routed, probs
 
 
@@ -280,6 +314,7 @@ class _PerPassControlUnit(nn.Module):
         n_landmarks: int = 8,
         n_heads: int = 4,
         pass_idx: int = 0,
+        shared_proj_bank: _SharedAttnProjBank | None = None,
     ) -> None:
         super().__init__()
         self.hidden_dim = int(hidden_dim)
@@ -288,7 +323,10 @@ class _PerPassControlUnit(nn.Module):
         self.pre_moe_weight = nn.Parameter(torch.ones(self.hidden_dim, dtype=torch.float32))
         self.km_post_weight = nn.Parameter(torch.ones(self.hidden_dim, dtype=torch.float32))
         self.attn = _FM8IsolatedLandmarkCrossAttn(
-            self.hidden_dim, n_landmarks=n_landmarks, n_heads=n_heads
+            self.hidden_dim,
+            n_landmarks=n_landmarks,
+            n_heads=n_heads,
+            shared_proj_bank=shared_proj_bank,
         )
         self.router = nn.Linear(self.hidden_dim, int(n_routed_experts), bias=True)
         self.register_buffer(
@@ -296,7 +334,7 @@ class _PerPassControlUnit(nn.Module):
         )
         # Contractive Krasnoselskii-Mann pass damping logit -> alpha_km in (0.15, 0.85)
         self.km_alpha_logit = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
-        # Per-pass residual mix scale (Single-Zero only on pass > 0 when upcycling!)
+        # Per-pass residual mix scale (no dead parameters — anchor gates live on organ!)
         init_mix = 1.0 if pass_idx == 0 else 0.25
         self.routed_mix_gate = nn.Parameter(torch.tensor(init_mix, dtype=torch.float32))
 
@@ -314,16 +352,17 @@ class _PerPassControlUnit(nn.Module):
 
 
 def resolve_etblom_intermediate_layers(backbone_layers: int) -> int:
-    """Resolve safe intermediate block depth for ET-BLoM from ANY auto-sized `backbone_layers`.
+    """Resolve looped intermediate-half depth for ET-BLoM from ANY auto-sized `backbone_layers`.
 
-    Always returns an integer in `[2, 8]` so the middle reasoning block executes `1` base + `2`
-    extra passes cleanly regardless of whether the autosizer picked `0`, `1`, `2`, `6`, `12`, `24`,
-    or `64+` total layers (never fails on odd/small/huge depths).
+    Faithful to `arXiv:2612.13385` (loops ONLY a portion — the first intermediate half — rather
+    than all intermediate layers, leaving input encoding and the unlooped synthesis tail outside):
+    - `L < 4` (including `0`, `1`, `2`, `3`): returns `2` (minimum rich 2-layer looped block).
+    - `L >= 4`: returns `L // 2` (exact intermediate half — works for ANY autosized depth!).
     """
     n_l = int(backbone_layers)
     if n_l < 4:
         return 2
-    return max(2, min(8, n_l // 2))
+    return n_l // 2
 
 
 @dataclass(frozen=True)
@@ -333,7 +372,7 @@ class ExpertTiedBlockLoopConfig:
     hidden_dim: int = 128
     n_horizons: int = 6
     block_layers: int = 2
-    n_passes: int = 3
+    n_passes: int = 2
     n_routed_experts: int = 6
     expert_mult: float = 1.5
     top_k: int = 2
@@ -367,6 +406,8 @@ class ExpertTiedBlockLoopOrgan(nn.Module):
         m_layers = int(config.block_layers)
         n_passes = int(config.n_passes)
 
+        # Shared heavy Q/K/V/Out projections per layer `l` across passes (slashes extra-pass bloat!)
+        self.attn_proj_banks = nn.ModuleList([_SharedAttnProjBank(d) for _ in range(m_layers)])
         # Heavy routed expert banks: ONE bank per layer l, SHARED across ALL passes p = 0..P-1!
         self.routed_banks = nn.ModuleList(
             [
@@ -379,7 +420,7 @@ class ExpertTiedBlockLoopOrgan(nn.Module):
                 for _ in range(m_layers)
             ]
         )
-        # Lightweight control units: SEPARATE per (pass p, layer l)!
+        # Ultra-lightweight per-(pass p, layer l) control units: landmarks + router + norms + gates
         self.control_units = nn.ModuleList(
             [
                 nn.ModuleList(
@@ -390,12 +431,24 @@ class ExpertTiedBlockLoopOrgan(nn.Module):
                             n_landmarks=int(config.n_landmarks),
                             n_heads=int(config.n_heads),
                             pass_idx=p_idx,
+                            shared_proj_bank=self.attn_proj_banks[l_idx],  # type: ignore[arg-type]
                         )
-                        for _ in range(m_layers)
+                        for l_idx in range(m_layers)
                     ]
                 )
                 for p_idx in range(n_passes)
             ]
+        )
+
+        # Organ-level input anchor gates ONLY for extra passes `1..P-1` (0 dead DDP params!)
+        self.pass_input_anchor_gates: nn.Parameter | None = (
+            nn.Parameter(torch.full((n_passes - 1,), 0.15, dtype=torch.float32))
+            if n_passes > 1
+            else None
+        )
+        # Adaptive Multi-Pass Softmax Readout (+4*P bytes): direct gradient highway to EVERY pass!
+        self.pass_agg_logits = nn.Parameter(
+            torch.linspace(0.0, 0.5, steps=n_passes, dtype=torch.float32)
         )
 
         # Dedicated UNLOOPED Cross-Factor Synthesis Tail (YOCO-style financial refinement)
@@ -425,25 +478,37 @@ class ExpertTiedBlockLoopOrgan(nn.Module):
         ]
 
     def parameter_efficiency_summary(self) -> dict[str, Any]:
-        """Report exact parameter breakdown proving minimal overhead vs depth upcycling."""
+        """Report exact parameter breakdown (`total_params == sum(p.numel())` identically)."""
         routed_p = int(sum(p.numel() for p in self.routed_banks.parameters()))
+        attn_proj_p = int(sum(p.numel() for p in self.attn_proj_banks.parameters()))
+        shared_heavy_p = routed_p + attn_proj_p
         pass0_ctrl_p = int(sum(p.numel() for p in self.control_units[0].parameters()))
-        extra_pass_ctrl_p = int(
-            sum(p.numel() for pass_l in self.control_units[1:] for p in pass_l.parameters())
+        anchor_p = (
+            int(self.pass_input_anchor_gates.numel())
+            if self.pass_input_anchor_gates is not None
+            else 0
         )
-        tail_p = int(
-            sum(p.numel() for p in self.synthesis_in.parameters())
-            + sum(p.numel() for p in self.synthesis_out.parameters())
-            + sum(p.numel() for p in self.alpha_refinement_head.parameters())
+        extra_pass_ctrl_p = (
+            int(sum(p.numel() for pass_l in self.control_units[1:] for p in pass_l.parameters()))
+            + anchor_p
+        )
+        tail_p = (
+            int(sum(p.numel() for p in self.synthesis_in.parameters()))
+            + int(sum(p.numel() for p in self.synthesis_out.parameters()))
+            + int(sum(p.numel() for p in self.alpha_refinement_head.parameters()))
             + int(self.synthesis_norm.numel())
+            + int(self.pass_agg_logits.numel())
         )
-        base_unlooped = routed_p + pass0_ctrl_p + tail_p
-        upcycled_equiv = base_unlooped + (len(self.control_units) - 1) * (routed_p + pass0_ctrl_p)
+        base_unlooped = shared_heavy_p + pass0_ctrl_p + tail_p
+        upcycled_equiv = base_unlooped + (len(self.control_units) - 1) * (
+            shared_heavy_p + pass0_ctrl_p
+        )
         total_etblom = base_unlooped + extra_pass_ctrl_p
         return {
             "block_layers": int(self.config.block_layers),
             "n_passes": int(self.config.n_passes),
             "shared_routed_expert_params": routed_p,
+            "shared_attn_proj_params": attn_proj_p,
             "extra_pass_control_params": extra_pass_ctrl_p,
             "total_params": total_etblom,
             "depth_upcycled_equiv_params": upcycled_equiv,
@@ -467,9 +532,13 @@ class ExpertTiedBlockLoopOrgan(nn.Module):
             return h, {}
         n_a = int(h.shape[0])
         fm8_safe, vm_clean = _sanitize_fm8(fm8_partition_id, n_a, h.device, valid_mask)
-        z = h
-        z_pass0_end: Tensor | None = None
-        last_factor_summary = torch.zeros_like(h)
+        # Sanitize invalid/-1 PAD rows ONCE at entry so backward NEVER sees `0.0 * NaN = NaN`!
+        vm_col_b = vm_clean.unsqueeze(-1)
+        h_clean = torch.where(vm_col_b, h, torch.zeros_like(h))
+        z = h_clean
+        pass_states: list[Tensor] = []
+        pass_factors: list[Tensor] = []
+        last_factor_summary = torch.zeros_like(h_clean)
         router_z_acc = torch.zeros((), device=h.device, dtype=torch.float64)
         n_r_calls = 0
 
@@ -478,6 +547,10 @@ class ExpertTiedBlockLoopOrgan(nn.Module):
                 bank = self.routed_banks[l_idx]
                 assert isinstance(ctrl, _PerPassControlUnit)
                 assert isinstance(bank, _SharedRoutedExpertBank)
+
+                # Re-anchor original cross-sectional features on extra passes (0 dead DDP params!)
+                if p_idx > 0 and l_idx == 0 and self.pass_input_anchor_gates is not None:
+                    z = z + self.pass_input_anchor_gates[p_idx - 1] * h_clean
 
                 # 1. Per-pass decoupled RMSNorm + FM-8-isolated Cross-Asset Landmark Attention
                 z_n1 = ctrl._rms_norm_fp64(z, ctrl.pre_attn_weight)
@@ -530,13 +603,23 @@ class ExpertTiedBlockLoopOrgan(nn.Module):
                 # 3. Fused pure-IEEE FP64 Krasnoselskii-Mann Contractive Pass Transition + RMSNorm
                 alpha_km = ctrl.effective_km_alpha()
                 z = fused_km_rmsnorm_transition_cuda(z, z_cand, ctrl.km_post_weight, alpha_km)
-            if p_idx == 0:
-                z_pass0_end = z
+            pass_states.append(z)
+            pass_factors.append(last_factor_summary)
 
-        # 4. Dedicated Unlooped Cross-Factor Synthesis Tail (Single-Zero `synthesis_out`!)
-        syn_cat = torch.cat([z, last_factor_summary], dim=-1)
+        # 4. Adaptive Multi-Pass Softmax Aggregation (direct gradient highway to ALL passes!)
+        p_w = torch.softmax(self.pass_agg_logits.to(dtype=torch.float64), dim=0)
+        z_agg = torch.zeros_like(z, dtype=torch.float64)
+        f_agg = torch.zeros_like(last_factor_summary, dtype=torch.float64)
+        for p_idx in range(len(pass_states)):
+            w_p = p_w[p_idx]
+            z_agg = z_agg + w_p * pass_states[p_idx].to(dtype=torch.float64)
+            f_agg = f_agg + w_p * pass_factors[p_idx].to(dtype=torch.float64)
+
+        # 5. Dedicated Unlooped Cross-Factor Synthesis Tail (Single-Zero `synthesis_out`!)
+        syn_cat = torch.cat([z_agg.to(dtype=h.dtype), f_agg.to(dtype=h.dtype)], dim=-1)
         syn_n = _PerPassControlUnit._rms_norm_fp64(syn_cat, self.synthesis_norm)
         delta_h = self.synthesis_out(F.silu(self.synthesis_in(syn_n)))
+        delta_h = torch.where(vm_col_b, delta_h, torch.zeros_like(delta_h))
         h_out = h + delta_h
 
         aux: dict[str, Tensor] = {}
@@ -544,17 +627,30 @@ class ExpertTiedBlockLoopOrgan(nn.Module):
             aux["etblom_router_z"] = (
                 float(self.config.w_router_z_loss) * (router_z_acc / float(n_r_calls)).float()
             )
-        # Fixed-point contraction regularizer between pass 0 and final pass (prevents noise drift!)
-        if (
-            float(self.config.w_pass_stability) > 0.0
-            and z_pass0_end is not None
-            and len(self.control_units) >= 2
-        ):
-            fp_sq = (z.to(dtype=torch.float64) - z_pass0_end.to(dtype=torch.float64)).pow(2)
-            fp_masked = torch.where(vm_clean.unsqueeze(-1), fp_sq, torch.zeros_like(fp_sq))
-            denom_fp = (vm_clean.to(dtype=torch.float64).sum() * float(z.shape[-1])).clamp_min(1.0)
-            fp_drift = fp_masked.sum() / denom_fp
-            aux["etblom_fp_contraction"] = float(self.config.w_pass_stability) * fp_drift.float()
+        # Per-row Banach/KM Contraction Margin (0-ULP FM-8 isolated, exact q=0.85 => q^2=0.7225!)
+        if float(self.config.w_pass_stability) > 0.0 and len(pass_states) >= 2:
+            v_rows = vm_clean.to(dtype=torch.float64).sum().clamp_min(1.0)
+            row_drifts: list[Tensor] = []
+            for p_idx in range(1, len(pass_states)):
+                sq = (
+                    pass_states[p_idx].to(dtype=torch.float64)
+                    - pass_states[p_idx - 1].to(dtype=torch.float64)
+                ).pow(2)
+                row_d = torch.where(vm_col_b, sq, torch.zeros_like(sq)).mean(dim=-1)
+                row_drifts.append(row_d)
+            if len(row_drifts) >= 2:
+                pen = torch.zeros((), device=h.device, dtype=torch.float64)
+                for s_i in range(1, len(row_drifts)):
+                    r_pen = F.relu(row_drifts[s_i] - 0.7225 * row_drifts[s_i - 1].detach())
+                    r_pen = torch.where(vm_clean, r_pen, torch.zeros_like(r_pen))
+                    pen = pen + r_pen.sum() / v_rows
+                fp_reg = pen / float(len(row_drifts) - 1)
+            else:
+                fp_reg = 0.1 * (
+                    torch.where(vm_clean, row_drifts[0], torch.zeros_like(row_drifts[0])).sum()
+                    / v_rows
+                )
+            aux["etblom_fp_contraction"] = float(self.config.w_pass_stability) * fp_reg.float()
 
         return h_out, aux
 
@@ -562,7 +658,9 @@ class ExpertTiedBlockLoopOrgan(nn.Module):
         """Apply non-zero orthogonal alpha projection to Single-Zero ET-BLoM delta."""
         if alpha.ndim != 2 or h_enriched.shape != h_base.shape:
             return alpha
-        delta_a = self.alpha_refinement_head(h_enriched - h_base)
+        diff = h_enriched - h_base
+        diff_clean = torch.where(torch.isfinite(diff), diff, torch.zeros_like(diff))
+        delta_a = self.alpha_refinement_head(diff_clean)
         n_h = int(alpha.shape[1])
         if int(delta_a.shape[1]) != n_h:
             delta_a = delta_a[:, :n_h]

@@ -3765,6 +3765,7 @@ V15_HEAVY_CHECKPOINTABLE_CLASS_NAMES: frozenset[str] = frozenset(
         "CausalSignalNoiseVIB",
         "PrecisionWeightedToolConsensus",
         "_Stage6DepthResidualAdapter",
+        "ExpertTiedBlockLoopOrgan",
     }
 )
 
@@ -6524,6 +6525,7 @@ def run_super_champion_trial(
     v15_auto_hpo_sizing: bool = False,
     v15_dataset_world: Literal["ds1", "ds2", "dual"] = "ds2",
     v15_expert_tied_loop: bool = False,
+    v15_etblom_passes: int = 2,
 ) -> dict[str, Any]:
     """Train, validate, soup-select, evaluate, and emit canonical 20-key `.npz` for one champion."""
     if type(v15_tierb_intelligence) is not bool:
@@ -6557,6 +6559,8 @@ def run_super_champion_trial(
         raise TypeError(
             f"v15_expert_tied_loop must be strict bool, got {type(v15_expert_tied_loop).__name__}"
         )
+    if type(v15_etblom_passes) is not int or v15_etblom_passes not in (2, 3):
+        raise ValueError(f"v15_etblom_passes must be int 2 or 3, got {v15_etblom_passes!r}")
     if type(v15_denoise_v2) is not bool:
         raise TypeError(f"v15_denoise_v2 must be strict bool, got {type(v15_denoise_v2).__name__}")
     if type(v15_wave3_arch) is not bool:
@@ -6946,6 +6950,7 @@ def run_super_champion_trial(
         v15_auto_hpo_sizing=bool(v15_auto_hpo_sizing),
         v15_dataset_world=str(v15_dataset_world),
         v15_expert_tied_loop=bool(v15_expert_tied_loop),
+        v15_etblom_passes=int(v15_etblom_passes),
     )
     rid_payload = json.dumps(rid_obj, sort_keys=True, separators=(",", ":"))
     rid_hash = hashlib.sha256(rid_payload.encode("utf-8")).hexdigest()[:8]
@@ -7122,12 +7127,18 @@ def run_super_champion_trial(
             resolve_etblom_intermediate_layers,
         )
 
+        _eff_total_layers = (
+            int(backbone_layers)
+            if int(backbone_layers) > 0
+            else (int(auto_hpo_plan.recommended_depth) if auto_hpo_plan is not None else 4)
+        )
+        _eff_etblom_passes = 3 if int(v15_etblom_passes) == 3 else 2
         etblom_organ = ExpertTiedBlockLoopOrgan(
             ExpertTiedBlockLoopConfig(
                 hidden_dim=int(hidden_dim),
                 n_horizons=6,
-                block_layers=resolve_etblom_intermediate_layers(int(backbone_layers)),
-                n_passes=3,
+                block_layers=resolve_etblom_intermediate_layers(_eff_total_layers),
+                n_passes=_eff_etblom_passes,
                 n_routed_experts=max(4, int(num_experts) if int(num_experts) > 0 else 6),
                 expert_mult=1.5,
                 top_k=2,
@@ -9018,6 +9029,12 @@ def run_super_champion_trial(
                 hidden_dim=int(hidden_dim),
                 tabm_k=int(tabm_k),
                 backbone_layers=int(backbone_layers),
+                etblom_block_layers=(
+                    int(etblom_organ.config.block_layers) if etblom_organ is not None else 0
+                ),
+                etblom_n_passes=(
+                    int(etblom_organ.config.n_passes) if etblom_organ is not None else 0
+                ),
                 memory_heads=int(memory_heads),
                 num_experts=int(num_experts),
                 stop_mode=str(stop_mode),
@@ -11119,6 +11136,7 @@ def run_production_campaign(args: argparse.Namespace) -> None:
                     ),
                     v15_dataset_world=str(getattr(args, "v15_dataset_world", "ds2")),  # type: ignore[arg-type]
                     v15_expert_tied_loop=bool(getattr(args, "v15_expert_tied_loop", False)),
+                    v15_etblom_passes=int(getattr(args, "v15_etblom_passes", 2)),
                 )
                 rid_payload = json.dumps(rid_obj, sort_keys=True, separators=(",", ":"))
                 rid_hash = hashlib.sha256(rid_payload.encode("utf-8")).hexdigest()[:8]
@@ -11243,6 +11261,7 @@ def run_production_campaign(args: argparse.Namespace) -> None:
                     ),
                     v15_dataset_world=str(getattr(args, "v15_dataset_world", "ds2")),  # type: ignore[arg-type]
                     v15_expert_tied_loop=bool(getattr(args, "v15_expert_tied_loop", False)),
+                    v15_etblom_passes=int(getattr(args, "v15_etblom_passes", 2)),
                 )
                 done_map[rec["record_id"]] = rec
                 if rec.get("npz_path"):
@@ -11787,10 +11806,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=False,
         help=(
-            "Toggleable ET-BLoM (Expert-Tied Block-Looped Market Reasoning) for F3/F5: shares "
-            "ONLY routed experts across multi-layer passes while keeping attention/routers/norms "
-            "separate per pass + KM-FPR contractive damping (default False => 0-ULP legacy parity)"
+            "Toggleable ET-BLoM (Expert-Tied Block-Looped Market Reasoning) for F3/F5: loops the "
+            "intermediate half (L//2, min 2) sharing routed experts & QKV weights while keeping "
+            "landmarks/routers/norms separate per pass + KM-FPR damping (default False => 0-ULP)"
         ),
+    )
+    ap.add_argument(
+        "--v15-etblom-passes",
+        type=int,
+        choices=(2, 3),
+        default=2,
+        help="ET-BLoM loop passes over the intermediate half: 2 (canonical paper default) or 3",
     )
     ap.add_argument(
         "--optimizer-mode",
@@ -14406,10 +14432,13 @@ def _update_rid_obj_v15_flags(
     v15_auto_hpo_sizing: bool = False,
     v15_dataset_world: str = "ds2",
     v15_expert_tied_loop: bool = False,
+    v15_etblom_passes: int = 2,
 ) -> dict[str, Any]:
     """Append non-default V15 CLI flags to `rid_obj` without breaking legacy `rid_hash`."""
     if bool(v15_expert_tied_loop):
         rid_obj["v15_expert_tied_loop"] = True
+        if int(v15_etblom_passes) != 2:
+            rid_obj["v15_etblom_passes"] = int(v15_etblom_passes)
     if bool(v15_tierb_intelligence):
         rid_obj["v15_tierb_intelligence"] = True
     if bool(v15_jepa_world_warmstart):
