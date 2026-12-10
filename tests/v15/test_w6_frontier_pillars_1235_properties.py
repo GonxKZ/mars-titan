@@ -903,3 +903,44 @@ def test_etblom_differential_zero_sync_fm8_vs_naive_per_bucket_fp64_reference() 
     for z_idx in (3, 7, 10):
         assert out_fast[z_idx].abs().max().item() == 0.0
         assert sum_fast[z_idx].abs().max().item() == 0.0
+
+
+def test_etblom_dynamic_autosized_intermediate_layer_counts_hypothesis() -> None:
+    """Property test: ANY dynamically autosized backbone_layers (-5..128) resolves safely to a
+    valid middle block executing `1+2` passes with 0-ULP Step-0 identity and live grads."""
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    from mars_titan.v15.tier_b.v15_expert_tied_block_loop import (
+        ExpertTiedBlockLoopConfig,
+        ExpertTiedBlockLoopOrgan,
+        resolve_etblom_intermediate_layers,
+    )
+
+    enforce_strict_ieee_fp32_knobs(enforce_deterministic=True, fill_uninitialized_memory=False)
+    dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+
+    @settings(max_examples=12, deadline=None)
+    @given(backbone_layers=st.integers(min_value=-5, max_value=128))
+    def _check_depth(backbone_layers: int) -> None:
+        m_layers = resolve_etblom_intermediate_layers(backbone_layers)
+        assert 2 <= m_layers <= 8
+
+    _check_depth()
+
+    # Exercise concrete representative depths spanning tiny/odd/autosized/deep (0, 1, 5, 12, 24)
+    for bl in (0, 1, 5, 12, 24):
+        m_layers = resolve_etblom_intermediate_layers(bl)
+        org = ExpertTiedBlockLoopOrgan(
+            ExpertTiedBlockLoopConfig(
+                hidden_dim=16, block_layers=m_layers, n_passes=3, n_routed_experts=4
+            )
+        ).to(dev)
+        h = torch.randn(6, 16, device=dev, dtype=torch.float32, requires_grad=True)
+        p = torch.tensor([17, 17, 17, 23, 23, 23], device=dev, dtype=torch.int64)
+        y, aux = org(h, fm8_partition_id=p)
+        assert (y - h).abs().max().item() == 0.0  # Exact Single-Zero Step-0 identity
+        assert all(torch.isfinite(v).all().item() for v in aux.values())
+        (y.square().sum() + sum(aux.values())).backward()
+        assert h.grad is not None and torch.isfinite(h.grad).all().item()
+        assert org.parameter_efficiency_summary()["vram_weight_savings_pct"] > 40.0

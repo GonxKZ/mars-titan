@@ -7119,13 +7119,14 @@ def run_super_champion_trial(
         from mars_titan.v15.tier_b.v15_expert_tied_block_loop import (
             ExpertTiedBlockLoopConfig,
             ExpertTiedBlockLoopOrgan,
+            resolve_etblom_intermediate_layers,
         )
 
         etblom_organ = ExpertTiedBlockLoopOrgan(
             ExpertTiedBlockLoopConfig(
                 hidden_dim=int(hidden_dim),
                 n_horizons=6,
-                block_layers=2,
+                block_layers=resolve_etblom_intermediate_layers(int(backbone_layers)),
                 n_passes=3,
                 n_routed_experts=max(4, int(num_experts) if int(num_experts) > 0 else 6),
                 expert_mult=1.5,
