@@ -23,7 +23,7 @@ Soporta de forma nativa:
 |---|---|---|---|
 | **F1** | `F1_super_champ` | **Titans MAC + Memoria 3-Niveles** (memoria rápida/media/lenta para régimen prolongado) | `--v15-native-mode --v15-frontier-all --optimizer-mode muon_fp32_cwd --use-wsd-bema-tail --loss-balancer-mode famo --dfl-pcgrad-kappa 0.5` |
 | **F2** | `F2_super_champ` | **Holonic SSM + Hipergrafo en `SO(2)` real** (ciclos, fase y ondas de mercado sin `complex*`) | Igual que `F1` (**sin** `--v15-expert-tied-loop`, para preservar su geometría simpléctica `SO(2)`) |
-| **F3** | `F3_super_champ` | **Looped Transformer + `CKS-MoE` + `KM-FPR` + `SAC-DCA`** (razonamiento iterativo multi-vuelta contra el muro de datos) | Igual que `F1` **+ `--v15-expert-tied-loop`** (**`ET-BLoM`**: ejecuta el bloque intermedio **2 veces más** — `1` pasada base + `2` adicionales — compartiendo solo los expertos enrutados, con atención `FM-8` `0-sync`/`CUDAGraph`, transición `KM-RMSNorm` Triton `FP64` `4,61×` más rápida y **`-53,3 %` menos pesos VRAM**) |
+| **F3** | `F3_super_champ` | **Looped Transformer + `CKS-MoE` + `KM-FPR` + `SAC-DCA`** (razonamiento iterativo multi-vuelta contra el muro de datos) | Igual que `F1` **+ `--v15-expert-tied-loop --v15-etblom-passes 2`** (defecto canónico del paper `2` pasadas sobre la mitad de autocodificación `L//2`, `-48,3 %` pesos VRAM, `+0,14 %` parámetros extra; añade `--v15-etblom-passes 3` para probar `3` pasadas con `-65,1 %` pesos VRAM y **`-18,0 %` menos `val_mse` / `+16,8 %` más `RankIC`** a 30 épocas) |
 | **F4** | `F4_super_champ` | **Liquid Neural ODE + Arsenal de 32 Herramientas** (`ISO-mHC` + `OPTI-LOTO`) | Igual que `F1` (**sin** `--v15-expert-tied-loop`; protege su dinámica ODE continua y routers) |
 | **F5** | `F5_super_champ` | **Tabular & Agentic Apex (`CAT-TabM` + `Trust-TTC`)** — única familia autorizada para `RL` de ejecución completo | Igual que `F1` **+ `--v15-expert-tied-loop`** **+ `--v15-posttrain-sft-rl --v15-posttrain-mode sft_rl`** (activable o desactivable a voluntad) |
 
@@ -55,8 +55,9 @@ Todas las mejoras de frontera tienen valor por defecto `False` / `off` (garantiz
   - `--v15-auto-hpo-sizing` / `--no-v15-auto-hpo-sizing` — Calcula automáticamente capacidad óptima, `base_lr`, `weight_decay`, `readout_lr_floor`, `readout_weight_decay` y candidatos `HEBO` antes de construir el modelo.
   - `--v15-dataset-world {ds1,ds2,dual}` — Selecciona si el dimensionado se ajusta a `DS1` (`1926+`), `DS2` (`2000+`) o `dual` (`DS1+DS2`).
 - **Atajo combinado:** `--v15-frontier-all` activa Pilares `1 + 3 + 5` de golpe dejando el **Pilar 2 (`--v15-posttrain-sft-rl`)** y **`ET-BLoM` (`--v15-expert-tied-loop`)** independientemente activables o desactivables.
-- **Variante `ET-BLoM` (Bucle de Bloque Intermedio Dinámico `1+2` Pasadas con Expertos Compartidos para `F3` y `F5`):**
-  - `--v15-expert-tied-loop` / `--no-v15-expert-tied-loop` — Activa `ExpertTiedBlockLoopOrgan` adaptando automáticamente el número de capas del bloque intermedio (`resolve_etblom_intermediate_layers(backbone_layers) ∈ [2, 8]`, funciona para cualquier profundidad calculada automáticamente desde `0` hasta `64+` sin errores) y ejecutándolo **`1` pasada base + `2` pasadas extra (`n_passes=3`)** + desacoplamiento por vuelta en `LoopedCrossAssetTransformer` y `_F3LoopedDCAAdapter` (expertos enrutados compartidos con mismo `data_ptr()`, atención `FM-8` determinista `0-sync` capturable en `CUDAGraph`, routers/normas independientes por vuelta, transición contractiva Triton `KM-RMSNorm` `4,61×` y cola *Cross-Factor Synthesis* sin bucle). Ahorra **`-53,1 %..-53,3 %`** de pesos VRAM frente a triplicar capas y combate el sobreajuste en entrenamientos largos (`30–50+` épocas).
+- **Variante `ET-BLoM` (Bucle de Mitad de Autocodificación Dinámica `L//2` con Expertos y `QKV` Compartidos para `F3` y `F5`):**
+  - `--v15-expert-tied-loop` / `--no-v15-expert-tied-loop` — Activa `ExpertTiedBlockLoopOrgan` tomando automáticamente la **primera mitad de autocodificación** del modelo (`resolve_etblom_intermediate_layers(L) = max(2, L // 2)` desde `auto_hpo_plan.recommended_depth` o `--backbone-layers`, válido para cualquier profundidad de `0` a `128+` sin errores) + desacoplamiento por vuelta en `LoopedCrossAssetTransformer` y `_F3LoopedDCAAdapter`. Comparte los bancos pesados de expertos enrutados (`SGEMM` fusionado) y proyecciones `Q/K/V/Out` mientras mantiene independientes por vuelta los *landmarks* de atención `FM-8` (`0-sync`, capturable en `CUDAGraph`, aislado contra `NaN`), routers `Aux-Loss-Free`, normas `RMSNorm`, anclajes de entrada (`pass_input_anchor_gates`), lectura adaptativa multi-pasada (`pass_agg_logits`), contracción de Banach por fila ($q = 0,85$) y transición Triton `KM-RMSNorm` `4,61×` en `FP64`.
+  - `--v15-etblom-passes {2,3}` — Elige el número de pasadas sobre la mitad de autocodificación: **`2` (defecto canónico fiel al paper: `-48,3 %` pesos VRAM, `+0,14 %` parámetros extra a `D=512`, `390,8 MiB` pico VRAM)** o **`3` (modo extendido de prueba: `-65,1 %` pesos VRAM, `+0,28 %` parámetros extra a `D=512`, `-18,0 %` menos `val_mse` y `+16,8 %` más `RankIC` a 30 épocas frente a duplicar capas)**.
 
 ### C. Observabilidad Extrema, Perfilado y Control de Épocas
 - `--v15-trace-observability --v15-trace-flush-every 16` — Activa `V15ZeroSyncTraceHub` (máscara de fallos 16-bit sin sincronizaciones, auditoría de `NaN`/cruces de cuantiles y trazas de dominancia de gradiente).
@@ -156,9 +157,23 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 PYTHONPATH=src python3 -m pytest -q -W error \
   tests/v15/test_w5_baremetal_learning_and_invariants_properties.py \
   tests/v15/test_v15_observability_traces.py
 ```
-Si las **`90/90`** pruebas pasan con `0` avisos (`-W error`), están certificados:
-- `IEEE FP32/FP64` exacto (`PTX .ftz.f32=0`, `0` `BF16`/`FP16`/`FP8`/`TF32`),
-- `0-ULP` aislamiento entre mercados `FM-8` (incluyendo filas `-1` PAD y `0` sincronizaciones host en `CUDAGraph`),
+Si las **`91/91`** pruebas pasan con `0` avisos (`-W error`), están certificados:
+- `IEEE FP32/FP64` exacto (`PTX .ftz.f32=0`, `0` `BF16`/`FP16`/`FP8`/`TF32` verificado en las 5 familias `F1..F5`),
+- `0-ULP` aislamiento entre mercados `FM-8` (incluso ante `NaN`/`Inf` en filas `-1` PAD o en otro mercado, `0` sincronizaciones host en `CUDAGraph`),
 - Sello *fail-closed* `Mode A < 2024-01-01` (rechazo automático ante datos `2024+` o sin fecha),
-- `ET-BLoM` (`1` pasada base + `2` pasadas extra del bloque intermedio) con compartición real de `routed_experts` (`data_ptr()` idéntico, **`-53,3 %`** pesos VRAM) y control desacoplado por vuelta,
+- `ET-BLoM` (`--v15-etblom-passes 2` defecto canónico / `3` extendido) sobre la mitad de autocodificación `max(2, L//2)` con `0` parámetros muertos (`DDP`-seguro), `-48,3 %` / `-65,1 %` pesos VRAM y cobertura `100,0 %` (`300/300`),
 - Paridad exacta `0.000e+00` cuando el Pilar 2 (`SFT+RL`) o `ET-BLoM` están desactivados.
+
+---
+
+## 6. Mapa Completo de Google Drive (`gdrive2:mars-titan-v15/`) — Qué Hay y Dónde Está Todo para Descargar a tu Portátil
+
+| Ruta en Google Drive (`gdrive2:mars-titan-v15/...`) | Contenido exacto | Cómo usarlo desde tu portátil / nube |
+|---|---|---|
+| `full_local_repo/` | **Repositorio maestro V15 limpio y actualizado** (`MARS-TITAN-postentrenamiento-opt`, `~3,8 GiB`, `4.628+` archivos, todas las familias `F1..F5`, núcleos Triton `FP64`, `tests/v15/`, web `site/`, documentación y `LEEME_ENTRENAMIENTO.md`) | **Carpeta principal recomendada para Google Cloud (`RTX PRO 6000`) o Google Colab (`H100`/`RTX PRO 6000`)**: `rclone copy gdrive2:mars-titan-v15/full_local_repo ./MARS-TITAN-V15 --transfers 8` |
+| `TITANS-IA_complete/` | **Copia íntegra completa de toda tu carpeta local `/home/gpic/TITANS-IA/`** (`~20 GiB`: incluye el repositorio V15 + `MARS-TITAN-DGX-US-CN` con artefactos/datos DGX + ramas/campañas históricas) | Respaldo total de seguridad para descargar en disco local o portátil |
+| `LEEME_ENTRENAMIENTO.md` | Copia directa en raíz de esta misma guía maestra | Acceso rápido de consulta sin descargar el repositorio entero |
+| `git_bundle/mars-titan-v15.bundle` | *Bundle* Git completo con todo el historial de commits y las `6/6` ramas sincronizadas (`main`, `develop`, `v15-tier-a-foundations`) | Permite clonar sin conexión: `git clone mars-titan-v15.bundle mars-titan-v15` |
+| `datasets/` | Datasets canónicos `DS1` (`1926–2023`) y `DS2` (`2000–2023`) con manifiestos y comprobación `SHA-256` | Descargar a `./data/` antes de ejecutar el lanzador `--dataset ds1` o `--dataset ds2` |
+| `blackwell_gcp_dgx/` y `colab_and_gcp/` | Lanzadores de producción y scripts de aprovisionamiento para Google Cloud `RTX PRO 6000` Blackwell, `DGX Spark GB10` y notebooks `H100`/`RTX PRO 6000` | Ejecutar `bash scripts/launch_v15_blackwell_gcp_dgx_autosize.sh --dataset ds1 --dry-run` |
+| `audit_reports/` | Informes completos de auditoría, trazas de perfilado y verificación científica | Referencia de resultados y trazabilidad completa |
