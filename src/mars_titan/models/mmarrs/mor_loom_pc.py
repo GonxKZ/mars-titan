@@ -584,8 +584,9 @@ def _install_version_cached_spectral_norm(module: nn.Linear) -> nn.Linear:
     """Apply `parametrizations.spectral_norm` skipping redundant `u/v` `addmv_` when unchanged.
 
     Preserves 100% identical state-dict keys (`parametrizations.weight.original`, `0._u`, `0._v`),
-    exact autograd connectivity on `weight / sigma`, and eliminates repeated `addmv_` power
-    iterations across BPTT chunks, ASAM probes, and eval passes.
+    ALWAYS divides the live `weight` tensor (zero stale-weight risk under `CausalWeightEMA`,
+    `FisherWeightedModelSoup`, or `.data.copy_()`), and skips redundant power iterations across
+    BPTT chunks / ASAM probes when `(weight._version, _u._version, _v._version)` are unchanged.
     """
     sn_mod = spectral_norm(module)
     plist = getattr(getattr(sn_mod, "parametrizations", None), "weight", None)
@@ -598,27 +599,31 @@ def _install_version_cached_spectral_norm(module: nn.Linear) -> nn.Linear:
             _orig=orig_forward,
             _sn=sn_param,
         ) -> torch.Tensor:
-            ver = int(weight._version)
-            last_ver = getattr(_sn, "_v15_sn_last_ver", -1)
-            if not torch.is_grad_enabled() and ver == last_ver:
-                cached_w = getattr(_sn, "_v15_sn_eval_w", None)
-                if (
-                    isinstance(cached_w, torch.Tensor)
-                    and cached_w.device == weight.device
-                    and cached_w.dtype == weight.dtype
-                ):
-                    return cached_w
-            if _sn.training and ver == last_ver:
-                # Weight unchanged since last power-iter (BPTT step 2 / ASAM probe):
-                # skip redundant `_power_method` `addmv_` while keeping exact autograd on `weight`!
+            ver_key = (
+                int(weight._version),
+                int(_sn._u._version),
+                int(_sn._v._version),
+                int(weight.data_ptr()),
+            )
+            last_key = getattr(_sn, "_v15_sn_last_key", None)
+            if _sn.training and ver_key == last_key:
+                # Weight & u/v unchanged since last power-iter (BPTT step 2 / ASAM probe):
+                # skip redundant `_power_method` `addmv_` while ALWAYS dividing live `weight`!
                 w_mat = _sn._reshape_weight_to_matrix(weight)
                 u = _sn._u.to(device=w_mat.device, dtype=w_mat.dtype)
                 v = _sn._v.to(device=w_mat.device, dtype=w_mat.dtype)
                 sigma = torch.dot(u, torch.mv(w_mat, v))
                 return weight / sigma.clamp_min(float(_sn.eps))
             w_out = _orig(weight)
-            _sn._v15_sn_last_ver = ver
-            _sn._v15_sn_eval_w = None if torch.is_grad_enabled() else w_out.detach()
+            if _sn.training:
+                _sn._v15_sn_last_key = (
+                    int(weight._version),
+                    int(_sn._u._version),
+                    int(_sn._v._version),
+                    int(weight.data_ptr()),
+                )
+            else:
+                _sn._v15_sn_last_key = None
             return w_out
 
         sn_param.forward = _cached_sn_forward

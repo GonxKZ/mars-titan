@@ -1234,6 +1234,7 @@ class MMARRSMultiTaskLoss(nn.Module):
     ) -> None:
         super().__init__()
         self.horizons = horizons
+        self._quantile_levels_tuple = tuple(float(t) for t in quantile_levels)
         self.register_buffer(
             "taus", torch.tensor(quantile_levels, dtype=torch.float32).view(1, 1, -1)
         )
@@ -2469,7 +2470,7 @@ class MMARRSMultiTaskLoss(nn.Module):
             cq_res = cq_twc_proper_loss_fp64(
                 final_pred["quantiles"][:, :n_h_cq, :],
                 y_cq[:, :n_h_cq],
-                self.taus.reshape(-1),
+                self._quantile_levels_tuple,
                 valid_mask=hm_cq,
                 w_brier=self.w_cq_brier,
                 w_bce=self.w_cq_bce,

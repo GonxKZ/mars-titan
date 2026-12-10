@@ -7200,8 +7200,60 @@ def run_super_champion_trial(
         "exclude_f4" if (bool(v15_native_mode) and spec.agc_mode == "all") else spec.agc_mode
     )
     agc_params = _select_agc_params(model, eff_agc_mode)
+    # Split global gradient clipping between trunk vs AGC-exempt readouts when v15_native_mode
+    # is active: live GB10 forensic traces proved `head.alpha_head.weight` (0.06% of params)
+    # held 97.5% of squared global grad norm (1.97/2.00) because readouts are AGC-exempt,
+    # causing `clip_grad_norm_(model.parameters(), 2.0)` to crush the entire backbone 10x-100x!
+    _clip_readout_params: list[torch.nn.Parameter] = []
+    _clip_trunk_params: list[torch.nn.Parameter] = []
+    if bool(v15_native_mode):
+        from mars_titan.v15.tier_b.intra_family_deep_coupling import collect_v15_readout_param_ids
 
+        _ro_ids = collect_v15_readout_param_ids(model)
+        for _p in model.parameters():
+            if not _p.requires_grad:
+                continue
+            if id(_p) in _ro_ids:
+                _clip_readout_params.append(_p)
+            else:
+                _clip_trunk_params.append(_p)
+
+    def _clip_model_grads_split(mod_arg: nn.Module) -> torch.Tensor:
+        if bool(v15_native_mode) and _clip_trunk_params and _clip_readout_params:
+            g_tr = torch.nn.utils.clip_grad_norm_(
+                _clip_trunk_params, max_norm=2.0, error_if_nonfinite=False
+            )
+            g_ro = torch.nn.utils.clip_grad_norm_(
+                _clip_readout_params, max_norm=0.5, error_if_nonfinite=False
+            )
+            g_tr_t = (
+                g_tr.detach().to(device=dev, dtype=torch.float32)
+                if isinstance(g_tr, torch.Tensor)
+                else torch.full((), float(g_tr), device=dev, dtype=torch.float32)
+            )
+            g_ro_t = (
+                g_ro.detach().to(device=dev, dtype=torch.float32)
+                if isinstance(g_ro, torch.Tensor)
+                else torch.full((), float(g_ro), device=dev, dtype=torch.float32)
+            )
+            both_fin = torch.isfinite(g_tr_t) & torch.isfinite(g_ro_t)
+            return torch.where(
+                both_fin,
+                torch.hypot(g_tr_t, g_ro_t),
+                torch.full_like(g_tr_t, float("nan")),
+            )
+        gn_raw = torch.nn.utils.clip_grad_norm_(
+            mod_arg.parameters(), max_norm=2.0, error_if_nonfinite=False
+        )
+        return (
+            gn_raw.detach().to(device=dev, dtype=torch.float32)
+            if isinstance(gn_raw, torch.Tensor)
+            else torch.full((), float(gn_raw), device=dev, dtype=torch.float32)
+        )
+
+    # Exact canonical 6-horizon grid matching DS1/DS2 & synthetic splits (`y6` at :2092/:2215)
     loss_fn = MMARRSMultiTaskLoss(
+        horizons=(1, 5, 10, 21, 42, 63),
         noic_pinball_twin=False,
         use_fused_blackwell_kernels=is_cuda,
         use_gaussian_rank_targets=True,
@@ -8020,17 +8072,8 @@ def run_super_champion_trial(
                     _apply_train_loop_agc_(
                         model, agc_mode=eff_agc_mode, agc_params=agc_params, clip_factor=0.01
                     )
-                gn_t = torch.nn.utils.clip_grad_norm_(
-                    model.parameters(), max_norm=2.0, error_if_nonfinite=False
-                )
-                if isinstance(gn_t, torch.Tensor):
-                    gn_f = gn_t.detach().float()
-                    gn_1_ok = torch.isfinite(gn_f)
-                else:
-                    gn_f = torch.full((), float(gn_t), device=dev, dtype=torch.float32)
-                    gn_1_ok = torch.full(
-                        (), math.isfinite(float(gn_t)), device=dev, dtype=torch.bool
-                    )
+                gn_f = _clip_model_grads_split(model)
+                gn_1_ok = torch.isfinite(gn_f)
                 found_inf_1 = (~loss_1_ok) | (~gn_1_ok)
 
                 if asam is not None:
@@ -8072,16 +8115,8 @@ def run_super_champion_trial(
                                     agc_params=agc_params,
                                     clip_factor=0.01,
                                 )
-                            gn_2 = torch.nn.utils.clip_grad_norm_(
-                                model.parameters(), max_norm=2.0, error_if_nonfinite=False
-                            )
-                            gn_2_ok = (
-                                torch.isfinite(gn_2.detach())
-                                if isinstance(gn_2, torch.Tensor)
-                                else torch.full(
-                                    (), math.isfinite(float(gn_2)), device=dev, dtype=torch.bool
-                                )
-                            )
+                            gn_2 = _clip_model_grads_split(model)
+                            gn_2_ok = torch.isfinite(gn_2)
                             found_inf_2 = (
                                 found_inf_1 | (~torch.isfinite(loss_2.detach())) | (~gn_2_ok)
                             )

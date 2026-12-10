@@ -913,7 +913,6 @@ class FinanceFAMO:
             )
         self.prev_ema_log: torch.Tensor | None = None
         self.min_losses = torch.zeros(self.n_tasks, device=device, dtype=torch.float32)
-        self.ema_scale: torch.Tensor | None = None
 
     def task_weights(self) -> torch.Tensor:
         z = F.softmax(self.xi.detach(), dim=0)
@@ -921,15 +920,6 @@ class FinanceFAMO:
             rem = 1.0 - self.min_weight_floor * float(self.n_tasks)
             z = self.min_weight_floor + rem * z
         return z
-
-    def _causal_scale(self, shifted: torch.Tensor) -> torch.Tensor:
-        if not self.normalize_scale:
-            return torch.ones_like(shifted)
-        if self.ema_scale is None:
-            return shifted.detach().clamp_min(1e-4)
-        return (
-            self.ema_scale.detach().to(device=shifted.device, dtype=shifted.dtype).clamp_min(1e-4)
-        )
 
     def effective_weights(self, losses: torch.Tensor) -> torch.Tensor:
         """Return exact detached gradient weights `d(combine_losses)/d(losses)` (0 autograd)."""
@@ -975,16 +965,6 @@ class FinanceFAMO:
             self.prev_ema_log = torch.where(need_shift, reanchored, self.prev_ema_log)
         self.min_losses = new_ml.to(device=self.min_losses.device, dtype=self.min_losses.dtype)
         shifted_cur = (curr_losses.detach() - new_ml + self.eps).clamp_min(self.eps)
-        if self.normalize_scale:
-            cur_s = shifted_cur.to(device=self.min_losses.device, dtype=torch.float32).clamp_min(
-                1e-4
-            )
-            if self.ema_scale is None:
-                self.ema_scale = cur_s.clone()
-            else:
-                self.ema_scale = (
-                    self.scale_ema_decay * self.ema_scale + (1.0 - self.scale_ema_decay) * cur_s
-                ).clamp_min(1e-4)
         curr_log = torch.log(shifted_cur)
         if self.prev_ema_log is None:
             self.prev_ema_log = curr_log.clone()

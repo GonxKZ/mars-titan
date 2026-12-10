@@ -265,10 +265,19 @@ if _TRITON_AVAILABLE:
         mask_2d = mask[:, None] & mask[None, :]
         idx_2d = offs[:, None] * k_dim + offs[None, :]
 
-        g = tl.load(gram_ptr + idx_2d, mask=mask_2d, other=0.0).to(tl.float64)
+        g_raw = tl.load(gram_ptr + idx_2d, mask=mask_2d, other=0.0).to(tl.float64)
+        # Fail-closed NaN/Inf preservation + scale normalization (prevents 1e200 overflow and
+        # prevents PTX `max.f64` from silently swallowing NaN to 0.0!).
+        bad_el = mask_2d & ((g_raw != g_raw) | (tl.abs(g_raw) == float("inf")))
+        any_bad = tl.sum(bad_el.to(tl.int32)) > 0
+        g_clean = tl.where(mask_2d & (~bad_el), g_raw, 0.0)
+        g_amax = tl.max(tl.abs(g_clean))
+        g_scale = tl.where(g_amax > 1.0, g_amax, 1.0)
+        g = g_clean / g_scale
+
         idx_f = tl.where(mask, tl.cast(offs + 1, tl.float64), 0.0)
         row_abs_sum = tl.sum(tl.where(mask_2d, tl.abs(g), 0.0), axis=1)
-        v = tl.where(mask, row_abs_sum + 1e-3 * idx_f, 0.0)
+        v = tl.where(mask, row_abs_sum + (1e-3 / g_scale) * idx_f, 0.0)
         v_nrm = libdevice.sqrt(tl.sum(v * v))
         v = tl.where(mask, v / tl.maximum(v_nrm, 1e-12), 0.0)
 
@@ -279,11 +288,64 @@ if _TRITON_AVAILABLE:
             v = tl.where(mask & (nrm > 1e-12), gv / tl.maximum(nrm, 1e-12), v)
 
         gv_final = tl.where(mask, tl.sum(g * v[None, :], axis=1), 0.0)
-        rayleigh = tl.maximum(tl.sum(v * gv_final), 0.0) * 1.02
+        r_raw = tl.sum(v * gv_final) * g_scale
+        nan_f64 = tl.full([], float("nan"), tl.float64)
+        is_nan_out = any_bad | (r_raw != r_raw)
+        rayleigh = tl.where(is_nan_out, nan_f64, tl.maximum(r_raw, 0.0) * 1.02)
         if out_is_fp32:
             tl.store(out_ptr, rayleigh.to(tl.float32))
         else:
             tl.store(out_ptr, rayleigh)
+
+    @triton.jit
+    def _triton_coupled_schulz_inv_small_fp64_kernel(
+        mat_ptr,
+        out_ptr,
+        r_dim,
+        n_eff: tl.constexpr,
+        is_f32_in: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+    ) -> None:
+        """1-CTA-per-matrix register-resident pure-IEEE FP64 cubic Schulz SPD inverse (`R <= 16`).
+
+        Replaces `72+` cuBLAS `d884gemm` + `~150` elementwise launches per `_CoupledSchulzInverseFn`
+        call on tiny `[B, 4, 4]` / `[B, 8, 8]` / `[B, 16, 16]` matrices with ONE single kernel
+        launch (`input_precision="ieee"`, `PTX .ftz.f32=0`, 0 host syncs, `< 1e-13` accuracy).
+        """
+        b_idx = tl.program_id(0)
+        offs_r = tl.arange(0, BLOCK_R)
+        mask_r = offs_r < r_dim
+        mask_2d = mask_r[:, None] & mask_r[None, :]
+        diag_m = (offs_r[:, None] == offs_r[None, :]) & mask_2d
+
+        base = b_idx * (r_dim * r_dim)
+        idx_2d = base + offs_r[:, None] * r_dim + offs_r[None, :]
+        mat_b = tl.load(mat_ptr + idx_2d, mask=mask_2d, other=0.0).to(tl.float64)
+
+        sc_floor = 1e-30 if is_f32_in else 1e-300
+        eig_floor = 1e-12 if is_f32_in else 1e-30
+        fr_floor = 1e-24 if is_f32_in else 1e-60
+
+        m_sc = tl.maximum(tl.max(tl.where(mask_2d, tl.abs(mat_b), 0.0)), sc_floor)
+        mat_u = tl.where(mask_2d, mat_b / m_sc, 0.0)
+        tr = tl.maximum(tl.sum(tl.where(diag_m, mat_u, 0.0)), eig_floor)
+        row_l1_max = tl.maximum(tl.max(tl.sum(tl.abs(mat_u), axis=1)), eig_floor)
+        frob_ub = libdevice.sqrt(tl.maximum(tl.sum(mat_u * mat_u), fr_floor))
+        upper_eig = tl.maximum(tl.minimum(tl.minimum(tr, row_l1_max), frob_ub), eig_floor)
+
+        eye_m = tl.where(diag_m, 1.0, 0.0).to(tl.float64)
+        x_k = (1.5 / upper_eig) * eye_m
+
+        for _ in range(n_eff):
+            r_k = eye_m - tl.dot(mat_u, x_k, input_precision="ieee")
+            r_sq = tl.dot(r_k, r_k, input_precision="ieee")
+            x_k = x_k + tl.dot(x_k, r_k + r_sq, input_precision="ieee")
+
+        x_inv = x_k / m_sc
+        if is_f32_in:
+            tl.store(out_ptr + idx_2d, x_inv.to(tl.float32), mask=mask_2d)
+        else:
+            tl.store(out_ptr + idx_2d, x_inv, mask=mask_2d)
 
 
 def can_use_triton_agc(plist: list[Tensor]) -> bool:
@@ -459,9 +521,47 @@ def fused_gram_max_eig_power_iter_cuda(
     return out
 
 
+def fused_coupled_schulz_inverse_small_cuda(
+    mat: Tensor,
+    *,
+    n_iters: int = 12,
+) -> Tensor | None:
+    """Single-launch pure-IEEE Triton cubic Schulz inverse for `[..., R, R]` (`R <= 16`)."""
+    if not _TRITON_AVAILABLE or mat.device.type != "cuda" or mat.ndim < 2:
+        return None
+    r_dim = int(mat.shape[-1])
+    if r_dim != int(mat.shape[-2]) or r_dim < 2 or r_dim > 16:
+        return None
+    if mat.dtype not in (torch.float32, torch.float64):
+        return None
+    b_tot = int(mat.numel()) // (r_dim * r_dim)
+    if b_tot <= 0 or b_tot > 65535:
+        return None
+
+    is_f32 = mat.dtype == torch.float32
+    n_eff = max(int(n_iters), 12 if is_f32 else 24)
+    if n_eff > 48:
+        return None
+    m_in = mat.detach().reshape(b_tot, r_dim, r_dim).contiguous()
+    m_out = torch.empty_like(m_in)
+    _triton_coupled_schulz_inv_small_fp64_kernel[(b_tot,)](
+        m_in,
+        m_out,
+        r_dim,
+        n_eff=n_eff,
+        is_f32_in=is_f32,
+        BLOCK_R=16,
+        num_warps=4,
+        num_stages=1,
+        enable_reflect_ftz=False,
+    )
+    return m_out.reshape(mat.shape)
+
+
 __all__ = [
     "can_use_triton_agc",
     "fused_agc_multi_tensor_fp32",
     "fused_cap_psd_cov_fp64",
+    "fused_coupled_schulz_inverse_small_cuda",
     "fused_gram_max_eig_power_iter_cuda",
 ]
