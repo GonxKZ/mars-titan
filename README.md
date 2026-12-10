@@ -6,7 +6,7 @@ Proyecto de investigación y desarrollo de **Gonzalo García Lama** sobre memori
 
 [![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-blue.svg)](LICENSE)
 
-[Observatorio y Atlas Web (GitHub Pages)](https://gonxkz.github.io/mars-titan/) · [**Memoria Unificada e Hiperexhaustiva de Investigación (Sin Jergas, Foco DGX Spark y Blackwell)**](docs/research/memoria_investigacion_unificada_mars_titan.md) · [Lanzador Producción Blackwell (`DS1`/`DS2` Dinámico)](scripts/launch_v15_blackwell_gcp_dgx_autosize.sh) · [Contribuir](CONTRIBUTING.md)
+[Observatorio y Atlas Web (GitHub Pages)](https://gonxkz.github.io/mars-titan/) · [**LÉEME de Entrenamiento Completo (DGX Spark · Google Cloud RTX PRO 6000 · H100)**](LEEME_ENTRENAMIENTO.md) · [**Memoria Unificada e Hiperexhaustiva de Investigación (Sin Jergas, Foco DGX Spark y Blackwell)**](docs/research/memoria_investigacion_unificada_mars_titan.md) · [Lanzador Producción Blackwell (`DS1`/`DS2` Dinámico)](scripts/launch_v15_blackwell_gcp_dgx_autosize.sh) · [Contribuir](CONTRIBUTING.md)
 
 ---
 

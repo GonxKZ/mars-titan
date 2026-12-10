@@ -3308,8 +3308,15 @@ def _attach_dca_f3(
             replace_tip: bool,
             subtract_input: bool,
         ) -> torch.Tensor:
+            _step_u_norms = getattr(self, "step_u_norms", None)
+            eff_u_norm = (
+                _step_u_norms[k_idx]
+                if (_step_u_norms is not None and k_idx < len(_step_u_norms))
+                else self.u_norm
+            )
+
             def _prep(z_t: torch.Tensor) -> torch.Tensor:
-                u = self.u_norm(z_t + x0_inj_vec + fb_v)
+                u = eff_u_norm(z_t + x0_inj_vec + fb_v)
                 return u * (1.0 + fg.unsqueeze(0)) + fb.unsqueeze(0) + se.unsqueeze(0)
 
             if k_idx >= 1 and (k_idx - 1) < len(dca_mod.step_qkv_routers):
@@ -3322,9 +3329,15 @@ def _attach_dca_f3(
                 u_k = u_q
                 u_v = u_q
 
-            if self.cross_asset_attn is not None:
+            _step_xattns = getattr(self, "step_xasset_attns", None)
+            eff_xattn = (
+                _step_xattns[k_idx]
+                if (_step_xattns is not None and k_idx < len(_step_xattns))
+                else self.cross_asset_attn
+            )
+            if eff_xattn is not None:
                 u_attn, attn_diag = _run_xasset_attn_qkv(
-                    self.cross_asset_attn,
+                    eff_xattn,
                     u_q,
                     u_k,
                     u_v,
@@ -3342,14 +3355,27 @@ def _attach_dca_f3(
             if self.use_moe and self.shared_moe is not None:
                 ctx_route = torch.cat([ctx, pd4.detach()], dim=-1)
                 step_r = self.step_routers[k_idx]
-                h_moe, r_diag = self.shared_moe(
-                    u_attn,
-                    ctx_route,
+                _moe_kw: dict[str, object] = dict(
                     placebo_context=placebo_context,
                     router_override=step_r.router,
                     ctx_norm_override=step_r.ctx_norm,
                     balance_bias_override=step_r.balance_bias,
                 )
+                _step_moe_norms = getattr(self, "step_moe_in_norms", None)
+                if (
+                    _step_moe_norms is not None
+                    and k_idx < len(_step_moe_norms)
+                    and hasattr(self.shared_moe, "in_norm")
+                ):
+                    _moe_kw["in_norm_override"] = _step_moe_norms[k_idx]
+                _step_moe_gates = getattr(self, "step_moe_mix_gates", None)
+                if (
+                    _step_moe_gates is not None
+                    and k_idx < len(_step_moe_gates)
+                    and hasattr(self.shared_moe, "mix_gate")
+                ):
+                    _moe_kw["mix_gate_override"] = _step_moe_gates[k_idx]
+                h_moe, r_diag = self.shared_moe(u_attn, ctx_route, **_moe_kw)
                 router_diags.append(r_diag)
                 router_probs_list.append(r_diag["router_probs"].detach())  # type: ignore[union-attr]
             else:
