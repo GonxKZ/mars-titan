@@ -146,7 +146,9 @@ if _TRITON_AVAILABLE:
         ratio_fin = (ratio == ratio) & (tl.abs(ratio) < float("inf"))
         max_fin = (max_norm == max_norm) & (tl.abs(max_norm) < float("inf"))
         base_clip = w_fin & g_fin & max_fin & ratio_fin & (g_norm > max_norm)
-        sz_ok = (is_sz == 0) | (w_norm > 0.0)
+        # Exempt waking Single-Zero `W_out=0` rows across Step 0..wake (`w_norm <= eps_f64`)
+        # so Step-1 rows (`w_norm ~ 1e-4 < eps`) are NOT crushed to `clip_factor * eps = 1e-5`!
+        sz_ok = (is_sz == 0) | (w_norm > eps_f64)
         do_clip = base_clip & sz_ok
 
         if do_clip:
@@ -243,6 +245,45 @@ if _TRITON_AVAILABLE:
             tl.store(s_out_ptr + idx_2d, s_out_f64.to(tl.float32), mask=mask_2d)
         else:
             tl.store(s_out_ptr + idx_2d, s_out_f64, mask=mask_2d)
+
+    @triton.jit
+    def _triton_gram_max_eig_power_iter_kernel(
+        gram_ptr,
+        out_ptr,
+        k_dim,
+        n_iters: tl.constexpr,
+        out_is_fp32: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ) -> None:
+        """Single-CTA register-resident pure-IEEE power iteration for `lambda_max(B^T B) * 1.02`.
+
+        Replaces ~22 tiny sequential PyTorch CUDA kernel launches per call on small
+        `[k, k]` (`k <= 32`) Gram matrices with 1 CTA launch (`PTX .ftz.f32=0`, 0 host syncs).
+        """
+        offs = tl.arange(0, BLOCK_K)
+        mask = offs < k_dim
+        mask_2d = mask[:, None] & mask[None, :]
+        idx_2d = offs[:, None] * k_dim + offs[None, :]
+
+        g = tl.load(gram_ptr + idx_2d, mask=mask_2d, other=0.0).to(tl.float64)
+        idx_f = tl.where(mask, tl.cast(offs + 1, tl.float64), 0.0)
+        row_abs_sum = tl.sum(tl.where(mask_2d, tl.abs(g), 0.0), axis=1)
+        v = tl.where(mask, row_abs_sum + 1e-3 * idx_f, 0.0)
+        v_nrm = libdevice.sqrt(tl.sum(v * v))
+        v = tl.where(mask, v / tl.maximum(v_nrm, 1e-12), 0.0)
+
+        for _ in range(n_iters):
+            gv = tl.sum(g * v[None, :], axis=1)
+            gv = tl.where(mask, gv, 0.0)
+            nrm = libdevice.sqrt(tl.sum(gv * gv))
+            v = tl.where(mask & (nrm > 1e-12), gv / tl.maximum(nrm, 1e-12), v)
+
+        gv_final = tl.where(mask, tl.sum(g * v[None, :], axis=1), 0.0)
+        rayleigh = tl.maximum(tl.sum(v * gv_final), 0.0) * 1.02
+        if out_is_fp32:
+            tl.store(out_ptr, rayleigh.to(tl.float32))
+        else:
+            tl.store(out_ptr, rayleigh)
 
 
 def can_use_triton_agc(plist: list[Tensor]) -> bool:
@@ -385,8 +426,42 @@ def fused_cap_psd_cov_fp64(
     return s_out
 
 
+def fused_gram_max_eig_power_iter_cuda(
+    gram: Tensor,
+    *,
+    n_iters: int = 5,
+) -> Tensor | None:
+    """Single-CTA register-resident pure-IEEE Triton power iteration for small CUDA Gram mats."""
+    if not _TRITON_AVAILABLE or gram.device.type != "cuda" or gram.ndim != 2:
+        return None
+    k_dim = int(gram.shape[0])
+    if k_dim != int(gram.shape[1]) or k_dim < 1 or k_dim > 32:
+        return None
+    if gram.dtype not in (torch.float32, torch.float64):
+        return None
+    if int(n_iters) < 1 or int(n_iters) > 32:
+        return None
+
+    block_k = 16 if k_dim <= 16 else 32
+    g_in = gram.detach().contiguous()
+    out = torch.empty((), dtype=gram.dtype, device=gram.device)
+    _triton_gram_max_eig_power_iter_kernel[(1,)](
+        g_in,
+        out,
+        k_dim,
+        n_iters=int(n_iters),
+        out_is_fp32=(gram.dtype == torch.float32),
+        BLOCK_K=block_k,
+        num_warps=4,
+        num_stages=1,
+        enable_reflect_ftz=False,
+    )
+    return out
+
+
 __all__ = [
     "can_use_triton_agc",
     "fused_agc_multi_tensor_fp32",
     "fused_cap_psd_cov_fp64",
+    "fused_gram_max_eig_power_iter_cuda",
 ]

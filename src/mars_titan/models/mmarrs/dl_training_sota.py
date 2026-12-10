@@ -1823,7 +1823,9 @@ def adaptive_gradient_clip_(
             # Guard against non-finite `gn` (`inf * 0.0 -> NaN`): keep scale=1.0 on non-finite rows.
             base_clip = torch.isfinite(gn) & torch.isfinite(mn) & torch.isfinite(r) & (gn > mn)
             if exempt_single_zero_rows and (id(p_cur) in sz_ids):
-                is_clipped = base_clip & (wn > 0.0)
+                # Exempt waking Single-Zero rows across Step 0..wake (`wn <= eps`) so Step-1
+                # waking rows (`wn ~ 1e-4 < eps`) are not crushed to `clip_factor * eps = 1e-5`.
+                is_clipped = base_clip & (wn > float(eps))
             else:
                 is_clipped = base_clip
             bucket_clipped = bucket_clipped + is_clipped.to(dtype=torch.float32).sum()

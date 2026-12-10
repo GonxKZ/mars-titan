@@ -580,15 +580,60 @@ def _safe_layernorm_fp64(ln: nn.Module, x: torch.Tensor) -> torch.Tensor:
     return torch.where(big, y64.to(dtype=x.dtype), out_std)
 
 
+def _install_version_cached_spectral_norm(module: nn.Linear) -> nn.Linear:
+    """Apply `parametrizations.spectral_norm` skipping redundant `u/v` `addmv_` when unchanged.
+
+    Preserves 100% identical state-dict keys (`parametrizations.weight.original`, `0._u`, `0._v`),
+    exact autograd connectivity on `weight / sigma`, and eliminates repeated `addmv_` power
+    iterations across BPTT chunks, ASAM probes, and eval passes.
+    """
+    sn_mod = spectral_norm(module)
+    plist = getattr(getattr(sn_mod, "parametrizations", None), "weight", None)
+    if plist is not None and len(plist) > 0:
+        sn_param = plist[0]
+        orig_forward = sn_param.forward
+
+        def _cached_sn_forward(
+            weight: torch.Tensor,
+            _orig=orig_forward,
+            _sn=sn_param,
+        ) -> torch.Tensor:
+            ver = int(weight._version)
+            last_ver = getattr(_sn, "_v15_sn_last_ver", -1)
+            if not torch.is_grad_enabled() and ver == last_ver:
+                cached_w = getattr(_sn, "_v15_sn_eval_w", None)
+                if (
+                    isinstance(cached_w, torch.Tensor)
+                    and cached_w.device == weight.device
+                    and cached_w.dtype == weight.dtype
+                ):
+                    return cached_w
+            if _sn.training and ver == last_ver:
+                # Weight unchanged since last power-iter (BPTT step 2 / ASAM probe):
+                # skip redundant `_power_method` `addmv_` while keeping exact autograd on `weight`!
+                w_mat = _sn._reshape_weight_to_matrix(weight)
+                u = _sn._u.to(device=w_mat.device, dtype=w_mat.dtype)
+                v = _sn._v.to(device=w_mat.device, dtype=w_mat.dtype)
+                sigma = torch.dot(u, torch.mv(w_mat, v))
+                return weight / sigma.clamp_min(float(_sn.eps))
+            w_out = _orig(weight)
+            _sn._v15_sn_last_ver = ver
+            _sn._v15_sn_eval_w = None if torch.is_grad_enabled() else w_out.detach()
+            return w_out
+
+        sn_param.forward = _cached_sn_forward
+    return sn_mod
+
+
 class _ContractiveStepBlock(nn.Module):
     """Bloque contractivo de 1 iteración con constante de Lipschitz garantizada `< 1.0`."""
 
     def __init__(self, hidden_dim: int, lipschitz_bound: float = 0.90) -> None:
         super().__init__()
         self.lipschitz_bound = float(lipschitz_bound)
-        self.lin1 = spectral_norm(nn.Linear(hidden_dim * 3, hidden_dim))
-        self.lin2 = spectral_norm(nn.Linear(hidden_dim, hidden_dim))
-        self.top_down = spectral_norm(nn.Linear(hidden_dim, hidden_dim))
+        self.lin1 = _install_version_cached_spectral_norm(nn.Linear(hidden_dim * 3, hidden_dim))
+        self.lin2 = _install_version_cached_spectral_norm(nn.Linear(hidden_dim, hidden_dim))
+        self.top_down = _install_version_cached_spectral_norm(nn.Linear(hidden_dim, hidden_dim))
         self.ema_logit = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
 
     def max_operator_norm(self, precision_pi: torch.Tensor | None = None) -> torch.Tensor:

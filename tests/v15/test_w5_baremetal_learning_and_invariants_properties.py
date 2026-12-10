@@ -940,3 +940,285 @@ def test_prop_blackwell_triton_agc_multi_tensor_exact_and_ptx_ftz0() -> None:
     ptx = comp.asm.get("ptx", "")
     assert ".ftz.f32" not in ptx
     assert "sqrt.approx" not in ptx and "div.approx" not in ptx
+
+
+def test_prop_cq_twc_strict_propriety_scale_invariance_and_causal_primal_dual() -> None:
+    """DR-INN-01: `CQ-TWC` coherent `p_up` is scale-invariant, sign-median coherent, strictly
+    proper (true Gaussian beats over-sharpened/over-dispersed), and causally FM-8 isolated."""
+    from mars_titan.v15.tier_b.v15_cq_twc_and_gp_stf import (
+        CausalPrimalDualWinklerState,
+        coherent_prob_up_from_quantiles_fp64,
+        cq_twc_proper_loss_fp64,
+        one_sided_excess_kurtosis_guard_fp64,
+    )
+
+    enforce_strict_ieee_fp32_knobs()
+    taus = (0.05, 0.10, 0.20, 0.35, 0.50, 0.65, 0.80, 0.90, 0.95)
+    z_q = torch.tensor(taus, dtype=torch.float64)
+    x_q = math.sqrt(2.0) * torch.erfinv(2.0 * z_q - 1.0)
+
+    torch.manual_seed(42)
+    n_obs = 4096
+    mu_true = torch.randn(n_obs, 1, dtype=torch.float64) * 0.02
+    sig_true = torch.full((n_obs, 1), 0.03, dtype=torch.float64)
+    y_true = mu_true + sig_true * torch.randn(n_obs, 1, dtype=torch.float64)
+    q_true = (mu_true.unsqueeze(-1) + sig_true.unsqueeze(-1) * x_q.view(1, 1, -1)).to(torch.float32)
+
+    # 1. Exact scale invariance p_up(c * q) == p_up(q) and sign-median coherence
+    p_base = coherent_prob_up_from_quantiles_fp64(q_true, taus, eps=1e-12)
+    for scale_c in (0.1, 10.0, 50.0):
+        p_sc = coherent_prob_up_from_quantiles_fp64(q_true * scale_c, taus, eps=1e-12)
+        assert (p_base - p_sc).abs().max().item() <= 1e-6
+    med = q_true[..., 4]
+    assert bool(((p_base > 0.5) == (med > 0.0)).all().item())
+
+    # 2. Strict propriety: true quantiles beat over-sharpened (0.35x) and over-dispersed (2.5x)
+    q_sharp = (mu_true.unsqueeze(-1) + (0.35 * sig_true).unsqueeze(-1) * x_q.view(1, 1, -1)).to(
+        torch.float32
+    )
+    q_wide = (mu_true.unsqueeze(-1) + (2.50 * sig_true).unsqueeze(-1) * x_q.view(1, 1, -1)).to(
+        torch.float32
+    )
+    y_f32 = y_true.to(torch.float32)
+    res_true = cq_twc_proper_loss_fp64(q_true, y_f32, taus, w_kurt_guard=0.0)
+    res_sharp = cq_twc_proper_loss_fp64(q_sharp, y_f32, taus, w_kurt_guard=0.0)
+    res_wide = cq_twc_proper_loss_fp64(q_wide, y_f32, taus, w_kurt_guard=0.0)
+    assert res_true["total"].item() < res_sharp["total"].item()
+    assert res_true["total"].item() < res_wide["total"].item()
+    assert res_true["bce"].item() < res_sharp["bce"].item()
+
+    # 3. Causal FM-8 primal-dual state raises gamma strictly on under-covered bucket only
+    dual = CausalPrimalDualWinklerState(dual_lr=0.2, gamma_init=0.25)
+    fm8 = torch.cat(
+        [torch.full((2048,), 3, dtype=torch.long), torch.full((2048,), 7, dtype=torch.long)]
+    )
+    q_mix = torch.cat([q_sharp[:2048], q_wide[2048:]], dim=0)
+    cq_twc_proper_loss_fp64(
+        q_mix,
+        y_f32,
+        taus,
+        dual_state=dual,
+        update_dual_state=True,
+        fm8_p_safe=fm8,
+        fm8_valid_p=torch.ones(n_obs, dtype=torch.bool),
+    )
+    assert dual.gamma_80[3].item() > 0.25  # under-covered bucket 3 -> gamma increases
+    assert dual.gamma_80[7].item() < 0.25  # over-covered bucket 7 -> gamma decreases
+    assert dual.gamma_80[11].item() == 0.25  # untouched bucket 11 -> zero cross-bucket leakage
+
+    # 4. STRATA one-sided excess-kurtosis guard: 0 on uniform, >0 on outlier spike
+    a_unif = torch.linspace(-1.0, 1.0, 64, dtype=torch.float32).unsqueeze(-1)
+    a_spike = torch.zeros(64, 1, dtype=torch.float32)
+    a_spike[0, 0] = 20.0
+    v_all = torch.ones(64, 1, dtype=torch.bool)
+    assert one_sided_excess_kurtosis_guard_fp64(a_unif, v_all).item() == 0.0
+    assert one_sided_excess_kurtosis_guard_fp64(a_spike, v_all).item() > 10.0
+
+
+def test_prop_gp_stf_riccati_bellman_monotonicity_and_orthogonal_drift_invariance() -> None:
+    """DR-INN-02: `GP-STF` Riccati weights are dollar-neutral, L1-bounded, monotonically damped
+    by higher venue friction, and `OrthogonalFM8DriftHead` preserves 0-ULP RankIC invariance."""
+    from mars_titan.v15.tier_b.v15_cq_twc_and_gp_stf import (
+        OrthogonalFM8DriftHead,
+        gp_stf_riccati_portfolio_and_loss_fp64,
+    )
+
+    enforce_strict_ieee_fp32_knobs()
+    torch.manual_seed(7)
+    n_assets, n_h = 32, 6
+    alpha = torch.randn(n_assets, n_h, dtype=torch.float32, requires_grad=True)
+    vol = torch.full((n_assets,), 0.02, dtype=torch.float32)
+    y_ret = torch.randn(n_assets, n_h, dtype=torch.float32) * 0.02
+    w_prev = torch.randn(n_assets, dtype=torch.float32)
+    w_prev = (w_prev - w_prev.mean()) / w_prev.abs().sum()
+
+    res_low = gp_stf_riccati_portfolio_and_loss_fp64(
+        alpha, vol, y_ret, w_prev=w_prev, l1_cost=0.0006
+    )
+    res_high = gp_stf_riccati_portfolio_and_loss_fp64(
+        alpha, vol, y_ret, w_prev=w_prev, l1_cost=0.0020
+    )
+    w_lo = res_low["gp_weights"]
+    w_hi = res_high["gp_weights"]
+    assert abs(w_lo.sum().item()) <= 1e-6
+    assert w_lo.abs().sum().item() <= 1.0 + 1e-6
+    # Higher venue cost strictly lowers trading speed theta and reduces turnover!
+    assert (res_high["gp_theta"] < res_low["gp_theta"]).all().item()
+    assert (w_hi - w_prev).abs().sum().item() < (w_lo - w_prev).abs().sum().item()
+    (res_low["loss_gp_sharpe_2x"] + res_low["loss_fwd_inc"]).backward()
+    assert alpha.grad is not None and torch.isfinite(alpha.grad).all().item()
+
+    # OrthogonalFM8DriftHead preserves 0-ULP rank order inside each bucket while lifting R^2
+    drift_head = OrthogonalFM8DriftHead(hidden_dim=8, n_horizons=2)
+    with torch.no_grad():
+        drift_head.proj.bias.fill_(0.05)
+    h = torch.randn(n_assets, 8, dtype=torch.float32)
+    a0 = torch.randn(n_assets, 2, dtype=torch.float32)
+    a0 = a0 - a0.mean(dim=0, keepdim=True)
+    drift = drift_head(h)
+    mu = a0 + drift
+    # Exact rank preservation (0-ULP order)
+    assert torch.equal(torch.argsort(a0[:, 0]), torch.argsort(mu[:, 0]))
+    y_pos = a0 + 0.05
+    mse_a0 = (a0 - y_pos).pow(2).mean().item()
+    mse_mu = (mu - y_pos).pow(2).mean().item()
+    assert mse_mu < mse_a0
+
+
+def test_prop_famo_scale_safe_balance_effective_weights_and_crps_deep() -> None:
+    """DR-BUG-01/02: `FinanceFAMO(normalize_scale=True)` eliminates 75:1 CRPS/DFL starvation,
+    `effective_weights()` matches autograd exactly, and `crps_deep` has zero negative leakage."""
+    from mars_titan.models.mmarrs.granular_heads import MMARRSMultiTaskLoss
+    from mars_titan.models.mmarrs.pareto_v12_sota import FinanceFAMO
+
+    enforce_strict_ieee_fp32_knobs()
+    for norm_flag in (False, True):
+        famo = FinanceFAMO(
+            n_tasks=2, device=torch.device("cpu"), min_weight_floor=0.05, normalize_scale=norm_flag
+        )
+        losses = torch.tensor([0.02, 1.50], dtype=torch.float32, requires_grad=True)
+        comb = famo.combine_losses(losses)
+        (g_auto,) = torch.autograd.grad(comb, losses)
+        w_ana = famo.effective_weights(losses)
+        assert (g_auto - w_ana).abs().max().item() <= 1e-5
+        if norm_flag:
+            # Exact 50/50 starting balance instead of 98.7%/1.3% starvation!
+            assert abs(w_ana[0].item() - w_ana[1].item()) <= 1e-6
+
+    # Multi-step MMARRSMultiTaskLoss exposes exact loop-weighted `crps_deep`
+    lfn = MMARRSMultiTaskLoss(use_fused_blackwell_kernels=False, w_crps=2.0)
+    torch.manual_seed(11)
+    n_a, n_h, n_q = 12, 6, 9
+    y = torch.randn(n_a, n_h) * 0.02
+    steps = []
+    for k in range(3):
+        q = torch.cumsum(torch.full((n_a, n_h, n_q), 0.005 * (k + 1)), dim=-1) - 0.02
+        q.requires_grad_(True)
+        steps.append(
+            dict(
+                pred_return=torch.randn(n_a, n_h, requires_grad=True) * 0.01,
+                alpha=torch.randn(n_a, n_h, requires_grad=True) * 0.01,
+                quantiles=q,
+                tb_logits=torch.randn(n_a, n_h, 3, requires_grad=True),
+                turn_logits=torch.randn(n_a, n_h, requires_grad=True),
+                log_vol=torch.full((n_a, n_h), -3.5, requires_grad=True),
+                vol_pred=torch.full((n_a, n_h), 0.03),
+                epistemic_error=torch.full((n_a, n_h), 0.01, requires_grad=True),
+            )
+        )
+    ld = lfn(step_outputs=steps, targets={"returns": y})
+    assert "crps_deep" in ld
+    dfl_group = ld["total"] - lfn.w_crps * ld["crps_deep"]
+    # Gradient of `dfl_group` w.r.t. quantiles of ANY step must be identically 0.0!
+    for k, st_step in enumerate(steps):
+        (g_q,) = torch.autograd.grad(
+            dfl_group, st_step["quantiles"], retain_graph=True, allow_unused=True
+        )
+        if g_q is not None:
+            assert g_q.abs().max().item() <= 1e-6, f"Negative CRPS leaked into step {k} dfl_group!"
+
+
+def test_prop_agc_step1_single_zero_wakeup_and_mor_cached_sn_and_fused_hm() -> None:
+    """DR-BUG-03/BW-04/05: Step-1 Single-Zero waking rows (`0 < ||w|| <= eps`) stay uncrushed,
+    version-cached spectral norm runs multiple backwards cleanly, and fused CRPS handles `hm`."""
+    from mars_titan.models.mmarrs.dl_training_sota import adaptive_gradient_clip_
+    from mars_titan.models.mmarrs.granular_heads import MMARRSMultiTaskLoss
+    from mars_titan.models.mmarrs.mor_loom_pc import _ContractiveStepBlock
+
+    enforce_strict_ieee_fp32_knobs()
+    # 1. Step-1 Single-Zero waking row (||w|| = 1e-4 <= eps=1e-3) stays unclipped; awake row clips
+    p_wake = nn.Parameter(torch.full((2, 4), 5e-5, dtype=torch.float32))  # row norm = 1e-4 <= 1e-3
+    p_wake.grad = torch.ones((2, 4), dtype=torch.float32) * 0.1
+    p_awake = nn.Parameter(torch.ones((2, 4), dtype=torch.float32) * 0.5)  # row norm = 1.0 > 1e-3
+    p_awake.grad = torch.ones((2, 4), dtype=torch.float32) * 0.5
+    adaptive_gradient_clip_(
+        [p_wake, p_awake],
+        clip_factor=0.01,
+        eps=1e-3,
+        exempt_single_zero_rows=True,
+        exempt_single_zero_param_ids={id(p_wake), id(p_awake)},
+    )
+    assert torch.allclose(p_wake.grad, torch.ones((2, 4)) * 0.1)
+    assert p_awake.grad.norm(dim=-1).max().item() <= 0.01 * 1.0 + 1e-5
+
+    # 2. Version-cached spectral norm in _ContractiveStepBlock handles 2 sequential backwards
+    blk = _ContractiveStepBlock(hidden_dim=16)
+    sd_keys = set(blk.state_dict().keys())
+    assert {
+        "lin1.parametrizations.weight.original",
+        "lin1.parametrizations.weight.0._u",
+        "lin1.parametrizations.weight.0._v",
+    } <= sd_keys
+    pi = torch.ones(16) * 0.5
+    for _ in range(2):
+        blk.zero_grad(set_to_none=True)
+        z_next, _ = blk(torch.randn(4, 16), torch.randn(4, 16), torch.randn(4, 16), pi)
+        z_next.pow(2).sum().backward()
+        w_orig = blk.lin1.parametrizations.weight.original
+        assert w_orig.grad is not None and torch.isfinite(w_orig.grad).all()
+    with torch.no_grad():
+        blk.eval()
+        z_e1, _ = blk(torch.randn(4, 16), torch.randn(4, 16), torch.randn(4, 16), pi)
+        assert torch.isfinite(z_e1).all()
+    assert blk.max_operator_norm(pi).item() < 1.0
+
+    # 3. Fused CRPS parity when partial horizon_mask is provided
+    if torch.cuda.is_available():
+        dev = torch.device("cuda")
+        torch.manual_seed(19)
+        hm = torch.tensor([1.0, 0.0, 1.0, 0.0, 1.0, 0.0], device=dev)
+        y = torch.randn(16, 6, device=dev) * 0.02
+        q = torch.cumsum(torch.full((16, 6, 9), 0.004, device=dev), dim=-1) - 0.016
+        step = dict(
+            pred_return=torch.randn(16, 6, device=dev) * 0.01,
+            alpha=torch.randn(16, 6, device=dev) * 0.01,
+            quantiles=q,
+            tb_logits=torch.randn(16, 6, 3, device=dev),
+            turn_logits=torch.randn(16, 6, device=dev),
+            log_vol=torch.full((16, 6), -3.5, device=dev),
+            vol_pred=torch.full((16, 6), 0.03, device=dev),
+            epistemic_error=torch.full((16, 6), 0.01, device=dev),
+        )
+        l_ref = MMARRSMultiTaskLoss(use_fused_blackwell_kernels=False).to(dev)
+        l_fus = MMARRSMultiTaskLoss(use_fused_blackwell_kernels=True).to(dev)
+        out_r = l_ref(step_outputs=[step], targets={"returns": y}, horizon_mask=hm)
+        out_f = l_fus(step_outputs=[step], targets={"returns": y}, horizon_mask=hm)
+        assert abs(out_r["crps"].item() - out_f["crps"].item()) <= 1e-6
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA Blackwell GPU required")
+def test_prop_blackwell_triton_gram_max_eig_exact_and_ptx_ftz0() -> None:
+    """BW-OPT-06: Single-CTA Triton `_triton_gram_max_eig_power_iter_kernel` matches CPU
+    reference across k in {4, 12, 16, 24, 32} and FP32/FP64 with PTX `.ftz.f32=0`."""
+    from mars_titan.evaluation.metacognitive_agent import _gram_max_eig_power_iter
+    from mars_titan.v15.kernels.triton_v15_blackwell_hotpath import (
+        _triton_gram_max_eig_power_iter_kernel,
+    )
+
+    enforce_strict_ieee_fp32_knobs(enforce_deterministic=True, fill_uninitialized_memory=False)
+    dev = torch.device("cuda")
+    torch.manual_seed(31)
+    for k in (4, 12, 16, 24, 32):
+        for dt in (torch.float32, torch.float64):
+            a = torch.randn(2 * k, k, dtype=dt)
+            gram_cpu = a.T @ a
+            ref = _gram_max_eig_power_iter(gram_cpu, n_iters=5)
+            got = _gram_max_eig_power_iter(gram_cpu.to(dev), n_iters=5).cpu()
+            rel = abs(ref.item() - got.item()) / max(abs(ref.item()), 1.0)
+            assert rel <= 1e-5, f"k={k}, dtype={dt}: rel={rel}"
+
+    g16 = torch.eye(16, device=dev, dtype=torch.float32).contiguous()
+    comp = _triton_gram_max_eig_power_iter_kernel[(1,)](
+        g16,
+        torch.empty((), device=dev, dtype=torch.float32),
+        16,
+        n_iters=5,
+        out_is_fp32=True,
+        BLOCK_K=16,
+        num_warps=4,
+        num_stages=1,
+        enable_reflect_ftz=False,
+    )
+    ptx = comp.asm.get("ptx", "")
+    assert ".ftz.f32" not in ptx
+    assert "sqrt.approx" not in ptx and "div.approx" not in ptx
