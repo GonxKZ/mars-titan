@@ -985,8 +985,8 @@ def _extract_verified_session_day(raw_d: Any, *, split_name: str, key_name: str)
                 f"{key_name} dtype={raw_d.dtype}"
             )
         flat = raw_d.detach().reshape(-1)
-        dv_max = int(flat.max().item())
-        dv_min = int(flat.min().item())
+        t_min, t_max = torch.aminmax(flat)
+        dv_min, dv_max = (int(v) for v in torch.stack([t_min, t_max]).tolist())
         if dv_min < _MIN_VALID_EPOCH_DAY or dv_max >= PRE_2024_DAY_LIMIT:
             raise RuntimeError(
                 f"SEAL VIOLATION in {split_name}: {key_name}={dv_max} >= {PRE_2024_DAY_LIMIT}"
@@ -7029,7 +7029,21 @@ def run_super_champion_trial(
     )
     eff_sf_wu_wsd = 0 if (bool(use_wsd_bema_tail) and eff_wsd_total_steps is not None) else sf_wu
 
-    no_wd_roles = ("readout", "input_or_embed_decay", "router_decay", "router_no_decay")
+    # AdamC / Muon-SW split WD: keep non-zero readout weight decay in V15 native / Muon modes
+    # to eliminate post-epoch-15 quantile/alpha readout norm inflation (`rho = -0.9566` ECE bug).
+    no_wd_roles = (
+        ("input_or_embed_decay", "router_decay", "router_no_decay")
+        if (v15_native_mode or optimizer_mode == "muon_fp32_cwd")
+        else ("readout", "input_or_embed_decay", "router_decay", "router_no_decay")
+    )
+    eff_readout_lr_floor = (
+        max(1.0e-4, float(spec.base_lr) * 0.15)
+        if (v15_native_mode or optimizer_mode == "muon_fp32_cwd")
+        else None
+    )
+    eff_readout_wd = (
+        float(spec.weight_decay) if (v15_native_mode or optimizer_mode == "muon_fp32_cwd") else 0.0
+    )
     opt: torch.optim.Optimizer
     if optimizer_mode == "muon_fp32_cwd":
         eff_depth_mu = (
@@ -7061,6 +7075,8 @@ def run_super_champion_trial(
             wsd_total_steps=eff_wsd_total_steps,
             wsd_warmup_frac=float(wsd_warmup_frac),
             wsd_cooldown_frac=float(wsd_cooldown_frac),
+            readout_lr_floor=eff_readout_lr_floor,
+            readout_weight_decay=eff_readout_wd,
         )
     elif run_completedp:
         from mars_titan.models.mmarrs.dl_holistic_frontier_guards import (
@@ -7179,16 +7195,26 @@ def run_super_champion_trial(
         else None
     )
 
-    agc_params = _select_agc_params(model, spec.agc_mode)
+    # Protect V15 coupling & router parameters on F1-F3 when v15_native_mode is active
+    eff_agc_mode = (
+        "exclude_f4" if (bool(v15_native_mode) and spec.agc_mode == "all") else spec.agc_mode
+    )
+    agc_params = _select_agc_params(model, eff_agc_mode)
 
     loss_fn = MMARRSMultiTaskLoss(
         noic_pinball_twin=False,
         use_fused_blackwell_kernels=is_cuda,
         use_gaussian_rank_targets=True,
         w_stab_downside=0.05,
-        w_crps=float(spec.w_crps),
+        w_crps=max(float(spec.w_crps), 6.0) if bool(v15_native_mode) else float(spec.w_crps),
         w_churn=float(spec.w_churn),
         w_latent_cov=float(spec.w_latent_cov),
+        w_cq_brier=0.02 if bool(v15_native_mode) else 0.0,
+        w_cq_bce=0.01 if bool(v15_native_mode) else 0.0,
+        w_cq_winkler=0.01 if bool(v15_native_mode) else 0.0,
+        w_kurt_guard=0.01 if bool(v15_native_mode) else 0.0,
+        w_gp_stf=0.20 if bool(v15_native_mode) else 0.0,
+        w_fwd_inc=0.20 if bool(v15_native_mode) else 0.0,
     ).to(dev)
     famo_balancer: Any | None = None
     if loss_balancer_mode == "famo":
@@ -7197,7 +7223,9 @@ def run_super_champion_trial(
         else:
             from mars_titan.models.mmarrs.pareto_v12_sota import FinanceFAMO
 
-            famo_balancer = FinanceFAMO(n_tasks=2, device=dev, min_weight_floor=0.05)
+            famo_balancer = FinanceFAMO(
+                n_tasks=2, device=dev, min_weight_floor=0.05, normalize_scale=True
+            )
     pcgrad_project_fn: Any | None = None
     eff_pcgrad_kappa = float(dfl_pcgrad_kappa)
     if eff_pcgrad_kappa > 0.0:
@@ -7451,7 +7479,8 @@ def run_super_champion_trial(
                             uhh_step_out,
                             target_simple=uhh_tgt,
                             mask_valid=uhh_m,
-                            w_telescoping=0.25 if len(_u_pairs) == h_u else 0.0,
+                            w_pinball=0.0,
+                            w_telescoping=0.25 if len(_u_pairs) >= 2 else 0.0,
                             use_fused_kernel=(dev.type == "cuda"),
                             check_finite=False,
                             out_err_flag=uhh_err_flag_buf,
@@ -7621,16 +7650,28 @@ def run_super_champion_trial(
                     cur_asset_ids=cur_ids if float(spec.w_churn) > 0.0 else None,
                     prev_asset_ids=pa_ids_cur if float(spec.w_churn) > 0.0 else None,
                 )
-            crps_raw = ld.get("crps")
+            # Use exact loop-weighted `crps_deep` + proper distributional terms (`cq_twc`,
+            # `v15_uhh_proper_loss`) so `dfl_group = total - crps_group` has ZERO negative-CRPS
+            # gradient leakage across multi-loop deep supervision (`F1..F5`).
+            crps_raw = ld.get("crps_deep", ld.get("crps"))
             if isinstance(crps_raw, torch.Tensor):
                 crps_group = (float(getattr(lfn, "w_crps", spec.w_crps)) * crps_raw).float()
+                cq_t = ld.get("cq_twc")
+                if isinstance(cq_t, torch.Tensor):
+                    crps_group = crps_group + cq_t.float()
+                uhh_aux_t = aux.get("v15_uhh_proper_loss")
+                if isinstance(uhh_aux_t, torch.Tensor):
+                    crps_group = crps_group + uhh_aux_t.float()
                 dfl_group = (ld["total"].float() - crps_group).float()
             else:
                 crps_group = 0.5 * ld["total"].float()
                 dfl_group = ld["total"].float() - crps_group
+            famo_eff_w: torch.Tensor | None = None
             if famo_balancer is not None:
                 task_vec = torch.stack([crps_group, dfl_group])
                 s_loss = famo_balancer.combine_losses(task_vec)
+                if hasattr(famo_balancer, "effective_weights"):
+                    famo_eff_w = famo_balancer.effective_weights(task_vec)
                 tv_det = task_vec.detach()
                 if idx_c == 0 or chunk_famo_holder[0] is None:
                     chunk_famo_holder[0] = tv_det
@@ -7653,15 +7694,21 @@ def run_super_champion_trial(
                 if g_c_opt is not None and g_d_opt is not None:
                     g_c_d = g_c_opt.detach()
                     g_d_d = g_d_opt.detach()
-                    g_proj = pcgrad_project_fn(
-                        g_c_d, g_d_d, gamma_dfl=1.0, kappa=eff_pcgrad_kappa
-                    ).detach()
-                    if famo_balancer is not None:
-                        g_s_opt = torch.autograd.grad(
-                            s_loss, fh_t, retain_graph=True, allow_unused=True
-                        )[0]
-                        g_base = g_s_opt.detach() if g_s_opt is not None else (g_c_d + g_d_d)
+                    # Unified FAMO + PCGrad via exact analytical chain rule (0 3rd autograd pass):
+                    # backbone and heads share identical task weights `(w_c, w_d)`.
+                    if famo_eff_w is not None:
+                        w_c_eff = famo_eff_w[0].to(dtype=g_c_d.dtype)
+                        w_d_eff = famo_eff_w[1].to(dtype=g_d_d.dtype)
+                        g_c_w = w_c_eff * g_c_d
+                        g_d_w = w_d_eff * g_d_d
+                        g_proj = pcgrad_project_fn(
+                            g_c_w, g_d_w, gamma_dfl=1.0, kappa=eff_pcgrad_kappa
+                        ).detach()
+                        g_base = g_c_w + g_d_w
                     else:
+                        g_proj = pcgrad_project_fn(
+                            g_c_d, g_d_d, gamma_dfl=1.0, kappa=eff_pcgrad_kappa
+                        ).detach()
                         g_base = g_c_d + g_d_d
                     g_delta = (g_proj - g_base).detach()
                     # Zero-forward-shift straight-through gradient replacement on final_hidden
@@ -7971,7 +8018,7 @@ def run_super_champion_trial(
                 loss_1 = loss_1.detach()
                 if agc_params is not None:
                     _apply_train_loop_agc_(
-                        model, agc_mode=spec.agc_mode, agc_params=agc_params, clip_factor=0.01
+                        model, agc_mode=eff_agc_mode, agc_params=agc_params, clip_factor=0.01
                     )
                 gn_t = torch.nn.utils.clip_grad_norm_(
                     model.parameters(), max_norm=2.0, error_if_nonfinite=False
@@ -8021,7 +8068,7 @@ def run_super_champion_trial(
                             if agc_params is not None:
                                 _apply_train_loop_agc_(
                                     model,
-                                    agc_mode=spec.agc_mode,
+                                    agc_mode=eff_agc_mode,
                                     agc_params=agc_params,
                                     clip_factor=0.01,
                                 )
@@ -13905,7 +13952,7 @@ def build_v15_native_bundle(
         "hidden_dim": d_eff,
         "n_horizons": int(n_horizons),
         "family_id": fam_str,
-        "famo": FinanceFAMO(n_tasks=2, device=dev, min_weight_floor=0.05),
+        "famo": FinanceFAMO(n_tasks=2, device=dev, min_weight_floor=0.05, normalize_scale=True),
         "pcgrad_fn": pcgrad_h_space_project,
         "fe2_revin_fn": apply_fe2_scale_only_causal_revin,
         "fe3_qis_cov_fn": compute_fe3_devolatilized_qis_cov,

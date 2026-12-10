@@ -40,7 +40,15 @@ AGENT_VARIATIONS = (
 
 
 def _gram_max_eig_power_iter(gram: torch.Tensor, n_iters: int = 5) -> torch.Tensor:
-    """Estima/acota superiormente `lambda_max(B^T B)` en 5 iters puras sin cuSOLVER ni syncs."""
+    """Estima/acota superiormente `lambda_max(B^T B)` en 1 CTA Triton (CUDA) o PyTorch sin syncs."""
+    if gram.device.type == "cuda":
+        from mars_titan.v15.kernels.triton_v15_blackwell_hotpath import (
+            fused_gram_max_eig_power_iter_cuda,
+        )
+
+        fused = fused_gram_max_eig_power_iter_cuda(gram, n_iters=int(n_iters))
+        if fused is not None:
+            return fused
     k = gram.shape[0]
     g = gram.detach()
     idx = torch.arange(1, k + 1, device=g.device, dtype=g.dtype)
@@ -924,9 +932,7 @@ def align_weights_by_asset_ids(
 ) -> tuple[np.ndarray, float]:
     """Alinea `w_prev` por `asset_id` canónico (cero para IPOs) y calcula liquidación de bajas."""
     curr_ids = np.asarray(current_asset_ids)
-    curr_keys = [
-        x.item() if isinstance(x, np.generic) else x for x in curr_ids.tolist()
-    ]
+    curr_keys = [x.item() if isinstance(x, np.generic) else x for x in curr_ids.tolist()]
     w_aligned = np.array(
         [float(prev_weights_by_id.get(aid, 0.0)) for aid in curr_keys],
         dtype=np.float64,
@@ -1152,9 +1158,7 @@ class ConvexPortfolioOptimizerPPlus:
             b_mat = None
             lip = self.risk_aversion * var_diag.max().clamp_min(1e-8)
             if exposures is not None and self.factor_penalty > 0.0 and exposures.shape[-1] > 0:
-                b_raw = torch.nan_to_num(
-                    exposures.to(device=device, dtype=torch.float32), nan=0.0
-                )
+                b_raw = torch.nan_to_num(exposures.to(device=device, dtype=torch.float32), nan=0.0)
                 if b_raw.ndim == 1:
                     b_raw = b_raw.unsqueeze(-1)
                 # Columnas centradas con norma L2 unitaria (0 host syncs, lip O(1) en N=2600)
@@ -1228,9 +1232,7 @@ class DifferentiablePortfolioLayer(nn.Module):
         if n < 2:
             return torch.zeros_like(mu)
 
-        calc_dtype = (
-            torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
-        )
+        calc_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
         with torch.amp.autocast(device_type=device.type, enabled=False):
             mu_c = mu.to(dtype=calc_dtype)
             var_diag = (
@@ -1347,9 +1349,7 @@ class MetacognitiveGovernor:
         self.signal_scale_ref = max(float(signal_scale_ref), 1e-6)
 
         self._weights_tensor_cache: dict[torch.device, torch.Tensor] = {}
-        self._specialist_weights = np.full(
-            n_specialists, 1.0 / n_specialists, dtype=np.float64
-        )
+        self._specialist_weights = np.full(n_specialists, 1.0 / n_specialists, dtype=np.float64)
         self.ewma_ic = np.zeros(n_specialists, dtype=np.float64)
         self.peak_ic = np.zeros(n_specialists, dtype=np.float64)
         self.cusum_stat = np.zeros(n_specialists, dtype=np.float64)
@@ -1453,9 +1453,7 @@ class MetacognitiveGovernor:
 
         if self.scale_by_signal:
             sig_rms = torch.sqrt((fused * fused).mean().clamp_min(1e-12))
-            rel_scale: torch.Tensor | float = torch.clamp(
-                sig_rms / self.signal_scale_ref, max=1.0
-            )
+            rel_scale: torch.Tensor | float = torch.clamp(sig_rms / self.signal_scale_ref, max=1.0)
         else:
             rel_scale = 1.0
 
@@ -1638,9 +1636,7 @@ def run_agent_variation(
         net1_list.append(g - l1_cost * to)
         w_prev = wt
         if ids_seg is not None:
-            curr_keys = [
-                x.item() if isinstance(x, np.generic) else x for x in ids_seg.tolist()
-            ]
+            curr_keys = [x.item() if isinstance(x, np.generic) else x for x in ids_seg.tolist()]
             prev_w_by_id = {aid: float(w_val) for aid, w_val in zip(curr_keys, wt, strict=True)}
 
         # Encolar ICs para madurar estrictamente en `s_idx + horizon_sessions`

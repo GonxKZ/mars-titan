@@ -1225,6 +1225,12 @@ class MMARRSMultiTaskLoss(nn.Module):
         w_supcon: float = 0.0,
         w_polar_cal: float = 1.0,
         w_churn: float = 0.0,
+        w_cq_brier: float = 0.0,
+        w_cq_bce: float = 0.0,
+        w_cq_winkler: float = 0.0,
+        w_kurt_guard: float = 0.0,
+        w_gp_stf: float = 0.0,
+        w_fwd_inc: float = 0.0,
     ) -> None:
         super().__init__()
         self.horizons = horizons
@@ -1257,6 +1263,22 @@ class MMARRSMultiTaskLoss(nn.Module):
         self.w_supcon = float(w_supcon)
         self.w_polar_cal = float(w_polar_cal)
         self.w_churn = float(w_churn)
+        self.w_cq_brier = float(w_cq_brier)
+        self.w_cq_bce = float(w_cq_bce)
+        self.w_cq_winkler = float(w_cq_winkler)
+        self.w_kurt_guard = 0.0 if self.noic_pinball_twin else float(w_kurt_guard)
+        self.w_gp_stf = 0.0 if self.noic_pinball_twin else float(w_gp_stf)
+        self.w_fwd_inc = float(w_fwd_inc)
+        self._cq_dual_state: nn.Module | None = None
+        if (
+            self.w_cq_brier > 0.0
+            or self.w_cq_bce > 0.0
+            or self.w_cq_winkler > 0.0
+            or self.w_kurt_guard > 0.0
+        ):
+            from mars_titan.v15.tier_b.v15_cq_twc_and_gp_stf import CausalPrimalDualWinklerState
+
+            self._cq_dual_state = CausalPrimalDualWinklerState()
         self.portfolio_layer = DifferentiablePortfolioLayer(
             steps=6, risk_aversion=2.0, factor_penalty=8.0, l1_cost=l1_cost, gross_limit=1.0
         )
@@ -1897,8 +1919,10 @@ class MMARRSMultiTaskLoss(nn.Module):
             loss_listnet_tail = torch.zeros((), device=device, dtype=dtype)
 
         # 2) Pinball / CRPS discreto sobre los 9 cuantiles (kernel Blackwell fusionado P0-7 + #187)
+        # Note: `q_h_safe`, `y_h_safe`, and `_reduce_elem(..., cell_valid)` already apply
+        # `horizon_mask` (`hm_bool`) exactly, so fused Triton K3-CRPS runs even when `hm` is set!
         q_h_safe = torch.where(cell_valid.unsqueeze(-1), q_h, torch.zeros_like(q_h))
-        if self.use_fused_blackwell_kernels and hm is None:
+        if self.use_fused_blackwell_kernels:
             crps_el = fused_pinball_crps_loss(
                 q_h_safe,
                 y_h_safe,
@@ -2103,6 +2127,7 @@ class MMARRSMultiTaskLoss(nn.Module):
             )
         last_parts: dict[str, torch.Tensor] = {}
         deep_total = torch.zeros((), device=device, dtype=dtype)
+        deep_crps = torch.zeros((), device=device, dtype=dtype)
         for wk, pred_k in zip(weights, step_outputs, strict=True):
             parts = self._step_loss(
                 pred_k,
@@ -2112,7 +2137,9 @@ class MMARRSMultiTaskLoss(nn.Module):
                 liquidity_weights=liquidity_weights,
                 fm8_partition_ids=fm8_partition_ids,
             )
-            deep_total = deep_total + (wk / w_sum) * parts["total"]
+            w_frac = wk / w_sum
+            deep_total = deep_total + w_frac * parts["total"]
+            deep_crps = deep_crps + w_frac * parts["crps"]
             last_parts = parts
 
         final_pred = step_outputs[-1]
@@ -2415,6 +2442,80 @@ class MMARRSMultiTaskLoss(nn.Module):
                 if aux_val is not None:
                     loss_aux = loss_aux + aux_val.to(device=device, dtype=dtype)
 
+        # Own Innovation #1: `CQ-TWC` (strictly proper Dirac-0 Brier/BCE + Causal Primal-Dual
+        # Winkler Barrier + `STRATA` one-sided excess-kurtosis guard, pure IEEE FP64)
+        loss_cq_twc = torch.zeros_like(deep_total)
+        cq_prob_up: torch.Tensor | None = None
+        if (
+            self.w_cq_brier > 0.0
+            or self.w_cq_bce > 0.0
+            or self.w_cq_winkler > 0.0
+            or self.w_kurt_guard > 0.0
+        ):
+            from mars_titan.v15.tier_b.v15_cq_twc_and_gp_stf import cq_twc_proper_loss_fp64
+
+            y_cq = y_ret if y_ret.ndim == 2 else y_ret.unsqueeze(-1)
+            n_h_cq = min(int(y_cq.shape[-1]), int(final_pred["quantiles"].shape[1]))
+            hm_cq = (
+                (horizon_mask.to(device=device).reshape(-1)[:n_h_cq] > 0.5).unsqueeze(0)
+                if horizon_mask is not None
+                else None
+            )
+            a_cq = (
+                final_pred["alpha_u"][:, :n_h_cq]
+                if "alpha_u" in final_pred
+                else final_pred["alpha"][:, :n_h_cq]
+            )
+            cq_res = cq_twc_proper_loss_fp64(
+                final_pred["quantiles"][:, :n_h_cq, :],
+                y_cq[:, :n_h_cq],
+                self.taus.reshape(-1),
+                valid_mask=hm_cq,
+                w_brier=self.w_cq_brier,
+                w_bce=self.w_cq_bce,
+                w_winkler=self.w_cq_winkler,
+                w_kurt_guard=self.w_kurt_guard,
+                alpha_pred=a_cq,
+                dual_state=self._cq_dual_state,  # type: ignore[arg-type]
+                update_dual_state=bool(self.training),
+                fm8_p_safe=fm8_p_safe,
+                fm8_valid_p=fm8_valid_p,
+                out_dtype=dtype,
+            )
+            loss_cq_twc = cq_res["total"]
+            cq_prob_up = cq_res["prob_up"]
+
+        # Own Innovation #2: `GP-STF` (Gârleanu–Pedersen Infinite-Horizon Riccati Term-Structure
+        # Aim 2x-Cost Net Sharpe + Observed Forward-Increment Huber, pure IEEE FP64)
+        loss_gp_stf = torch.zeros_like(deep_total)
+        loss_fwd_inc = torch.zeros_like(deep_total)
+        if self.w_gp_stf > 0.0 or self.w_fwd_inc > 0.0:
+            from mars_titan.v15.tier_b.v15_cq_twc_and_gp_stf import (
+                gp_stf_riccati_portfolio_and_loss_fp64,
+            )
+
+            y_gp = y_ret if y_ret.ndim == 2 else y_ret.unsqueeze(-1)
+            a_gp = (
+                final_pred["alpha_cal_for_pplus"]
+                if "alpha_cal_for_pplus" in final_pred
+                else final_pred["alpha"]
+            )
+            gp_res = gp_stf_riccati_portfolio_and_loss_fp64(
+                a_gp,
+                asset_vol,
+                y_gp,
+                horizons=self.horizons,
+                pred_return_mh=final_pred["pred_return"],
+                w_prev=w_prev,
+                l1_cost=float(self.l1_cost),
+                horizon_mask=horizon_mask,
+                fm8_p_safe=fm8_p_safe,
+                fm8_valid_p=fm8_valid_p,
+                out_dtype=dtype,
+            )
+            loss_gp_stf = gp_res["loss_gp_sharpe_2x"]
+            loss_fwd_inc = gp_res["loss_fwd_inc"]
+
         total = (
             deep_total
             + self.w_energy * loss_energy
@@ -2424,9 +2525,12 @@ class MMARRSMultiTaskLoss(nn.Module):
             + self.w_latent_cov * loss_latent_cov
             + self.w_supcon * loss_supcon
             + loss_churn
+            + loss_cq_twc
+            + self.w_gp_stf * loss_gp_stf
+            + self.w_fwd_inc * loss_fwd_inc
             + loss_aux
         )
-        return dict(
+        out_dict = dict(
             total=total,
             deep_supervision=deep_total,
             ic=last_parts["ic"],
@@ -2439,6 +2543,10 @@ class MMARRSMultiTaskLoss(nn.Module):
             ema_ic=ema_ic_det.detach(),
             stab_downside=loss_stab_downside,
             crps=last_parts["crps"],
+            crps_deep=deep_crps,
+            cq_twc=loss_cq_twc,
+            gp_stf=loss_gp_stf,
+            fwd_inc=loss_fwd_inc,
             tb=last_parts["tb"],
             energy=loss_energy,
             sharpe_turnover=loss_sharpe,
@@ -2446,3 +2554,6 @@ class MMARRSMultiTaskLoss(nn.Module):
             aux=loss_aux,
             portfolio_weights=w_t.detach(),
         )
+        if cq_prob_up is not None:
+            out_dict["cq_prob_up"] = cq_prob_up.detach()
+        return out_dict
