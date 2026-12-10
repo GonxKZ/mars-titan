@@ -7452,7 +7452,7 @@ def run_super_champion_trial(
                             target_simple=uhh_tgt,
                             mask_valid=uhh_m,
                             w_telescoping=0.25 if len(_u_pairs) == h_u else 0.0,
-                            use_fused_kernel=False,
+                            use_fused_kernel=(dev.type == "cuda"),
                             check_finite=False,
                             out_err_flag=uhh_err_flag_buf,
                         )
@@ -13873,7 +13873,11 @@ def build_v15_native_bundle(
     uhh_horizons = int(n_horizons) if int(n_horizons) in (10, 12) else 10
     v15_organs: dict[str, nn.Module] = {
         "unified_horizon_head": UnifiedHorizonHead(
-            UnifiedHorizonHeadConfig(hidden_dim=d_eff, n_horizons=uhh_horizons)
+            UnifiedHorizonHeadConfig(
+                hidden_dim=d_eff,
+                n_horizons=uhh_horizons,
+                use_gaussian_gap_init=True,
+            )
         ).to(dev),
         "era_adapter": DatasetEraAdapter(
             DatasetEraAdapterConfig(dataset_era=DatasetEra.DATASET_1926, hidden_dim=d_eff)

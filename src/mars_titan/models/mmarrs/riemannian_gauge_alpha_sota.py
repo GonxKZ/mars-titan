@@ -159,7 +159,8 @@ def _no_autocast(device: torch.device):
 
 def _sanitize(x: Tensor, fill: float = 0.0, clip: float | None = None) -> Tensor:
     """Branchless IEEE-754 finite pre-mask preventing NaN/Inf forward & backward leaks."""
-    out = torch.where(torch.isfinite(x), x, torch.full_like(x, float(fill)))
+    f = float(fill)
+    out = torch.nan_to_num(x, nan=f, posinf=f, neginf=f)
     if clip is not None:
         c = float(clip)
         out = out.clamp(-c, c)
@@ -684,6 +685,14 @@ class CausalFisherMetricTransport(nn.Module):
            FP32-ULP shift on projected indefinite matrices when `target_dtype == torch.float32`.
         """
         out_dt = s_mat.dtype if target_dtype is None else target_dtype
+        if s_mat.device.type == "cuda" and s_mat.ndim == 2 and int(s_mat.shape[-1]) <= 32:
+            from mars_titan.v15.kernels.triton_v15_blackwell_hotpath import fused_cap_psd_cov_fp64
+
+            fused_res = fused_cap_psd_cov_fp64(
+                s_mat, max_var_per_dim=max_var_per_dim, target_dtype=out_dt
+            )
+            if fused_res is not None:
+                return fused_res
         s_c = _sanitize(s_mat, 0.0).to(dtype=torch.float64)
         s_max = s_c.abs().amax().clamp_min(1.0)
         s_u = s_c / s_max
