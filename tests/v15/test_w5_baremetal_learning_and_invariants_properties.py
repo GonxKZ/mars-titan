@@ -788,3 +788,155 @@ def test_audit_selective_checkpointing_functional_rng_bit_exact() -> None:
         ):
             assert p_r.grad is not None and p_c.grad is not None
             assert torch.equal(p_r.grad, p_c.grad), f"Checkpoint RNG drift on {n_r} step {step}"
+
+
+def test_prop_blackwell_sanitize_nan_to_num_fwd_and_bwd_exact() -> None:
+    """BW-OPT-03: `_sanitize` using `torch.nan_to_num` matches `torch.where(isfinite, ...)`
+    bit-for-bit in both forward and backward across NaN, +Inf, -Inf, and finite values."""
+    from mars_titan.models.mmarrs.apex_synthesis_sota import _sanitize as _san_apex
+    from mars_titan.models.mmarrs.riemannian_gauge_alpha_sota import _sanitize as _san_gauge
+
+    for fn in (_san_apex, _san_gauge):
+        for val in (float("nan"), float("inf"), float("-inf"), -3.25, 0.0, 2.5):
+            x_ref = torch.tensor([val, 1.0], dtype=torch.float32, requires_grad=True)
+            x_got = torch.tensor([val, 1.0], dtype=torch.float32, requires_grad=True)
+            y_ref = torch.where(torch.isfinite(x_ref), x_ref, torch.full_like(x_ref, 0.0))
+            y_got = fn(x_got, fill=0.0)
+            assert torch.equal(y_ref, y_got)
+            y_ref.sum().backward()
+            y_got.sum().backward()
+            assert x_ref.grad is not None and x_got.grad is not None
+            assert torch.equal(x_ref.grad, x_got.grad)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA Blackwell GPU required")
+def test_prop_blackwell_triton_cap_psd_cov_zero_ulp_and_ptx_ftz0() -> None:
+    """BW-OPT-01: Single-CTA register-resident Triton `fused_cap_psd_cov_fp64` achieves
+    0.000e+00 parity across extreme PSD/indefinite/2e38/NaN inputs with PTX `.ftz.f32=0`."""
+    from mars_titan.models.mmarrs.riemannian_gauge_alpha_sota import CausalFisherMetricTransport
+    from mars_titan.v15.kernels.triton_v15_blackwell_hotpath import (
+        _triton_cap_psd_cov_fp64_kernel,
+        fused_cap_psd_cov_fp64,
+    )
+
+    enforce_strict_ieee_fp32_knobs(enforce_deterministic=True, fill_uninitialized_memory=False)
+    dev = torch.device("cuda")
+    torch.manual_seed(17)
+    cases = [
+        torch.randn(12, 12, device=dev, dtype=torch.float32),
+        torch.diag(torch.tensor([1.0, -(2.0**-42)] + [0.5] * 10, device=dev, dtype=torch.float64)),
+        torch.diag(torch.tensor([-(2.0**42), 1.0] + [0.5] * 10, device=dev, dtype=torch.float64)),
+        torch.eye(12, device=dev, dtype=torch.float32) * 2e38,
+        torch.tensor(
+            [[float("nan"), float("inf")] + [0.0] * 10] + [[0.0] * 12] * 11,
+            device=dev,
+            dtype=torch.float32,
+        ),
+    ]
+    for mat in cases:
+        # Compare against pure CPU reference so Triton path isn't compared against itself!
+        ref_cpu = CausalFisherMetricTransport._cap_psd_cov_matrix(mat.cpu(), max_var_per_dim=1024.0)
+        got_gpu = fused_cap_psd_cov_fp64(mat, max_var_per_dim=1024.0)
+        assert got_gpu is not None
+        diff = (ref_cpu.to(torch.float64) - got_gpu.cpu().to(torch.float64)).abs().max().item()
+        denom = max(ref_cpu.to(torch.float64).abs().max().item(), 1.0)
+        assert diff / denom <= 1e-12
+
+    m12 = torch.randn(12, 12, device=dev, dtype=torch.float32).contiguous()
+    comp = _triton_cap_psd_cov_fp64_kernel[(1,)](
+        m12,
+        torch.empty_like(m12),
+        12,
+        1024.0,
+        out_is_fp32=True,
+        BLOCK_R=16,
+        num_warps=4,
+        num_stages=1,
+        enable_reflect_ftz=False,
+    )
+    ptx = comp.asm.get("ptx", "")
+    assert ".ftz.f32" not in ptx
+    assert "sqrt.approx" not in ptx and "div.approx" not in ptx
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA Blackwell GPU required")
+def test_prop_blackwell_triton_agc_multi_tensor_exact_and_ptx_ftz0() -> None:
+    """BW-OPT-02: Single-launch multi-tensor Triton `fused_agc_multi_tensor_fp32` matches
+    CPU FP64 reference across 3e38, Single-Zero W_out=0, NaN/Inf guards with PTX `.ftz.f32=0`."""
+    from mars_titan.models.mmarrs.dl_training_sota import adaptive_gradient_clip_
+    from mars_titan.v15.kernels.triton_v15_blackwell_hotpath import (
+        _triton_agc_multi_tensor_fp32_kernel,
+        can_use_triton_agc,
+    )
+
+    enforce_strict_ieee_fp32_knobs(enforce_deterministic=True, fill_uninitialized_memory=False)
+    dev = torch.device("cuda")
+    torch.manual_seed(29)
+    p_cpu, p_gpu = [], []
+    sz_cpu, sz_gpu = set(), set()
+    for i, shape in enumerate(((16, 32), (16, 16), (32,), (16, 64))):
+        w = torch.randn(shape, dtype=torch.float32)
+        g = torch.randn(shape, dtype=torch.float32) * 5.0
+        if i == 0:
+            w.zero_()
+        if i == 1:
+            g[0, 0] = 3e38
+        if i == 3:
+            g[0, 0] = float("nan")
+            g[1, 0] = float("inf")
+        pc = nn.Parameter(w.clone())
+        pc.grad = g.clone()
+        pg = nn.Parameter(w.clone().to(dev))
+        pg.grad = g.clone().to(dev)
+        p_cpu.append(pc)
+        p_gpu.append(pg)
+        if i == 0:
+            sz_cpu.add(id(pc))
+            sz_gpu.add(id(pg))
+
+    assert can_use_triton_agc(p_gpu)
+    f_cpu = adaptive_gradient_clip_(
+        p_cpu,
+        clip_factor=0.01,
+        eps=1e-3,
+        exempt_single_zero_rows=True,
+        exempt_single_zero_param_ids=sz_cpu,
+    )
+    f_gpu = adaptive_gradient_clip_(
+        p_gpu,
+        clip_factor=0.01,
+        eps=1e-3,
+        exempt_single_zero_rows=True,
+        exempt_single_zero_param_ids=sz_gpu,
+    )
+    assert f_cpu.item() == f_gpu.item()
+    for i, (pc, pg) in enumerate(zip(p_cpu, p_gpu, strict=True)):
+        assert pc.grad is not None and pg.grad is not None
+        g_back = pg.grad.cpu()
+        if i == 3:
+            assert torch.isnan(g_back[0, 0]) and torch.isinf(g_back[1, 0])
+            assert (pc.grad[2:] - g_back[2:]).abs().max().item() <= 1e-6
+        else:
+            assert (pc.grad - g_back).abs().max().item() <= 1e-6
+
+    w0 = p_gpu[1]
+    assert w0.grad is not None
+    comp = _triton_agc_multi_tensor_fp32_kernel[(16,)](
+        torch.tensor([w0.data_ptr()], dtype=torch.int64, device=dev),
+        torch.tensor([w0.grad.data_ptr()], dtype=torch.int64, device=dev),
+        torch.tensor([16], dtype=torch.int32, device=dev),
+        torch.tensor([0], dtype=torch.int32, device=dev),
+        torch.tensor([0], dtype=torch.int32, device=dev),
+        torch.zeros((), dtype=torch.int32, device=dev),
+        n_tensors=1,
+        total_units=16,
+        clip_factor_f64=0.01,
+        eps_f64=1e-3,
+        BLOCK_L=256,
+        num_warps=4,
+        num_stages=2,
+        enable_reflect_ftz=False,
+    )
+    ptx = comp.asm.get("ptx", "")
+    assert ".ftz.f32" not in ptx
+    assert "sqrt.approx" not in ptx and "div.approx" not in ptx

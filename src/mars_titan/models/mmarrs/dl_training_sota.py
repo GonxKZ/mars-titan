@@ -1767,6 +1767,29 @@ def adaptive_gradient_clip_(
     units_total = 0
 
     for (dev, _calc_dt), plist in buckets.items():
+        if dev.type == "cuda":
+            from mars_titan.v15.kernels.triton_v15_blackwell_hotpath import (
+                can_use_triton_agc,
+                fused_agc_multi_tensor_fp32,
+            )
+
+            if can_use_triton_agc(plist):
+                bucket_clipped, b_units = fused_agc_multi_tensor_fp32(
+                    plist,
+                    clip_factor=float(clip_factor),
+                    eps=float(eps),
+                    sz_ids=set(sz_ids),
+                    exempt_single_zero_rows=bool(exempt_single_zero_rows),
+                )
+                units_total += b_units
+                if clipped_units_total is None:
+                    clipped_units_total = bucket_clipped
+                else:
+                    clipped_units_total = clipped_units_total + bucket_clipped.to(
+                        device=clipped_units_total.device
+                    )
+                continue
+
         raw_grads = [p.grad for p in plist if p.grad is not None]
 
         # Overflow-safe per-unit L2 norms in FP64 with scale normalization (P2-B6P2B-2):

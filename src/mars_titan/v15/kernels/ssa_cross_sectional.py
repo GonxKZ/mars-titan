@@ -1587,12 +1587,16 @@ class CrossSectionalSSA(nn.Module):
             return out_empty
 
         # Group deterministically by sorted unique (market_id, instrument_type) keys.
-        v_mkts = mkts[valid_indices].tolist()
-        v_insts = insts[valid_indices].tolist()
+        # Single batched D2H transfer (1 sync vs N+2 .item() syncs per session; 0-ULP exact).
+        v_mkts, v_insts, v_idx_list = (
+            torch.stack([mkts[valid_indices], insts[valid_indices], valid_indices], dim=0)
+            .cpu()
+            .tolist()
+        )
         part_buckets: dict[tuple[int, int], list[int]] = {}
-        for pos_i, (m_val, inst_val) in enumerate(zip(v_mkts, v_insts, strict=True)):
+        for m_val, inst_val, orig_i in zip(v_mkts, v_insts, v_idx_list, strict=True):
             key = (int(m_val), int(inst_val))
-            part_buckets.setdefault(key, []).append(int(valid_indices[pos_i].item()))
+            part_buckets.setdefault(key, []).append(int(orig_i))
 
         # Scatter disjoint partition outputs in FP64 (autograd-clean via index_copy) before final
         # residual addition -> FP32 (Pass 11B P1-1: prevents premature FP32 saturation!).

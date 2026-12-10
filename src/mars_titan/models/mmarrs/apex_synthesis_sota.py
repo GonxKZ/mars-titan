@@ -261,7 +261,8 @@ def _no_autocast(device: torch.device):
 
 
 def _sanitize(x: Tensor, fill: float = 0.0, clip: float | None = None) -> Tensor:
-    out = torch.where(torch.isfinite(x), x, torch.full_like(x, float(fill)))
+    f = float(fill)
+    out = torch.nan_to_num(x, nan=f, posinf=f, neginf=f)
     if clip is not None:
         c = float(clip)
         out = out.clamp(-c, c)
