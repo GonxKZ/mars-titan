@@ -106,36 +106,49 @@ def coherent_prob_up_from_quantiles_fp64(
         x_lo = torch.gather(x_view, dim=-1, index=j_unsq).squeeze(-1)
         x_hi = torch.gather(x_view, dim=-1, index=jp1_unsq).squeeze(-1)
 
-        # Interior piecewise-linear probit interpolation
-        dq_int = (q_hi - q_lo).clamp_min(float(eps))
-        frac_int = ((-q_lo) / dq_int).clamp(min=0.0, max=1.0)
-        z_int = x_lo + frac_int * (x_hi - x_lo)
-
-        # Smooth positive tail extrapolation outside [q_0, q_{K-1}]
+        # Scale-relative epsilon so positive scale invariance `p_up(c*q) == p_up(q)` holds down to
+        # tiny scales (`1e-6 * q`), while collapsed all-zero quantiles (`q_first == q_last == 0`)
+        # return exact neutral `z0 = 0.0` (`p_up = 0.50 * (1 - p_ruin)`).
         q_first = q_safe[..., 0]
         q_second = q_safe[..., 1]
         q_prev_last = q_safe[..., k_q - 2]
         q_last = q_safe[..., k_q - 1]
+        q_span = (q_last - q_first).abs()
+        eps_rel = (float(eps) * q_span).clamp_min(1e-30)
 
+        # Interior piecewise-linear probit interpolation
+        dq_int = torch.maximum(q_hi - q_lo, eps_rel)
+        frac_int = ((-q_lo) / dq_int).clamp(min=0.0, max=1.0)
+        z_int = x_lo + frac_int * (x_hi - x_lo)
+
+        # Smooth positive tail extrapolation outside [q_0, q_{K-1}]
         dx_l = (x_knots[1] - x_knots[0]).clamp_min(1e-6)
         dx_r = (x_knots[k_q - 1] - x_knots[k_q - 2]).clamp_min(1e-6)
-        sigma_l = ((q_second - q_first) / dx_l).clamp_min(float(eps))
-        sigma_r = ((q_last - q_prev_last) / dx_r).clamp_min(float(eps))
+        sigma_l = torch.maximum((q_second - q_first) / dx_l, eps_rel)
+        sigma_r = torch.maximum((q_last - q_prev_last) / dx_r, eps_rel)
 
         z_left = x_knots[0] - (q_first / sigma_l)
         z_right = x_knots[k_q - 1] + ((-q_last) / sigma_r)
 
+        collapsed_zero = (q_span <= 1e-30) & (q_first.abs() <= 1e-30)
         below_q0 = n_le_zero == 0  # 0 < q_0 (entire bulk strictly positive)
         above_qk = n_le_zero >= k_q  # 0 >= q_{K-1} (entire bulk non-positive)
-        z0 = torch.where(below_q0, z_left, torch.where(above_qk, z_right, z_int))
+        z0 = torch.where(
+            collapsed_zero,
+            torch.zeros_like(z_int),
+            torch.where(below_q0, z_left, torch.where(above_qk, z_right, z_int)),
+        )
         z0 = z0.clamp(min=-12.0, max=12.0)
 
         u0 = 0.5 * (1.0 + torch.erf(z0 * _INV_SQRT2))
         p_up = 1.0 - u0
         if p_ruin is not None:
             _assert_ieee_fp32_or_fp64(p_ruin, "p_ruin")
-            pr64 = p_ruin.to(device=q64.device, dtype=torch.float64).clamp(min=0.0, max=1.0 - 1e-6)
-            p_up = (1.0 - pr64) * p_up
+            pr64 = p_ruin.to(device=q64.device, dtype=torch.float64)
+            pr64_safe = torch.where(torch.isfinite(pr64), pr64, torch.zeros_like(pr64)).clamp(
+                min=0.0, max=1.0 - 1e-6
+            )
+            p_up = (1.0 - pr64_safe) * p_up
         return p_up.clamp(min=1e-6, max=1.0 - 1e-6)
 
 
@@ -307,8 +320,13 @@ def one_sided_excess_kurtosis_guard_fp64(
             kurt_b = m4_b / cnt_b.clamp_min(1.0)
             ok_b = cnt_b >= 4.0
             pen_b = torch.where(ok_b, F.relu(kurt_b - 3.0), torch.zeros_like(kurt_b))
-            n_ok = ok_b.to(dtype=torch.float64).sum().clamp_min(1.0)
-            return pen_b.sum() / n_ok
+            # Strict FM-8 isolation: average active horizons WITHIN each bucket independently,
+            # then SUM across buckets (0.000e+00 cross-market gradient bleed!).
+            h_ok_b = ok_b.to(dtype=torch.float64).sum(dim=-1)  # [128]
+            bucket_mean = torch.where(
+                h_ok_b > 0.0, pen_b.sum(dim=-1) / h_ok_b.clamp_min(1.0), torch.zeros_like(h_ok_b)
+            )
+            return bucket_mean.sum()
 
         vf = v_eff.to(dtype=torch.float64)
         cnt_h = vf.sum(dim=0, keepdim=True)  # [1, H]
@@ -352,6 +370,8 @@ def cq_twc_proper_loss_fp64(
         if y64.ndim == 1:
             y64 = y64.unsqueeze(-1)
         v_nh = torch.isfinite(y64) & torch.isfinite(q64).all(dim=-1)
+        if p_ruin is not None:
+            v_nh = v_nh & torch.isfinite(p_ruin.to(device=dev))
         if valid_mask is not None:
             v_nh = v_nh & valid_mask.to(device=dev, dtype=torch.bool)
         if fm8_valid_p is not None:
@@ -370,22 +390,51 @@ def cq_twc_proper_loss_fp64(
         )
         loss_bce = _masked_mean_fp64(bce_el, v_nh, fm8_p_safe=fm8_p_safe, fm8_valid_p=fm8_valid_p)
 
-        taus_list = (
-            quantile_levels.detach().cpu().tolist()
-            if isinstance(quantile_levels, Tensor)
-            else [float(t) for t in quantile_levels]
-        )
-        i80_lo, i80_hi = _find_bracket_indices(taus_list, 0.10, 0.90)
-        i90_lo, i90_hi = _find_bracket_indices(taus_list, 0.05, 0.95)
-        alpha_80 = max(1e-3, 1.0 - (taus_list[i80_hi] - taus_list[i80_lo]))
-        alpha_90 = max(1e-3, 1.0 - (taus_list[i90_hi] - taus_list[i90_lo]))
-
-        l80, u80 = q_safe[..., i80_lo], q_safe[..., i80_hi]
-        l90, u90 = q_safe[..., i90_lo], q_safe[..., i90_hi]
+        # Pure zero-sync / CUDAGraph-safe bracket lookup (ZERO `.cpu().tolist()` on CUDA tensors!)
+        if isinstance(quantile_levels, Tensor):
+            taus64 = quantile_levels.detach().to(device=dev, dtype=torch.float64).reshape(-1)
+            k_q = int(taus64.numel())
+            i80_lo_t = torch.argmin((taus64 - 0.10).abs())
+            i80_hi_t = torch.argmin((taus64 - 0.90).abs())
+            i90_lo_t = torch.argmin((taus64 - 0.05).abs())
+            i90_hi_t = torch.argmin((taus64 - 0.95).abs())
+            # Ensure lo < hi branchlessly on device
+            zero_i = torch.zeros((), device=dev, dtype=torch.long)
+            last_i = torch.full((), k_q - 1, device=dev, dtype=torch.long)
+            ok80 = i80_lo_t < i80_hi_t
+            ok90 = i90_lo_t < i90_hi_t
+            i80_lo_e = torch.where(ok80, i80_lo_t, zero_i)
+            i80_hi_e = torch.where(ok80, i80_hi_t, last_i)
+            i90_lo_e = torch.where(ok90, i90_lo_t, zero_i)
+            i90_hi_e = torch.where(ok90, i90_hi_t, last_i)
+            alpha_80_t = (1.0 - (taus64[i80_hi_e] - taus64[i80_lo_e])).clamp_min(1e-3)
+            alpha_90_t = (1.0 - (taus64[i90_hi_e] - taus64[i90_lo_e])).clamp_min(1e-3)
+            l80 = q_safe.index_select(-1, i80_lo_e.unsqueeze(0)).squeeze(-1)
+            u80 = q_safe.index_select(-1, i80_hi_e.unsqueeze(0)).squeeze(-1)
+            l90 = q_safe.index_select(-1, i90_lo_e.unsqueeze(0)).squeeze(-1)
+            u90 = q_safe.index_select(-1, i90_hi_e.unsqueeze(0)).squeeze(-1)
+        else:
+            taus_list = [float(t) for t in quantile_levels]
+            i80_lo, i80_hi = _find_bracket_indices(taus_list, 0.10, 0.90)
+            i90_lo, i90_hi = _find_bracket_indices(taus_list, 0.05, 0.95)
+            alpha_80_t = torch.full(
+                (),
+                max(1e-3, 1.0 - (taus_list[i80_hi] - taus_list[i80_lo])),
+                device=dev,
+                dtype=torch.float64,
+            )
+            alpha_90_t = torch.full(
+                (),
+                max(1e-3, 1.0 - (taus_list[i90_hi] - taus_list[i90_lo])),
+                device=dev,
+                dtype=torch.float64,
+            )
+            l80, u80 = q_safe[..., i80_lo], q_safe[..., i80_hi]
+            l90, u90 = q_safe[..., i90_lo], q_safe[..., i90_hi]
 
         # Exact strictly proper Winkler interval scores (Gneiting & Raftery 2007, Eq. 43)
-        w80_el = (u80 - l80) + (2.0 / alpha_80) * (F.relu(l80 - y_safe) + F.relu(y_safe - u80))
-        w90_el = (u90 - l90) + (2.0 / alpha_90) * (F.relu(l90 - y_safe) + F.relu(y_safe - u90))
+        w80_el = (u80 - l80) + (2.0 / alpha_80_t) * (F.relu(l80 - y_safe) + F.relu(y_safe - u80))
+        w90_el = (u90 - l90) + (2.0 / alpha_90_t) * (F.relu(l90 - y_safe) + F.relu(y_safe - u90))
 
         # Strictly causal detached multipliers gamma_{p, alpha}^{(t)} >= 0
         if dual_state is not None:
@@ -545,10 +594,12 @@ def gp_stf_riccati_portfolio_and_loss_fp64(
             )
 
         gamma = max(float(risk_aversion), 1e-4)
-        a_ric = (gamma * var_i) / (max(float(cost_kappa), 1e-6) * c_i + 1e-8)
-        tau_i = 0.5 * (-a_ric + torch.sqrt(a_ric * a_ric + 4.0 * a_ric))
-        theta_i = tau_i / (1.0 + tau_i)  # in (0, 0.5)
-        delta_i = (1.0 - theta_i).clamp(min=0.5, max=1.0 - 1e-9)
+        a_ric = ((gamma * var_i) / (max(float(cost_kappa), 1e-6) * c_i + 1e-8)).clamp_min(1e-18)
+        # Exact cancellation-free Gârleanu–Pedersen trading rate:
+        #   theta = (-a + sqrt(a^2 + 4a)) / 2 == 2 / (1 + sqrt(1 + 4 / a)) in (0, 1)
+        # Reaches theta -> 1.0 cleanly at zero friction and never cancels to 0.0 for a >= 1e16!
+        theta_i = 2.0 / (1.0 + torch.sqrt(1.0 + 4.0 / a_ric))
+        delta_i = (1.0 - theta_i).clamp(min=1e-9, max=1.0 - 1e-9)
 
         # Forward daily incremental alpha curve f^(k) = (a^(h_k) - a^(h_{k-1})) / (h_k - h_{k-1})
         h_prev = 0
@@ -596,9 +647,12 @@ def gp_stf_riccati_portfolio_and_loss_fp64(
             fm8_valid_p=fm8_valid_p,
         )
 
-        # Exact 2x-cost net Sharpe loss (FM-8 isolated when fm8_p_safe is provided)
+        # Exact 2x-cost net Sharpe loss (FM-8 isolated & respects horizon_mask[0]!)
         y1 = y64[:, 0]
         y1_fin = torch.isfinite(y1)
+        if horizon_mask is not None:
+            hm0_b = (horizon_mask.to(device=dev).reshape(-1)[0] > 0.5).expand_as(y1_fin)
+            y1_fin = y1_fin & hm0_b
         if fm8_valid_p is not None:
             y1_fin = y1_fin & fm8_valid_p
         y1_safe = torch.where(y1_fin, y1, torch.zeros_like(y1))
@@ -757,8 +811,14 @@ class OrthogonalFM8DriftHead(nn.Module):
                 ybar_b = ysum_b / cnt_b.clamp_min(1.0)
                 mbar_b = msum_b / cnt_b.clamp_min(1.0)
                 loss_b = (mbar_b - ybar_b).pow(2) + float(l2_shrink) * mbar_b.pow(2)
-                n_ok = has_b.to(dtype=torch.float64).sum().clamp_min(1.0)
-                return torch.where(has_b, loss_b, torch.zeros_like(loss_b)).sum() / n_ok
+                # Strict FM-8 isolation: average active horizons WITHIN each bucket independently,
+                # then SUM across buckets (0.000e+00 cross-market gradient bleed!).
+                h_ok_b = has_b.to(dtype=torch.float64).sum(dim=-1)  # [128]
+                b_sum = torch.where(has_b, loss_b, torch.zeros_like(loss_b)).sum(dim=-1)
+                b_mean = torch.where(
+                    h_ok_b > 0.0, b_sum / h_ok_b.clamp_min(1.0), torch.zeros_like(h_ok_b)
+                )
+                return b_mean.sum()
             cnt = v.to(dtype=torch.float64).sum(dim=0).clamp_min(1.0)
             ybar = y_s.sum(dim=0) / cnt
             mbar = m_s.sum(dim=0) / cnt

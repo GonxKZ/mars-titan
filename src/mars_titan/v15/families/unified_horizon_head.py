@@ -2575,15 +2575,19 @@ def compute_unified_horizon_loss(
         check_finite=check_finite,
         out_err_flag=out_err_flag,
     )
-    loss_pinball = pinball_loss_fp64(
-        output.quantiles_log,
-        y_log,
-        mask_log=m_log,
-        quantile_levels=output.quantile_levels,
-        horizon_scales=eff_scales,
-        horizon_scale_floor=horizon_scale_floor,
-        check_finite=check_finite,
-        out_err_flag=out_err_flag,
+    loss_pinball = (
+        pinball_loss_fp64(
+            output.quantiles_log,
+            y_log,
+            mask_log=m_log,
+            quantile_levels=output.quantile_levels,
+            horizon_scales=eff_scales,
+            horizon_scale_floor=horizon_scale_floor,
+            check_finite=check_finite,
+            out_err_flag=out_err_flag,
+        )
+        if float(w_pinball) != 0.0
+        else y_simp_safe.new_zeros(())
     )
     loss_tele = telescoping_consistency_loss_fp64(
         output,

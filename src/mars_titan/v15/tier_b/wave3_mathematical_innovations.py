@@ -846,6 +846,15 @@ class _CoupledSchulzInverseFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx: Any, mat: Tensor, n_iters: int) -> Tensor:
         r_dim = int(mat.shape[-1])
+        if mat.device.type == "cuda" and 2 <= r_dim <= 16:
+            from mars_titan.v15.kernels.triton_v15_blackwell_hotpath import (
+                fused_coupled_schulz_inverse_small_cuda,
+            )
+
+            fused_inv = fused_coupled_schulz_inverse_small_cuda(mat, n_iters=int(n_iters))
+            if fused_inv is not None:
+                ctx.save_for_backward(fused_inv)
+                return fused_inv
         dt = mat.dtype
         is_f32 = dt == torch.float32
         sc_floor = 1e-30 if is_f32 else 1e-300

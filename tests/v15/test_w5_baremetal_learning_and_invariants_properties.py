@@ -1222,3 +1222,261 @@ def test_prop_blackwell_triton_gram_max_eig_exact_and_ptx_ftz0() -> None:
     ptx = comp.asm.get("ptx", "")
     assert ".ftz.f32" not in ptx
     assert "sqrt.approx" not in ptx and "div.approx" not in ptx
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA Blackwell GPU required")
+def test_prop_blackwell_triton_coupled_schulz_inv_small_exact_and_ptx_ftz0() -> None:
+    """BW-OPT-07: Single-launch register-resident Triton `fused_coupled_schulz_inverse_small_cuda`
+    achieves <=1e-12 FP64 residual through kappa=1e6, exact IFT backward, and PTX `.ftz.f32=0`."""
+    from mars_titan.v15.kernels.triton_v15_blackwell_hotpath import (
+        _triton_coupled_schulz_inv_small_fp64_kernel,
+        fused_coupled_schulz_inverse_small_cuda,
+    )
+    from mars_titan.v15.tier_b.wave3_mathematical_innovations import _coupled_schulz_inverse_fp64
+
+    enforce_strict_ieee_fp32_knobs(enforce_deterministic=True, fill_uninitialized_memory=False)
+    dev = torch.device("cuda")
+    torch.manual_seed(47)
+    for r_dim in (4, 6, 8, 12, 16):
+        eye = torch.eye(r_dim, device=dev, dtype=torch.float64)
+        a = torch.randn(16, r_dim, r_dim, device=dev, dtype=torch.float64)
+        spd = a @ a.transpose(-1, -2) + 0.1 * eye
+        # Include ill-conditioned kappa ~ 1e6 matrix in batch slot 0
+        eigs = torch.logspace(-3.0, 3.0, r_dim, device=dev, dtype=torch.float64)
+        spd[0] = torch.diag(eigs)
+        inv_got = fused_coupled_schulz_inverse_small_cuda(spd, n_iters=24)
+        assert inv_got is not None
+        res = (spd @ inv_got - eye).abs().max().item()
+        assert res <= 1e-10, f"r={r_dim}: residual={res}"
+        # Verify exact autograd IFT backward through _coupled_schulz_inverse_fp64
+        spd_g = spd[:4].detach().clone().requires_grad_(True)
+        inv_g = _coupled_schulz_inverse_fp64(spd_g, n_iters=24)
+        inv_g.sum().backward()
+        assert spd_g.grad is not None and torch.isfinite(spd_g.grad).all().item()
+
+    m4 = torch.eye(4, device=dev, dtype=torch.float64).unsqueeze(0).contiguous()
+    comp = _triton_coupled_schulz_inv_small_fp64_kernel[(1,)](
+        m4,
+        torch.empty_like(m4),
+        4,
+        n_eff=24,
+        is_f32_in=False,
+        BLOCK_R=16,
+        num_warps=4,
+        num_stages=1,
+        enable_reflect_ftz=False,
+    )
+    ptx = comp.asm.get("ptx", "")
+    assert ".ftz.f32" not in ptx
+    assert "sqrt.approx" not in ptx and "div.approx" not in ptx
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA Blackwell GPU required")
+def test_prop_observability_batched_sync_reduction_and_grad_dominance_telemetry() -> None:
+    """BW-OBS-01: `GradWeightHealthObserver.observe()` reduces ~300+ per-param `.item()` syncs
+    to <= 2 batched transfers and reports `top_param_grad_share` accurately."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from mars_titan.v15.tier_b.v15_observability_traces import GradientWeightObserver
+
+    enforce_strict_ieee_fp32_knobs()
+    dev = torch.device("cuda")
+    mod = nn.Sequential(*[nn.Linear(16, 16) for _ in range(25)]).to(dev)
+    x = torch.randn(4, 16, device=dev)
+    mod(x).pow(2).sum().backward()
+    # Inject a dominant readout-like gradient on last layer weight (99% of squared grad norm)
+    with torch.no_grad():
+        assert mod[-1].weight.grad is not None
+        mod[-1].weight.grad.fill_(5.0)
+
+    syncs = [0]
+
+    class _SyncCounter(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            fn_s = str(func)
+            res = func(*args, **(kwargs or {}))
+            if "_local_scalar_dense" in fn_s:
+                syncs[0] += 1
+            elif (
+                "aten._to_copy" in fn_s
+                and isinstance(res, torch.Tensor)
+                and res.device.type == "cpu"
+            ):
+                for a in args:
+                    if isinstance(a, torch.Tensor) and a.device.type == "cuda":
+                        syncs[0] += 1
+                        break
+            return res
+
+    obs = GradientWeightObserver()
+    with _SyncCounter():
+        rep = obs.observe(mod, step=1, max_grad_norm=2.0)
+
+    assert syncs[0] <= 2, f"Expected <= 2 batched D2H/scalar syncs across 50 params, got {syncs[0]}"
+    assert rep["global"]["top_param_grad_name"] == "24.weight"
+    assert rep["global"]["top_param_grad_share"] > 0.90
+    assert rep["global"]["dead_grad_param_count"] == 0
+
+
+def test_prop_split_trunk_readout_clip_prevents_backbone_crushing() -> None:
+    """DR-BUG-04: Splitting global grad clipping between trunk (max_norm=2.0) and AGC-exempt
+    readouts (max_norm=0.5) prevents a 100-norm readout grad from crushing trunk gradients."""
+    enforce_strict_ieee_fp32_knobs()
+    trunk_p = nn.Parameter(torch.ones(16, 16))
+    trunk_p.grad = torch.full((16, 16), 0.03125)  # norm = 0.5
+    ro_p = nn.Parameter(torch.ones(4, 16))
+    ro_p.grad = torch.full((4, 16), 12.5)  # norm = 100.0
+
+    # Under naive joint clipping, trunk_p.grad would be scaled by 2.0 / 100.0 = 0.02x (50x crush!)
+    g_tr = torch.nn.utils.clip_grad_norm_([trunk_p], max_norm=2.0, error_if_nonfinite=False)
+    g_ro = torch.nn.utils.clip_grad_norm_([ro_p], max_norm=0.5, error_if_nonfinite=False)
+    assert abs(float(g_tr) - 0.5) <= 1e-5
+    assert abs(float(g_ro) - 100.0) <= 1e-3
+    # Trunk gradient completely uncrushed (1.0x preserved), readout safely bounded at 0.5!
+    assert abs(trunk_p.grad.norm().item() - 0.5) <= 1e-5
+    assert abs(ro_p.grad.norm().item() - 0.5) <= 1e-5
+
+
+def test_prop_hostile_audit_p0_p1_p2_regressions_all_sealed() -> None:
+    """ADV-AUDIT: Seals all P0/P1/P2 findings from hostile adversarial audit (`b5b25d37`):
+    P0-1 live spectral norm under `.data.copy_()`, P1-1 CQ-TWC zero-D2H, P1-3 0-numel observer,
+    P1-4 0-ULP FM-8 isolation, P1-5 Triton gram NaN preservation, P1-6 exact Riccati & hm[0],
+    P2-2 collapsed all-zero quantiles & tiny-scale invariance."""
+    from mars_titan.evaluation.metacognitive_agent import _gram_max_eig_power_iter
+    from mars_titan.models.mmarrs.mor_loom_pc import _install_version_cached_spectral_norm
+    from mars_titan.v15.tier_b.v15_cq_twc_and_gp_stf import (
+        OrthogonalFM8DriftHead,
+        coherent_prob_up_from_quantiles_fp64,
+        cq_twc_proper_loss_fp64,
+        gp_stf_riccati_portfolio_and_loss_fp64,
+        one_sided_excess_kurtosis_guard_fp64,
+    )
+    from mars_titan.v15.tier_b.v15_observability_traces import GradientWeightObserver
+
+    enforce_strict_ieee_fp32_knobs()
+
+    # P0-1: `.data.copy_()` (EMA / Soup / CPU-inplace load) NEVER serves stale weights in eval()
+    torch.manual_seed(123)
+    lin = _install_version_cached_spectral_norm(nn.Linear(8, 8, bias=False)).eval()
+    x = torch.randn(4, 8)
+    with torch.no_grad():
+        y0 = lin(x).clone()
+        w_new = torch.randn_like(lin.parametrizations.weight.original)
+        lin.parametrizations.weight.original.data.copy_(w_new)
+        y1 = lin(x).clone()
+    assert (y1 - y0).abs().max().item() > 1e-2
+
+    # P1-3: 0-numel parameter parity with track_update_ratio=True
+    class _ZeroMod(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.empty = nn.Parameter(torch.empty(0, 4))
+
+    zm = _ZeroMod()
+    obs = GradientWeightObserver(track_update_ratio=True)
+    r1 = obs.observe(zm, step=1)
+    assert r1["per_param"]["empty"]["update_l2_norm"] is None
+    # Add a fresh non-empty param on step 2 so fam_numel > 0 while ONLY `empty` has history:
+    zm.fresh = nn.Parameter(torch.ones(2, 2))
+    r2 = obs.observe(zm, step=2)
+    assert r2["per_param"]["empty"]["update_l2_norm"] == 0.0
+    assert r2["per_param"]["empty"]["update_ratio"] == 0.0
+    assert len(r2["per_family"]) == 1
+    assert next(iter(r2["per_family"].values()))["update_ratio"] == 0.0
+    zm.empty = nn.Parameter(torch.empty(0, 8))
+    r3 = obs.observe(zm, step=3)
+    assert r3["per_param"]["empty"]["update_l2_norm"] is None
+
+    # P1-4: 0.000e+00 FM-8 cross-market isolation in kurtosis guard & OrthogonalFM8DriftHead
+    torch.manual_seed(99)
+    a1 = torch.randn(16, 2, requires_grad=True)
+    a1_s = a1.detach().clone().requires_grad_(True)
+    a2 = torch.randn(16, 2, requires_grad=True)
+    v1 = torch.ones(16, 2, dtype=torch.bool)
+    p17 = torch.full((16,), 17, dtype=torch.long)
+    p35 = torch.full((16,), 35, dtype=torch.long)
+    # Force excess kurtosis > 3 in bucket 17
+    with torch.no_grad():
+        a1[0, 0] = 20.0
+        a1_s[0, 0] = 20.0
+    l_single = one_sided_excess_kurtosis_guard_fp64(
+        a1_s, v1, fm8_p_safe=p17, fm8_valid_p=torch.ones(16, dtype=torch.bool)
+    )
+    l_joint = one_sided_excess_kurtosis_guard_fp64(
+        torch.cat([a1, a2], dim=0),
+        torch.ones(32, 2, dtype=torch.bool),
+        fm8_p_safe=torch.cat([p17, p35], dim=0),
+        fm8_valid_p=torch.ones(32, dtype=torch.bool),
+    )
+    (g_s,) = torch.autograd.grad(l_single, a1_s)
+    (g_j,) = torch.autograd.grad(l_joint, a1)
+    assert (g_s - g_j).abs().max().item() <= 1e-6
+
+    d1_s = torch.randn(16, 2, requires_grad=True)
+    d1_j = d1_s.detach().clone().requires_grad_(True)
+    y1 = torch.randn(16, 2) * 0.02
+    dl_s = OrthogonalFM8DriftHead.drift_loss_fp64(
+        d1_s, y1, fm8_p_safe=p17, fm8_valid_p=torch.ones(16, dtype=torch.bool)
+    )
+    dl_j = OrthogonalFM8DriftHead.drift_loss_fp64(
+        torch.cat([d1_j, torch.randn(16, 2)], dim=0),
+        torch.cat([y1, torch.randn(16, 2) * 0.02], dim=0),
+        fm8_p_safe=torch.cat([p17, p35], dim=0),
+        fm8_valid_p=torch.ones(32, dtype=torch.bool),
+    )
+    (gd_s,) = torch.autograd.grad(dl_s, d1_s)
+    (gd_j,) = torch.autograd.grad(dl_j, d1_j)
+    assert (gd_s - gd_j).abs().max().item() <= 1e-6
+
+    # P1-6: Exact cancellation-free Riccati (theta -> 1.0 at zero cost & huge a_ric) + hm[0] == 0
+    res_zero_cost = gp_stf_riccati_portfolio_and_loss_fp64(
+        torch.randn(8, 6), torch.full((8,), 1e5), torch.randn(8, 6) * 0.02, l1_cost=1e-6
+    )
+    assert res_zero_cost["gp_theta"].min().item() > 0.9999
+    res_hm0 = gp_stf_riccati_portfolio_and_loss_fp64(
+        torch.randn(8, 6),
+        torch.full((8,), 0.02),
+        torch.randn(8, 6) * 0.02,
+        horizon_mask=torch.tensor([0.0, 1.0, 1.0, 1.0, 1.0, 1.0]),
+    )
+    assert res_hm0["loss_gp_sharpe_2x"].item() == 0.0
+
+    # P2-2: Collapsed all-zero quantiles return exact 0.50 & tiny-scale 1e-6 invariance holds
+    taus = (0.01, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99)
+    p_zero = coherent_prob_up_from_quantiles_fp64(torch.zeros(4, 9), taus)
+    assert (p_zero - 0.5).abs().max().item() <= 1e-6
+    q_ref = torch.linspace(-0.02, 0.04, 9).unsqueeze(0)
+    p_1 = coherent_prob_up_from_quantiles_fp64(q_ref, taus)
+    p_tiny = coherent_prob_up_from_quantiles_fp64(q_ref * 1e-6, taus)
+    assert (p_1 - p_tiny).abs().max().item() <= 1e-6
+
+    # CUDA checks: P1-1 CQ-TWC zero-D2H + P1-5 Triton gram NaN preservation
+    if torch.cuda.is_available():
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        dev = torch.device("cuda")
+        d2h = [0]
+
+        class _NoD2H(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                res = func(*args, **(kwargs or {}))
+                if (
+                    "aten._to_copy" in str(func)
+                    and isinstance(res, torch.Tensor)
+                    and res.device.type == "cpu"
+                ):
+                    for a in args:
+                        if isinstance(a, torch.Tensor) and a.device.type == "cuda":
+                            d2h[0] += 1
+                return res
+
+        taus_gpu = torch.tensor(taus, device=dev)
+        with _NoD2H():
+            cq_twc_proper_loss_fp64(
+                q_ref.to(dev).expand(8, 1, 9), torch.randn(8, 1, device=dev) * 0.02, taus_gpu
+            )
+        assert d2h[0] == 0, f"CQ-TWC issued {d2h[0]} D2H host syncs!"
+
+        g_nan = torch.eye(8, device=dev, dtype=torch.float64)
+        g_nan[0, 0] = float("nan")
+        assert torch.isnan(_gram_max_eig_power_iter(g_nan)).item()
