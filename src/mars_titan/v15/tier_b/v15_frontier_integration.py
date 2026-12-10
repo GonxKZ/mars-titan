@@ -631,17 +631,14 @@ def run_v15_market_physics_jepa_warmstart(
     ).to(device=device, dtype=torch.float32)
     physics_head = nn.Linear(d_lat, 3).to(device=device, dtype=torch.float32)
 
-    # Exclude v15_tierb_organ params (uninvoked during JEPA trunk warmstart) from AdamW decay
-    tierb_param_ids = {
-        id(p)
-        for p in (
-            model.v15_tierb_organ.parameters()
-            if hasattr(model, "v15_tierb_organ") and isinstance(model.v15_tierb_organ, nn.Module)
-            else ()
-        )
-    }
+    # Exclude auxiliary uninvoked organs (Tier-B & ET-BLoM) from JEPA trunk AdamW weight decay
+    aux_organ_param_ids: set[int] = set()
+    for _attr in ("v15_tierb_organ", "v15_etblom_organ"):
+        _org = getattr(model, _attr, None)
+        if isinstance(_org, nn.Module):
+            aux_organ_param_ids.update(id(p) for p in _org.parameters())
     trunk_params = [
-        p for p in model.parameters() if p.requires_grad and id(p) not in tierb_param_ids
+        p for p in model.parameters() if p.requires_grad and id(p) not in aux_organ_param_ids
     ]
     opt = torch.optim.AdamW(
         trunk_params

@@ -185,6 +185,8 @@ class HighSNRMoELayer(nn.Module):
         router_override: nn.Module | None = None,
         ctx_norm_override: nn.Module | None = None,
         balance_bias_override: torch.Tensor | None = None,
+        in_norm_override: nn.Module | None = None,
+        mix_gate_override: torch.Tensor | None = None,
         v15_coupling: object | None = None,
         v15_context: object | None = None,
     ) -> tuple[torch.Tensor, dict[str, object]]:
@@ -201,7 +203,8 @@ class HighSNRMoELayer(nn.Module):
 
             assert_v15_strict_fp32_runtime(x, context, placebo_context, module=self)
         n_assets = x.shape[0]
-        h = self.in_norm(x)
+        eff_in_norm = in_norm_override if in_norm_override is not None else self.in_norm
+        h = eff_in_norm(x)
 
         # 1) Expertos compartidos (siempre activos, anclan física universal del mercado)
         s_hid = F.silu(torch.einsum("nd,edf->nef", h, self.shared_w1) + self.shared_b1.unsqueeze(0))
@@ -301,19 +304,20 @@ class HighSNRMoELayer(nn.Module):
         r_hid = F.silu(torch.einsum("nd,edf->nef", h, self.routed_w1) + self.routed_b1.unsqueeze(0))
         r_all = torch.einsum("nef,efd->ned", r_hid, self.routed_w2) + self.routed_b2.unsqueeze(0)
 
+        eff_mix_gate = mix_gate_override if mix_gate_override is not None else self.mix_gate
         if self.use_fused_blackwell_kernels:
             out = fused_soft_moe_combine(
                 r_all,
                 probs,
                 s_out,
-                self.mix_gate,
+                eff_mix_gate,
                 residual=x,
                 apply_sigmoid=True,
                 use_triton=True,
             )
         else:
             r_out = torch.einsum("ne,ned->nd", probs, r_all)
-            g = torch.sigmoid(self.mix_gate.to(dtype=x.dtype))
+            g = torch.sigmoid(eff_mix_gate.to(dtype=x.dtype))
             out = x + g * r_out + (1.0 - g) * s_out
 
         # Diagnósticos de salud 100% en dispositivo (cero `.item()`; omite O(N*D) corr en train!)
@@ -2179,6 +2183,7 @@ class LoopedCrossAssetTransformer(nn.Module):
         use_peri_ln: bool = False,
         use_decoupled_v3_balance: bool = False,
         loop_integrator_kind: str = "banach_tanh",
+        expert_tied_block_loop: bool = False,
     ) -> None:
         super().__init__()
         if hidden_dim < 8 or context_dim < 1:
@@ -2230,6 +2235,13 @@ class LoopedCrossAssetTransformer(nn.Module):
             if self.norm_kind == "layernorm"
             else build_norm_layer(self.norm_kind, self.hidden_dim)  # type: ignore[arg-type]
         )
+        # ET-BLoM opt-in: per-pass decoupled norms, cross-asset attention, and MoE gates while
+        # sharing ONLY the heavy routed experts in `self.shared_moe` (exact 0-ULP no-op when OFF!)
+        self.expert_tied_block_loop = bool(expert_tied_block_loop)
+        self.step_u_norms: nn.ModuleList | None = None
+        self.step_xasset_attns: nn.ModuleList | None = None
+        self.step_moe_in_norms: nn.ModuleList | None = None
+        self.step_moe_mix_gates: nn.ParameterList | None = None
 
         # Proyección de realimentación `[cf_trace (10), err_feedback (8)] -> D`
         fb_in_dim = CF_TRACE_DIM + 8
@@ -2328,6 +2340,50 @@ class LoopedCrossAssetTransformer(nn.Module):
             gate_dim=24,
             halt_threshold=self.halt_threshold,
         )
+        if self.expert_tied_block_loop:
+            self.enable_expert_tied_block_loop()
+
+    def enable_expert_tied_block_loop(self) -> None:
+        """Activate ET-BLoM per-pass decoupled norms/attention/gates sharing routed experts."""
+        import copy as _copy
+
+        dev = self.step_embed.weight.device
+        self.expert_tied_block_loop = True
+        if self.step_u_norms is None:
+            self.step_u_norms = nn.ModuleList(
+                [
+                    self.u_norm if p_i == 0 else _copy.deepcopy(self.u_norm).to(device=dev)
+                    for p_i in range(self.max_loops)
+                ]
+            )
+        if self.cross_asset_attn is not None and self.step_xasset_attns is None:
+            self.step_xasset_attns = nn.ModuleList(
+                [
+                    self.cross_asset_attn
+                    if p_i == 0
+                    else _copy.deepcopy(self.cross_asset_attn).to(device=dev)
+                    for p_i in range(self.max_loops)
+                ]
+            )
+        if self.use_moe and isinstance(self.shared_moe, HighSNRMoELayer):
+            if self.step_moe_in_norms is None and hasattr(self.shared_moe, "in_norm"):
+                self.step_moe_in_norms = nn.ModuleList(
+                    [
+                        self.shared_moe.in_norm
+                        if p_i == 0
+                        else _copy.deepcopy(self.shared_moe.in_norm).to(device=dev)
+                        for p_i in range(self.max_loops)
+                    ]
+                )
+            if self.step_moe_mix_gates is None and hasattr(self.shared_moe, "mix_gate"):
+                self.step_moe_mix_gates = nn.ParameterList(
+                    [
+                        self.shared_moe.mix_gate
+                        if p_i == 0
+                        else nn.Parameter(self.shared_moe.mix_gate.detach().clone().to(device=dev))
+                        for p_i in range(self.max_loops)
+                    ]
+                )
 
     @property
     def step_blocks(self) -> nn.ModuleList:
@@ -2691,17 +2747,27 @@ class LoopedCrossAssetTransformer(nn.Module):
                     fb_in
                 )
 
-            # Inyección Huginn + AdaRMSNorm FiLM por paso
-            u_k = _safe_layernorm_fp64(self.u_norm, z + x0_inj_vec + fb_vec)
+            # Inyección Huginn + AdaRMSNorm FiLM por paso (norma separada por paso en ET-BLoM!)
+            eff_u_norm = (
+                self.step_u_norms[k]
+                if (self.step_u_norms is not None and k < len(self.step_u_norms))
+                else self.u_norm
+            )
+            u_k = _safe_layernorm_fp64(eff_u_norm, z + x0_inj_vec + fb_vec)
             u_k = u_k * (1.0 + film_g.unsqueeze(0)) + film_b.unsqueeze(0) + step_e.unsqueeze(0)
 
-            # Atención transversal O(N * R) weight-tied e invariante a `F`
-            if self.cross_asset_attn is not None:
+            # Atención transversal O(N * R): separada por paso en ET-BLoM, weight-tied en legacy
+            eff_xattn = (
+                self.step_xasset_attns[k]
+                if (self.step_xasset_attns is not None and k < len(self.step_xasset_attns))
+                else self.cross_asset_attn
+            )
+            if eff_xattn is not None:
                 if fm8_native is not None:
                     from .deep_cross_attention_sota import _run_xasset_attn_qkv
 
                     u_attn, attn_diag = _run_xasset_attn_qkv(
-                        self.cross_asset_attn,
+                        eff_xattn,
                         u_k,
                         u_k,
                         u_k,
@@ -2711,9 +2777,9 @@ class LoopedCrossAssetTransformer(nn.Module):
                         fm8_partition_id=fm8_native,
                     )
                 elif self.use_loop_value_residual and isinstance(
-                    self.cross_asset_attn, InducedFactorCrossAttention
+                    eff_xattn, InducedFactorCrossAttention
                 ):
-                    u_attn, attn_diag = self.cross_asset_attn(
+                    u_attn, attn_diag = eff_xattn(
                         u_k,
                         factor_mat=hoisted_f_mat,
                         step_emb=step_e,
@@ -2724,7 +2790,7 @@ class LoopedCrossAssetTransformer(nn.Module):
                     if k == 0 and "v2_cache" in attn_diag:
                         v0_attn_cache = attn_diag["v2_cache"]
                 else:
-                    u_attn, attn_diag = self.cross_asset_attn(
+                    u_attn, attn_diag = eff_xattn(
                         u_k,
                         factor_mat=hoisted_f_mat,
                         step_emb=step_e,
@@ -2736,30 +2802,42 @@ class LoopedCrossAssetTransformer(nn.Module):
             else:
                 u_attn = u_k
 
-            # MoE weight-tied con router LOOM por paso `R^(k)` (o FFN denso weight-tied)
+            # MoE con expertos compartidos + router/norma/puerta independientes por paso en ET-BLoM
             if self.use_moe and self.shared_moe is not None:
                 ctx_route = torch.cat([ctx, prev_diag4.detach()], dim=-1)
                 step_r = self.step_routers[k]
+                eff_moe_norm = (
+                    self.step_moe_in_norms[k]
+                    if (
+                        isinstance(self.shared_moe, HighSNRMoELayer)
+                        and self.step_moe_in_norms is not None
+                        and k < len(self.step_moe_in_norms)
+                    )
+                    else None
+                )
+                eff_moe_gate = (
+                    self.step_moe_mix_gates[k]
+                    if (
+                        isinstance(self.shared_moe, HighSNRMoELayer)
+                        and self.step_moe_mix_gates is not None
+                        and k < len(self.step_moe_mix_gates)
+                    )
+                    else None
+                )
+                moe_kw: dict[str, object] = dict(
+                    placebo_context=placebo_context,
+                    router_override=step_r.router,
+                    ctx_norm_override=step_r.ctx_norm,
+                    balance_bias_override=step_r.balance_bias,
+                )
+                if eff_moe_norm is not None:
+                    moe_kw["in_norm_override"] = eff_moe_norm
+                if eff_moe_gate is not None:
+                    moe_kw["mix_gate_override"] = eff_moe_gate
                 if v15_active:
-                    h_moe, r_diag = self.shared_moe(
-                        u_attn,
-                        ctx_route,
-                        placebo_context=placebo_context,
-                        router_override=step_r.router,
-                        ctx_norm_override=step_r.ctx_norm,
-                        balance_bias_override=step_r.balance_bias,
-                        v15_coupling=v15_coupling,
-                        v15_context=v15_context,
-                    )
-                else:
-                    h_moe, r_diag = self.shared_moe(
-                        u_attn,
-                        ctx_route,
-                        placebo_context=placebo_context,
-                        router_override=step_r.router,
-                        ctx_norm_override=step_r.ctx_norm,
-                        balance_bias_override=step_r.balance_bias,
-                    )
+                    moe_kw["v15_coupling"] = v15_coupling
+                    moe_kw["v15_context"] = v15_context
+                h_moe, r_diag = self.shared_moe(u_attn, ctx_route, **moe_kw)
                 router_diags.append(r_diag)
                 router_probs_list.append(r_diag["router_probs"].detach())  # type: ignore[union-attr]
             else:

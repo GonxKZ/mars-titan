@@ -444,6 +444,58 @@ if _TRITON_AVAILABLE:
         tl.store(std_out_ptr + col, std_full)
         tl.store(cnt_out_ptr + col, cnt)
 
+    @triton.jit
+    def _triton_km_rmsnorm_transition_fp64_kernel(
+        z_prev_ptr,
+        z_cand_ptr,
+        w_ptr,
+        alpha_km_ptr,
+        y_out_ptr,
+        inv_rms_out_ptr,
+        n_rows,
+        d_dim,
+        eps_f64,
+        out_is_fp32: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ) -> None:
+        """1-CTA-per-row pure-IEEE FP64 Krasnoselskii-Mann pass transition + RMSNorm.
+
+        Fuses `m = (1 - alpha) * z_prev + alpha * z_cand`, overflow-safe FP64 RMSNorm,
+        and affine scale `w` into ONE register-resident launch (`PTX .ftz.f32=0`, 0 syncs).
+        """
+        row = tl.program_id(0)
+        if row >= n_rows:
+            return
+        offs_d = tl.arange(0, BLOCK_D)
+        mask_d = offs_d < d_dim
+        base = row * d_dim + offs_d
+
+        alpha_km_f64 = tl.load(alpha_km_ptr).to(tl.float64)
+        zp = tl.load(z_prev_ptr + base, mask=mask_d, other=0.0).to(tl.float64)
+        zc = tl.load(z_cand_ptr + base, mask=mask_d, other=0.0).to(tl.float64)
+        w = tl.load(w_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float64)
+
+        m = (1.0 - alpha_km_f64) * zp + alpha_km_f64 * zc
+        m_clean = tl.where(mask_d, m, 0.0)
+        bad_el = mask_d & ((m_clean != m_clean) | (tl.abs(m_clean) == float("inf")))
+        any_bad = tl.sum(bad_el.to(tl.int32)) > 0
+        m_fin = tl.where(mask_d & (~bad_el), m_clean, 0.0)
+        amax = tl.maximum(tl.max(tl.abs(m_fin)), 1.0)
+        inv_sc = 1.0 / amax
+        m_s = m_fin * inv_sc
+        msq = tl.sum(m_s * m_s) / tl.cast(d_dim, tl.float64)
+        rms_s = libdevice.sqrt(msq + eps_f64 * inv_sc * inv_sc)
+        inv_rms_ok = tl.where(rms_s > 0.0, inv_sc / rms_s, 0.0)
+        nan_val = tl.cast(float("nan"), tl.float64)
+        inv_rms = tl.where(any_bad, nan_val, inv_rms_ok)
+        y = tl.where(any_bad, nan_val, m_fin * inv_rms_ok * w)
+
+        tl.store(inv_rms_out_ptr + row, inv_rms)
+        if out_is_fp32:
+            tl.store(y_out_ptr + base, y.to(tl.float32), mask=mask_d)
+        else:
+            tl.store(y_out_ptr + base, y, mask=mask_d)
+
 
 def can_use_triton_agc(plist: list[Tensor]) -> bool:
     """Return True iff every parameter/grad in ``plist`` can run in the single-launch kernel."""
@@ -811,6 +863,141 @@ def fused_cs_zscore_and_kurtosis_cuda(
     return _FusedCSZScoreKurtosisFn.apply(x, vm2, float(kappa_excess), float(eps_var))
 
 
+class _FusedKMRMSNormTransitionFn(torch.autograd.Function):
+    """Exact pure-IEEE FP64 forward (1-CTA Triton CUDA / CPU ref) + exact FP64 backward."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        z_prev: Tensor,
+        z_cand: Tensor,
+        weight: Tensor,
+        alpha_km: Tensor,
+        eps: float,
+    ) -> Tensor:
+        if z_prev.ndim != 2 or z_cand.shape != z_prev.shape:
+            raise ValueError(
+                f"fused_km_rmsnorm_transition_cuda requires matching 2D tensors, "
+                f"got {tuple(z_prev.shape)} and {tuple(z_cand.shape)}"
+            )
+        for _name, _ten in (
+            ("z_prev", z_prev),
+            ("z_cand", z_cand),
+            ("weight", weight),
+            ("alpha_km", alpha_km),
+        ):
+            if _ten.dtype not in (torch.float32, torch.float64):
+                raise TypeError(
+                    f"fused_km_rmsnorm_transition_cuda strictly requires IEEE FP32/FP64 "
+                    f"for {_name}, got {_ten.dtype}"
+                )
+        n_rows, d_dim = int(z_prev.shape[0]), int(z_prev.shape[1])
+        if d_dim < 1:
+            raise ValueError(f"fused_km_rmsnorm_transition_cuda requires d_dim >= 1, got {d_dim}")
+        if float(eps) < 0.0:
+            raise ValueError(f"fused_km_rmsnorm_transition_cuda requires eps >= 0.0, got {eps}")
+        if weight.ndim != 1 or int(weight.shape[0]) != d_dim:
+            raise ValueError(f"weight must have shape ({d_dim},), got {tuple(weight.shape)}")
+        zp = z_prev.contiguous()
+        zc = z_cand.contiguous()
+        w = weight.contiguous()
+        a_dev = alpha_km.detach().to(device=zp.device, dtype=torch.float64).reshape(()).contiguous()
+
+        block_d = 1 << (max(16, d_dim) - 1).bit_length()
+        if (
+            _TRITON_AVAILABLE
+            and zp.is_cuda
+            and zp.dtype in (torch.float32, torch.float64)
+            and n_rows > 0
+            and block_d <= 4096
+        ):
+            y_out = torch.empty_like(zp)
+            inv_rms = torch.empty((n_rows,), dtype=torch.float64, device=zp.device)
+            _triton_km_rmsnorm_transition_fp64_kernel[(n_rows,)](
+                zp,
+                zc,
+                w,
+                a_dev,
+                y_out,
+                inv_rms,
+                n_rows,
+                d_dim,
+                float(eps),
+                out_is_fp32=(zp.dtype == torch.float32),
+                BLOCK_D=block_d,
+                num_warps=4,
+                num_stages=1,
+                enable_reflect_ftz=False,
+            )
+        else:
+            zp64 = zp.to(dtype=torch.float64)
+            zc64 = zc.to(dtype=torch.float64)
+            w64 = w.to(dtype=torch.float64)
+            m64 = (1.0 - a_dev) * zp64 + a_dev * zc64
+            is_fin = torch.isfinite(m64)
+            any_bad = (~is_fin).any(dim=-1, keepdim=True)
+            m_fin = torch.where(is_fin, m64, torch.zeros_like(m64))
+            amax = m_fin.abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
+            m_s = m_fin / amax
+            msq = (m_s * m_s).mean(dim=-1, keepdim=True)
+            rms_s = torch.sqrt(msq + float(eps) / (amax * amax))
+            inv_rms_ok = torch.where(rms_s > 0.0, 1.0 / (rms_s * amax), torch.zeros_like(rms_s))
+            nan_col = torch.full_like(inv_rms_ok, float("nan"))
+            inv_rms_2d = torch.where(any_bad, nan_col, inv_rms_ok)
+            inv_rms = inv_rms_2d.squeeze(-1)
+            y_fin = m_fin * inv_rms_ok * w64.unsqueeze(0)
+            y_out = torch.where(any_bad, torch.full_like(y_fin, float("nan")), y_fin).to(
+                dtype=zp.dtype
+            )
+
+        ctx.save_for_backward(zp, zc, w, alpha_km, inv_rms)
+        return y_out
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any,
+        grad_y: Tensor,
+    ) -> tuple[Tensor | None, Tensor | None, Tensor | None, Tensor | None, None]:
+        zp, zc, w, alpha_km, inv_rms = ctx.saved_tensors
+        zp64 = zp.to(dtype=torch.float64)
+        zc64 = zc.to(dtype=torch.float64)
+        w64 = w.to(dtype=torch.float64)
+        a64 = alpha_km.to(device=zp.device, dtype=torch.float64).reshape(())
+        gy64 = grad_y.to(dtype=torch.float64)
+
+        m64 = (1.0 - a64) * zp64 + a64 * zc64
+        ir = inv_rms.unsqueeze(-1)
+        u64 = m64 * ir
+        gw64 = gy64 * w64.unsqueeze(0)
+        dot_mean = (gw64 * u64).mean(dim=-1, keepdim=True)
+        dm64 = ir * (gw64 - u64 * dot_mean)
+
+        dzp = ((1.0 - a64) * dm64).to(dtype=zp.dtype) if ctx.needs_input_grad[0] else None
+        dzc = (a64 * dm64).to(dtype=zc.dtype) if ctx.needs_input_grad[1] else None
+        dw = (gy64 * u64).sum(dim=0).to(dtype=w.dtype) if ctx.needs_input_grad[2] else None
+        da = (
+            (dm64 * (zc64 - zp64))
+            .sum()
+            .reshape_as(alpha_km)
+            .to(device=alpha_km.device, dtype=alpha_km.dtype)
+            if ctx.needs_input_grad[3]
+            else None
+        )
+        return dzp, dzc, dw, da, None
+
+
+def fused_km_rmsnorm_transition_cuda(
+    z_prev: Tensor,
+    z_cand: Tensor,
+    weight: Tensor,
+    alpha_km: Tensor,
+    *,
+    eps: float = 1e-6,
+) -> Tensor:
+    """Fused pure-IEEE FP64 Krasnoselskii-Mann pass transition + RMSNorm (`PTX .ftz.f32=0`)."""
+    return _FusedKMRMSNormTransitionFn.apply(z_prev, z_cand, weight, alpha_km, float(eps))
+
+
 def _transfer_mapping_to_device(
     item: Mapping[str, Any],
     device: torch.device,
@@ -1030,4 +1217,5 @@ __all__ = [
     "fused_coupled_schulz_inverse_small_cuda",
     "fused_cs_zscore_and_kurtosis_cuda",
     "fused_gram_max_eig_power_iter_cuda",
+    "fused_km_rmsnorm_transition_cuda",
 ]

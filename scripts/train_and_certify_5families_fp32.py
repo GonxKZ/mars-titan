@@ -4422,6 +4422,20 @@ def _eval_split_and_collect_arrays(
                         out["alpha"] = _tb_ev.refine_alpha(
                             _al_ev.float(), _fh_ev.float(), _fh_enr_ev
                         )
+            _et_ev = getattr(model, "v15_etblom_organ", None)
+            if _et_ev is not None:
+                _fh_et = out.get("final_hidden")
+                _al_et = out.get("alpha")
+                if (
+                    isinstance(_fh_et, torch.Tensor)
+                    and _fh_et.ndim == 2
+                    and isinstance(_al_et, torch.Tensor)
+                    and _al_et.ndim == 2
+                ):
+                    _fm8_et = _resolve_session_fm8_tensor(b_fwd, int(_fh_et.shape[0]))
+                    _fh_et_out, _ = _et_ev(_fh_et.float(), fm8_partition_id=_fm8_et)
+                    out["final_hidden"] = _fh_et_out
+                    out["alpha"] = _et_ev.refine_alpha(_al_et.float(), _fh_et.float(), _fh_et_out)
             alpha = out["alpha"].detach().float()
             _ov_ev = getattr(model, "v15_posttrain_overlay", None)
             if _ov_ev is not None and alpha.ndim >= 1 and int(alpha.shape[0]) >= 2:
@@ -6509,6 +6523,7 @@ def run_super_champion_trial(
     v15_blackwell_fastpath: bool = False,
     v15_auto_hpo_sizing: bool = False,
     v15_dataset_world: Literal["ds1", "ds2", "dual"] = "ds2",
+    v15_expert_tied_loop: bool = False,
 ) -> dict[str, Any]:
     """Train, validate, soup-select, evaluate, and emit canonical 20-key `.npz` for one champion."""
     if type(v15_tierb_intelligence) is not bool:
@@ -6538,6 +6553,10 @@ def run_super_champion_trial(
         )
     if v15_dataset_world not in ("ds1", "ds2", "dual"):
         raise ValueError(f"Invalid v15_dataset_world={v15_dataset_world!r}")
+    if type(v15_expert_tied_loop) is not bool:
+        raise TypeError(
+            f"v15_expert_tied_loop must be strict bool, got {type(v15_expert_tied_loop).__name__}"
+        )
     if type(v15_denoise_v2) is not bool:
         raise TypeError(f"v15_denoise_v2 must be strict bool, got {type(v15_denoise_v2).__name__}")
     if type(v15_wave3_arch) is not bool:
@@ -6926,6 +6945,7 @@ def run_super_champion_trial(
         v15_blackwell_fastpath=bool(v15_blackwell_fastpath),
         v15_auto_hpo_sizing=bool(v15_auto_hpo_sizing),
         v15_dataset_world=str(v15_dataset_world),
+        v15_expert_tied_loop=bool(v15_expert_tied_loop),
     )
     rid_payload = json.dumps(rid_obj, sort_keys=True, separators=(",", ":"))
     rid_hash = hashlib.sha256(rid_payload.encode("utf-8")).hexdigest()[:8]
@@ -7093,6 +7113,36 @@ def run_super_champion_trial(
         v15_native_telemetry["blackwell_cuda_graph_runner_enabled"] = True
     if auto_hpo_plan is not None:
         v15_native_telemetry["auto_hpo_sizing_plan"] = auto_hpo_plan.to_dict()
+    # ET-BLoM (toggleable): Expert-Tied Block-Looped Market Reasoning for F3 / F5 MoE-loop families
+    etblom_organ: Any = None
+    if v15_expert_tied_loop and _v15_fam_id in ("F3", "F5"):
+        from mars_titan.v15.tier_b.v15_expert_tied_block_loop import (
+            ExpertTiedBlockLoopConfig,
+            ExpertTiedBlockLoopOrgan,
+        )
+
+        etblom_organ = ExpertTiedBlockLoopOrgan(
+            ExpertTiedBlockLoopConfig(
+                hidden_dim=int(hidden_dim),
+                n_horizons=6,
+                block_layers=2,
+                n_passes=3,
+                n_routed_experts=max(4, int(num_experts) if int(num_experts) > 0 else 6),
+                expert_mult=1.5,
+                top_k=2,
+            )
+        ).to(device=dev, dtype=torch.float32)
+        model.v15_etblom_organ = etblom_organ
+        # Also enable per-pass decoupled norms/attn inside native F3 LoopedCrossAssetTransformer
+        for _sub_m in model.modules():
+            if callable(getattr(_sub_m, "enable_expert_tied_block_loop", None)):
+                _sub_m.enable_expert_tied_block_loop()
+        v15_native_telemetry["expert_tied_block_loop"] = {
+            "enabled": True,
+            **etblom_organ.parameter_efficiency_summary(),
+        }
+    else:
+        v15_native_telemetry["expert_tied_block_loop"] = {"enabled": False}
     if eff_crypto_ckpt:
         _crypto_tel = load_crypto_pretrain_backbone_fm8_isolated(
             model, eff_crypto_ckpt, target_market=market
@@ -7732,6 +7782,21 @@ def run_super_champion_trial(
                             )
                             o_step["pred_return"] = _pred_mu_tb
                             aux.update(_tb_d_aux)
+                # ET-BLoM (toggleable): Expert-Tied Block-Looped Market Reasoning on F3 / F5
+                if etblom_organ is not None:
+                    _fh_et = o_step.get("final_hidden")
+                    _al_et = o_step.get("alpha")
+                    if isinstance(_fh_et, torch.Tensor) and _fh_et.ndim == 2:
+                        _fm8_et = _resolve_session_fm8_tensor(b_step, int(_fh_et.shape[0]))
+                        _fh_et_out, _et_aux = etblom_organ(
+                            _fh_et.float(), fm8_partition_id=_fm8_et, valid_mask=tv_row
+                        )
+                        o_step["final_hidden"] = _fh_et_out
+                        aux.update(_et_aux)
+                        if isinstance(_al_et, torch.Tensor) and _al_et.ndim == 2:
+                            o_step["alpha"] = etblom_organ.refine_alpha(
+                                _al_et.float(), _fh_et.float(), _fh_et_out
+                            )
                 # CE-5a: Wire strictly proper UnifiedHorizonHead loss (CRPS_mix + Pinball +
                 # Telescoping + RuinBCE + RuinRecovery + AbstainBCE) into training step so
                 # UnifiedHorizonHead (including ruin_head & abstain_head) receives live gradient!
@@ -8775,6 +8840,13 @@ def run_super_champion_trial(
         if v15_posttrain_sft_rl
         else "off"
     )
+    # Canonical Stage-4 RL policy: execution RL (WorldStepperV3) is reserved strictly for F5;
+    # non-F5 families still benefit from SFT when `sft_rl` is requested on `--champions ALL`.
+    if not champion_id.startswith("F5"):
+        if _eff_pt_mode == "sft_rl":
+            _eff_pt_mode = "sft"
+        elif _eff_pt_mode == "rl":
+            _eff_pt_mode = "off"
     if v15_posttrain_sft_rl and _eff_pt_mode != "off":
         from mars_titan.v15.tier_b.v15_frontier_integration import (
             V15PostTrainSFTRLConfig,
@@ -8814,8 +8886,25 @@ def run_super_champion_trial(
                         fm8_partition_id=_fm8_pt,
                         valid_mask=None,
                     )
+                    out_pt["final_hidden"] = _fh_enr_pt
                     out_pt["alpha"] = _tb_pt.refine_alpha(
                         _al_pt.float(), _fh_pt.float(), _fh_enr_pt
+                    )
+            _et_pt = getattr(_m, "v15_etblom_organ", None)
+            if _et_pt is not None:
+                _fh_ep = out_pt.get("final_hidden")
+                _al_ep = out_pt.get("alpha")
+                if (
+                    isinstance(_fh_ep, torch.Tensor)
+                    and _fh_ep.ndim == 2
+                    and isinstance(_al_ep, torch.Tensor)
+                    and _al_ep.ndim == 2
+                ):
+                    _fm8_ep = _resolve_session_fm8_tensor(b_d, int(_fh_ep.shape[0]))
+                    _fh_ep_out, _ = _et_pt(_fh_ep.float(), fm8_partition_id=_fm8_ep)
+                    out_pt["final_hidden"] = _fh_ep_out
+                    out_pt["alpha"] = _et_pt.refine_alpha(
+                        _al_ep.float(), _fh_ep.float(), _fh_ep_out
                     )
             a_pt = out_pt["alpha"].float()
             v_pt = (
@@ -10327,9 +10416,26 @@ def run_smoke_synthetic(
             if not (rec_cn["cm_align_active_steps"] > 0):
                 raise RuntimeError(f"MM3 cm_align_loss dropped on CN {cid_cn}!")
 
-        # 2. Verify multi-seed `.npz` builder + RFC-1952 `.jsonl.gz` reload integrity
+        # 2. Verify multi-seed `.npz` builder with two distinct seeds (M07) + RFC-1952 reload
+        rec_f1_s43 = run_super_champion_trial(
+            champion_id="F1_super_champ",
+            regime="US_2013",
+            splits=splits_us,
+            bw_profile=bw_profile,
+            device_str=device_str,
+            hidden_dim=32,
+            epochs=2,
+            seed=43,
+            n_trials_dsr=len(CHAMPION_ORDER),
+            jsonl_path=gz_path,
+            npz_dir=npz_dir,
+            cuda_memory_fraction=float(cuda_memory_fraction),
+            max_unified_mem_gib=float(max_unified_mem_gib),
+        )
+        if not (rec_f1_s43["npz_path"] is not None):
+            raise RuntimeError('Invariant violation: rec_f1_s43["npz_path"] is not None')
         ens_npz = build_multiseed_champion_npz(
-            [champ_npzs_us["F1_super_champ"], champ_npzs_us["F1_super_champ"]],
+            [champ_npzs_us["F1_super_champ"], Path(rec_f1_s43["npz_path"])],
             npz_dir / "F1_super_champ_ens_smoke.npz",
             market="US",
             regime="US_2013",
@@ -10339,8 +10445,8 @@ def run_smoke_synthetic(
         if not (ens_npz.is_file()):
             raise RuntimeError("Invariant violation: ens_npz.is_file()")
         reloaded = load_done_gz(gz_path)
-        if not (len(reloaded) == len(CHAMPION_ORDER) + 3):
-            raise RuntimeError("Invariant violation: len(reloaded) == len(CHAMPION_ORDER) + 3")
+        if not (len(reloaded) == len(CHAMPION_ORDER) + 4):
+            raise RuntimeError("Invariant violation: len(reloaded) == len(CHAMPION_ORDER) + 4")
 
         # 3. Stage-6 Real Stage-2 + Wave-5 Safe RL + Wave-6B Meta-Router (ALL 5 Official Families!)
         fam_npzs = {
@@ -11011,6 +11117,7 @@ def run_production_campaign(args: argparse.Namespace) -> None:
                         or getattr(args, "v15_frontier_all", False)
                     ),
                     v15_dataset_world=str(getattr(args, "v15_dataset_world", "ds2")),  # type: ignore[arg-type]
+                    v15_expert_tied_loop=bool(getattr(args, "v15_expert_tied_loop", False)),
                 )
                 rid_payload = json.dumps(rid_obj, sort_keys=True, separators=(",", ":"))
                 rid_hash = hashlib.sha256(rid_payload.encode("utf-8")).hexdigest()[:8]
@@ -11134,6 +11241,7 @@ def run_production_campaign(args: argparse.Namespace) -> None:
                         or getattr(args, "v15_frontier_all", False)
                     ),
                     v15_dataset_world=str(getattr(args, "v15_dataset_world", "ds2")),  # type: ignore[arg-type]
+                    v15_expert_tied_loop=bool(getattr(args, "v15_expert_tied_loop", False)),
                 )
                 done_map[rec["record_id"]] = rec
                 if rec.get("npz_path"):
@@ -11671,6 +11779,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help=(
             "Enable Pillars 1 + 3 + 5 together while keeping Pillar 2 (--v15-posttrain-sft-rl) "
             "independently toggleable"
+        ),
+    )
+    ap.add_argument(
+        "--v15-expert-tied-loop",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Toggleable ET-BLoM (Expert-Tied Block-Looped Market Reasoning) for F3/F5: shares "
+            "ONLY routed experts across multi-layer passes while keeping attention/routers/norms "
+            "separate per pass + KM-FPR contractive damping (default False => 0-ULP legacy parity)"
         ),
     )
     ap.add_argument(
@@ -14286,8 +14404,11 @@ def _update_rid_obj_v15_flags(
     v15_blackwell_fastpath: bool = False,
     v15_auto_hpo_sizing: bool = False,
     v15_dataset_world: str = "ds2",
+    v15_expert_tied_loop: bool = False,
 ) -> dict[str, Any]:
     """Append non-default V15 CLI flags to `rid_obj` without breaking legacy `rid_hash`."""
+    if bool(v15_expert_tied_loop):
+        rid_obj["v15_expert_tied_loop"] = True
     if bool(v15_tierb_intelligence):
         rid_obj["v15_tierb_intelligence"] = True
     if bool(v15_jepa_world_warmstart):
