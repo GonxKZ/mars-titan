@@ -43,8 +43,8 @@ DOC_SPECS: tuple[dict[str, str], ...] = (
             "Relato completo en español llano de toda la investigación: producción en "
             "Google Cloud (NVIDIA RTX PRO 6000 Blackwell sm_120), laboratorio local "
             "(NVIDIA RTX 5050 sm_120), contingencia A4 (B200 sm_100), recibos históricos "
-            "DGX Spark (GB10 sm_121), Olas 1–5, Fase 0, Ola 2 (1d7483dc: 155/155 GPU, "
-            "8/8 C1–C8) y Fase 2A Run 1 (F1+F3, PBO 0,2266; Run 2 F2/F4/F5 EN CURSO)."
+            "DGX Spark (GB10 sm_121), Olas 1–5, Fase 0, Fase 1 CLEAR (Astra #3, 8/8 C1–C8), "
+            "Fase 2A Run 1 auditado y Run 2 restringido EN CURSO."
         ),
         "rel_path": "docs/research/memoria_investigacion_unificada_mars_titan.md",
         "repo_url": (
@@ -855,11 +855,11 @@ def build_milestones(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         ),
         (
             "fase-2a-run1-f1-f3",
-            "Fase 2A · Run 1",
+            "Fase 2A · Astra #3",
             "2026-12-13",
             (
-                "Run 1 (F1+F3, 3h 56m, 194,3 MiB, PBO 0,2266, F3_TA +0,890/+0,806); "
-                "Puerta 4 abierta · Run 2 (F2/F4/F5) y Astra #3 EN CURSO"
+                "Run 1 (F1+F3, PBO 0,2266) y Astra #3: Fase 1 CLEAR (8/8 C1–C8), "
+                "4 reparaciones del evaluador y Run 2 restringido EN CURSO"
             ),
             "memoria_unificada",
             r"Capítulo 11",

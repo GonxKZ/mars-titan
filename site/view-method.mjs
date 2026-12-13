@@ -910,13 +910,38 @@ function renderEvidenceExplorer({ animate = false } = {}) {
       ]),
     ]);
 
+    const astra3 = r1.astraReview3;
+    const astra3Table = el("div", { className: "table-scroll atlas-table-wrap", tabindex: "0", role: "region", "aria-label": "Veredictos GPT-6.3 Astra Max Review #3" }, [
+      el("table", {}, [
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { text: "Decisión de puerta (ASTRA-REVIEW-03)" }),
+            el("th", { text: "Veredicto independiente" }),
+          ]),
+        ]),
+        el("tbody", {}, astra3.verdicts.map(v =>
+          el("tr", {}, [
+            el("td", { text: v.scope }),
+            el("td", {}, [statusPill(v.verdict, v.tone)]),
+          ])
+        )),
+      ]),
+    ]);
+
     panel.replaceChildren(
       el("div", { className: "evidence-head" }, [
-        el("h3", { className: "atlas-subtitle", text: `Fase 2A Run 1 COMPLETADO (F1 + F3 · ${r1.wallClock} · ${r1.peakVramMib.toFixed(1).replace(".", ",")} MiB) · Run 2 y Astra #3 EN CURSO` }),
+        el("h3", { className: "atlas-subtitle", text: `Fase 2A Run 1 COMPLETADO (F1 + F3 · ${r1.wallClock} · ${r1.peakVramMib.toFixed(1).replace(".", ",")} MiB) · Astra #3 Fase 1 CLEAR · Run 2 EN CURSO` }),
         statusPill(r1.gate4Badge, "pending"),
       ]),
       el("p", { className: "caption", text: `${r1.splitSummary} ${r1.invariantsSummary}` }),
       el("p", { className: "caption", text: r1.diagnosis }),
+      el("div", { className: "evidence-head atlas-subhead" }, [
+        el("h3", { className: "h3", text: `GPT-6.3 Astra Max Review #3 (thread ${astra3.threadId.slice(0, 13)}… · ${astra3.reasoningTokens.toLocaleString("es-ES")} tokens razonamiento)` }),
+        statusPill(`Fase 1 ${astra3.phase1FormalClosure} (${astra3.c1C8Disposition})`, "verified"),
+      ]),
+      el("p", { className: "caption", text: `${astra3.duration}. Cuatro reparaciones obligatorias del evaluador antes de lanzar Run 2 restringido (P0 F1/F3 -> F2 TA -> F5 TA):` }),
+      astra3Table,
+      el("ul", { className: "plain-list caption atlas-unresolved-list" }, astra3.evaluatorRepairs.map(item => el("li", { text: item }))),
       el("h3", { className: "h3 atlas-subhead", text: "8 Incumbentes No Triviales (DEV 2018–2020 y LOCKED CONFIRM 2021–2023)" }),
       incTable,
       el("h3", { className: "h3 atlas-subhead", text: "12 Corridas Neuronales F1 y F3 (TA SFT · TB SSL->SFT · TC Offline IQL)" }),

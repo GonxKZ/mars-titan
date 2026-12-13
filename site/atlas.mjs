@@ -5,7 +5,7 @@
 const GIB = 1024 ** 3;
 
 export const SCIENTIFIC_STATUS = Object.freeze({
-  version: "V15 Fase 2A Run 1 Completado (F1+F3) · Run 2 (F2/F4/F5) y Astra #3 EN CURSO",
+  version: "V15 Fase 1 CLEAR (Astra #3) · Run 1 Auditado · Run 2 EN CURSO",
   phase0Commit: "2b3e3102",
   phase1Commit: "ceddf98f",
   wave2Commit: "1d7483dc",
@@ -15,10 +15,12 @@ export const SCIENTIFIC_STATUS = Object.freeze({
   wave2GpuSuitePass: "155/155",
   wave2CubinsZeroFtz: 44,
   astraC1C8Closed: "8/8",
+  phase1FormalClosureVerdict: "CLEAR",
   phase2ATrainingStatus: "IN_PROGRESS",
   phase2ARun1Status: "COMPLETED",
   phase2ARun2Status: "IN_PROGRESS",
-  astraReview3Status: "IN_PROGRESS",
+  astraReview3Status: "COMPLETED",
+  astraReview3ThreadId: "01a26fff-aeec-7b23-8716-1c1b53658067",
   phase2ARun1Pbo: 0.2266,
   expBVerdict: "NO_INCREMENTAL_INFO_OVER_PERMUTATION (FAIL 0/5)",
   expB2DflC20Receipt: "+22,65 % (1x) / +21,32 % (2x) · 0-femto · 0-bit",
@@ -47,9 +49,9 @@ export const SCIENTIFIC_STATUS = Object.freeze({
   v15TestsCount: 2890,
   v15HypothesisPropertiesCount: 1005,
   honestyHeadline:
-    "Fase 2A Run 1 (RTX 5050 · 3h 56m · 194,3 MiB · PBO 0,2266): F3_TA bate a los 7 incumbentes activos (s137 SR +0,890/+0,806, MaxDD 8,22 %), F1_TA s42 #1 RankIC +0,0282, 0-ULP SSL/resume y 8/8 C++20 0-femto · Puerta 4 (Holm/DSR/ECE) NO SUPERADA AÚN · Run 2 (F2/F4/F5) y Astra #3 EN CURSO · Mode B 100 % sellado",
+    "GPT-6.3 Astra Max #3: Cierre Formal Fase 1 CLEAR (8/8 C1–C8 ACCEPTED) · Run 1 (F1+F3, PBO 0,2266): Ingeniería GO / Valor económico FAIL TO ESTABLISH / Promoción BLOCK · 4 reparaciones obligatorias del evaluador + Run 2 restringido EN CURSO · Mode B 100 % sellado",
   entropyExplanation:
-    "En la campaña real Mode A US 2010–2023 (Run 1: F1+F3 + 8 incumbentes en RTX 5050), F3_TA superó a B5_dfl_causal_band en ambas semillas a 1x y 2x (s137 +0,890/+0,806 > pasivo B0b +0,739/+0,713), pero la Puerta Formal 4 sigue abierta (Holm p>0,05, DSR<0,95, ECE 0,161–0,192) por la escala alpha sin calibrar en F1 y la temperatura ECE. Run 2 (F2, F4, F5) con calibración causal en cal_stage2 y Astra Review #3 están EN CURSO.",
+    "Astra Review #3 aprobó formalmente el cierre de ingeniería Fase 1 (8/8 C1–C8) y determinó que el principal hallazgo empírico actual es el valor económico del control de rotación (B5). En Run 1 las 12/12 trayectorias neuronales perdieron frente a B5/B0b en DEV y 2021–2023 queda consumido como desarrollo inspeccionado; Run 2 restringido (P0 F1/F3 -> F2 TA -> F5 TA) está EN CURSO tras reparar 4 defectos del evaluador.",
 });
 
 export const LEGAL_FM8_PARTITIONS = Object.freeze([
@@ -563,7 +565,7 @@ export const WAVE4_BENCHMARKS = Object.freeze({
     "Ola 2 (1d7483dc) eliminó el sobrecoste 0-FTZ de Fase 1: F1 (280,57 ms), F3 (713,53 ms), F4 defecto (2.951,57 ms), F4 opcional 1x (2.337,24 ms, -24,1 % / -22,0 % VRAM), F5 (1.905,82 ms, 8->0 syncs) y PostTrainSFT (220,78 ms, 274->7 syncs -97,4 %) ya baten la línea base Fase 0 a 0-FTZ estricto; F2 (sin tocar, 404,18 ms) mostró +3,8 % de varianza térmica del portátil con -3,34 MiB VRAM y 0 syncs.",
     "La batería GPU V15 + Ola 2 alcanzó 155/155 (100 %) PASS en 101,24 s sobre RTX 5050 (cerrando los 2 fixtures heredados de Fase 0, los 19 literales Triton recortados y los 7/7 tests de paridad 0-sync), más Transfer Package 0-ULP PASS (5/5 subnormales).",
     "Exp B (US Mode A 2010–2017, FAIL 0/5 por rotación 1,004/d) condujo a Exp B2 sobre el mismo panel: B5_dfl_causal_band recuperó +23,46 %/+22,53 % (C++20 WorldStepperV3SoA 0-femto +22,65 %/+21,32 %), pero frente al pasivo EW64 (+12,86 %, p20d=0,1490) aún no alcanza Bonferroni < 1 %.",
-    "Fase 2A Run 1 (F1+F3 + 8 incumbentes en RTX 5050, 3h 56m 41s, 194,3 MiB, PBO 0,2266) completado: F3_TA s137 (+0,890/+0,806, MaxDD 8,22 %) bate a todos los incumbentes, pero Puerta 4 (Holm/DSR/ECE 0,161–0,192) sigue abierta hasta calibrar escala alpha y temperatura en cal_stage2; Run 2 (F2/F4/F5) y Astra #3 EN CURSO; Mode B 100 % sellado.",
+    "GPT-6.3 Astra Max Review #3 (thread 01a26fff-aeec-7b23-8716-1c1b53658067, 10m 11s, 12.684 tok. razon.) aprobó Cierre Formal Fase 1 = CLEAR (8/8 C1–C8), dictaminó Run 1 Ingeniería GO / Valor económico FAIL TO ESTABLISH / Promoción BLOCK y condicionó Run 2 restringido (EN CURSO) a 4 reparaciones obligatorias del evaluador; Mode B 100 % sellado.",
   ]),
 });
 
@@ -758,7 +760,7 @@ export const HARDWARE_MATRIX = Object.freeze([
       { label: "Puerta GPU Ola 2 (1d7483dc)", value: "155/155 PASS", detail: "148/148 v15 GPU + 7/7 paridad 0-sync (101,24 s) · Transfer Package 0-ULP + 5/5 subnormales" },
       { label: "0-Sync F1–F5 & PostTrainSFT", value: "0 / -97,4 %", detail: "F5 8->0 syncs (Jacobi cíclico) · SFT 274->7 (-97,4 %) · F4 1x -24,1 % (-22,0 % VRAM)" },
       { label: "PTX/SASS (131 F1 + 44 O2 cubins)", value: "0 .ftz / 0 MMA", detail: "0 PTX .ftz · 0 .approx · 0 SASS .FTZ prohibido · 0 MMA · 19/19 literales Triton cerrados" },
-      { label: "Fase 2A Run 1 & Run 2", value: "F3 +0,890 · Run 2", detail: "Run 1 (3h56m, 194 MiB, PBO 0,2266): F3_TA s137 +0,890/+0,806 · Puerta 4 abierta · Run 2 (F2/F4/F5) EN CURSO" },
+      { label: "Astra #3 & Fase 2A Run 2", value: "F1 CLEAR · Run 2", detail: "Astra #3: Cierre Fase 1 CLEAR (8/8 C1–C8), Run 1 valor económico FAIL -> 4 reparaciones + Run 2 EN CURSO" },
     ],
   },
   {
@@ -896,15 +898,15 @@ export const PHASE2A_RUN1_RECEIPTS = Object.freeze({
   pboCscv: 0.2266,
   pboPass: true,
   gate4Status: "NOT_YET_CLEARED",
-  gate4Badge: "Puerta 4 (Holm/DSR/ECE): NO SUPERADA AÚN",
+  gate4Badge: "Fase 1 CLEAR (Astra #3) · Promoción BLOCK · Run 2 EN CURSO",
   run2Status: "IN_PROGRESS",
-  astraReview3Status: "IN_PROGRESS",
+  astraReview3Status: "COMPLETED",
   splitSummary:
     "US Mode A H_O2O 64 PIT (max_day 19720 < 19723, purga 5d): train 1.008 · cal_stage2 126 · cal_rl 123 · DEV 2018–2020 (756 ses.) · LOCKED CONFIRM 2021–2023 (750 ses.).",
   invariantsSummary:
     "0-ULP SSL permutación (0.0e+00 en 4/4) · SFT ||Δθ_backbone||_2 = 5,84..10,84 (8/8) · 0-ULP resume en mitad de corrida (US_F1_TA_s42: 0.0e+00) · 8/8 rollouts C++20 WorldStepperV3SoA 0-femto · respaldo 0,0000 · CSCV PBO = 0,2266 < 0,25 (128 splits).",
   diagnosis:
-    "F3_TA bate a los 7 incumbentes activos en ambas semillas a 1x y 2x (s137 SR +0,890/+0,806 > B0b pasivo +0,739/+0,713), F3_TB SSL subió RankIC en ambas semillas y US_F1_TA_s42 logró #1 CONF RankIC (+0,0282). Sin embargo, la escala alpha sin calibrar desbordó lambda <= 4,0 en F1 (rotación 0,54–0,87/d) y ECE quedó en 0,161–0,192 (vs 0,1133 en B5), manteniendo Puerta 4 abierta hasta aplicar calibración causal en cal_stage2 en Run 2 (F2, F4, F5) + Astra Review #3 (EN CURSO).",
+    "F3_TA superó a B5 en ambas semillas en 2021–2023 (s137 SR +0,890/+0,806), pero Astra Review #3 señaló que las 12/12 trayectorias perdieron en DEV frente a B5 (+1,278) y B0b (+1,301), consumiendo 2021–2023 como desarrollo inspeccionado. Run 2 restringido (P0 F1/F3 -> F2 TA -> F5 TA) está EN CURSO tras aplicar las 4 reparaciones obligatorias del evaluador.",
   incumbents: Object.freeze([
     { name: "B0_cash", devSr: "N/A", confSr1x: "N/A", confSr2x: "N/A", confAnn1x: "+0,00 %", confDd: "0,00 %", confTo: "0,0000", cpp0f: "—", tone: "sealed" },
     { name: "B0b_ew64_passive", devSr: "+1,301 / +1,276", confSr1x: "+0,739", confSr2x: "+0,713", confAnn1x: "+7,12 %", confDd: "13,28 %", confTo: "0,0158", cpp0f: "0f", tone: "verified" },
@@ -929,6 +931,28 @@ export const PHASE2A_RUN1_RECEIPTS = Object.freeze({
     { runId: "US_F3_TC_s42", devSr: "+0,894 / +0,278", confSr1x: "+0,007", confSr2x: "-0,601", confAnn1x: "+0,03 %", confDd: "8,90 %", confEce: "0,1918", confIc: "+0,0179", confTo: "0,2050", dsr1x: "0,054", note: "IQL +DEV / 0f, sobre-conservador CONF", tone: "pending" },
     { runId: "US_F3_TC_s137", devSr: "+0,742 / -0,069", confSr1x: "+0,100", confSr2x: "-0,655", confAnn1x: "+0,51 %", confDd: "8,84 %", confEce: "0,1758", confIc: "+0,0131", confTo: "0,2695", dsr1x: "0,068", note: "IQL +DEV / 0f, sobre-conservador CONF", tone: "pending" },
   ]),
+  astraReview3: Object.freeze({
+    threadId: "01a26fff-aeec-7b23-8716-1c1b53658067",
+    duration: "10m 11s (2026-12-13T15:22:24Z -> 15:32:47Z)",
+    reasoningTokens: 12684,
+    phase1FormalClosure: "CLEAR",
+    c1C8Disposition: "8/8 ACCEPTED",
+    verdicts: Object.freeze([
+      { scope: "Cierre formal ingeniería Fase 1 (1d7483dc + 66c706f2)", verdict: "CLEAR (8/8 C1–C8 ACCEPTED)", tone: "verified" },
+      { scope: "Run 1 factibilidad de ingeniería", verdict: "GO", tone: "verified" },
+      { scope: "Run 1 valor económico incremental / Promoción", verdict: "FAIL TO ESTABLISH / BLOCK", tone: "contaminated" },
+      { scope: "Calibración cal_stage2 (escala a>=0, b=0, λ=2 / T>0)", verdict: "CONDITIONAL-GO / GO safeguards", tone: "pending" },
+      { scope: "Run 2 local RTX 5050 (2h 03m 19s restantes)", verdict: "CONDITIONAL-GO — restricted", tone: "pending" },
+      { scope: "Expansión Fase 2B / Offline IQL / Cloud G4 2B-0", verdict: "DEFER / BLOCK", tone: "contaminated" },
+      { scope: "Mode B (>= 2024-01-01Z)", verdict: "REMAIN 100 % SEALED", tone: "sealed" },
+    ]),
+    evaluatorRepairs: Object.freeze([
+      "1) Bootstrap unilateral superior sobre media diaria emparejada H1: E[d_t] > 0 (>= 9.999 remuestras, +1, bloques 20d/40d) reemplazando p bilateral de Sharpe.",
+      "2) Purga real de 5 sesiones bursátiles US (no 5 días naturales de 3–4 laborables) + aserción max(target_avail_ts) < min(next_decision_ts).",
+      "3) Un único libro contable económico canónico + tope causal ex-ante 10 % vol anualizada (20 sesiones previas, 0 apalancamiento, ±10 % uso riesgo) + series diarias en --reuse-baselines-json.",
+      "4) Calibradores escalares no degenerados en cal_stage2: a >= 0, b = 0, lambda_tc = 2 congelado (a = 0 falla) + T > 0 fuera de decisiones de cartera.",
+    ]),
+  }),
 });
 
 export const PHASE0_RTX5050_BASELINE = Object.freeze({

@@ -234,13 +234,14 @@ test("Ola 2 (1d7483dc) certifica 155/155 GPU, 0-sync F1–F5, 8/8 C1–C8, Exp B
 test("Fase 2A Run 1 (F1+F3) registra 8 incumbentes, 12 corridas, PBO 0,2266, Puerta 4 abierta y Run 2 EN CURSO", () => {
   assert.equal(SCIENTIFIC_STATUS.phase2ARun1Status, "COMPLETED");
   assert.equal(SCIENTIFIC_STATUS.phase2ARun2Status, "IN_PROGRESS");
-  assert.equal(SCIENTIFIC_STATUS.astraReview3Status, "IN_PROGRESS");
+  assert.equal(SCIENTIFIC_STATUS.astraReview3Status, "COMPLETED");
+  assert.equal(SCIENTIFIC_STATUS.phase1FormalClosureVerdict, "CLEAR");
   assert.equal(PHASE2A_RUN1_RECEIPTS.incumbents.length, 8);
   assert.equal(PHASE2A_RUN1_RECEIPTS.neuralRuns.length, 12);
   assert.ok(PHASE2A_RUN1_RECEIPTS.pboCscv < 0.25 && PHASE2A_RUN1_RECEIPTS.pboPass === true);
   assert.equal(PHASE2A_RUN1_RECEIPTS.gate4Status, "NOT_YET_CLEARED");
   assert.equal(PHASE2A_RUN1_RECEIPTS.run2Status, "IN_PROGRESS");
-  assert.equal(PHASE2A_RUN1_RECEIPTS.astraReview3Status, "IN_PROGRESS");
+  assert.equal(PHASE2A_RUN1_RECEIPTS.astraReview3Status, "COMPLETED");
 
   const f3Best = PHASE2A_RUN1_RECEIPTS.neuralRuns.find(r => r.runId === "US_F3_TA_s137");
   assert.ok(f3Best);
@@ -251,6 +252,18 @@ test("Fase 2A Run 1 (F1+F3) registra 8 incumbentes, 12 corridas, PBO 0,2266, Pue
   const f1BestIc = PHASE2A_RUN1_RECEIPTS.neuralRuns.find(r => r.runId === "US_F1_TA_s42");
   assert.ok(f1BestIc);
   assert.equal(f1BestIc.confIc, "+0,0282");
+});
+
+test("GPT-6.3 Astra Max Review #3 certifica Cierre Formal Fase 1 CLEAR (8/8 C1–C8) y 4 reparaciones obligatorias", () => {
+  const astra3 = PHASE2A_RUN1_RECEIPTS.astraReview3;
+  assert.equal(astra3.threadId, "01a26fff-aeec-7b23-8716-1c1b53658067");
+  assert.equal(astra3.reasoningTokens, 12684);
+  assert.equal(astra3.phase1FormalClosure, "CLEAR");
+  assert.equal(astra3.c1C8Disposition, "8/8 ACCEPTED");
+  assert.equal(astra3.verdicts.length, 7);
+  assert.equal(astra3.evaluatorRepairs.length, 4);
+  assert.ok(astra3.verdicts.some(v => v.verdict.includes("CLEAR") && v.tone === "verified"));
+  assert.ok(astra3.verdicts.some(v => v.verdict.includes("FAIL TO ESTABLISH") && v.tone === "contaminated"));
 });
 
 test("Fase 0 RTX 5050, reconciliación 45 métricas (31+8+6), 9 protocolos y SOTA Mode B están completos", () => {
