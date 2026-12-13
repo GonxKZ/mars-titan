@@ -69,7 +69,7 @@ Todas las mejoras de frontera tienen valor por defecto `False` / `off` (garantiz
 
 ## 4. Comandos Listos para Copiar y Ejecutar por Entorno GPU (100 % NVIDIA Blackwell)
 
-> **Estado verificado (`ceddf98f` + Exp B + Astra Review #2):** `Exp A 5/5 PASS`, `make test-cuda 221/221`, `make test-native 4/4`, `41/41` mutantes y `131/131` cubins `sm_120a` con `0` PTX `.ftz` / `0` `.approx` / `0` MMA en **Entorno 1 (`RTX 5050` local)**. El **Experimento B** (`US 2010–2017`) dio **`FAIL 0/5`** por exceso de rotación diaria (`1,004/d`) y **`Astra Review #2`** emitió **`Perf Fase 2A = GO`**, **`Campaña reducida 6h GPU (F1/F3) = CONDITIONAL-GO`** y **`Producción en nube = BLOCK`** pendiente de cerrar `C1–C8` y demostrar alfa neto tras costes en local antes de escalar al **Entorno 2 (`Google Cloud / Colab G4 RTX PRO 6000`)**. En todos los entornos, configura `REPO_DIR` hacia la raíz del clon y usa el entorno bloqueado `uv` (`.venv/bin/python`, nunca rutas fijas de usuario).
+> **Estado verificado (Ola 2 `1d7483dc` + `8/8 C1–C8` cerrados en silicio `RTX 5050`):** **`155/155` GPU PASS** (`148/148` V15 + `7/7` Wave 2 `0`-sync), `blackwell_transfer_package.py` `0-ULP` + `5/5` subnormales PASS, **`44` cubins `sm_120a` frescos** con `0` PTX `.ftz` / `0` `.approx` / `0` MMA, **las `5` familias `F1–F5` estrictamente `0`-sync** (`F5 8→0`, `PostTrainSFT 274→7` `-97,4 %`, `F4` opcional `-24,1 %` / `-22,0 %` VRAM) y descubrimiento **Exp B2 (`B5_dfl_causal_band` `+22,65 % / +21,32 %` en C++20 `WorldStepperV3SoA` `0`-femto)** superando el fracaso por rotación de **Exp B (`FAIL 0/5`)**. El **entrenamiento neuronal Fase 2A `F1–F5`** en **Entorno 1 (`RTX 5050`)** está actualmente **`EN CURSO` (`IN_PROGRESS`)**, manteniendo `0` campañas completas `DS1`/`DS2` en **Entorno 2 (`Google Cloud / Colab G4 RTX PRO 6000`)** y **`Mode B (2024+)` `100 %` sellado**. En todos los entornos, configura `REPO_DIR` hacia la raíz del clon y usa el entorno bloqueado `uv` (`.venv/bin/python`, nunca rutas fijas de usuario).
 
 ### Entorno 1 — Laboratorio Local WSL2 con NVIDIA GeForce RTX 5050 Laptop (`sm_120`, `8 GiB` / `6,37 GiB` útiles)
 ```bash
@@ -165,9 +165,9 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 PYTHONPATH=src python3 -m pytest -q -W error \
   tests/v15/test_w5_baremetal_learning_and_invariants_properties.py \
   tests/v15/test_v15_observability_traces.py
 ```
-Si las suites pasan con `0` avisos (`-W error`) —junto a `make test-cuda` (`221/221`), `make test-native` (`4/4`) y `make docs` (`82/82`) certificados en `ceddf98f`—, están garantizados:
-- `IEEE FP32/FP64` exacto (`5.365 → 0` PTX `.ftz`, `0` `.approx`, `0` SASS `.FTZ` aritmético, `0` Tensor-Core MMA en `131` cubins `sm_120a` y `5/5` sondas subnormales vivas),
-- `0-ULP` aislamiento entre mercados `FM-8` (`100` perturbaciones en `F4` y `16` particiones en `ET-BLoM V2`, `0` sincronizaciones host en `CUDAGraph`),
+Si las suites pasan con `0` avisos (`-W error`) —junto a **`155/155` GPU V15 + Ola 2**, `blackwell_transfer_package.py` `0-ULP`, `make test-cuda` (`221/221`), `make test-native` (`4/4`) y `make docs` (`83/83`) certificados en `1d7483dc`—, están garantizados:
+- `IEEE FP32/FP64` exacto (`0` PTX `.ftz`, `0` `.approx`, `0` SASS `.FTZ` prohibido, `0` Tensor-Core MMA en `131` cubins Fase 1 y `44` cubins Ola 2 `sm_120a`, `0` literales Triton recortados y `5/5` sondas subnormales vivas),
+- **`0`-sync en las `5` familias `F1–F5`** en GPU (`F5 8→0` vía Jacobi cíclico, `PostTrainSFT 274→7` `-97,4 %`, `F4` opcional `-24,1 %` / `-22,0 %` VRAM) y aislamiento `0-ULP` `FM-8`,
 - Sello *fail-closed* `ModeAAllowlist` (`< 2024-01-01Z`, rechazo automático ante datos `2024+`, rutas sin listar o enlaces simbólicos),
 - Contabilidad C++20 `WorldStepperV3SoA` (`0-bit` paridad Py/C++, `DoubleEntryAccountingVerifier` `0`-femto, `453,7×` vs Python Fase 0),
 - `ET-BLoM` (`L//2`, QKV compartido real en `F3`, `1,30–1,62×` más rápido y `-25,0 %` VRAM) y paridad exacta `0.000e+00` cuando los módulos opcionales están desactivados.

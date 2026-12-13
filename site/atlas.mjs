@@ -5,13 +5,19 @@
 const GIB = 1024 ** 3;
 
 export const SCIENTIFIC_STATUS = Object.freeze({
-  version: "V15 Fase 1 + Exp B + Astra #2 (ceddf98f · Blackwell sm_120)",
+  version: "V15 Ola 2 + C1–C8 Cerrados (1d7483dc · Blackwell sm_120 · Fase 2A EN CURSO)",
   phase0Commit: "2b3e3102",
   phase1Commit: "ceddf98f",
+  wave2Commit: "1d7483dc",
   phase1MutationKills: 41,
   phase1SubtleBugsClosed: 24,
   phase1CubinsZeroFtz: 131,
+  wave2GpuSuitePass: "155/155",
+  wave2CubinsZeroFtz: 44,
+  astraC1C8Closed: "8/8",
+  phase2ATrainingStatus: "IN_PROGRESS",
   expBVerdict: "NO_INCREMENTAL_INFO_OVER_PERMUTATION (FAIL 0/5)",
+  expB2DflC20Receipt: "+22,65 % (1x) / +21,32 % (2x) · 0-femto · 0-bit",
   astraReview2ThreadId: "01a26ea7-dff7-7693-8169-03576f0064ea",
   predictiveTrainingsExecuted: 0,
   controlledModeACertifications: 5,
@@ -37,9 +43,9 @@ export const SCIENTIFIC_STATUS = Object.freeze({
   v15TestsCount: 2890,
   v15HypothesisPropertiesCount: 1005,
   honestyHeadline:
-    "Fase 1 (ceddf98f): Exp A 5/5 PASS, CUDA 221/221, 41/41 mutantes y 131 cubins con 0 PTX .ftz · Exp B US 2010-2017: FAIL 0/5 (rotación 1,004/d quema alfa bruto) · Astra Review #2: Perf 2A GO, Ingeniería F1 CONDITIONAL-GO, cierre formal BLOCK pendiente C1–C8 · 0 campañas DS1/DS2 completas · Mode B 100 % sellado",
+    "Ola 2 (1d7483dc · RTX 5050): 155/155 GPU PASS, 0-sync en F1–F5, SFT 274->7 (-97,4 %), F4 -24,1 % / -22,0 % VRAM, Transfer Package 0-ULP, C1–C8 8/8 cerrados y Exp B2 DFL (+22,65 %/+21,32 % C++20 0-femto) · Entrenamiento Fase 2A F1–F5 EN CURSO · 0 campañas DS1/DS2 completas · Mode B 100 % sellado",
   entropyExplanation:
-    "Los mercados financieros reales presentan un ruido de fondo muy elevado (predictibilidad diaria teórica de 0,1 % a 0,5 %). El Experimento B real sobre US 2010–2017 (H_O2O, 64 activos PIT) lo demostró empíricamente: añadir 6 herramientas estáticas F4 empeoró RankIC (+0,0164 -> +0,0138) e infló la rotación diaria a 1,004/d (-4,94 %/año 1x, 0/5 vs competidores), validando el giro de Fase 2A hacia asignación consciente de costes y optimización bare-metal sobre F1/F3.",
+    "Los mercados financieros reales presentan un ruido de fondo muy elevado (predictibilidad diaria teórica de 0,1 % a 0,5 %). Tras confirmar en Exp B que las 6 herramientas estáticas F4 elevaban rotación a 1,004/d (-4,94 %/año, 0/5), Exp B2 demostró sobre el mismo panel US 2010–2017 que la asignación DFL consciente de costes recupera el alfa bruto (+23,46 %/+22,53 % en 45M; +22,65 %/+21,32 % en C++20 0-femto) — aún sin significación < 1 % frente al pasivo EW64 (+12,86 %, p=0,149), definiendo el listón exacto de la campaña neuronal Fase 2A F1–F5 EN CURSO.",
 });
 
 export const LEGAL_FM8_PARTITIONS = Object.freeze([
@@ -549,11 +555,11 @@ export const WAVE4_BENCHMARKS = Object.freeze({
     { component: "CIKNEKernelNashLeague (4 agentes, 64 iters)", latency: "26,96 ms", memory: "64,31 MiB VRAM", receipt: "strict_zero_sync_pass = True · 0 cuSOLVER · 0 NaN" },
   ]),
   unresolvedNotes: Object.freeze([
-    "NVIDIA Nsight Compute (ncu) devuelve error de permisos del núcleo en hardware sin privilegios (RmProfilingAdminOnly=1); en Fase 1 (ceddf98f, RTX 5050 sm_120a) auditamos 131/131 cubins frescos con cuobjdump --dump-sass confirmando 0 PTX .ftz (5.365 -> 0), 0 .approx, 0 SASS .FTZ aritmético y 0 Tensor-Core MMA.",
-    "Tras desactivar el truncado .ftz/.approx ilegal y exigir aislamiento 0-ULP FM-8, el modo secuencial eager F1–F5 T=8 ahorró 2,43–3,02 MiB/familia pero añadió un +0,35 %..+6,2 % de latencia (+12,1 % en SO(2) pr=True), quedando F4 (3.080 ms), F5 (8 syncs) y PostTrainSFT (274 syncs) en cola prioritaria de fusión Fase 2.",
-    "Los 2 únicos fallos de la batería v15 GPU (146/148) son los 2 fixtures heredados de Fase 0 (test_w2_gpu_ssl:212 len==5 vs 6 archivos Triton y test_w5:229 /proc/meminfo 9,71 GiB WSL frente a perfil GB10), con 0 regresiones de Fase 1; make test-cuda pasó 221/221 y make test-native 4/4.",
-    "Exp B canónico (US Mode A 2010–2017, H_O2O, 64 PIT, 68,80 s, 0,0318 GiB, 0 violaciones contables) terminó en FAIL honesto (0/5 competidores): CANDIDATE_f4_6tool_ridge (-4,94 %/año 1x, -24,67 % 2x, rotación 1,004/d) perdió frente a B1_momentum (+5,69 %), B2_ridge5 (+1,63 %), B0_cash (0 %), B4_permuted (-0,73 %) y B3_gbdt32 (-4,14 %).",
-    "GPT-6.3 Astra Max Review #2 (thread 01a26ea7-dff7-7693-8169-03576f0064ea, 11m 14s, 11.219 tokens razonamiento): Ingeniería Fase 1 CONDITIONAL-GO, Perf Fase 2A GO, Campaña reducida 6h GPU CONDITIONAL-GO, Cierre formal BLOCK pendiente C1–C8, Producción nube y Mode B 100 % sellados.",
+    "NVIDIA Nsight Compute (ncu) devuelve error de permisos del núcleo en hardware sin privilegios (RmProfilingAdminOnly=1); en Fase 1 (ceddf98f, 131 cubins) y Ola 2 (1d7483dc, 44 cubins frescos) auditamos sm_120a con cuobjdump --dump-sass confirmando 0 PTX .ftz, 0 .approx, 0 SASS .FTZ prohibido y 0 Tensor-Core MMA.",
+    "Ola 2 (1d7483dc) eliminó el sobrecoste 0-FTZ de Fase 1: F1 (280,57 ms), F3 (713,53 ms), F4 defecto (2.951,57 ms), F4 opcional 1x (2.337,24 ms, -24,1 % / -22,0 % VRAM), F5 (1.905,82 ms, 8->0 syncs) y PostTrainSFT (220,78 ms, 274->7 syncs -97,4 %) ya baten la línea base Fase 0 a 0-FTZ estricto; F2 (sin tocar, 404,18 ms) mostró +3,8 % de varianza térmica del portátil con -3,34 MiB VRAM y 0 syncs.",
+    "La batería GPU V15 + Ola 2 alcanzó 155/155 (100 %) PASS en 101,24 s sobre RTX 5050 (cerrando los 2 fixtures heredados de Fase 0, los 19 literales Triton recortados y los 7/7 tests de paridad 0-sync), más Transfer Package 0-ULP PASS (5/5 subnormales).",
+    "Exp B (US Mode A 2010–2017, FAIL 0/5 por rotación 1,004/d) condujo a Exp B2 sobre el mismo panel: B5_dfl_causal_band recuperó +23,46 %/+22,53 % (C++20 WorldStepperV3SoA 0-femto +22,65 %/+21,32 %), pero frente al pasivo EW64 (+12,86 %, p20d=0,1490) aún no alcanza Bonferroni < 1 %.",
+    "Las 8/8 condiciones C1–C8 de GPT-6.3 Astra Max Review #2 están cerradas en silicio (1d7483dc); el entrenamiento neuronal Fase 2A F1–F5 en RTX 5050 está EN CURSO (IN_PROGRESS), manteniendo 0 campañas completas DS1/DS2 en nube y Mode B (2024+) 100 % sellado.",
   ]),
 });
 
@@ -743,12 +749,12 @@ export const HARDWARE_MATRIX = Object.freeze([
     cpuArch: "x86-64 AMD Ryzen 7 260 (16 hilos) · 9,7 GiB RAM WSL2 · compilación nativa C++20 -fno-fast-math -ffp-contract=off",
     gpuArch: "NVIDIA GeForce RTX 5050 Laptop · 8 GiB GDDR7 (6,37 GiB útiles reales) · 20 SMs · 7,68-13,63 TFLOPS FP32 · 384 GB/s · sm_120",
     configPath: "src/mars_titan/ops/blackwell_fp32_profile.py",
-    precisionContract: "Misma ISA sm_120 que RTX PRO 6000 · Fase 1 (ceddf98f) certificada en vivo: Exp A 5/5 PASS, CUDA 221/221, 131 cubins con 0 PTX .ftz / 0 .approx / 0 MMA",
+    precisionContract: "Misma ISA sm_120 que RTX PRO 6000 · Ola 2 (1d7483dc) certificada en vivo: 155/155 GPU PASS, 0-sync en F1–F5, Transfer Package 0-ULP, 8/8 C1–C8 cerrados, 0 PTX .ftz / 0 .approx / 0 MMA · Fase 2A F1–F5 EN CURSO",
     metrics: [
-      { label: "Puerta GPU Fase 1 (ceddf98f)", value: "Exp A 5/5", detail: "make test-cuda 221/221 · native 4/4 · so2_check 0 violaciones · 41/41 mutantes" },
-      { label: "PTX/SASS en 131 cubins sm_120a", value: "0 .ftz / 0 MMA", detail: "PTX .ftz 5.365 -> 0 · .approx >1.000 -> 0 · 5/5 sondas subnormales vivas" },
-      { label: "DualSSABridge / CUDAGraph / SoA", value: "25x / 77x / 454x", detail: "DualSSA 24,98x (0-FTZ auto) · Pretrain 2,27 ms (77,3x) · C++20 SoA 2,39 ms (453,7x)" },
-      { label: "Exp B US 2010-2017 & Astra #2", value: "FAIL 0/5 · Perf GO", detail: "Exp B 68,8 s (0,03 GiB, 0 ledger errs): rotación 1,004/d -> F4 parado; Astra #2: Perf 2A GO, C1–C8 activos" },
+      { label: "Puerta GPU Ola 2 (1d7483dc)", value: "155/155 PASS", detail: "148/148 v15 GPU + 7/7 paridad 0-sync (101,24 s) · Transfer Package 0-ULP + 5/5 subnormales" },
+      { label: "0-Sync F1–F5 & PostTrainSFT", value: "0 / -97,4 %", detail: "F5 8->0 syncs (Jacobi cíclico) · SFT 274->7 (-97,4 %) · F4 1x -24,1 % (-22,0 % VRAM)" },
+      { label: "PTX/SASS (131 F1 + 44 O2 cubins)", value: "0 .ftz / 0 MMA", detail: "0 PTX .ftz · 0 .approx · 0 SASS .FTZ prohibido · 0 MMA · 19/19 literales Triton cerrados" },
+      { label: "Exp B2 DFL & Fase 2A F1–F5", value: "+22,65 % · EN CURSO", detail: "B5_dfl_causal_band +22,65 %/+21,32 % (C++20 0-femto) · 8/8 C1–C8 cerrados · F1–F5 EN CURSO" },
     ],
   },
   {
@@ -787,7 +793,7 @@ export const PHASE1_CLOSURE_RECEIPTS = Object.freeze({
   commit: "ceddf98f",
   date: "2026-12-13",
   gpu: "NVIDIA GeForce RTX 5050 Laptop (sm_120a · 8 GiB / 6,37 GiB útiles)",
-  verdictBadge: "Exp A 5/5 PASS · Exp B FAIL 0/5 · Astra #2 Perf 2A GO / C1–C8",
+  verdictBadge: "155/155 GPU · 8/8 C1–C8 (1d7483dc) · Fase 2A F1–F5 EN CURSO",
   tracksSignedOff: 6,
   subtleBugsClosed: 24,
   mutationKills: 41,
@@ -842,6 +848,38 @@ export const PHASE1_CLOSURE_RECEIPTS = Object.freeze({
       "Submuestreo de colas CVaR (3,2 eventos/grupo en G=32/64) -> aplazar CVaR-DrGRPO y CODAC; priorizar asignación consciente de costes e IQL congelado.",
     ]),
   }),
+});
+
+export const WAVE2_SILICON_RECEIPTS = Object.freeze({
+  commit: "1d7483dc",
+  date: "2026-12-13",
+  gpu: "NVIDIA GeForce RTX 5050 Laptop (sm_120a · 8 GiB / 6,37 GiB útiles)",
+  phase2ATrainingStatus: "IN_PROGRESS",
+  phase2ATrainingBadge: "Fase 2A F1–F5: EN CURSO",
+  gpuSuite: "155/155 PASS (148/148 V15 GPU + 7/7 Ola 2 0-sync · 101,24 s)",
+  astraC1C8: "8/8 CLOSED_VERIFIED (C1–C8 cerrados en silicio 1d7483dc)",
+  cubinsAudit: "44 cubins sm_120a frescos: 0 PTX .ftz · 0 .approx · 0 SASS .FTZ prohibido · 0 MMA",
+  transferPackage:
+    "blackwell_transfer_package.py export -> verify --strict-commit (25 s, exit 0, 13 archivos): resume 0,0 (max_ulp=0), D02 NaN 0,0, FM-8 0,0, WorldStepperV3 0-bit/0-femto y 5/5 subnormales PASS.",
+  threeWayPerf: Object.freeze([
+    { component: "F1 · MarsTitanThreeMemoryV3", ph0: "284,72 ms", ph1: "290,95 ms", w2: "280,57 ms", speedup: "1,015x F0 / 1,037x F1", alloc: "98,45 -> 95,43 -> 95,11 MiB", syncs: "0 -> 0 -> 0", tone: "verified" },
+    { component: "F2 · StandaloneHolographicBrain (sin tocar)", ph0: "387,81 ms", ph1: "389,18 ms", w2: "404,18 ms", speedup: "0,960x F0 (varianza térmica)", alloc: "214,36 -> 211,93 -> 211,02 MiB", syncs: "0 -> 0 -> 0", tone: "pending" },
+    { component: "F3 · MMARRSTitan", ph0: "723,97 ms", ph1: "750,58 ms", w2: "713,53 ms", speedup: "1,015x F0 / 1,052x F1", alloc: "268,57 -> 266,15 -> 265,23 MiB", syncs: "0 -> 0 -> 0", tone: "verified" },
+    { component: "F4 · Default (5x cacheado 0-ULP)", ph0: "2.968,21 ms", ph1: "3.080,22 ms", w2: "2.951,57 ms", speedup: "1,006x F0 / 1,044x F1", alloc: "330,38 -> 327,83 -> 327,30 MiB", syncs: "0 -> 0 -> 0", tone: "verified" },
+    { component: "F4 · Final-Head-Only (1x opt-in)", ph0: "2.968,21 ms", ph1: "3.080,22 ms", w2: "2.337,24 ms", speedup: "1,318x F1 (-24,1 % / -22,0 % VRAM)", alloc: "330,38 -> 327,83 -> 255,62 MiB", syncs: "0 -> 0 -> 0", tone: "verified" },
+    { component: "F5 · Apex Agentic (Jacobi cíclico)", ph0: "1.910,68 ms", ph1: "2.029,48 ms", w2: "1.905,82 ms", speedup: "1,003x F0 / 1,065x F1", alloc: "209,95 -> 206,93 -> 206,61 MiB", syncs: "8 -> 8 -> 0", tone: "verified" },
+    { component: "PostTrainSFTEngine Arm A (F1 T=8, N=16)", ph0: "247,22 ms", ph1: "238,89 ms", w2: "220,78 ms", speedup: "1,120x F0 / 1,082x F1 (-97,4 % syncs)", alloc: "75,44 -> 72,42 -> 72,30 MiB", syncs: "278 -> 274 -> 7", tone: "verified" },
+  ]),
+  expB2Summary:
+    "Exp B2 (US Mode A 2010–2017 H_O2O, 64 PIT, 755 ses., CPU 531,69 s): la asignación DFL consciente de costes recupera el alfa bruto borrado por rotación y certifica 18/18 rollouts C++20 WorldStepperV3SoA (0-femto, 0-bit) + 3 políticas offline IQL (2.265 transiciones, rango 55,36/64, respaldo 0,0000).",
+  expB2Incumbents: Object.freeze([
+    { strategy: "B0b_ew64_passive", m45_1x: "+12,86 %", m45_2x: "+12,62 %", sr1x: "+0,888", turnover: "0,0171/d", cpp1x: "+12,35 % (0,878)", cpp2x: "+12,02 % (0,854)", note: "Referencia pasiva 64 PIT (p=0,149 vs DFL)", tone: "sealed" },
+    { strategy: "B1_momentum", m45_1x: "+5,69 %", m45_2x: "-1,87 %", sr1x: "+0,308", turnover: "0,3828/d", cpp1x: "+5,10 % (0,324)", cpp2x: "-0,02 % (-0,001)", note: "Titular Exp B sin control DFL", tone: "pending" },
+    { strategy: "B2_ridge5", m45_1x: "+1,63 %", m45_2x: "-13,30 %", sr1x: "+0,060", turnover: "0,7421/d", cpp1x: "+1,16 % (0,046)", cpp2x: "-10,43 % (-0,417)", note: "Top-8 diario ingenuo quema alfa", tone: "contaminated" },
+    { strategy: "B5_zero_rl_dfl", m45_1x: "+13,77 %", m45_2x: "+9,65 %", sr1x: "+0,490", turnover: "0,1964/d", cpp1x: "+10,82 % (0,398)", cpp2x: "+6,51 % (0,240)", note: "Fijo lambda=1 (p=0,0000 2x vs B2)", tone: "verified" },
+    { strategy: "B5_dfl_causal_band", m45_1x: "+23,46 %", m45_2x: "+22,53 %", sr1x: "+0,947", turnover: "0,0430/d", cpp1x: "+22,65 % (0,928)", cpp2x: "+21,32 % (0,874)", note: "0-femto · 0-bit · 3/3 años vs B0b/B1/B2", tone: "verified" },
+    { strategy: "B6_bc", m45_1x: "+17,26 %", m45_2x: "+13,99 %", sr1x: "+0,655", turnover: "0,1556/d", cpp1x: "+13,97 % (0,544)", cpp2x: "+10,41 % (0,406)", note: "BC continuo FP32 (p=0,0000 2x vs B2)", tone: "verified" },
+  ]),
 });
 
 export const PHASE0_RTX5050_BASELINE = Object.freeze({

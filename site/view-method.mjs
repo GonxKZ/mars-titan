@@ -16,6 +16,7 @@ import {
   evaluateMemoryConfiguration,
   WAVE4_BENCHMARKS,
   PHASE1_CLOSURE_RECEIPTS,
+  WAVE2_SILICON_RECEIPTS,
   PHASE0_RTX5050_BASELINE,
   CANONICAL_45_METRICS_GROUPS,
   ROBUSTNESS_9_PROTOCOLS,
@@ -957,7 +958,71 @@ function renderEvidenceExplorer({ animate = false } = {}) {
         statusPill(astra2.duration, "pending"),
       ]),
       astraTable,
-      el("ul", { className: "plain-list caption atlas-unresolved-list" }, astra2.keyObjections.map(item => el("li", { text: item })))
+      el("ul", { className: "plain-list caption atlas-unresolved-list" }, astra2.keyObjections.map(item => el("li", { text: item }))),
+      el("div", { className: "evidence-head atlas-subhead" }, [
+        el("h3", { className: "h3", text: `Ola 2 (${WAVE2_SILICON_RECEIPTS.commit} · RTX 5050): ${WAVE2_SILICON_RECEIPTS.gpuSuite}` }),
+        statusPill(WAVE2_SILICON_RECEIPTS.phase2ATrainingBadge, "pending"),
+      ]),
+      el("p", { className: "caption", text: `${WAVE2_SILICON_RECEIPTS.astraC1C8}. ${WAVE2_SILICON_RECEIPTS.cubinsAudit}. ${WAVE2_SILICON_RECEIPTS.transferPackage}` }),
+      el("div", { className: "table-scroll atlas-table-wrap", tabindex: "0", role: "region", "aria-label": "Comparativa a tres bandas Fase 0, Fase 1 y Ola 2 en RTX 5050" }, [
+        el("table", {}, [
+          el("thead", {}, [
+            el("tr", {}, [
+              el("th", { text: "Componente en silicio RTX 5050" }),
+              el("th", { className: "num", text: "F0 (2b3e3102)" }),
+              el("th", { className: "num", text: "F1 (ceddf98f)" }),
+              el("th", { className: "num", text: "Ola 2 (1d7483dc)" }),
+              el("th", { text: "VRAM (F0 -> F1 -> O2)" }),
+              el("th", { text: "Syncs" }),
+              el("th", { text: "Mejora" }),
+            ]),
+          ]),
+          el("tbody", {}, WAVE2_SILICON_RECEIPTS.threeWayPerf.map(row =>
+            el("tr", {}, [
+              el("td", { className: "mono", text: row.component }),
+              el("td", { className: "num mono", text: row.ph0 }),
+              el("td", { className: "num mono", text: row.ph1 }),
+              el("td", { className: "num mono", text: row.w2 }),
+              el("td", { className: "mono small", text: row.alloc }),
+              el("td", { className: "mono", text: row.syncs }),
+              el("td", {}, [statusPill(row.speedup, row.tone)]),
+            ])
+          )),
+        ]),
+      ]),
+      el("div", { className: "evidence-head atlas-subhead" }, [
+        el("h3", { className: "h3", text: "Descubrimiento Exp B2: Titulares DFL Conscientes de Costes & C++20 0-Femto" }),
+        statusPill("18/18 C++20 0-femto · Offline IQL READY", "verified"),
+      ]),
+      el("p", { className: "caption", text: WAVE2_SILICON_RECEIPTS.expB2Summary }),
+      el("div", { className: "table-scroll atlas-table-wrap", tabindex: "0", role: "region", "aria-label": "Tabla Exp B2 titulares conscientes de costes y C++20 WorldStepperV3SoA" }, [
+        el("table", {}, [
+          el("thead", {}, [
+            el("tr", {}, [
+              el("th", { text: "Estrategia (US 2015–2017)" }),
+              el("th", { className: "num", text: "45M 1x" }),
+              el("th", { className: "num", text: "45M 2x" }),
+              el("th", { className: "num", text: "SR 1x" }),
+              el("th", { className: "num", text: "Rotación" }),
+              el("th", { className: "num", text: "C++20 SoA 1x" }),
+              el("th", { className: "num", text: "C++20 SoA 2x" }),
+              el("th", { text: "Lectura" }),
+            ]),
+          ]),
+          el("tbody", {}, WAVE2_SILICON_RECEIPTS.expB2Incumbents.map(row =>
+            el("tr", {}, [
+              el("td", { className: "mono", text: row.strategy }),
+              el("td", { className: "num mono", text: row.m45_1x }),
+              el("td", { className: "num mono", text: row.m45_2x }),
+              el("td", { className: "num mono", text: row.sr1x }),
+              el("td", { className: "num mono", text: row.turnover }),
+              el("td", { className: "num mono", text: row.cpp1x }),
+              el("td", { className: "num mono", text: row.cpp2x }),
+              el("td", {}, [statusPill(row.note, row.tone)]),
+            ])
+          )),
+        ]),
+      ])
     );
   } else if (atlasSelection.evidenceTab === "metrics45") {
     const metricsTable = el("div", { className: "table-scroll atlas-table-wrap", tabindex: "0", role: "region", "aria-label": "Desglose de las 45 métricas canónicas" }, [

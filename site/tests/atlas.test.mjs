@@ -18,6 +18,7 @@ import {
   HARDWARE_MATRIX,
   WAVE4_BENCHMARKS,
   PHASE1_CLOSURE_RECEIPTS,
+  WAVE2_SILICON_RECEIPTS,
   PHASE0_RTX5050_BASELINE,
   CANONICAL_45_METRICS_GROUPS,
   ROBUSTNESS_9_PROTOCOLS,
@@ -209,6 +210,24 @@ test("Experimento B (FAIL 0/5 honesto) y GPT-6.3 Astra Max Review #2 están ínt
   assert.equal(astra2.keyObjections.length, 4);
   assert.ok(astra2.verdicts.some(v => v.scope.includes("Rendimiento local") && v.verdict === "GO"));
   assert.ok(astra2.verdicts.some(v => v.scope.includes("Cierre formal") && v.verdict === "BLOCK"));
+});
+
+test("Ola 2 (1d7483dc) certifica 155/155 GPU, 0-sync F1–F5, 8/8 C1–C8, Exp B2 DFL y Fase 2A EN CURSO", () => {
+  assert.equal(SCIENTIFIC_STATUS.wave2Commit, "1d7483dc");
+  assert.equal(SCIENTIFIC_STATUS.phase2ATrainingStatus, "IN_PROGRESS");
+  assert.equal(SCIENTIFIC_STATUS.astraC1C8Closed, "8/8");
+  assert.equal(WAVE2_SILICON_RECEIPTS.commit, "1d7483dc");
+  assert.equal(WAVE2_SILICON_RECEIPTS.phase2ATrainingStatus, "IN_PROGRESS");
+  assert.equal(WAVE2_SILICON_RECEIPTS.threeWayPerf.length, 7);
+  const familyRows = WAVE2_SILICON_RECEIPTS.threeWayPerf.slice(0, 6);
+  assert.ok(familyRows.every(r => r.syncs.endsWith("-> 0")), "F1..F5 deben cerrar en 0 syncs");
+  assert.equal(WAVE2_SILICON_RECEIPTS.threeWayPerf[5].syncs, "8 -> 8 -> 0");
+  assert.equal(WAVE2_SILICON_RECEIPTS.threeWayPerf[6].syncs, "278 -> 274 -> 7");
+  assert.equal(WAVE2_SILICON_RECEIPTS.expB2Incumbents.length, 6);
+  const dfl = WAVE2_SILICON_RECEIPTS.expB2Incumbents.find(r => r.strategy === "B5_dfl_causal_band");
+  assert.ok(dfl);
+  assert.match(dfl.cpp1x, /\+22,65 %/);
+  assert.match(dfl.cpp2x, /\+21,32 %/);
 });
 
 test("Fase 0 RTX 5050, reconciliación 45 métricas (31+8+6), 9 protocolos y SOTA Mode B están completos", () => {

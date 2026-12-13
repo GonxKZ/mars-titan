@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-13T10:25:00Z",
+  "generated_at": "2026-12-13T11:45:00Z",
   "models": [
     {"id": "F1", "kind": "candidate", "name": "F1 · Titans MAC y Memoria 3-Niveles"},
     {"id": "F2", "kind": "candidate", "name": "F2 · Holonic SO(2) Real e Hipergrafo FHRR"},
@@ -7,14 +7,17 @@
     {"id": "F4", "kind": "candidate", "name": "F4 · Núcleo Cognitivo y Arsenal de Herramientas"},
     {"id": "F5", "kind": "candidate", "name": "F5 · Tabular CAT-TabM y Ejecución Agentic"},
     {"id": "B0", "kind": "baseline", "name": "B0 · Residual cero / Cash"},
+    {"id": "B0b", "kind": "baseline", "name": "B0b · Pasivo equiponderado 64 PIT"},
     {"id": "B1", "kind": "baseline", "name": "B1 · Momentum 20d PIT (FP32 estricto)"},
     {"id": "B2", "kind": "baseline", "name": "B2 · Ridge-5 lineal PIT (FP32 estricto)"},
-    {"id": "B3", "kind": "baseline", "name": "B3 · GBDT-32 compacto PIT (FP32 estricto)"}
+    {"id": "B3", "kind": "baseline", "name": "B3 · GBDT-32 compacto PIT (FP32 estricto)"},
+    {"id": "B5", "kind": "baseline", "name": "B5 · Zero-RL DFL consciente de costes (banda causal)"},
+    {"id": "B6", "kind": "baseline", "name": "B6 · Behavior Cloning continuo FP32"}
   ],
   "notes": [
-    "Fase 1 (ceddf98f): Exp A 5/5 PASS, make test-cuda 221/221, native 4/4, 41/41 mutantes y 131 cubins sm_120a con 0 PTX .ftz.",
-    "Exp B (US 2010-2017 H_O2O 64 PIT): NO_INCREMENTAL_INFO_OVER_PERMUTATION (FAIL 0/5; CANDIDATE -4,94 %/año vs B1 +5,69 %, B2 +1,63 %).",
-    "GPT-6.3 Astra Max Review #2: Perf Fase 2A GO, Ingeniería Fase 1 CONDITIONAL-GO, Cierre formal BLOCK pendiente C1-C8; 0 campañas DS1/DS2 completas.",
+    "Ola 2 (1d7483dc · RTX 5050): 155/155 GPU PASS (148/148 V15 + 7/7 0-sync), Transfer Package 0-ULP + 5/5 subnormales, 44 cubins 0 PTX .ftz, 0-sync en F1-F5 (F5 8->0, SFT 274->7 -97,4 %, F4 1x -24,1 % / -22,0 % VRAM) y 8/8 C1-C8 cerrados.",
+    "Exp B (FAIL 0/5 por rotación 1,004/d) -> Exp B2 (US 2010-2017 H_O2O): B5_dfl_causal_band +23,46 %/+22,53 % (C++20 WorldStepperV3SoA 0-femto +22,65 %/+21,32 % vs pasivo EW64 +12,86 %, p20d=0,1490) + 3 políticas offline IQL (2.265 transiciones).",
+    "Entrenamiento Fase 2A F1-F5 en RTX 5050: EN CURSO (IN_PROGRESS); 0 campañas DS1/DS2 completas en nube.",
     "Periodo Mode B (>= 2024-01-01T00:00:00Z) permanece 100 % sellado."
   ],
   "poll_interval_seconds": 60,

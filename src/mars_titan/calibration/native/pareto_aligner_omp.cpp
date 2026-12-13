@@ -813,6 +813,7 @@ inline void pareto_soa9_tile_scalar(size_t lo, size_t hi, size_t stride,
 
 inline void pareto_soa9_tile_simd(size_t lo, size_t hi, size_t stride,
                                   const double* q_in, double* q_out, bool fixed_q50) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__AVX512F__) || defined(__AVX2__)
     const double* in0 = q_in + 0U * stride;
     const double* in1 = q_in + 1U * stride;
     const double* in2 = q_in + 2U * stride;
@@ -832,6 +833,7 @@ inline void pareto_soa9_tile_simd(size_t lo, size_t hi, size_t stride,
     double* out6 = q_out + 6U * stride;
     double* out7 = q_out + 7U * stride;
     double* out8 = q_out + 8U * stride;
+#endif
 
     size_t i = lo;
 #if defined(__aarch64__) || defined(_M_ARM64)

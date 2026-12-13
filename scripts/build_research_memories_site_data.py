@@ -44,8 +44,8 @@ DOC_SPECS: tuple[dict[str, str], ...] = (
             "Google Cloud (NVIDIA RTX PRO 6000 Blackwell sm_120), laboratorio local "
             "(NVIDIA RTX 5050 sm_120), contingencia A4 (B200 sm_100), recibos históricos "
             "DGX Spark (GB10 sm_121), Olas 1–5, Fase 0 forense, dictámenes hostiles "
-            "GPT-6.3 Astra Max #1–#2 y Fase 1 (ceddf98f: Exp A 5/5 PASS, 0 PTX .ftz, "
-            "Exp B FAIL 0/5)."
+            "GPT-6.3 Astra Max #1–#2 y Ola 2 (1d7483dc: 155/155 GPU, 0-sync F1–F5, "
+            "8/8 C1–C8, Exp B2 DFL; Fase 2A F1–F5 EN CURSO)."
         ),
         "rel_path": "docs/research/memoria_investigacion_unificada_mars_titan.md",
         "repo_url": (
@@ -845,11 +845,11 @@ def build_milestones(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         ),
         (
             "fase-1-ceddf98f",
-            "Fase 1 · Exp A/B",
+            "Fase 1 + Ola 2",
             "2026-12-13",
             (
-                "Cierre P0.0..P0.8 (ceddf98f), 41/41 mutantes, Exp A 5/5, "
-                "0 PTX .ftz, Exp B FAIL 0/5 y Astra Review #2"
+                "Ola 2 (1d7483dc): 155/155 GPU, 0-sync F1–F5, 8/8 C1–C8, "
+                "Exp B2 DFL +22,65 % C++20 0-femto y Fase 2A F1–F5 EN CURSO"
             ),
             "memoria_unificada",
             r"Capítulo 10",
