@@ -17,6 +17,7 @@ import {
   WAVE4_BENCHMARKS,
   PHASE1_CLOSURE_RECEIPTS,
   WAVE2_SILICON_RECEIPTS,
+  PHASE2A_RUN1_RECEIPTS,
   PHASE0_RTX5050_BASELINE,
   CANONICAL_45_METRICS_GROUPS,
   ROBUSTNESS_9_PROTOCOLS,
@@ -48,7 +49,7 @@ const atlasSelection = {
   dataset: "DS1",
   hardware: "g4-epyc-rtx6000",
   stackNode: "triton-opt",
-  evidenceTab: "phase1",
+  evidenceTab: "phase2a",
   explorer: {
     scale: "4B",
     family: "F1",
@@ -847,7 +848,81 @@ function renderEvidenceExplorer({ animate = false } = {}) {
   syncRadioGroup("atlas-evidence-tabs", atlasSelection.evidenceTab, "data-evidence");
   const before = animate ? captureFlipRects([panel]) : null;
 
-  if (atlasSelection.evidenceTab === "phase1") {
+  if (atlasSelection.evidenceTab === "phase2a") {
+    const r1 = PHASE2A_RUN1_RECEIPTS;
+    const incTable = el("div", { className: "table-scroll atlas-table-wrap", tabindex: "0", role: "region", "aria-label": "Los 8 incumbentes Fase 2A Run 1 DEV y CONF" }, [
+      el("table", {}, [
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { text: "Incumbente (US Mode A)" }),
+            el("th", { className: "num", text: "DEV SR 1x/2x" }),
+            el("th", { className: "num", text: "CONF SR 1x" }),
+            el("th", { className: "num", text: "CONF SR 2x" }),
+            el("th", { className: "num", text: "CONF Ann 1x" }),
+            el("th", { className: "num", text: "MaxDD" }),
+            el("th", { className: "num", text: "TO/d" }),
+            el("th", { text: "C++20 0f" }),
+          ]),
+        ]),
+        el("tbody", {}, r1.incumbents.map(row =>
+          el("tr", {}, [
+            el("td", { className: "mono", text: row.name }),
+            el("td", { className: "num mono small", text: row.devSr }),
+            el("td", { className: "num mono", text: row.confSr1x }),
+            el("td", { className: "num mono", text: row.confSr2x }),
+            el("td", { className: "num mono", text: row.confAnn1x }),
+            el("td", { className: "num mono", text: row.confDd }),
+            el("td", { className: "num mono", text: row.confTo }),
+            el("td", {}, [statusPill(row.cpp0f, row.tone)]),
+          ])
+        )),
+      ]),
+    ]);
+
+    const runsTable = el("div", { className: "table-scroll atlas-table-wrap", tabindex: "0", role: "region", "aria-label": "Las 12 corridas neuronales F1 y F3 de Fase 2A Run 1" }, [
+      el("table", {}, [
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { text: "Corrida (F1/F3 · TA/TB/TC)" }),
+            el("th", { className: "num", text: "DEV SR 1x/2x" }),
+            el("th", { className: "num", text: "CONF SR 1x" }),
+            el("th", { className: "num", text: "CONF SR 2x" }),
+            el("th", { className: "num", text: "MaxDD" }),
+            el("th", { className: "num", text: "ECE" }),
+            el("th", { className: "num", text: "RankIC" }),
+            el("th", { className: "num", text: "TO/d" }),
+            el("th", { text: "Diagnóstico" }),
+          ]),
+        ]),
+        el("tbody", {}, r1.neuralRuns.map(row =>
+          el("tr", {}, [
+            el("td", { className: "mono", text: row.runId }),
+            el("td", { className: "num mono small", text: row.devSr }),
+            el("td", { className: "num mono", text: row.confSr1x }),
+            el("td", { className: "num mono", text: row.confSr2x }),
+            el("td", { className: "num mono", text: row.confDd }),
+            el("td", { className: "num mono", text: row.confEce }),
+            el("td", { className: "num mono", text: row.confIc }),
+            el("td", { className: "num mono", text: row.confTo }),
+            el("td", {}, [statusPill(row.note, row.tone)]),
+          ])
+        )),
+      ]),
+    ]);
+
+    panel.replaceChildren(
+      el("div", { className: "evidence-head" }, [
+        el("h3", { className: "atlas-subtitle", text: `Fase 2A Run 1 COMPLETADO (F1 + F3 · ${r1.wallClock} · ${r1.peakVramMib.toFixed(1).replace(".", ",")} MiB) · Run 2 y Astra #3 EN CURSO` }),
+        statusPill(r1.gate4Badge, "pending"),
+      ]),
+      el("p", { className: "caption", text: `${r1.splitSummary} ${r1.invariantsSummary}` }),
+      el("p", { className: "caption", text: r1.diagnosis }),
+      el("h3", { className: "h3 atlas-subhead", text: "8 Incumbentes No Triviales (DEV 2018–2020 y LOCKED CONFIRM 2021–2023)" }),
+      incTable,
+      el("h3", { className: "h3 atlas-subhead", text: "12 Corridas Neuronales F1 y F3 (TA SFT · TB SSL->SFT · TC Offline IQL)" }),
+      runsTable
+    );
+  } else if (atlasSelection.evidenceTab === "phase1") {
     const expATable = el("div", { className: "table-scroll atlas-table-wrap", tabindex: "0", role: "region", "aria-label": "Puerta GPU Experimento A en RTX 5050" }, [
       el("table", {}, [
         el("thead", {}, [
@@ -1190,7 +1265,7 @@ export function bindMethodAtlas() {
     renderHardwarePanel();
   });
   bindRadioGroup("atlas-evidence-tabs", "data-evidence", nextTab => {
-    atlasSelection.evidenceTab = ["phase1", "phase0", "metrics45", "sota"].includes(nextTab) ? nextTab : "phase1";
+    atlasSelection.evidenceTab = ["phase2a", "phase1", "phase0", "metrics45", "sota"].includes(nextTab) ? nextTab : "phase2a";
     renderEvidenceExplorer({ animate: true });
   });
 

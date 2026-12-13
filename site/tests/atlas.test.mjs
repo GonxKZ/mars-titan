@@ -19,6 +19,7 @@ import {
   WAVE4_BENCHMARKS,
   PHASE1_CLOSURE_RECEIPTS,
   WAVE2_SILICON_RECEIPTS,
+  PHASE2A_RUN1_RECEIPTS,
   PHASE0_RTX5050_BASELINE,
   CANONICAL_45_METRICS_GROUPS,
   ROBUSTNESS_9_PROTOCOLS,
@@ -228,6 +229,28 @@ test("Ola 2 (1d7483dc) certifica 155/155 GPU, 0-sync F1–F5, 8/8 C1–C8, Exp B
   assert.ok(dfl);
   assert.match(dfl.cpp1x, /\+22,65 %/);
   assert.match(dfl.cpp2x, /\+21,32 %/);
+});
+
+test("Fase 2A Run 1 (F1+F3) registra 8 incumbentes, 12 corridas, PBO 0,2266, Puerta 4 abierta y Run 2 EN CURSO", () => {
+  assert.equal(SCIENTIFIC_STATUS.phase2ARun1Status, "COMPLETED");
+  assert.equal(SCIENTIFIC_STATUS.phase2ARun2Status, "IN_PROGRESS");
+  assert.equal(SCIENTIFIC_STATUS.astraReview3Status, "IN_PROGRESS");
+  assert.equal(PHASE2A_RUN1_RECEIPTS.incumbents.length, 8);
+  assert.equal(PHASE2A_RUN1_RECEIPTS.neuralRuns.length, 12);
+  assert.ok(PHASE2A_RUN1_RECEIPTS.pboCscv < 0.25 && PHASE2A_RUN1_RECEIPTS.pboPass === true);
+  assert.equal(PHASE2A_RUN1_RECEIPTS.gate4Status, "NOT_YET_CLEARED");
+  assert.equal(PHASE2A_RUN1_RECEIPTS.run2Status, "IN_PROGRESS");
+  assert.equal(PHASE2A_RUN1_RECEIPTS.astraReview3Status, "IN_PROGRESS");
+
+  const f3Best = PHASE2A_RUN1_RECEIPTS.neuralRuns.find(r => r.runId === "US_F3_TA_s137");
+  assert.ok(f3Best);
+  assert.equal(f3Best.confSr1x, "+0,890");
+  assert.equal(f3Best.confSr2x, "+0,806");
+  assert.equal(f3Best.confDd, "8,22 %");
+
+  const f1BestIc = PHASE2A_RUN1_RECEIPTS.neuralRuns.find(r => r.runId === "US_F1_TA_s42");
+  assert.ok(f1BestIc);
+  assert.equal(f1BestIc.confIc, "+0,0282");
 });
 
 test("Fase 0 RTX 5050, reconciliación 45 métricas (31+8+6), 9 protocolos y SOTA Mode B están completos", () => {

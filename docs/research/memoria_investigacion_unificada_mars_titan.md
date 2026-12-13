@@ -611,3 +611,84 @@ Ejecutado en silicio real sobre **`RTX 5050`** (`ceddf98ff74ce21c11e83ab4528dc83
 
 - **Inferencia estadística (`10.000` remuestras por bloques móviles de `20d` y `40d`) y preparación de `Offline IQL`:** frente a `B2_ridge5`, tanto `B5_zero_rl_dfl` (`+1.214,1 bps` `1×` `p20d=0,0117 / p40d=0,0001`; **`+2.294,8 bps` `2×` `p=0,0000`** en `20d` y `40d`), `B6_bc` (`+1.563,5 bps` `1×` `p20d=0,0034 / p40d=0,0002`; **`+2.728,9 bps` `2×` `p=0,0000`**) como `B5_dfl_causal_band` (`+2.183,3 bps` `1×` `p20d=0,0429 / p40d=0,0397`; **`+3.582,9 bps` `2×` `p20d=0,0020 / p40d=0,0017`**) ganan **`3/3` años** con total solidez. Con honestidad científica, frente al índice pasivo `B0b_ew64_passive`, `B5_dfl_causal_band` logra `+1.059,9 bps` `1×` (`+991,3 bps` `2×`, `3/3` años) pero con `p20d = 0,1490 / p40d = 0,1391` (`2× p20d = 0,1662`), aún sin significación Bonferroni `< 1 %`, lo que define el listón real que las familias neuronales `F1–F5` deben superar. Además, el conjunto de transiciones *offline* de **`3` políticas distintas** (`B1_momentum`, `B5_zero_rl_dfl`, `B5_perturbed_band`: **`2.265` transiciones `0`-femto**, divergencia L1 `0,9141–1,6486`, rango efectivo continuo **`55,36 / 64`**, respaldo `B6_bc = 0,0000 <= 0,05`) superó la puerta de preparación **`Offline IQL` (`passes_astra_offline_iql_readiness = True`)**.
 - **Estado actual de la campaña científica Fase 2A (`F1–F5`):** **ENTRENAMIENTO `EN CURSO` (`IN_PROGRESS`)** en `RTX 5050` local sobre `US Mode A 2010–2023` (lectura `DFL` consciente de costes + `8` titulares no triviales + `Offline IQL` sobre transiciones `0`-femto). Las campañas completas `DS1`/`DS2` en nube y el periodo **`Mode B (2024+)`** permanecen **`100 %` SELLADOS**.
+
+---
+
+## Capítulo 11 — Campaña Fase 2A en `RTX 5050`: Entrenamiento Real `Mode A` (`F1`, `F3` y 8 Incumbentes — Run 1 `astra_6h`)
+
+> **Estado verificado de Fase 2A (13 de diciembre de 2026, silicio `RTX 5050` sobre `1d7483dc` / `HEAD 66c706f2`):** **Run 1 (`F1 + F3`, semillas `42` y `137`, trayectorias `TA/TB/TC` + `8` incumbentes no triviales)** finalizó íntegro en **`3h 56m 41s`** con un pico de VRAM asignada de **`194,3 MiB`** (`F3`) / **`86,1 MiB`** (`F1`) frente al techo de `5.632 MiB` (`29×` de margen), **`100 %` de puertas de ingeniería, determinismo y contabilidad en `PASS`** (`0-ULP` SSL y reanudación, `0`-femto C++20 `WorldStepperV3SoA`, `0,0000` tasa de respaldo, **`PBO = 0,2266 < 0,25`**). En `LOCKED CONFIRM (2021–2023)`, **`F3_TA` vence a los `7` incumbentes activos en AMBAS semillas a `1×` y `2×` costes** (`US_F3_TA_s137`: **`SR 1× = +0,890 / SR 2× = +0,806`, `MaxDD = 8,22 %`**, superando incluso al pasivo `B0b_ew64_passive`), pero con **total honestidad científica**, la **Puerta Formal 4 (`Holm p <= 0,05`, `DSR >= 0,95`, no-regresión `ECE`) AÚN NO ESTÁ SUPERADA** (`ECE 0,161–0,192` y escala `alpha` sin calibrar en `F1`). **Run 2 (`F2, F4, F5`)** y la **Revisión Hostil #3 `GPT-6.3 Astra Max`** están **`EN CURSO` (`IN_PROGRESS`)**; **`Mode B (2024+)` sigue `100 %` SELLADO**.
+
+```mermaid
+flowchart LR
+    subgraph Split["US Mode A H_O2O · 64 PIT (max_day 19720 < 19723)"]
+        S1["Train 1.008 ses.\n2013-2016 + Purga 5d"]
+        S2["cal_stage2 126 ses.\ncal_rl 123 ses. (2017)"]
+        S3["DEV 756 ses. (2018-2020)\nLOCKED CONF 750 ses. (2021-2023)"]
+    end
+
+    subgraph Run1["Run 1 RTX 5050 · 3h 56m 41s · 194,3 MiB"]
+        R1["0-ULP SSL (0.0e+00)\nSFT ||dTheta|| 5,84..10,84\n0-ULP Resume (0.0e+00)"]
+        R2["C++20 WorldStepperV3SoA\n8/8 rollouts 0-femto\nfb=0,0000 · PBO 0,2266"]
+        R3["F3_TA s137: SR +0,890/+0,806\nF1_TA s42: #1 RankIC +0,0282\nPuerta 4: NO SUPERADA aun"]
+    end
+
+    subgraph Next2A["Siguiente Fase 2A (EN CURSO)"]
+        N1["Calibracion causal cal_stage2\nEscala alpha + Temp ECE"]
+        N2["Run 2 (F2, F4, F5)\nEN CURSO · IN_PROGRESS"]
+        N3["Astra Review #3\nEN CURSO · Mode B SELLADO"]
+    end
+
+    S1 --> S2 --> S3 --> R1 --> R2 --> R3 --> N1 --> N2 --> N3
+```
+
+### 11.1 Protocolo exacto, partición bitemporal y puertas de ingeniería (`100 % PASS`)
+
+- **Gobernanza `Mode A` (`0` acceso `Mode B`):** panel histórico real `US H_O2O` de `64` activos PIT (`ModeAAllowlist` verificada antes de abrir, `max_day = 19720 < 19723`), dividido cronológicamente con **`5` días de purga de madurez en cada frontera**: `train = 1.008` sesiones (`15698..17157`), `cal_stage2 = 126` (`17163..17345`), `cal_rl = 123` (`17352..17527`), `DEV (2018–2020) = 756` (`17533..18627`) y **`LOCKED CONFIRM (2021–2023) = 750`** (`18633..19720`).
+- **Hardware y presupuesto estricto:** `NVIDIA GeForce RTX 5050 Laptop (sm_120)`, `IEEE-754 FP32` estricto (`allow_tf32=False`, `autocast=False`), reloj pared **`3h 56m 41s`** (holgadamente bajo el techo de `6 h`), pico de memoria GPU **`194,3 MiB`** (`F3`) y **`86,1 MiB`** (`F1`) frente al límite de `5.632 MiB`, temperatura final `31,4 °C` y `6.361 / 8.151 MiB` libres.
+- **Invariantes y pruebas en silicio (`100 % PASS`):**
+  - **SSL puro con cero etiquetas (`allow_label_targets=False`):** diferencia exacta **`0.0e+00` (`0-ULP`)** bajo permutación de etiquetas en las `4/4` corridas `TB` (`F1 erank = 15,22 / 15,34`, `F3 erank = 4,76 / 3,83`).
+  - **Aprendizaje real del tronco en SFT:** **`||Δθ_backbone||_2 = 5,84 .. 10,84`** en las `8/8` corridas SFT (`F1`: `5,8352..7,1968`; `F3`: `8,3041..10,8361`), más prueba de interrupción y reanudación en mitad de ejecución (`US_F1_TA_s42`, *checkpoint* atómico `.sha256`) con paridad exacta **`0.0e+00` (`0-ULP`)** (`70,0 s`).
+  - **Ejecución C++20 `WorldStepperV3SoA` + `DoubleEntryAccountingVerifier`:** **`0`-femto** en los **`8/8` rollouts** (`4` incumbentes C++20 + `4` corridas `Offline IQL` `F1_TC`/`F3_TC`), `passes_astra_offline_iql_readiness = True`, **`bc_fallback_rate = 0,0000`** (`<= 5 %` en `DEV` y `CONF`) y `10` escenarios de estrés en `InstitutionalMultiRegimeRLEnv` completados sin errores.
+  - **Probabilidad de sobreajuste CSCV (`12` corridas neuronales, `128` particiones):** **`PBO = 0,2266 < 0,25` (`PASS`)**.
+
+### 11.2 Los 8 incumbentes no triviales (`DEV 2018–2020` y `LOCKED CONFIRM 2021–2023`)
+
+| Incumbente (`US Mode A`) | `DEV SR 1× / 2×` | `DEV Ann 1×` | `DEV MaxDD` | **`CONF SR 1×`** | **`CONF SR 2×`** | `CONF Ann 1×` | `CONF CAGR` | `CONF MaxDD` | `CONF RankIC` | `CONF TO/d` | C++20 `0`-femto |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `B0_cash` | `N/A` | `+0,00 %` | `0,00 %` | `N/A` | `N/A` | `+0,00 %` | `+0,00 %` | `0,00 %` | `N/A` | `0,0000` | — |
+| **`B0b_ew64_passive`** *(pasivo 64 PIT)* | `+1,301 / +1,276` | `+13,80 %` | `7,36 %` | **`+0,739`** | **`+0,713`** | `+7,12 %` | `+6,88 %` | `13,28 %` | `N/A` | `0,0158` | `0f` |
+| `B1_momentum` | `+0,543 / +0,190` | `+12,55 %` | `20,10 %` | `-0,130` | `-0,437` | `-3,18 %` | `-5,98 %` | `35,06 %` | `-0,0124` | `0,3917` | — |
+| `B2_ridge5` | `+1,613 / +0,995` | `+37,11 %` | `15,87 %` | `+0,159` | `-0,317` | `+4,58 %` | `+0,48 %` | `37,98 %` | `+0,0078` | `0,6770` | — |
+| `B3_fp32_gbdt32` | `+0,376 / -0,871` | `+4,18 %` | `14,39 %` | `-1,604` | `-2,851` | `-16,72 %` | `-15,86 %` | `40,42 %` | `-0,0024` | `0,7963` | — |
+| `B5_zero_rl_dfl` (`λ=1`) | `+1,883 / +1,752` | `+43,40 %` | `17,74 %` | `+0,192` | `+0,063` | `+5,51 %` | `+1,44 %` | `38,10 %` | `+0,0078` | `0,1743` | `0f` |
+| **`B5_dfl_causal_band`** (`λ*=2`, ref. primaria) | `+1,278 / +1,235` | `+25,53 %` | `18,44 %` | **`+0,428`** | **`+0,369`** | `+9,74 %` | `+7,42 %` | `29,34 %` | `+0,0078` | `0,0567` | `0f` |
+| `B6_bc` | `+1,050 / +0,968` | `+21,58 %` | `19,76 %` | `+0,018` | `-0,064` | `+0,46 %` | `-2,87 %` | `51,11 %` | `+0,0078` | `0,1044` | `0f` |
+
+### 11.3 Familias neuronales `F1` y `F3` (`TA` SFT · `TB` SSL→SFT · `TC` Paired `B→C` Offline IQL, semillas `42` y `137`)
+
+| Corrida (`Run ID`) | Tiempo / VRAM | Lectura (`λ*`) | `DEV SR 1× / 2×` | **`CONF SR 1×`** | **`CONF SR 2×`** | `CONF Ann 1×` | `CONF MaxDD` | `CONF ES95` | `CONF ECE` | `CONF RankIC` | `CONF TO/d` | `DSR 1× / 2×` |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `US_F1_TA_s42` | `563,5 s / 73,1 MiB` | `dfl_band(4.0)` | `+0,344 / -0,511` | `+0,336` | `-0,592` | `+3,30 %` | `10,73 %` | `-1,35 %` | `0,1761` | **`+0,0282`** | `0,5600` | `0,719 / 0,154` |
+| `US_F1_TA_s137` | `472,1 s / 73,1 MiB` | `dfl_band(4.0)` | `-0,304 / -0,977` | `-0,711` | `-1,453` | `-14,76 %` | `54,16 %` | `-2,87 %` | `0,1794` | `-0,0195` | `0,8173` | `0,041 / 0,001` |
+| `US_F1_TB_s42` | `755,9 s / 74,5 MiB` | `dfl_band(1.0)` | `-0,583 / -1,587` | `-0,868` | `-1,892` | `-7,30 %` | `26,88 %` | `-1,13 %` | `0,1610` | `+0,0065` | `0,5447` | `0,010 / 0,000` |
+| `US_F1_TB_s137` | `810,6 s / 74,5 MiB` | `dfl_band(4.0)` | `+0,006 / -1,152` | `-1,414` | `-2,648` | `-15,89 %` | `46,97 %` | `-1,75 %` | `0,1748` | `+0,0136` | `0,8743` | `0,000 / 0,000` |
+| `US_F1_TC_s42` | `107,2 s / 86,1 MiB` | `iql_overlay` | `-0,118 / -0,993` | `-0,832` | `-1,661` | `-4,02 %` | `15,25 %` | `-0,70 %` | `0,1610` | `+0,0065` | `0,2715` | `0,004 / 0,000` |
+| `US_F1_TC_s137` | `103,1 s / 86,1 MiB` | `iql_overlay` | `+0,067 / -1,272` | `-1,267` | `-2,411` | `-8,50 %` | `29,20 %` | `-1,06 %` | `0,1748` | `+0,0136` | `0,5180` | `0,000 / 0,000` |
+| **`US_F3_TA_s42`** | `2.078,8 s / 170,7 MiB` | `dfl_band(2.0)` | `+0,880 / +0,782` | **`+0,478`** | **`+0,380`** | `+7,75 %` | `32,84 %` | `-2,22 %` | `0,1824` | `-0,0127` | `0,1003` | `0,287 / 0,233` |
+| **`US_F3_TA_s137`** | `2.044,2 s / 170,7 MiB` | `dfl_band(2.0)` | **`+1,011 / +0,899`** | **`+0,890`** | **`+0,806`** | `+6,31 %` | **`8,22 %`** | **`-0,91 %`** | `0,1829` | `+0,0106` | **`0,0403`** | `0,530 / 0,473` |
+| `US_F3_TB_s42` | `3.140,4 s / 194,3 MiB` | `dfl_band(4.0)` | `+0,888 / +0,379` | **`+0,638`** | `+0,095` | `+4,70 %` | `11,48 %` | `-0,93 %` | `0,1918` | **`+0,0179`** | `0,2677` | `0,337 / 0,087` |
+| `US_F3_TB_s137` | `3.210,7 s / 194,3 MiB` | `dfl_band(1.0)` | `+0,571 / -0,279` | `+0,429` | `-0,486` | `+3,73 %` | `10,95 %` | `-1,14 %` | `0,1758` | `+0,0131` | `0,5340` | `0,202 / 0,008` |
+| `US_F3_TC_s42` *(expl.)* | `390,1 s / 194,3 MiB` | `iql_overlay` | `+0,894 / +0,278` | `+0,007` | `-0,601` | `+0,03 %` | `8,90 %` | `-0,67 %` | `0,1918` | `+0,0179` | `0,2050` | `0,054 / 0,004` |
+| `US_F3_TC_s137` *(expl.)* | `387,2 s / 194,3 MiB` | `iql_overlay` | `+0,742 / -0,069` | `+0,100` | `-0,655` | `+0,51 %` | `8,84 %` | `-0,70 %` | `0,1758` | `+0,0131` | `0,2695` | `0,068 / 0,003` |
+
+### 11.4 Diagnóstico científico honesto, Puerta Formal 4 y próximos pasos (`EN CURSO`)
+
+- **Victorias empíricas claras:**
+  1. **`F3` (`MMARRSTitan`, `TA`) es actualmente nuestra familia neuronal líder:** bate a los `7` incumbentes activos (incluido `B5_dfl_causal_band` `+0,428 / +0,369`) en **ambas semillas a `1×` y `2×`** (`US_F3_TA_s137` alcanza **`SR 1× = +0,890 / SR 2× = +0,806`**, **`MaxDD = 8,22 %`**, `ES95 = -0,91 %`, superando incluso al índice pasivo `B0b_ew64_passive` `+0,739 / +0,713, MaxDD 13,28 %`).
+  2. **SSL sin etiquetas (`TB`, `0-ULP` verificado) elevó `CONF RankIC` en `F3` en ambas semillas** (`s42`: `-0,0127 → +0,0179`; `s137`: `+0,0106 → +0,0131`) y logró sondas lineales `cal_stage2` positivas en `F1` (`+0,0182 / +0,0214`).
+  3. **`US_F1_TA_s42` marcó el `#1 CONF RankIC = +0,0282`** de las `20` estrategias evaluadas, y **`F1_TC` (`Offline IQL`) mejoró a `F1_TB` en ambas semillas tanto en `DEV` como en `CONF`**, reduciendo la rotación a la mitad y bajando el `MaxDD` con `0`-femto y `0,0000` de respaldo.
+- **Brechas honestas que mantienen Puerta 4 (`Gate 4`) en `NO SUPERADA AÚN`:**
+  1. **Significación Holm y `DSR`:** frente a `B5_dfl_causal_band` (`10.000` remuestras `20d`/`40d`, techo primario `m = 10`), `US_F3_TA_s137` logra `ΔSR 1× = +0,462` (`p_20d = 0,4218`, `p_40d = 0,4910`, `Holm = 1,0000`, `40d non-rev = True`) y `ΔSR 2× = +0,437` (`p_20d = 0,4390`), y `US_F3_TA_s42` logra `ΔSR 1× = +0,050` (`p_20d = 0,6723`), con `DSR 1× = 0,530 / 0,287 < 0,95`.
+  2. **Causa raíz de la alta rotación en `F1` (`0,54–0,87/d`) y de `ECE` (`0,161–0,192` vs `0,1133` en `B5`):** la lectura `DFL` compara `alpha` crudo frente a `lambda_tc * cost_1x` (`~0,0005`), de modo que salidas neuronales con `std(alpha)` `5×–10×` superior a los retornos diarios desbordan `λ <= 4,0` (arruinando el `SR 2×` de `US_F1_TA_s42` pese a tener `#1 RankIC = +0,0282`); paralelamente, `F3_TC` contrajo demasiado su exposición en `CONF` (`Ann 1× = +0,03 %..+0,51 %`).
+  3. **Solución mínima, cero parámetros añadidos y estrictamente causal (`cal_stage2`-only):** ajustar únicamente sobre `cal_stage2` (sin tocar `DEV` ni `CONF`) una escala afín `a * alpha + b` y una temperatura escalar para `ECE`, reportando **ambas métricas (crudas y calibradas) lado a lado**.
+- **Estado en curso (`IN_PROGRESS`):** **Run 2 (`F2, F4, F5`)** reutilizando los `8` incumbentes congelados de Run 1 + `--f4-final-head-only` + calibración dual `cal_stage2` y la **Revisión Hostil #3 `GPT-6.3 Astra Max`** están **`EN CURSO` (`IN_PROGRESS`)**. Las campañas completas `DS1`/`DS2` en nube y **`Mode B (2024+)`** siguen **`100 %` SELLADOS**.

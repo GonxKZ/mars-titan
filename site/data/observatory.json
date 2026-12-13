@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-13T11:45:00Z",
+  "generated_at": "2026-12-13T16:20:00Z",
   "models": [
     {"id": "F1", "kind": "candidate", "name": "F1 · Titans MAC y Memoria 3-Niveles"},
     {"id": "F2", "kind": "candidate", "name": "F2 · Holonic SO(2) Real e Hipergrafo FHRR"},
@@ -15,9 +15,9 @@
     {"id": "B6", "kind": "baseline", "name": "B6 · Behavior Cloning continuo FP32"}
   ],
   "notes": [
-    "Ola 2 (1d7483dc · RTX 5050): 155/155 GPU PASS (148/148 V15 + 7/7 0-sync), Transfer Package 0-ULP + 5/5 subnormales, 44 cubins 0 PTX .ftz, 0-sync en F1-F5 (F5 8->0, SFT 274->7 -97,4 %, F4 1x -24,1 % / -22,0 % VRAM) y 8/8 C1-C8 cerrados.",
-    "Exp B (FAIL 0/5 por rotación 1,004/d) -> Exp B2 (US 2010-2017 H_O2O): B5_dfl_causal_band +23,46 %/+22,53 % (C++20 WorldStepperV3SoA 0-femto +22,65 %/+21,32 % vs pasivo EW64 +12,86 %, p20d=0,1490) + 3 políticas offline IQL (2.265 transiciones).",
-    "Entrenamiento Fase 2A F1-F5 en RTX 5050: EN CURSO (IN_PROGRESS); 0 campañas DS1/DS2 completas en nube.",
+    "Fase 2A Run 1 (RTX 5050 · 3h 56m 41s · 194,3 MiB · PBO 0,2266 < 0,25): F1+F3 + 8 incumbentes completados con 0-ULP SSL/resume y 8/8 C++20 0-femto.",
+    "LOCKED CONFIRM 2021-2023: F3_TA bate a los 7 incumbentes activos en ambas semillas (s137 SR +0,890/+0,806, MaxDD 8,22 % > B0b pasivo +0,739), F1_TA s42 #1 RankIC +0,0282; Puerta 4 (Holm/DSR/ECE 0,161-0,192) NO SUPERADA AÚN.",
+    "Run 2 (F2, F4, F5) con calibración causal cal_stage2 y GPT-6.3 Astra Max Review #3: EN CURSO (IN_PROGRESS); 0 campañas DS1/DS2 completas en nube.",
     "Periodo Mode B (>= 2024-01-01T00:00:00Z) permanece 100 % sellado."
   ],
   "poll_interval_seconds": 60,

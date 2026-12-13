@@ -5,7 +5,7 @@
 const GIB = 1024 ** 3;
 
 export const SCIENTIFIC_STATUS = Object.freeze({
-  version: "V15 Ola 2 + C1–C8 Cerrados (1d7483dc · Blackwell sm_120 · Fase 2A EN CURSO)",
+  version: "V15 Fase 2A Run 1 Completado (F1+F3) · Run 2 (F2/F4/F5) y Astra #3 EN CURSO",
   phase0Commit: "2b3e3102",
   phase1Commit: "ceddf98f",
   wave2Commit: "1d7483dc",
@@ -16,6 +16,10 @@ export const SCIENTIFIC_STATUS = Object.freeze({
   wave2CubinsZeroFtz: 44,
   astraC1C8Closed: "8/8",
   phase2ATrainingStatus: "IN_PROGRESS",
+  phase2ARun1Status: "COMPLETED",
+  phase2ARun2Status: "IN_PROGRESS",
+  astraReview3Status: "IN_PROGRESS",
+  phase2ARun1Pbo: 0.2266,
   expBVerdict: "NO_INCREMENTAL_INFO_OVER_PERMUTATION (FAIL 0/5)",
   expB2DflC20Receipt: "+22,65 % (1x) / +21,32 % (2x) · 0-femto · 0-bit",
   astraReview2ThreadId: "01a26ea7-dff7-7693-8169-03576f0064ea",
@@ -43,9 +47,9 @@ export const SCIENTIFIC_STATUS = Object.freeze({
   v15TestsCount: 2890,
   v15HypothesisPropertiesCount: 1005,
   honestyHeadline:
-    "Ola 2 (1d7483dc · RTX 5050): 155/155 GPU PASS, 0-sync en F1–F5, SFT 274->7 (-97,4 %), F4 -24,1 % / -22,0 % VRAM, Transfer Package 0-ULP, C1–C8 8/8 cerrados y Exp B2 DFL (+22,65 %/+21,32 % C++20 0-femto) · Entrenamiento Fase 2A F1–F5 EN CURSO · 0 campañas DS1/DS2 completas · Mode B 100 % sellado",
+    "Fase 2A Run 1 (RTX 5050 · 3h 56m · 194,3 MiB · PBO 0,2266): F3_TA bate a los 7 incumbentes activos (s137 SR +0,890/+0,806, MaxDD 8,22 %), F1_TA s42 #1 RankIC +0,0282, 0-ULP SSL/resume y 8/8 C++20 0-femto · Puerta 4 (Holm/DSR/ECE) NO SUPERADA AÚN · Run 2 (F2/F4/F5) y Astra #3 EN CURSO · Mode B 100 % sellado",
   entropyExplanation:
-    "Los mercados financieros reales presentan un ruido de fondo muy elevado (predictibilidad diaria teórica de 0,1 % a 0,5 %). Tras confirmar en Exp B que las 6 herramientas estáticas F4 elevaban rotación a 1,004/d (-4,94 %/año, 0/5), Exp B2 demostró sobre el mismo panel US 2010–2017 que la asignación DFL consciente de costes recupera el alfa bruto (+23,46 %/+22,53 % en 45M; +22,65 %/+21,32 % en C++20 0-femto) — aún sin significación < 1 % frente al pasivo EW64 (+12,86 %, p=0,149), definiendo el listón exacto de la campaña neuronal Fase 2A F1–F5 EN CURSO.",
+    "En la campaña real Mode A US 2010–2023 (Run 1: F1+F3 + 8 incumbentes en RTX 5050), F3_TA superó a B5_dfl_causal_band en ambas semillas a 1x y 2x (s137 +0,890/+0,806 > pasivo B0b +0,739/+0,713), pero la Puerta Formal 4 sigue abierta (Holm p>0,05, DSR<0,95, ECE 0,161–0,192) por la escala alpha sin calibrar en F1 y la temperatura ECE. Run 2 (F2, F4, F5) con calibración causal en cal_stage2 y Astra Review #3 están EN CURSO.",
 });
 
 export const LEGAL_FM8_PARTITIONS = Object.freeze([
@@ -559,7 +563,7 @@ export const WAVE4_BENCHMARKS = Object.freeze({
     "Ola 2 (1d7483dc) eliminó el sobrecoste 0-FTZ de Fase 1: F1 (280,57 ms), F3 (713,53 ms), F4 defecto (2.951,57 ms), F4 opcional 1x (2.337,24 ms, -24,1 % / -22,0 % VRAM), F5 (1.905,82 ms, 8->0 syncs) y PostTrainSFT (220,78 ms, 274->7 syncs -97,4 %) ya baten la línea base Fase 0 a 0-FTZ estricto; F2 (sin tocar, 404,18 ms) mostró +3,8 % de varianza térmica del portátil con -3,34 MiB VRAM y 0 syncs.",
     "La batería GPU V15 + Ola 2 alcanzó 155/155 (100 %) PASS en 101,24 s sobre RTX 5050 (cerrando los 2 fixtures heredados de Fase 0, los 19 literales Triton recortados y los 7/7 tests de paridad 0-sync), más Transfer Package 0-ULP PASS (5/5 subnormales).",
     "Exp B (US Mode A 2010–2017, FAIL 0/5 por rotación 1,004/d) condujo a Exp B2 sobre el mismo panel: B5_dfl_causal_band recuperó +23,46 %/+22,53 % (C++20 WorldStepperV3SoA 0-femto +22,65 %/+21,32 %), pero frente al pasivo EW64 (+12,86 %, p20d=0,1490) aún no alcanza Bonferroni < 1 %.",
-    "Las 8/8 condiciones C1–C8 de GPT-6.3 Astra Max Review #2 están cerradas en silicio (1d7483dc); el entrenamiento neuronal Fase 2A F1–F5 en RTX 5050 está EN CURSO (IN_PROGRESS), manteniendo 0 campañas completas DS1/DS2 en nube y Mode B (2024+) 100 % sellado.",
+    "Fase 2A Run 1 (F1+F3 + 8 incumbentes en RTX 5050, 3h 56m 41s, 194,3 MiB, PBO 0,2266) completado: F3_TA s137 (+0,890/+0,806, MaxDD 8,22 %) bate a todos los incumbentes, pero Puerta 4 (Holm/DSR/ECE 0,161–0,192) sigue abierta hasta calibrar escala alpha y temperatura en cal_stage2; Run 2 (F2/F4/F5) y Astra #3 EN CURSO; Mode B 100 % sellado.",
   ]),
 });
 
@@ -754,7 +758,7 @@ export const HARDWARE_MATRIX = Object.freeze([
       { label: "Puerta GPU Ola 2 (1d7483dc)", value: "155/155 PASS", detail: "148/148 v15 GPU + 7/7 paridad 0-sync (101,24 s) · Transfer Package 0-ULP + 5/5 subnormales" },
       { label: "0-Sync F1–F5 & PostTrainSFT", value: "0 / -97,4 %", detail: "F5 8->0 syncs (Jacobi cíclico) · SFT 274->7 (-97,4 %) · F4 1x -24,1 % (-22,0 % VRAM)" },
       { label: "PTX/SASS (131 F1 + 44 O2 cubins)", value: "0 .ftz / 0 MMA", detail: "0 PTX .ftz · 0 .approx · 0 SASS .FTZ prohibido · 0 MMA · 19/19 literales Triton cerrados" },
-      { label: "Exp B2 DFL & Fase 2A F1–F5", value: "+22,65 % · EN CURSO", detail: "B5_dfl_causal_band +22,65 %/+21,32 % (C++20 0-femto) · 8/8 C1–C8 cerrados · F1–F5 EN CURSO" },
+      { label: "Fase 2A Run 1 & Run 2", value: "F3 +0,890 · Run 2", detail: "Run 1 (3h56m, 194 MiB, PBO 0,2266): F3_TA s137 +0,890/+0,806 · Puerta 4 abierta · Run 2 (F2/F4/F5) EN CURSO" },
     ],
   },
   {
@@ -879,6 +883,51 @@ export const WAVE2_SILICON_RECEIPTS = Object.freeze({
     { strategy: "B5_zero_rl_dfl", m45_1x: "+13,77 %", m45_2x: "+9,65 %", sr1x: "+0,490", turnover: "0,1964/d", cpp1x: "+10,82 % (0,398)", cpp2x: "+6,51 % (0,240)", note: "Fijo lambda=1 (p=0,0000 2x vs B2)", tone: "verified" },
     { strategy: "B5_dfl_causal_band", m45_1x: "+23,46 %", m45_2x: "+22,53 %", sr1x: "+0,947", turnover: "0,0430/d", cpp1x: "+22,65 % (0,928)", cpp2x: "+21,32 % (0,874)", note: "0-femto · 0-bit · 3/3 años vs B0b/B1/B2", tone: "verified" },
     { strategy: "B6_bc", m45_1x: "+17,26 %", m45_2x: "+13,99 %", sr1x: "+0,655", turnover: "0,1556/d", cpp1x: "+13,97 % (0,544)", cpp2x: "+10,41 % (0,406)", note: "BC continuo FP32 (p=0,0000 2x vs B2)", tone: "verified" },
+  ]),
+});
+
+export const PHASE2A_RUN1_RECEIPTS = Object.freeze({
+  commit: "1d7483dc / 66c706f2",
+  date: "2026-12-13",
+  gpu: "NVIDIA GeForce RTX 5050 Laptop (sm_120 · IEEE FP32 estricto)",
+  wallClock: "3h 56m 41s",
+  peakVramMib: 194.3,
+  vramCapMib: 5632,
+  pboCscv: 0.2266,
+  pboPass: true,
+  gate4Status: "NOT_YET_CLEARED",
+  gate4Badge: "Puerta 4 (Holm/DSR/ECE): NO SUPERADA AÚN",
+  run2Status: "IN_PROGRESS",
+  astraReview3Status: "IN_PROGRESS",
+  splitSummary:
+    "US Mode A H_O2O 64 PIT (max_day 19720 < 19723, purga 5d): train 1.008 · cal_stage2 126 · cal_rl 123 · DEV 2018–2020 (756 ses.) · LOCKED CONFIRM 2021–2023 (750 ses.).",
+  invariantsSummary:
+    "0-ULP SSL permutación (0.0e+00 en 4/4) · SFT ||Δθ_backbone||_2 = 5,84..10,84 (8/8) · 0-ULP resume en mitad de corrida (US_F1_TA_s42: 0.0e+00) · 8/8 rollouts C++20 WorldStepperV3SoA 0-femto · respaldo 0,0000 · CSCV PBO = 0,2266 < 0,25 (128 splits).",
+  diagnosis:
+    "F3_TA bate a los 7 incumbentes activos en ambas semillas a 1x y 2x (s137 SR +0,890/+0,806 > B0b pasivo +0,739/+0,713), F3_TB SSL subió RankIC en ambas semillas y US_F1_TA_s42 logró #1 CONF RankIC (+0,0282). Sin embargo, la escala alpha sin calibrar desbordó lambda <= 4,0 en F1 (rotación 0,54–0,87/d) y ECE quedó en 0,161–0,192 (vs 0,1133 en B5), manteniendo Puerta 4 abierta hasta aplicar calibración causal en cal_stage2 en Run 2 (F2, F4, F5) + Astra Review #3 (EN CURSO).",
+  incumbents: Object.freeze([
+    { name: "B0_cash", devSr: "N/A", confSr1x: "N/A", confSr2x: "N/A", confAnn1x: "+0,00 %", confDd: "0,00 %", confTo: "0,0000", cpp0f: "—", tone: "sealed" },
+    { name: "B0b_ew64_passive", devSr: "+1,301 / +1,276", confSr1x: "+0,739", confSr2x: "+0,713", confAnn1x: "+7,12 %", confDd: "13,28 %", confTo: "0,0158", cpp0f: "0f", tone: "verified" },
+    { name: "B1_momentum", devSr: "+0,543 / +0,190", confSr1x: "-0,130", confSr2x: "-0,437", confAnn1x: "-3,18 %", confDd: "35,06 %", confTo: "0,3917", cpp0f: "—", tone: "contaminated" },
+    { name: "B2_ridge5", devSr: "+1,613 / +0,995", confSr1x: "+0,159", confSr2x: "-0,317", confAnn1x: "+4,58 %", confDd: "37,98 %", confTo: "0,6770", cpp0f: "—", tone: "pending" },
+    { name: "B3_fp32_gbdt32", devSr: "+0,376 / -0,871", confSr1x: "-1,604", confSr2x: "-2,851", confAnn1x: "-16,72 %", confDd: "40,42 %", confTo: "0,7963", cpp0f: "—", tone: "contaminated" },
+    { name: "B5_zero_rl_dfl", devSr: "+1,883 / +1,752", confSr1x: "+0,192", confSr2x: "+0,063", confAnn1x: "+5,51 %", confDd: "38,10 %", confTo: "0,1743", cpp0f: "0f", tone: "pending" },
+    { name: "B5_dfl_causal_band", devSr: "+1,278 / +1,235", confSr1x: "+0,428", confSr2x: "+0,369", confAnn1x: "+9,74 %", confDd: "29,34 %", confTo: "0,0567", cpp0f: "0f", tone: "verified" },
+    { name: "B6_bc", devSr: "+1,050 / +0,968", confSr1x: "+0,018", confSr2x: "-0,064", confAnn1x: "+0,46 %", confDd: "51,11 %", confTo: "0,1044", cpp0f: "0f", tone: "pending" },
+  ]),
+  neuralRuns: Object.freeze([
+    { runId: "US_F1_TA_s42", devSr: "+0,344 / -0,511", confSr1x: "+0,336", confSr2x: "-0,592", confAnn1x: "+3,30 %", confDd: "10,73 %", confEce: "0,1761", confIc: "+0,0282", confTo: "0,5600", dsr1x: "0,719", note: "#1 CONF RankIC (rotación sin calibrar)", tone: "pending" },
+    { runId: "US_F1_TA_s137", devSr: "-0,304 / -0,977", confSr1x: "-0,711", confSr2x: "-1,453", confAnn1x: "-14,76 %", confDd: "54,16 %", confEce: "0,1794", confIc: "-0,0195", confTo: "0,8173", dsr1x: "0,041", note: "Rotación excesiva 0,817/d", tone: "contaminated" },
+    { runId: "US_F1_TB_s42", devSr: "-0,583 / -1,587", confSr1x: "-0,868", confSr2x: "-1,892", confAnn1x: "-7,30 %", confDd: "26,88 %", confEce: "0,1610", confIc: "+0,0065", confTo: "0,5447", dsr1x: "0,010", note: "SSL 0-ULP (probe +0,0182), alta rotación", tone: "contaminated" },
+    { runId: "US_F1_TB_s137", devSr: "+0,006 / -1,152", confSr1x: "-1,414", confSr2x: "-2,648", confAnn1x: "-15,89 %", confDd: "46,97 %", confEce: "0,1748", confIc: "+0,0136", confTo: "0,8743", dsr1x: "0,000", note: "SSL 0-ULP (probe +0,0214), alta rotación", tone: "contaminated" },
+    { runId: "US_F1_TC_s42", devSr: "-0,118 / -0,993", confSr1x: "-0,832", confSr2x: "-1,661", confAnn1x: "-4,02 %", confDd: "15,25 %", confEce: "0,1610", confIc: "+0,0065", confTo: "0,2715", dsr1x: "0,004", note: "IQL mejora a F1_TB (-50 % TO, 0f)", tone: "pending" },
+    { runId: "US_F1_TC_s137", devSr: "+0,067 / -1,272", confSr1x: "-1,267", confSr2x: "-2,411", confAnn1x: "-8,50 %", confDd: "29,20 %", confEce: "0,1748", confIc: "+0,0136", confTo: "0,5180", dsr1x: "0,000", note: "IQL mejora a F1_TB (-41 % TO, 0f)", tone: "pending" },
+    { runId: "US_F3_TA_s42", devSr: "+0,880 / +0,782", confSr1x: "+0,478", confSr2x: "+0,380", confAnn1x: "+7,75 %", confDd: "32,84 %", confEce: "0,1824", confIc: "-0,0127", confTo: "0,1003", dsr1x: "0,287", note: "Vence a B5 en 1x y 2x (p20d=0,672)", tone: "verified" },
+    { runId: "US_F3_TA_s137", devSr: "+1,011 / +0,899", confSr1x: "+0,890", confSr2x: "+0,806", confAnn1x: "+6,31 %", confDd: "8,22 %", confEce: "0,1829", confIc: "+0,0106", confTo: "0,0403", dsr1x: "0,530", note: "Líder global: bate a los 8 incumbentes", tone: "verified" },
+    { runId: "US_F3_TB_s42", devSr: "+0,888 / +0,379", confSr1x: "+0,638", confSr2x: "+0,095", confAnn1x: "+4,70 %", confDd: "11,48 %", confEce: "0,1918", confIc: "+0,0179", confTo: "0,2677", dsr1x: "0,337", note: "SSL sube RankIC (-0,0127 -> +0,0179)", tone: "verified" },
+    { runId: "US_F3_TB_s137", devSr: "+0,571 / -0,279", confSr1x: "+0,429", confSr2x: "-0,486", confAnn1x: "+3,73 %", confDd: "10,95 %", confEce: "0,1758", confIc: "+0,0131", confTo: "0,5340", dsr1x: "0,202", note: "SSL sube RankIC (+0,0106 -> +0,0131)", tone: "pending" },
+    { runId: "US_F3_TC_s42", devSr: "+0,894 / +0,278", confSr1x: "+0,007", confSr2x: "-0,601", confAnn1x: "+0,03 %", confDd: "8,90 %", confEce: "0,1918", confIc: "+0,0179", confTo: "0,2050", dsr1x: "0,054", note: "IQL +DEV / 0f, sobre-conservador CONF", tone: "pending" },
+    { runId: "US_F3_TC_s137", devSr: "+0,742 / -0,069", confSr1x: "+0,100", confSr2x: "-0,655", confAnn1x: "+0,51 %", confDd: "8,84 %", confEce: "0,1758", confIc: "+0,0131", confTo: "0,2695", dsr1x: "0,068", note: "IQL +DEV / 0f, sobre-conservador CONF", tone: "pending" },
   ]),
 });
 

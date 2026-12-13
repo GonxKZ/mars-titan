@@ -20,7 +20,7 @@ import {
 const SITE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DATA_PATH = path.join(SITE_DIR, "data", "research_memories.json");
 
-test("research_memories.json existe, valida la Memoria Unificada, Capítulos 9–10 y sus 11 hitos cronológicos", () => {
+test("research_memories.json existe, valida la Memoria Unificada, Capítulos 9–11 y sus 12 hitos cronológicos", () => {
   assert.ok(fs.existsSync(DATA_PATH), "site/data/research_memories.json debe estar generado");
   const payload = JSON.parse(fs.readFileSync(DATA_PATH, "utf8"));
   assert.equal(payload.schema_version, 1);
@@ -29,9 +29,9 @@ test("research_memories.json existe, valida la Memoria Unificada, Capítulos 9�
     payload.documents.map(d => d.id),
     RESEARCH_DOC_IDS
   );
-  assert.ok(payload.summary.total_lines >= 500, "debe contener la Memoria Unificada completa incluyendo Capítulos 9–10");
-  assert.equal(payload.summary.total_sections, 11, "debe extraer Glosario + Capítulos 1..10");
-  assert.equal(payload.milestones.length, 11, "cronología magnética de 11 hitos (Glosario..Fase 1 Exp A/B)");
+  assert.ok(payload.summary.total_lines >= 650, "debe contener la Memoria Unificada completa incluyendo Capítulos 9–11");
+  assert.equal(payload.summary.total_sections, 12, "debe extraer Glosario + Capítulos 1..11");
+  assert.equal(payload.milestones.length, 12, "cronología magnética de 12 hitos (Glosario..Fase 2A Run 1)");
 
   const byId = new Map(payload.documents.map(d => [d.id, d]));
   for (const milestone of payload.milestones) {
@@ -42,7 +42,7 @@ test("research_memories.json existe, valida la Memoria Unificada, Capítulos 9�
       `hito ${milestone.id} apunta a una sección existente (${milestone.section_id})`
     );
   }
-  assert.equal(payload.milestones.at(-1).id, "fase-1-ceddf98f");
+  assert.equal(payload.milestones.at(-1).id, "fase-2a-run1-f1-f3");
 });
 
 test("diagramas Mermaid se compilan a bloques AST 'diagram' y computan layout SVG determinista sin CDN", () => {
@@ -51,7 +51,7 @@ test("diagramas Mermaid se compilan a bloques AST 'diagram' y computan layout SV
     .flatMap(d => d.sections)
     .flatMap(s => s.blocks)
     .filter(b => b.t === "diagram");
-  assert.ok(diagrams.length >= 3, "Capítulos 1, 9 y 10 deben aportar diagramas compilados");
+  assert.ok(diagrams.length >= 4, "Capítulos 1, 9, 10 y 11 deben aportar diagramas compilados");
   for (const diag of diagrams) {
     const layout = computeDiagramLayout(diag);
     assert.ok(layout.width >= 360 && layout.height >= 140);

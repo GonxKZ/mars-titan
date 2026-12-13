@@ -68,7 +68,7 @@
 
   <section class="honesty-strip" aria-label="Estado científico MARS-TITAN V15">
     <div class="honesty-inner">
-      <p class="honesty-copy"><strong>Estado verificado V15 Ola 2 (<span class="mono">1d7483dc</span> · Blackwell <span class="mono">sm_120</span>):</strong> <span class="mono">155/155</span> GPU PASS, <span class="mono">0</span>-sync en <span class="mono">F1–F5</span>, <span class="mono">SFT 274->7 (-97,4 %)</span>, <span class="mono">F4 -24,1 %</span>, Transfer Package <span class="mono">0-ULP</span>, <span class="mono">8/8 C1–C8</span> cerrados y <span class="mono">Exp B2 DFL</span> (<span class="mono">+22,65 %/+21,32 %</span> C++20 <span class="mono">0</span>-femto). <strong>Entrenamiento Fase 2A <span class="mono">F1–F5</span> EN CURSO</strong> · <span class="mono">Mode B (2024+)</span> 100 % sellado.</p>
+      <p class="honesty-copy"><strong>Estado verificado V15 Fase 2A Run 1 (<span class="mono">F1 + F3</span> COMPLETADO · <span class="mono">3h 56m</span> · <span class="mono">194,3 MiB</span> · <span class="mono">PBO 0,2266</span>):</strong> <span class="mono">F3_TA s137</span> logró <span class="mono">SR +0,890/+0,806</span> (<span class="mono">MaxDD 8,22 %</span>), <span class="mono">F1_TA s42</span> marcó <span class="mono">#1 RankIC +0,0282</span>, <span class="mono">0-ULP</span> SSL/resume y <span class="mono">8/8</span> C++20 <span class="mono">0</span>-femto. <strong>Puerta 4 (Holm/DSR/ECE) NO SUPERADA AÚN</strong> · <strong>Run 2 (<span class="mono">F2, F4, F5</span>) y Astra #3 EN CURSO</strong> · <span class="mono">Mode B (2024+)</span> 100 % sellado.</p>
       <div class="honesty-actions">
         <button class="button honesty-cta" id="open-memories" type="button">Memoria I+D</button>
         <button class="button honesty-cta" id="open-atlas" type="button">Atlas V15</button>
@@ -236,7 +236,7 @@
     <section class="view" id="investigacion" role="tabpanel" aria-labelledby="tab-investigacion" hidden>
       <header class="view-head">
         <h1>Memoria Unificada de Investigación MARS-TITAN (Noviembre – Diciembre 2026)</h1>
-        <p class="lede">Un único relato claro, en español llano y sin jergas oscuras: todo lo investigado, probado, refutado y auditado hasta Ola 2 (commit 1d7483dc: 155/155 GPU PASS, 0-sync en F1–F5, 8/8 C1–C8 cerrados, Exp B FAIL 0/5, Exp B2 DFL +22,65 %/+21,32 % C++20 0-femto y entrenamiento Fase 2A F1–F5 EN CURSO), centrado en producción Google Cloud NVIDIA RTX PRO 6000 Blackwell, laboratorio local RTX 5050 y el archivo histórico completo de Olas 1–5 en DGX Spark.</p>
+        <p class="lede">Un único relato claro, en español llano y sin jergas oscuras: todo lo investigado, probado, refutado y auditado hasta Fase 2A Run 1 (Capítulo 11: F1+F3 + 8 incumbentes en RTX 5050, 3h 56m, 194,3 MiB, PBO 0,2266, F3_TA s137 +0,890/+0,806, Puerta 4 abierta y Run 2 F2/F4/F5 + Astra #3 EN CURSO), centrado en producción Google Cloud NVIDIA RTX PRO 6000 Blackwell, laboratorio local RTX 5050 y el archivo histórico completo de Olas 1–5 en DGX Spark.</p>
       </header>
 
       <div class="research-skeleton" id="research-loading" role="status" aria-busy="true">
@@ -290,8 +290,8 @@
       </header>
 
       <div class="atlas-honesty-callout" role="note" aria-label="Declaración de honestidad científica y alcance actual">
-        <h2 class="h3">Estado empírico actual: Ola 2 155/155 GPU · 0-Sync F1–F5 · 8/8 C1–C8 · Fase 2A F1–F5 EN CURSO · Mode B 100 % sellado</h2>
-        <p>En el commit 1d7483dc cerramos las 8/8 condiciones C1–C8 de Astra Review #2 en silicio RTX 5050 (155/155 GPU PASS, Transfer Package 0-ULP, 44 cubins 0 PTX .ftz, 0-sync en F1–F5, PostTrainSFT 274->7 -97,4 %, F4 -24,1 % / -22,0 % VRAM). Tras el FAIL honesto 0/5 de Exp B, Exp B2 demostró que el titular consciente de costes B5_dfl_causal_band recupera +23,46 %/+22,53 % (C++20 0-femto +22,65 %/+21,32 %), dejando el entrenamiento neuronal Fase 2A F1–F5 actualmente EN CURSO y 0 campañas DS1/DS2 completas en nube.</p>
+        <h2 class="h3">Estado empírico actual: Fase 2A Run 1 COMPLETADO (F3 +0,890) · Puerta 4 abierta · Run 2 y Astra #3 EN CURSO · Mode B sellado</h2>
+        <p>Tras cerrar 8/8 C1–C8 en 1d7483dc (155/155 GPU, 0-sync F1–F5), Run 1 (F1+F3, semillas 42/137 + 8 incumbentes en RTX 5050, 3h 56m 41s, 194,3 MiB, PBO 0,2266) demostró 100 % PASS en 0-ULP SSL/resume y 8/8 C++20 0-femto, con F3_TA s137 (+0,890/+0,806, MaxDD 8,22 %) batiendo a los 8 incumbentes. Con total transparencia, Puerta 4 (Holm p<=0,05, DSR>=0,95, ECE 0,161–0,192) sigue sin superarse por escala alpha y temperatura ECE sin calibrar; Run 2 (F2, F4, F5) con calibración causal cal_stage2 y Astra #3 están EN CURSO.</p>
       </div>
 
       <section class="atlas-block" aria-labelledby="atlas-stack-heading">
@@ -480,11 +480,12 @@
       <section class="atlas-block" id="atlas-evidence" aria-labelledby="atlas-evidence-heading">
         <div class="atlas-block-head">
           <div>
-            <h2 id="atlas-evidence-heading">Fase 1 + Ola 2 (1d7483dc), Exp B / B2 DFL, 8/8 C1–C8, 45 Métricas y SOTA</h2>
-            <p class="caption">Cifras verificadas en silicio RTX 5050 —incluyendo 155/155 GPU, 0-sync en F1–F5, Exp B FAIL 0/5 y Exp B2 DFL (+22,65 %/+21,32 % C++20 0-femto)—; entrenamiento Fase 2A F1–F5 EN CURSO y Mode B sellado.</p>
+            <h2 id="atlas-evidence-heading">Fase 2A Run 1 (F1+F3), Ola 2 (1d7483dc), Exp B/B2, 45 Métricas y SOTA</h2>
+            <p class="caption">Resultados verificados en RTX 5050: Run 1 (F1+F3 + 8 incumbentes, PBO 0,2266, Puerta 4 abierta), Ola 2 (155/155 GPU, 0-sync F1–F5, 8/8 C1–C8) y Exp B/B2; Run 2 (F2/F4/F5) y Astra #3 EN CURSO; Mode B sellado.</p>
           </div>
           <div class="segmented atlas-segmented" role="radiogroup" id="atlas-evidence-tabs" aria-label="Bloque de evidencia verificada">
-            <button type="button" role="radio" data-evidence="phase1" aria-checked="true">Fase 1 + Ola 2 · 1d7483dc</button>
+            <button type="button" role="radio" data-evidence="phase2a" aria-checked="true">Fase 2A · Run 1 F1/F3</button>
+            <button type="button" role="radio" data-evidence="phase1" aria-checked="false">Fase 1 + Ola 2 · 1d7483dc</button>
             <button type="button" role="radio" data-evidence="phase0" aria-checked="false">Fase 0 · 2b3e3102</button>
             <button type="button" role="radio" data-evidence="metrics45" aria-checked="false">45 Métricas y 9 Protocolos</button>
             <button type="button" role="radio" data-evidence="sota" aria-checked="false">SOTA vs Mode B</button>
