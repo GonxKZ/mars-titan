@@ -401,6 +401,8 @@ def test_cross_relay_resume_state_and_auto_unassign_guard(tmp_path: Path) -> Non
     assert (drive_run_dir / "last_checkpoint.pt").read_bytes() == b"BARRIER_CKPT_OK"
 
     # Wipe ephemeral SSD (exact Colab 24h VM recycle simulation) and run Relay #2
+    # C02 contract: a 0-prediction "completed" US run MUST fail closed (`artifact_complete_ok=False`
+    # and `final_sync_verified=False`), while SHA-256 sync integrity remains `True`!
     shutil.rmtree(work_root)
     cfg2 = orch.RelayConfig(
         **{
@@ -412,14 +414,53 @@ def test_cross_relay_resume_state_and_auto_unassign_guard(tmp_path: Path) -> Non
     res2 = orch.run_relay_session(cfg2, unassign_fn=lambda: unassign_calls.append(True))
     assert res2["status"] == "completed"
     assert res2["relay_index"] == 2 and res2["next_relay_index"] == 3
-    assert res2["final_sync_verified"] is True
+    assert res2["final_sync_verified"] is False
     fp2 = json.loads((drive_run_dir / "machine_fingerprint.json").read_text(encoding="utf-8"))
     assert fp2["relay_index"] == 2 and fp2["node"] == "node_a_us"
     assert (drive_run_dir / "machine_fingerprint_relay_001.json").is_file()
     assert (drive_run_dir / "machine_fingerprint_relay_002.json").is_file()
     man2 = json.loads((drive_run_dir / "export_manifest.json").read_text(encoding="utf-8"))
+    assert man2["sha256_verified_ok"] is True
+    assert man2["artifact_complete_ok"] is False
+    assert man2["verified_ok"] is False
     ok_m2, mm_m2 = orch.verify_synced_manifest(drive_run_dir, man2["files"])
     assert (ok_m2, mm_m2) == (True, [])
+
+    # Positive C02 control (fresh campaign with real worker emitting checkpoint + valid .npz +
+    # certification JSON) MUST pass BOTH `artifact_complete_ok=True` and `final_sync_verified=True`!
+    shutil.rmtree(work_root)
+    cid_complete = f"{cid}_complete"
+    local_run_dir_c = work_root / "node_a_us" / "runs" / cid_complete
+    drive_run_dir_c = drive_root / "node_a_us" / "runs" / cid_complete
+    worker_complete_py = (
+        "import os, numpy as np\n"
+        "from pathlib import Path\n"
+        "out = Path(os.environ['WD_OUT'])\n"
+        "out.mkdir(parents=True, exist_ok=True)\n"
+        "(out / 'best_model.pt').write_bytes(b'BEST_MODEL_OK')\n"
+        "np.savez(out / 'F5_super_champ.npz', ev_pred=np.array([0.01], dtype=np.float32))\n"
+        "(out / 'stage6_certification_US.json').write_text('{\"ok\": true}', encoding='utf-8')\n"
+    )
+    cfg3 = orch.RelayConfig(
+        **{
+            **cfg.__dict__,
+            "campaign_id": cid_complete,
+            "relay_hours": 1.0,
+            "run_brutal_benchmark": False,
+            "worker_cmd_override": (sys.executable, "-c", worker_complete_py),
+        }
+    )
+    os.environ["WD_OUT"] = str(local_run_dir_c)
+    try:
+        res3 = orch.run_relay_session(cfg3, unassign_fn=lambda: unassign_calls.append(True))
+    finally:
+        os.environ.pop("WD_OUT", None)
+    assert res3["status"] == "completed"
+    assert res3["final_sync_verified"] is True
+    man3 = json.loads((drive_run_dir_c / "export_manifest.json").read_text(encoding="utf-8"))
+    assert man3["sha256_verified_ok"] is True
+    assert man3["artifact_complete_ok"] is True
+    assert man3["verified_ok"] is True
 
     # Auto-unassign guard MUST REFUSE if final_sync_verified is False!
     refused_calls: list[bool] = []

@@ -43,11 +43,13 @@ from .hardware_blackwell import (
 try:
     import triton
     import triton.language as tl
+    from triton.language.extra import libdevice
 
     _HAS_TRITON = True
 except Exception:  # pragma: no cover - entornos sin Triton instalado
     triton = None
     tl = None
+    libdevice = None
     _HAS_TRITON = False
 
 # --- Constantes físicas exactas de RTX PRO 6000 Blackwell (sm_120 / GB202) ---
@@ -130,6 +132,56 @@ def _get_cached_taus_tensor(
 if _HAS_TRITON:  # pragma: no cover - ejecutados únicamente en GPU CUDA con Triton
 
     @triton.jit
+    def _bk_strict_rsqrt_f32(x):
+        """Strict IEEE-754 FP32 1/sqrt(x): sqrt_rn+div_rn+2-FMA (<=0.5 ULP, 0 .ftz)."""
+        s = libdevice.sqrt_rn(x)
+        y = libdevice.div_rn(1.0, s)
+        d = libdevice.fma_rn(-s, s, x)
+        r = libdevice.fma_rn(-y, s, 1.0)
+        corr = libdevice.fma_rn(-0.5 * libdevice.mul_rn(d, y), y, r)
+        y_pol = libdevice.fma_rn(y, corr, y)
+        return tl.where((x > 0.0) & (x < float("inf")), y_pol, y)
+
+    @triton.jit
+    def _bk_f64_sqrt_rn(x):
+        return tl.inline_asm_elementwise(
+            "sqrt.rn.f64 $0, $1;", "=d,d", [x], dtype=tl.float64, is_pure=True, pack=1
+        )
+
+    @triton.jit
+    def _bk_exp_rn_f32(x):
+        """Strict IEEE-754 FP32 exp(x) (0 PTX .ftz, 0 PTX .approx, preserves subnormals)."""
+        x_f32 = x.to(tl.float32)
+        u = libdevice.mul_rn(x_f32, 1.4426950408889634)
+        u_c = tl.minimum(tl.maximum(u, -150.0), 128.0)
+        kf = libdevice.rint(u_c)
+        f = libdevice.fma_rn(kf, -0.693145751953125, x_f32)
+        f = libdevice.fma_rn(kf, -1.428606765330187e-06, f)
+        f = tl.where((u < -150.0) | (u > 128.0), 0.0, f)
+        p = libdevice.fma_rn(1.984126984126984e-04, f, 1.388888888888889e-03)
+        p = libdevice.fma_rn(p, f, 8.333333333333333e-03)
+        p = libdevice.fma_rn(p, f, 4.1666666666666664e-02)
+        p = libdevice.fma_rn(p, f, 1.6666666666666666e-01)
+        p = libdevice.fma_rn(p, f, 0.5)
+        p = libdevice.fma_rn(p, f, 1.0)
+        p = libdevice.fma_rn(p, f, 1.0)
+        ki = kf.to(tl.int32)
+        k1 = ki >> 1
+        k2 = ki - k1
+        s1 = ((k1 + 127) << 23).to(tl.float32, bitcast=True)
+        s2 = ((k2 + 127) << 23).to(tl.float32, bitcast=True)
+        res = libdevice.mul_rn(libdevice.mul_rn(p, s1), s2)
+        res = tl.where(u <= -150.0, 0.0, res)
+        res = tl.where(u >= 128.0, float("inf"), res)
+        return tl.where(x_f32 == x_f32, res, x_f32)
+
+    @triton.jit
+    def _bk_exp_rn(x, ACC_DTYPE: tl.constexpr):
+        if ACC_DTYPE == tl.float64:
+            return libdevice.exp(x)
+        return _bk_exp_rn_f32(x)
+
+    @triton.jit
     def _cross_sectional_zscore_clip_kernel(
         x_ptr,
         out_ptr,
@@ -186,9 +238,9 @@ if _HAS_TRITON:  # pragma: no cover - ejecutados únicamente en GPU CUDA con Tri
         eps_s = tl.full([], eps, x.dtype)
         clip_t = tl.full([], clip_val, x.dtype)
         if ACC_DTYPE == tl.float64:
-            inv_std_s = one / tl.sqrt(var + eps_s)
+            inv_std_s = one / _bk_f64_sqrt_rn(var + eps_s)
         else:
-            inv_std_s = tl.rsqrt(var + eps_s)
+            inv_std_s = _bk_strict_rsqrt_f32(var + eps_s)
         if SAVE_STATS:
             tl.store(mean_ptr + f_offs, mean, mask=f_mask)
             tl.store(inv_std_ptr + f_offs, inv_std_s, mask=f_mask)
@@ -320,9 +372,9 @@ if _HAS_TRITON:  # pragma: no cover - ejecutados únicamente en GPU CUDA con Tri
         var = m2 / safe_cnt
         eps_s = tl.full([], eps, ACC_DTYPE)
         if ACC_DTYPE == tl.float64:
-            inv_std = one / tl.sqrt(var + eps_s)
+            inv_std = one / _bk_f64_sqrt_rn(var + eps_s)
         else:
-            inv_std = tl.rsqrt(var + eps_s)
+            inv_std = _bk_strict_rsqrt_f32(var + eps_s)
         if pid_s == 0:
             tl.store(mean_ptr + f_offs, mean, mask=f_mask)
             tl.store(inv_std_ptr + f_offs, inv_std, mask=f_mask)
@@ -604,8 +656,8 @@ if _HAS_TRITON:  # pragma: no cover - ejecutados únicamente en GPU CUDA con Tri
         g_ptrs = gate_ptr + pid_n * stride_gn + d_offs * stride_gd
         g_val = tl.load(g_ptrs, mask=d_mask, other=0.0).to(ACC_DTYPE)
         if APPLY_SIGMOID:
-            g_pos = one / (one + tl.exp(-g_val))
-            exp_g = tl.exp(g_val)
+            g_pos = one / (one + _bk_exp_rn(-g_val, ACC_DTYPE))
+            exp_g = _bk_exp_rn(g_val, ACC_DTYPE)
             g_neg = exp_g / (one + exp_g)
             g_val = tl.where(g_val >= zero, g_pos, g_neg)
 
@@ -681,8 +733,8 @@ if _HAS_TRITON:  # pragma: no cover - ejecutados únicamente en GPU CUDA con Tri
             gate_raw_ptr + pid_n * stride_gn + d_offs * stride_gd, mask=d_mask, other=0.0
         ).to(ACC_DTYPE)
         if APPLY_SIGMOID:
-            g_pos = one / (one + tl.exp(-g_raw))
-            exp_g = tl.exp(g_raw)
+            g_pos = one / (one + _bk_exp_rn(-g_raw, ACC_DTYPE))
+            exp_g = _bk_exp_rn(g_raw, ACC_DTYPE)
             g_neg = exp_g / (one + exp_g)
             g_val = tl.where(g_raw >= zero, g_pos, g_neg)
         else:
@@ -1326,6 +1378,7 @@ def _zscore_clip_fwd_op(
                 ACC_DTYPE=tl_acc,
                 num_warps=4,
                 num_stages=2,
+                enable_reflect_ftz=False,
             )
         else:
             part_mean = torch.empty((n_splits, n_cols), device=x.device, dtype=acc_dtype)
@@ -1345,6 +1398,7 @@ def _zscore_clip_fwd_op(
                 ACC_DTYPE=tl_acc,
                 num_warps=4,
                 num_stages=2,
+                enable_reflect_ftz=False,
             )
             _cross_sectional_zscore_apply_kernel[grid_2d](
                 x_c,
@@ -1366,6 +1420,7 @@ def _zscore_clip_fwd_op(
                 ACC_DTYPE=tl_acc,
                 num_warps=4,
                 num_stages=2,
+                enable_reflect_ftz=False,
             )
         return out_2d.reshape(orig_shape), mean_buf, inv_std_buf
 
@@ -1446,6 +1501,7 @@ def _zscore_clip_bwd_op(
                 ACC_DTYPE=tl_acc,
                 num_warps=4,
                 num_stages=2,
+                enable_reflect_ftz=False,
             )
         else:
             part_u = torch.empty((n_splits, n_cols), device=x.device, dtype=acc_dtype)
@@ -1469,6 +1525,7 @@ def _zscore_clip_bwd_op(
                 ACC_DTYPE=tl_acc,
                 num_warps=4,
                 num_stages=2,
+                enable_reflect_ftz=False,
             )
             _cross_sectional_zscore_bwd_apply_kernel[grid_2d](
                 x_c,
@@ -1490,6 +1547,7 @@ def _zscore_clip_bwd_op(
                 ACC_DTYPE=tl_acc,
                 num_warps=4,
                 num_stages=2,
+                enable_reflect_ftz=False,
             )
         return gx_2d.reshape(orig_shape)
 
@@ -1614,6 +1672,7 @@ def _soft_moe_combine_fwd_op(
             ACC_DTYPE=tl_acc,
             num_warps=4,
             num_stages=2,
+            enable_reflect_ftz=False,
         )
         return out, routed_buf
 
@@ -1761,6 +1820,7 @@ def _soft_moe_combine_bwd_op(
             ACC_DTYPE=tl_acc,
             num_warps=4,
             num_stages=2,
+            enable_reflect_ftz=False,
         )
         if need_probs:
             gp_acc = grad_probs_part.squeeze(1) if n_d_tiles == 1 else grad_probs_part.sum(dim=1)
@@ -1969,6 +2029,7 @@ def _pinball_crps_fwd_op(
             ACC_DTYPE=tl_acc,
             num_warps=2,
             num_stages=2,
+            enable_reflect_ftz=False,
         )
         if reduction == "none":
             return out_buf.reshape(expected_item_shape)
@@ -2078,6 +2139,7 @@ def _pinball_crps_bwd_op(
             ACC_DTYPE=tl_acc,
             num_warps=2,
             num_stages=2,
+            enable_reflect_ftz=False,
         )
         return (
             gq_2d.reshape(quantiles.shape) if need_q else gq_2d,
@@ -2244,6 +2306,7 @@ def _neuromod_update_fwd_op(
             ACC_DTYPE=tl_acc,
             num_warps=4,
             num_stages=2,
+            enable_reflect_ftz=False,
         )
         return (
             out_s.reshape(orig_shape),
@@ -2426,6 +2489,7 @@ def _neuromod_update_bwd_op(
             ACC_DTYPE=tl_acc,
             num_warps=4,
             num_stages=2,
+            enable_reflect_ftz=False,
         )
 
         def _finalize_gate(

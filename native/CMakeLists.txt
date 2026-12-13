@@ -131,9 +131,10 @@ function(mars_titan_configure_target target)
 endfunction()
 
 if(MARS_TITAN_ENABLE_CUDA)
-    # Arquitecturas declaradas explícitamente: sm_89 (Ada), sm_90 (H100 Hopper), sm_120
-    # (RTX PRO 6000 Blackwell) y sm_121 (DGX Spark GB10). Solo SASS, sin PTX.
-    set(CMAKE_CUDA_ARCHITECTURES "89-real;90-real;120-real;121-real" CACHE STRING "Arquitecturas CUDA declaradas")
+    # Arquitecturas Blackwell declaradas explícitamente: sm_100 (B200 A4 contingencia),
+    # sm_120 (RTX 5050 / RTX PRO 6000 Blackwell) y sm_121 (DGX Spark GB10). Solo SASS, sin PTX.
+    # Hopper (sm_90) y Ada (sm_89) excluidos de forma estricta (fail-closed Blackwell-only).
+    set(CMAKE_CUDA_ARCHITECTURES "100-real;120-real;121-real" CACHE STRING "Arquitecturas CUDA Blackwell declaradas")
     if(CMAKE_CUDA_ARCHITECTURES MATCHES "^(native|all|all-major)$")
         message(FATAL_ERROR "Las arquitecturas CUDA se declaran una a una para no depender de la máquina")
     endif()
@@ -143,6 +144,12 @@ if(MARS_TITAN_ENABLE_CUDA)
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
     target_compile_features(mars_titan_native_options INTERFACE cuda_std_20)
+    # Strict IEEE-754 FP32 on Blackwell CUDA: --ftz=false --prec-div=true --prec-sqrt=true.
+    # IEEE fma.rn.f32 remains allowed on GPU neural/Kahan kernels (no blanket --fmad=false);
+    # CPU C/C++ keeps -ffp-contract=off for cross-ISA exact parity.
+    target_compile_options(mars_titan_native_options INTERFACE
+        $<$<COMPILE_LANGUAGE:CUDA>:--ftz=false;--prec-div=true;--prec-sqrt=true>
+    )
     message(STATUS "CUDA configurada con las herramientas ${CUDAToolkit_VERSION}")
 endif()
 

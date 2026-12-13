@@ -65,6 +65,7 @@ U32_MASK: int = 0xFFFFFFFF
 V15_MARKET_US_EQ: int = 1
 V15_MARKET_CN_A: int = 2
 V15_MARKET_CRYPTO_24X7: int = 3
+V15_MARKET_CRYPTO: int = V15_MARKET_CRYPTO_24X7
 
 # CN Board Types
 V15_CN_BOARD_MAIN: int = 0
@@ -116,6 +117,19 @@ V15_EXEC_LOT_OR_MIN_REJECT: int = 8
 V15_EXEC_PARTIAL_CAP: int = 9
 V15_EXEC_SIDE_FORBIDDEN: int = 10
 V15_EXEC_NOT_SHORTABLE: int = 11
+V15_EXEC_INSUFFICIENT_BUYING_POWER: int = 12
+V15_EXEC_BANKRUPT_HALT: int = 13
+V15_EXEC_MARGIN_LIQUIDATION: int = 14
+
+# Margin & buying-power enforcement modes (mirror of C++20 V15MarginMode)
+V15_MARGIN_AUTO: int = 0
+V15_MARGIN_CASH: int = 1
+V15_MARGIN_REG_T: int = 2
+V15_MARGIN_PORTFOLIO: int = 3
+V15_MARGIN_CRYPTO_PERP: int = 4
+
+DEFAULT_MARGIN_DEBIT_DAILY_PPB: int = 150_000
+CRYPTO_LIQ_FEE_PPB: int = 5_000_000
 
 # Legacy degree-11 reference constants (kept for audit provenance)
 EXP_NEG_Q32_COEFFS: tuple[int, ...] = (
@@ -1175,6 +1189,8 @@ class BarInputV3Py:
     currency_id: int = 0
     has_contra_depth_at_limit: int = 0
     allow_relist: int = 0
+    low_px_i64: int = 0
+    ssr_low_flags: int = 0
 
 
 @dataclass
@@ -1195,6 +1211,16 @@ class AccountStateV3Py:
     cfg_world_seed: int = 0
     cfg_env_id: int = 0
     cfg_strict_depl_overflow: int = 0
+    cfg_enforce_margin_and_bankruptcy: int = 0
+    margin_mode: int = 0
+    max_leverage_x: int = 0
+    is_bankrupt: int = 0
+    margin_call_active: int = 0
+    funding_pnl_femto: int = 0
+    borrow_fees_femto: int = 0
+    margin_interest_femto: int = 0
+    div_cash_femto: int = 0
+    realized_ruin_writeoff_femto: int = 0
 
     def clone(self) -> AccountStateV3Py:
         return AccountStateV3Py(
@@ -1214,6 +1240,16 @@ class AccountStateV3Py:
             cfg_world_seed=self.cfg_world_seed,
             cfg_env_id=self.cfg_env_id,
             cfg_strict_depl_overflow=self.cfg_strict_depl_overflow,
+            cfg_enforce_margin_and_bankruptcy=self.cfg_enforce_margin_and_bankruptcy,
+            margin_mode=self.margin_mode,
+            max_leverage_x=self.max_leverage_x,
+            is_bankrupt=self.is_bankrupt,
+            margin_call_active=self.margin_call_active,
+            funding_pnl_femto=self.funding_pnl_femto,
+            borrow_fees_femto=self.borrow_fees_femto,
+            margin_interest_femto=self.margin_interest_femto,
+            div_cash_femto=self.div_cash_femto,
+            realized_ruin_writeoff_femto=self.realized_ruin_writeoff_femto,
         )
 
 
@@ -1240,6 +1276,9 @@ class StepConfigV3Py:
     ow_lambda_trans_q32: int = 0
     ow_lambda_perm_q32: int = 0
     strict_depl_overflow: int = 0
+    enforce_margin_and_bankruptcy: int = 0
+    margin_mode: int = 0
+    max_leverage_x: int = 0
 
 
 WorldConfigV3Py = StepConfigV3Py
@@ -1467,14 +1506,34 @@ def _validate_step_wire_ranges(
         _check_u64(prev_account.cfg_ow_lambda_perm_q32, "acc.cfg_ow_lambda_perm_q32")
         _check_u32(prev_account.cfg_world_seed, "acc.cfg_world_seed")
         _check_u32(prev_account.cfg_env_id, "acc.cfg_env_id")
+        _check_i128(prev_account.funding_pnl_femto, "acc.funding_pnl_femto")
+        _check_i128(prev_account.borrow_fees_femto, "acc.borrow_fees_femto")
+        _check_i128(prev_account.margin_interest_femto, "acc.margin_interest_femto")
+        _check_i128(prev_account.div_cash_femto, "acc.div_cash_femto")
+        _check_i128(prev_account.realized_ruin_writeoff_femto, "acc.realized_ruin_writeoff_femto")
     except OverflowError:
         return V15_SIM_ARITH_OVERFLOW
 
     try:
         _check_u8_flag(cfg.strict_depl_overflow, "cfg.strict_depl_overflow")
+        _check_u8_flag(cfg.enforce_margin_and_bankruptcy, "cfg.enforce_margin_and_bankruptcy")
+        if _check_u8(cfg.margin_mode, "cfg.margin_mode") > V15_MARGIN_CRYPTO_PERP:
+            return V15_SIM_INVALID_ARGUMENT
+        if _check_u8(cfg.max_leverage_x, "cfg.max_leverage_x") > 125:
+            return V15_SIM_INVALID_ARGUMENT
         _check_u8_flag(prev_account.has_committed_avail_ts, "acc.has_committed_avail_ts")
         _check_u8_flag(prev_account.cfg_strict_depl_overflow, "acc.cfg_strict_depl_overflow")
-    except ValueError:
+        _check_u8_flag(
+            prev_account.cfg_enforce_margin_and_bankruptcy,
+            "acc.cfg_enforce_margin_and_bankruptcy",
+        )
+        if _check_u8(prev_account.margin_mode, "acc.margin_mode") > V15_MARGIN_CRYPTO_PERP:
+            return V15_SIM_INVALID_ARGUMENT
+        if _check_u8(prev_account.max_leverage_x, "acc.max_leverage_x") > 125:
+            return V15_SIM_INVALID_ARGUMENT
+        _check_u8_flag(prev_account.is_bankrupt, "acc.is_bankrupt")
+        _check_u8_flag(prev_account.margin_call_active, "acc.margin_call_active")
+    except (ValueError, OverflowError):
         return V15_SIM_INVALID_ARGUMENT
 
     seen_asset_uids: set[int] = set()
@@ -1553,10 +1612,13 @@ def _validate_step_wire_ranges(
             _check_u8_flag(b.has_book_l2, "bar.has_book_l2")
             _check_u8_flag(b.has_contra_depth_at_limit, "bar.has_contra_depth_at_limit")
             _check_u8_flag(b.allow_relist, "bar.allow_relist")
+            if _check_u8(b.ssr_low_flags, "bar.ssr_low_flags") > 2:
+                return V15_SIM_INVALID_ARGUMENT
         except (OverflowError, ValueError):
             return V15_SIM_INVALID_ARGUMENT
         try:
             _check_i64(b.prev_close_px_i64, "bar.prev_close_px_i64")
+            _check_i64(b.low_px_i64, "bar.low_px_i64")
             _check_i64(b.open_px_i64, "bar.open_px_i64")
             _check_i64(b.close_px_i64, "bar.close_px_i64")
             _check_i64(b.adv_micro, "bar.adv_micro")
@@ -1900,6 +1962,554 @@ def _process_ex_dividend_py(
     return V15_SIM_OK, receivable_femto, next_cash, True, False
 
 
+def _checked_add_u128_py(a: int, b: int) -> tuple[bool, int]:
+    s = a + b
+    if s < 0 or s > U128_MAX:
+        return False, 0
+    return True, s
+
+
+def _resolve_asset_margin_mode_py(port_mode: int, market_id: int) -> int:
+    if port_mode != V15_MARGIN_AUTO:
+        return port_mode
+    if market_id == V15_MARKET_CN_A:
+        return V15_MARGIN_CASH
+    if market_id == V15_MARKET_US_EQ:
+        return V15_MARGIN_REG_T
+    if market_id == V15_MARKET_CRYPTO_24X7:
+        return V15_MARGIN_CRYPTO_PERP
+    return V15_MARGIN_CASH
+
+
+def _resolve_max_leverage_py(mode: int, cfg_max_lev: int) -> int:
+    if mode == V15_MARGIN_CASH:
+        return 1
+    if cfg_max_lev > 0:
+        return cfg_max_lev
+    if mode == V15_MARGIN_REG_T:
+        return 2
+    if mode == V15_MARGIN_PORTFOLIO:
+        return 6
+    if mode == V15_MARGIN_CRYPTO_PERP:
+        return 10
+    return 1
+
+
+def _crypto_mmr_ppb_py(gross_femto: int) -> int:
+    if gross_femto <= 50_000 * FEMTO_SCALE:
+        return 4_000_000
+    if gross_femto <= 250_000 * FEMTO_SCALE:
+        return 5_000_000
+    if gross_femto <= 1_000_000 * FEMTO_SCALE:
+        return 10_000_000
+    if gross_femto <= 5_000_000 * FEMTO_SCALE:
+        return 25_000_000
+    return 50_000_000
+
+
+def _ceil_div_int(num: int, den: int) -> int:
+    q, r = divmod(num, den)
+    return q + (1 if r != 0 else 0)
+
+
+def _compute_bucket_init_req_py(
+    mode: int, cfg_max_lev: int, long_n: int, short_n: int
+) -> tuple[bool, int]:
+    ok_g, gross = _checked_add_u128_py(long_n, short_n)
+    if not ok_g:
+        return False, 0
+    if gross == 0:
+        return True, 0
+    max_lev = _resolve_max_leverage_py(mode, cfg_max_lev)
+    if mode == V15_MARGIN_CASH:
+        return True, gross
+    lev_req = _ceil_div_int(gross, max_lev)
+    if mode == V15_MARGIN_PORTFOLIO:
+        net = abs(long_n - short_n)
+        hedged = min(long_n, short_n)
+        t1 = net * 15
+        t2 = hedged * 10
+        if t1 > U128_MAX or t2 > U128_MAX:
+            return False, 0
+        ok_n, num = _checked_add_u128_py(t1, t2)
+        if not ok_n:
+            return False, 0
+        pm_req = _ceil_div_int(num, 100)
+        return True, max(pm_req, lev_req)
+    return True, lev_req
+
+
+def _compute_bucket_maint_req_py(mode: int, long_n: int, short_n: int) -> tuple[bool, int]:
+    ok_g, gross = _checked_add_u128_py(long_n, short_n)
+    if not ok_g:
+        return False, 0
+    if gross == 0 or mode == V15_MARGIN_CASH:
+        return True, 0
+    if mode == V15_MARGIN_REG_T:
+        t1 = long_n * 25
+        t2 = short_n * 30
+        if t1 > U128_MAX or t2 > U128_MAX:
+            return False, 0
+        ok_n, num = _checked_add_u128_py(t1, t2)
+        if not ok_n:
+            return False, 0
+        return True, num // 100
+    if mode == V15_MARGIN_PORTFOLIO:
+        net = abs(long_n - short_n)
+        hedged = min(long_n, short_n)
+        t1 = net * 15
+        t2 = hedged * 10
+        if t1 > U128_MAX or t2 > U128_MAX:
+            return False, 0
+        ok_n, num = _checked_add_u128_py(t1, t2)
+        if not ok_n:
+            return False, 0
+        return True, num // 100
+    if mode == V15_MARGIN_CRYPTO_PERP:
+        return mul_div_u128_ppb(gross, _crypto_mmr_ppb_py(gross))
+    return True, 0
+
+
+def _compute_portfolio_margin_reqs_py(
+    eff_mode: int, eff_max_lev: int, long_by_mkt: list[int], short_by_mkt: list[int]
+) -> tuple[bool, int, int]:
+    init_tot = 0
+    maint_tot = 0
+    for m in (V15_MARKET_US_EQ, V15_MARKET_CN_A, V15_MARKET_CRYPTO_24X7):
+        amode = _resolve_asset_margin_mode_py(eff_mode, m)
+        ok_i, bi = _compute_bucket_init_req_py(amode, eff_max_lev, long_by_mkt[m], short_by_mkt[m])
+        ok_m, bm = _compute_bucket_maint_req_py(amode, long_by_mkt[m], short_by_mkt[m])
+        if not (ok_i and ok_m):
+            return False, 0, 0
+        ok_ai, init_tot = _checked_add_u128_py(init_tot, bi)
+        ok_am, maint_tot = _checked_add_u128_py(maint_tot, bm)
+        if not (ok_ai and ok_am):
+            return False, 0, 0
+    return True, init_tot, maint_tot
+
+
+def _is_strictly_risk_reducing_py(q_old: int, delta: int) -> bool:
+    if delta == 0:
+        return True
+    q_new = q_old + delta
+    return (q_old > 0 and delta < 0 and q_new >= 0) or (q_old < 0 and delta > 0 and q_new <= 0)
+
+
+def _simulate_fill_px_py(
+    cfg: StepConfigV3Py,
+    bar: BarInputV3Py,
+    desired: int,
+    ow_trans_q32: int,
+    ow_perm_q32: int,
+    bk_obj: FlatBookL2Py | None,
+    bar_has_book_l2: bool,
+    cn_has_band: bool,
+    cn_lower_px: int,
+    cn_upper_px: int,
+    mutate_state: bool,
+) -> tuple[int, int, int, int]:
+    """Return `(status, exec_px, next_ow_trans, next_ow_perm)` mirroring C++."""
+    local_ow_t = ow_trans_q32
+    local_ow_p = ow_perm_q32
+    use_bk: FlatBookL2Py | None = None
+    if bk_obj is not None and bar_has_book_l2:
+        use_bk = bk_obj if mutate_state else bk_obj.clone()
+
+    exec_px = bar.open_px_i64
+    q_for_ow = abs(desired)
+
+    if use_bk is not None:
+        bk = use_bk
+        side = 1 if desired > 0 else 0
+        lvl_px = bk.ask_px_i64 if side == 1 else bk.bid_px_i64
+        lvl_qty = bk.ask_qty_i64 if side == 1 else bk.bid_qty_i64
+        rem_q = q_for_ow
+        weighted_px_sum = 0
+        filled_from_book = 0
+
+        for lv in range(BOOK_MAX_LEVELS):
+            if rem_q <= 0:
+                break
+            if lvl_px[lv] <= 0 or lvl_qty[lv] <= 0:
+                continue
+            if cn_has_band and (lvl_px[lv] < cn_lower_px or lvl_px[lv] > cn_upper_px):
+                continue
+            qst, v_eff, _ = book_query_and_deplete_level_py(
+                bk,
+                side,
+                lvl_px[lv],
+                lvl_qty[lv],
+                cfg.open_ts_ns,
+                cfg.rho_refill_q32,
+                0,
+                bool(cfg.strict_depl_overflow),
+            )
+            if qst != V15_SIM_OK:
+                return qst, 0, ow_trans_q32, ow_perm_q32
+            if v_eff <= 0:
+                continue
+            take = min(rem_q, v_eff)
+            dst, _, _ = book_query_and_deplete_level_py(
+                bk,
+                side,
+                lvl_px[lv],
+                lvl_qty[lv],
+                cfg.open_ts_ns,
+                cfg.rho_refill_q32,
+                take,
+                bool(cfg.strict_depl_overflow),
+            )
+            if dst != V15_SIM_OK:
+                return dst, 0, ow_trans_q32, ow_perm_q32
+            ok_w, weighted_px_sum = checked_add_i128(weighted_px_sum, take * lvl_px[lv])
+            ok_f, filled_from_book = checked_add_i64(filled_from_book, take)
+            if not (ok_w and ok_f):
+                return V15_SIM_ARITH_OVERFLOW, 0, ow_trans_q32, ow_perm_q32
+            rem_q -= take
+
+        q_for_ow = rem_q
+        if rem_q > 0:
+            ow_st, local_ow_t, local_ow_p, ov_px = _apply_ow_impact_checked_py(
+                cfg, bar, desired, rem_q, local_ow_t, local_ow_p
+            )
+            if ow_st != V15_SIM_OK:
+                return ow_st, 0, ow_trans_q32, ow_perm_q32
+            if cn_has_band:
+                if ov_px > cn_upper_px:
+                    ov_px = cn_upper_px
+                elif ov_px < cn_lower_px:
+                    ov_px = cn_lower_px
+            bk.ow_trans_q32 = local_ow_t
+            bk.ow_perm_q32 = local_ow_p
+            ok_w, weighted_px_sum = checked_add_i128(weighted_px_sum, rem_q * ov_px)
+            ok_f, filled_from_book = checked_add_i64(filled_from_book, rem_q)
+            if not (ok_w and ok_f):
+                return V15_SIM_ARITH_OVERFLOW, 0, ow_trans_q32, ow_perm_q32
+        if filled_from_book > 0:
+            ok_avg, avg_px = round_ties_even_div_i128(weighted_px_sum, filled_from_book)
+            if not ok_avg or avg_px > I64_MAX:
+                return V15_SIM_ARITH_OVERFLOW, 0, ow_trans_q32, ow_perm_q32
+            exec_px = avg_px if avg_px > 1 else 1
+    else:
+        ow_st, local_ow_t, local_ow_p, exec_px = _apply_ow_impact_checked_py(
+            cfg, bar, desired, q_for_ow, local_ow_t, local_ow_p
+        )
+        if ow_st != V15_SIM_OK:
+            return ow_st, 0, ow_trans_q32, ow_perm_q32
+        if cn_has_band:
+            if exec_px > cn_upper_px:
+                exec_px = cn_upper_px
+            elif exec_px < cn_lower_px:
+                exec_px = cn_lower_px
+
+    if mutate_state:
+        return V15_SIM_OK, exec_px, local_ow_t, local_ow_p
+    return V15_SIM_OK, exec_px, ow_trans_q32, ow_perm_q32
+
+
+
+def _eval_buying_power_cand_py(
+    cfg: StepConfigV3Py,
+    asset: AssetStateV3Py,
+    bar: BarInputV3Py,
+    bk_obj: FlatBookL2Py | None,
+    bh_l2: bool,
+    cn_has_band: bool,
+    cn_lower_px: int,
+    cn_upper_px: int,
+    asset_mode: int,
+    eff_margin_mode: int,
+    eff_max_lev: int,
+    cash_femto: int,
+    receivable_femto: int,
+    other_mtm: int,
+    other_long: list[int],
+    other_short: list[int],
+    cand_delta: int,
+    strict_ovf: bool,
+) -> tuple[int, bool]:
+    if cand_delta == 0 or _is_strictly_risk_reducing_py(asset.qty_micro, cand_delta):
+        return V15_SIM_OK, True
+    ok_cq, cand_q = checked_add_i64(asset.qty_micro, cand_delta)
+    if not ok_cq:
+        return (V15_SIM_ARITH_OVERFLOW, False) if strict_ovf else (V15_SIM_OK, False)
+    if asset_mode == V15_MARGIN_CASH and cand_q < 0:
+        return V15_SIM_OK, False
+    pst, c_px, _, _ = _simulate_fill_px_py(
+        cfg,
+        bar,
+        cand_delta,
+        asset.ow_trans_q32,
+        asset.ow_perm_q32,
+        bk_obj,
+        bh_l2,
+        cn_has_band,
+        cn_lower_px,
+        cn_upper_px,
+        False,
+    )
+    if pst != V15_SIM_OK:
+        return (pst, False) if strict_ovf else (V15_SIM_OK, False)
+    c_notional = cand_delta * c_px
+    c_abs_not = abs(c_notional)
+    stax = bar.buy_tax_ppb if cand_delta > 0 else bar.sell_tax_ppb
+    ok_fr, fr_ppb = checked_add_i64(bar.commission_ppb, stax)
+    if not ok_fr:
+        return V15_SIM_INVALID_ARGUMENT, False
+    ok_cf, c_fee = mul_div_u128_ppb(c_abs_not, fr_ppb)
+    if not ok_cf or c_fee > I128_MAX:
+        return (V15_SIM_ARITH_OVERFLOW, False) if strict_ovf else (V15_SIM_OK, False)
+    ok_c1, c_cash = checked_sub_i128(cash_femto, c_notional)
+    ok_c2, c_cash = checked_sub_i128(c_cash, c_fee)
+    if not (ok_c1 and ok_c2):
+        return (V15_SIM_ARITH_OVERFLOW, False) if strict_ovf else (V15_SIM_OK, False)
+    c_pos_val = cand_q * bar.open_px_i64
+    ok_e1, c_eq = checked_add_i128(c_cash, receivable_femto)
+    ok_e2, c_eq = checked_add_i128(c_eq, other_mtm)
+    ok_e3, c_eq = checked_add_i128(c_eq, c_pos_val)
+    if not (ok_e1 and ok_e2 and ok_e3):
+        return (V15_SIM_ARITH_OVERFLOW, False) if strict_ovf else (V15_SIM_OK, False)
+    if c_eq <= 0:
+        return V15_SIM_OK, False
+    if asset_mode == V15_MARGIN_CASH:
+        return V15_SIM_OK, c_cash >= 0
+    tot_long = list(other_long)
+    tot_short = list(other_short)
+    apv = abs(c_pos_val)
+    if cand_q > 0:
+        ok_tl, tot_long[asset.market_id] = _checked_add_u128_py(tot_long[asset.market_id], apv)
+        if not ok_tl:
+            return V15_SIM_OK, False
+    elif cand_q < 0:
+        ok_ts, tot_short[asset.market_id] = _checked_add_u128_py(tot_short[asset.market_id], apv)
+        if not ok_ts:
+            return V15_SIM_OK, False
+    ok_mr, init_req, _ = _compute_portfolio_margin_reqs_py(
+        eff_margin_mode, eff_max_lev, tot_long, tot_short
+    )
+    if not ok_mr:
+        return V15_SIM_OK, False
+    return V15_SIM_OK, c_eq >= init_req
+
+
+def _bar_intraday_low_breached_ssr_py(bar: BarInputV3Py) -> bool:
+    if bar.prev_close_px_i64 <= 0:
+        return False
+    rhs = bar.prev_close_px_i64 * 9
+    if bar.low_px_i64 > 0:
+        return bar.low_px_i64 * 10 <= rhs
+    if bar.ssr_low_flags == 1:
+        return True
+    if bar.ssr_low_flags == 2:
+        return False
+    if bar.open_px_i64 > 0 and bar.close_px_i64 > 0:
+        eff_low = min(bar.open_px_i64, bar.close_px_i64)
+    else:
+        eff_low = max(bar.open_px_i64, bar.close_px_i64)
+    if eff_low <= 0:
+        return False
+    return eff_low * 10 <= rhs
+
+
+def _apply_forced_close_trade_py(
+    asset: AssetStateV3Py,
+    bar: BarInputV3Py,
+    trade: TradeOutputV3Py,
+    liq_qty: int,
+    liq_px: int,
+    liq_reason: int,
+    cash_femto: int,
+    fees_femto: int,
+    turnover_femto: int,
+    mtm_femto: int,
+    update_mtm: bool,
+) -> tuple[int, int, int, int, int]:
+    if liq_qty == 0:
+        return V15_SIM_OK, cash_femto, fees_femto, turnover_femto, mtm_femto
+    notional = liq_qty * liq_px
+    abs_notional = abs(notional)
+    side_tax = bar.buy_tax_ppb if liq_qty > 0 else bar.sell_tax_ppb
+    ok_fr, fee_rate_ppb = checked_add_i64(bar.commission_ppb, side_tax)
+    if not ok_fr:
+        return V15_SIM_INVALID_ARGUMENT, cash_femto, fees_femto, turnover_femto, mtm_femto
+    tot_rate = fee_rate_ppb
+    if asset.market_id == V15_MARKET_CRYPTO_24X7:
+        if tot_rate > U64_MAX - CRYPTO_LIQ_FEE_PPB:
+            return V15_SIM_ARITH_OVERFLOW, cash_femto, fees_femto, turnover_femto, mtm_femto
+        tot_rate += CRYPTO_LIQ_FEE_PPB
+    ok_fee, fee_u = mul_div_u128_ppb(abs_notional, tot_rate)
+    if not ok_fee or fee_u > I128_MAX:
+        return V15_SIM_ARITH_OVERFLOW, cash_femto, fees_femto, turnover_femto, mtm_femto
+    fee_i = fee_u
+    ok_q, new_qty = checked_add_i64(asset.qty_micro, liq_qty)
+    ok_c1, cash_femto = checked_sub_i128(cash_femto, notional)
+    ok_c2, cash_femto = checked_sub_i128(cash_femto, fee_i)
+    ok_fe, fees_femto = checked_add_i128(fees_femto, fee_i)
+    ok_to, turnover_femto = checked_add_i128(turnover_femto, abs_notional)
+    if not (ok_q and ok_c1 and ok_c2 and ok_fe and ok_to):
+        return V15_SIM_ARITH_OVERFLOW, cash_femto, fees_femto, turnover_femto, mtm_femto
+    if update_mtm:
+        ok_m, mtm_femto = checked_add_i128(mtm_femto, notional)
+        if not ok_m:
+            return V15_SIM_ARITH_OVERFLOW, cash_femto, fees_femto, turnover_femto, mtm_femto
+    asset.qty_micro = new_qty
+    if asset.market_id == V15_MARKET_CN_A:
+        if new_qty == 0:
+            asset.locked_buy_qty_micro = 0
+            asset.sellable_start_micro = 0
+        elif liq_qty < 0:
+            rem_sell = asset.sellable_start_micro + liq_qty
+            asset.sellable_start_micro = rem_sell if rem_sell > 0 else 0
+    else:
+        asset.sellable_start_micro = new_qty
+
+    ok_eq, next_exec_qty = checked_add_i64(trade.exec_qty_micro, liq_qty)
+    ok_nf, next_fee = checked_add_i128(trade.fee_femto, fee_i)
+    ok_nn, next_not = checked_add_i128(trade.notional_femto, notional)
+    if not (ok_eq and ok_nf and ok_nn):
+        return V15_SIM_ARITH_OVERFLOW, cash_femto, fees_femto, turnover_femto, mtm_femto
+    if trade.exec_qty_micro == 0:
+        trade.exec_px_i64 = liq_px
+    trade.exec_qty_micro = next_exec_qty
+    trade.fee_femto = next_fee
+    trade.notional_femto = next_not
+    trade.reason = liq_reason
+    return V15_SIM_OK, cash_femto, fees_femto, turnover_femto, mtm_femto
+
+
+
+def _exit_fee_ppb_for_asset_py(asset: AssetStateV3Py, bar: BarInputV3Py) -> tuple[bool, int]:
+    side_tax = bar.sell_tax_ppb if asset.qty_micro > 0 else bar.buy_tax_ppb
+    ok_b, base_ppb = checked_add_i64(bar.commission_ppb, side_tax)
+    if not ok_b or base_ppb < 0:
+        return False, 0
+    tot = base_ppb + (CRYPTO_LIQ_FEE_PPB if asset.market_id == V15_MARKET_CRYPTO_24X7 else 0)
+    if tot > U64_MAX:
+        return False, 0
+    return True, tot
+
+
+def _ceil_notional_for_deficit_py(deficit: int, net_rate_ppb: int) -> int:
+    if net_rate_ppb <= 0:
+        return U128_MAX
+    if deficit > U128_MAX // 1_000_000_000:
+        return U128_MAX
+    return _ceil_div_int(deficit * 1_000_000_000, net_rate_ppb)
+
+
+def _round_liq_qty_py(asset: AssetStateV3Py, want_q: int, abs_q: int) -> int:
+    if want_q <= 0 or abs_q <= 0:
+        return 0
+    close_abs = abs_q if want_q >= abs_q else want_q
+    lot_u = (
+        asset.lot_size_micro
+        if asset.lot_size_micro > 0
+        else (QTY_MICRO_SCALE if asset.market_id == V15_MARKET_CN_A else 1)
+    )
+    if close_abs < abs_q and lot_u > 1:
+        rem = close_abs % lot_u
+        if rem != 0:
+            bump = lot_u - rem
+            close_abs = abs_q if bump > abs_q - close_abs else close_abs + bump
+    if asset.market_id == V15_MARKET_CN_A:
+        close_abs = cn_sellable_qty_micro_py(
+            close_abs,
+            asset.sellable_start_micro,
+            asset.lot_size_micro,
+            asset.min_order_micro,
+            asset.odd_lot_exit,
+        )
+    return close_abs
+
+
+def _absorb_bankruptcy_py(
+    work_assets: list[AssetStateV3Py],
+    bars: Sequence[BarInputV3Py],
+    liq_marks: list[int],
+    work_trades: list[TradeOutputV3Py],
+    liq_reason: int,
+    cash_femto: int,
+    receivable_femto: int,
+    fees_femto: int,
+    turnover_femto: int,
+    mtm_femto: int,
+    ruin_writeoff_femto: int,
+) -> tuple[int, int, int, int, int, int, int]:
+    for i, asset in enumerate(work_assets):
+        if asset.qty_micro == 0:
+            continue
+        px = liq_marks[i]
+        if px <= 0:
+            px = bars[i].close_px_i64 if bars[i].close_px_i64 > 0 else asset.last_valid_mark_px_i64
+        if px <= 0:
+            return (
+                V15_SIM_UNVALUED_HOLDING,
+                cash_femto,
+                receivable_femto,
+                fees_femto,
+                turnover_femto,
+                mtm_femto,
+                ruin_writeoff_femto,
+            )
+        liq_qty = -asset.qty_micro
+        lst, cash_femto, fees_femto, turnover_femto, mtm_femto = _apply_forced_close_trade_py(
+            asset,
+            bars[i],
+            work_trades[i],
+            liq_qty,
+            px,
+            liq_reason,
+            cash_femto,
+            fees_femto,
+            turnover_femto,
+            mtm_femto,
+            False,
+        )
+        if lst != V15_SIM_OK:
+            return (
+                lst,
+                cash_femto,
+                receivable_femto,
+                fees_femto,
+                turnover_femto,
+                mtm_femto,
+                ruin_writeoff_femto,
+            )
+        asset.locked_buy_qty_micro = 0
+        asset.sellable_start_micro = 0
+
+    for asset in work_assets:
+        for k in range(DIV_RECEIVABLE_SLOTS):
+            slot = asset.div_receivables[k]
+            if slot.corp_event_id != 0 and slot.settled == 0:
+                asset.div_receivables[k] = DividendReceivableSlotPy()
+
+    ok_eq, rem_eq = checked_add_i128(cash_femto, receivable_femto)
+    if not ok_eq:
+        return (
+            V15_SIM_ARITH_OVERFLOW,
+            cash_femto,
+            receivable_femto,
+            fees_femto,
+            turnover_femto,
+            mtm_femto,
+            ruin_writeoff_femto,
+        )
+    ok_w1, writeoff = checked_sub_i128(0, rem_eq)
+    ok_w2, ruin_writeoff_femto = checked_add_i128(ruin_writeoff_femto, writeoff)
+    if not (ok_w1 and ok_w2):
+        return (
+            V15_SIM_ARITH_OVERFLOW,
+            cash_femto,
+            receivable_femto,
+            fees_femto,
+            turnover_femto,
+            mtm_femto,
+            ruin_writeoff_femto,
+        )
+    return V15_SIM_OK, 0, 0, fees_femto, turnover_femto, 0, ruin_writeoff_femto
+
+
 def step_world_v3_py(
     cfg: StepConfigV3Py,
     prev_assets: Sequence[AssetStateV3Py],
@@ -1907,7 +2517,7 @@ def step_world_v3_py(
     prev_account: AccountStateV3Py,
     books: list[FlatBookL2Py] | None = None,
 ) -> tuple[int, list[AssetStateV3Py], AccountStateV3Py, list[TradeOutputV3Py]]:
-    """Exact bit-for-bit Python mirror of C++20 `v15_step_world_v3`."""
+    """Exact bit-for-bit Python mirror of C++20 `v15_step_world_v3_ex`."""
     n_assets = len(prev_assets)
     if n_assets == 0 or len(bars) != n_assets or (books is not None and len(books) != n_assets):
         return (
@@ -1945,6 +2555,28 @@ def step_world_v3_py(
             [],
         )
 
+    if prev_account.has_committed_avail_ts != 0:
+        if (
+            (
+                cfg.enforce_margin_and_bankruptcy == 1
+                and prev_account.cfg_enforce_margin_and_bankruptcy == 0
+            )
+            or (cfg.margin_mode != V15_MARGIN_AUTO and cfg.margin_mode != prev_account.margin_mode)
+            or (cfg.max_leverage_x != 0 and cfg.max_leverage_x != prev_account.max_leverage_x)
+        ):
+            return (
+                V15_SIM_INVALID_ARGUMENT,
+                [a._rollback_copy() for a in prev_assets],
+                prev_account.clone(),
+                [],
+            )
+
+    strict_mode = (cfg.enforce_margin_and_bankruptcy != 0) or (
+        prev_account.cfg_enforce_margin_and_bankruptcy != 0
+    )
+    eff_margin_mode = cfg.margin_mode if cfg.margin_mode != 0 else prev_account.margin_mode
+    eff_max_lev = cfg.max_leverage_x if cfg.max_leverage_x != 0 else prev_account.max_leverage_x
+
     work_assets = [a.clone() for a in prev_assets]
     work_trades = [TradeOutputV3Py() for _ in range(n_assets)]
     work_books = [b.clone() for b in books] if books is not None else None
@@ -1956,13 +2588,19 @@ def step_world_v3_py(
     impact_femto_total = prev_account.realized_impact_femto
     mtm_femto = 0
 
+    funding_pnl_femto = prev_account.funding_pnl_femto
+    borrow_fees_femto = prev_account.borrow_fees_femto
+    margin_interest_femto = prev_account.margin_interest_femto
+    div_cash_femto = prev_account.div_cash_femto
+    ruin_writeoff_femto = prev_account.realized_ruin_writeoff_femto
+    is_bankrupt = int(prev_account.is_bankrupt) if strict_mode else 0
+    margin_call_active = 0
+
     def rollback(
         code: int,
     ) -> tuple[int, list[AssetStateV3Py], AccountStateV3Py, list[TradeOutputV3Py]]:
         return code, [a.clone() for a in prev_assets], prev_account.clone(), []
 
-    # 11B-P1-2: Full 0..n_assets-1 INVALID_ARGUMENT preflight BEFORE INT64_MIN / execution
-    # (100% parity with direct C++20 v15_step_world_v3 error-code precedence!).
     for i in range(n_assets):
         asset = work_assets[i]
         bar = bars[i]
@@ -1979,6 +2617,7 @@ def step_world_v3_py(
             or (asset.settled_range_lo != 0 and asset.settled_range_lo > asset.settled_range_hi)
             or asset.locked_buy_qty_micro < 0
             or (bar.has_book_l2 != 0 and work_books is None)
+            or bar.low_px_i64 < 0
             or bar.adv_micro < 0
             or bar.sigma_q32 < 0
             or bar.dividend_px_i64 < 0
@@ -1997,497 +2636,1448 @@ def step_world_v3_py(
         ):
             return rollback(V15_SIM_INVALID_ARGUMENT)
 
-    for i in range(n_assets):
-        asset = work_assets[i]
-        bar = bars[i]
-        trade = work_trades[i]
+    if not strict_mode:
+        for i in range(n_assets):
+            asset = work_assets[i]
+            bar = bars[i]
+            trade = work_trades[i]
 
-        if bar.target_delta_qty_micro <= I64_MIN or bar.target_delta_qty_micro > I64_MAX:
-            return rollback(V15_SIM_ARITH_OVERFLOW)
-
-        bar_has_book_l2 = bool(bar.has_book_l2)
-
-        prng_st, prng_out = philox4x32_10_world_py(
-            cfg.world_seed, cfg.env_id, cfg.step_idx, asset.asset_uid, 1, 0
-        )
-        if prng_st != V15_SIM_OK:
-            return rollback(prng_st)
-        trade.philox_w0 = prng_out[0]
-
-        # 2B-P1-3 + P0-4(b) + 6B-P2-2: Explicit allow_relist=1 resets execution & L2 book state
-        # while PRESERVING unpaid dividend receivables & dedup history (overflow-checked epoch!).
-        if asset.delisted_permanently != 0 and bar.allow_relist != 0:
-            if asset.listing_epoch_id >= U64_MAX:
+            if bar.target_delta_qty_micro <= I64_MIN or bar.target_delta_qty_micro > I64_MAX:
                 return rollback(V15_SIM_ARITH_OVERFLOW)
-            asset.delisted_permanently = 0
-            asset.listing_epoch_id += 1
-            asset.qty_micro = 0
-            asset.locked_buy_qty_micro = 0
-            asset.sellable_start_micro = 0
-            asset.ow_trans_q32 = 0
-            asset.ow_perm_q32 = 0
-            asset.last_valid_mark_px_i64 = 0
-            asset.mark_is_stale = 0
-            asset.ssr_countdown = 0
-            if work_books is not None:
-                work_books[i] = FlatBookL2Py()
-            bar_has_book_l2 = False
 
-        # P0-4 + 5B-P0-1 + 3B-P1-2: Resolve effective ex_id BEFORE ordering!
-        eff_ex_id = (
-            (
-                (bar.ex_corp_event_id & U64_MAX)
-                if bar.ex_corp_event_id != 0
-                else _make_auto_corp_event_id_py(
-                    cfg.open_ts_ns, bar.dividend_px_i64, bar.currency_id & U32_MASK
-                )
-            )
-            if bar.dividend_px_i64 > 0
-            else 0
-        )
-        same_bar_same_event = eff_ex_id != 0 and eff_ex_id == (bar.pay_corp_event_id & U64_MAX)
-        if not same_bar_same_event:
-            pst, receivable_femto, cash_femto = _process_pay_dividend_py(
-                asset, bar, receivable_femto, cash_femto
-            )
-            if pst != V15_SIM_OK:
-                return rollback(pst)
-        est, receivable_femto, cash_femto, ex_div_applied, same_bar_settled = (
-            _process_ex_dividend_py(
-                asset, bar, cfg.open_ts_ns, receivable_femto, cash_femto, same_bar_same_event
-            )
-        )
-        if est != V15_SIM_OK:
-            return rollback(est)
-        if same_bar_same_event and not same_bar_settled:
-            pst, receivable_femto, cash_femto = _process_pay_dividend_py(
-                asset, bar, receivable_femto, cash_femto
-            )
-            if pst != V15_SIM_OK:
-                return rollback(pst)
+            bar_has_book_l2 = bool(bar.has_book_l2)
 
-        if bar.new_session_day != 0:
-            asset.locked_buy_qty_micro = 0
-        if asset.market_id == V15_MARKET_CN_A:
-            diff_qty = asset.qty_micro - asset.locked_buy_qty_micro
-            if diff_qty <= 0:
-                asset.sellable_start_micro = 0
-            else:
-                ok_s, sellable_i64 = narrow_i128_to_i64(diff_qty)
-                if not ok_s:
+            prng_st, prng_out = philox4x32_10_world_py(
+                cfg.world_seed, cfg.env_id, cfg.step_idx, asset.asset_uid, 1, 0
+            )
+            if prng_st != V15_SIM_OK:
+                return rollback(prng_st)
+            trade.philox_w0 = prng_out[0]
+
+            if asset.delisted_permanently != 0 and bar.allow_relist != 0:
+                if asset.listing_epoch_id >= U64_MAX:
                     return rollback(V15_SIM_ARITH_OVERFLOW)
-                asset.sellable_start_micro = sellable_i64
-        else:
-            asset.sellable_start_micro = asset.qty_micro
-
-        asset.ow_trans_q32 = decay_i64_with_exp_neg(asset.ow_trans_q32, cfg.rho_ow_step_q32)
-        if work_books is not None and bar_has_book_l2:
-            bk_cur = work_books[i]
-            bk_cur.ow_trans_q32 = decay_i64_with_exp_neg(bk_cur.ow_trans_q32, cfg.rho_ow_step_q32)
-            if bar.open_px_i64 > 0:
-                pst = book_purge_crossed_overflow_py(bk_cur, bar.open_px_i64, cfg.open_ts_ns)
-                if pst != V15_SIM_OK:
-                    return rollback(pst)
-            if bk_cur.bid_px_i64[0] > 0:
-                pst = book_purge_crossed_overflow_py(bk_cur, bk_cur.bid_px_i64[0], cfg.open_ts_ns)
-                if pst != V15_SIM_OK:
-                    return rollback(pst)
-            if bk_cur.ask_px_i64[0] > 0:
-                pst = book_purge_crossed_overflow_py(bk_cur, bk_cur.ask_px_i64[0], cfg.open_ts_ns)
-                if pst != V15_SIM_OK:
-                    return rollback(pst)
-            if book_is_unset_ts_py(bk_cur) or cfg.open_ts_ns > bk_cur.last_ts_ns:
-                bk_cur.last_ts_ns = cfg.open_ts_ns
-            bk_cur.has_committed_ts = 1
-
-        bits = bar.bar_tradability_bits & 0xFFFF
-
-        # P0-5: Persistent terminal delisting state
-        if asset.delisted_permanently != 0:
-            if asset.qty_micro != 0:
-                return rollback(V15_SIM_INVALID_ARGUMENT)
-            asset.tradability_bits = (
-                bits & ~(TRAD_BIT_BUY_EXEC | TRAD_BIT_SELL_EXEC | TRAD_BIT_SHORTABLE)
-            ) | TRAD_BIT_DELIST_TERMINAL
-            trade.reason = V15_EXEC_DELISTED
-            continue
-
-        if (bits & TRAD_BIT_DELIST_TERMINAL) != 0:
-            asset.delisted_permanently = 1
-            asset.tradability_bits = bits
-            trade.reason = V15_EXEC_DELISTED
-            if asset.qty_micro != 0:
-                rec_px = bar.delist_recovery_px_i64 if bar.delist_recovery_px_i64 >= 0 else 0
-                ok, cash_femto = checked_add_i128(cash_femto, asset.qty_micro * rec_px)
-                if not ok:
-                    return rollback(V15_SIM_ARITH_OVERFLOW)
+                asset.delisted_permanently = 0
+                asset.listing_epoch_id += 1
                 asset.qty_micro = 0
                 asset.locked_buy_qty_micro = 0
                 asset.sellable_start_micro = 0
-            asset.last_valid_mark_px_i64 = 0
-            asset.mark_is_stale = 0
-            continue
+                asset.ow_trans_q32 = 0
+                asset.ow_perm_q32 = 0
+                asset.last_valid_mark_px_i64 = 0
+                asset.mark_is_stale = 0
+                asset.ssr_countdown = 0
+                if work_books is not None:
+                    work_books[i] = FlatBookL2Py()
+                bar_has_book_l2 = False
 
-        # P0-7: Causal CN open-price limit check distinguishing touch with contra depth vs locked
-        cn_upper_px = I64_MAX
-        cn_lower_px = 0
-        cn_has_band = False
-        cn_limit_ask_depth = -1
-        cn_limit_bid_depth = -1
-        if asset.market_id == V15_MARKET_CN_A and bar.prev_close_px_i64 > 0 and bar.open_px_i64 > 0:
-            ok_lim, cn_upper_px, cn_lower_px = cn_causal_fen_limits_checked_py(
-                bar.prev_close_px_i64, asset.board_type
+            cash_before_div = cash_femto
+            recv_before_div = receivable_femto
+            eff_ex_id = (
+                (
+                    (bar.ex_corp_event_id & U64_MAX)
+                    if bar.ex_corp_event_id != 0
+                    else _make_auto_corp_event_id_py(
+                        cfg.open_ts_ns, bar.dividend_px_i64, bar.currency_id & U32_MASK
+                    )
+                )
+                if bar.dividend_px_i64 > 0
+                else 0
             )
-            if not ok_lim:
+            same_bar_same_event = eff_ex_id != 0 and eff_ex_id == (bar.pay_corp_event_id & U64_MAX)
+            if not same_bar_same_event:
+                pst, receivable_femto, cash_femto = _process_pay_dividend_py(
+                    asset, bar, receivable_femto, cash_femto
+                )
+                if pst != V15_SIM_OK:
+                    return rollback(pst)
+            est, receivable_femto, cash_femto, ex_div_applied, same_bar_settled = (
+                _process_ex_dividend_py(
+                    asset, bar, cfg.open_ts_ns, receivable_femto, cash_femto, same_bar_same_event
+                )
+            )
+            if est != V15_SIM_OK:
+                return rollback(est)
+            if same_bar_same_event and not same_bar_settled:
+                pst, receivable_femto, cash_femto = _process_pay_dividend_py(
+                    asset, bar, receivable_femto, cash_femto
+                )
+                if pst != V15_SIM_OK:
+                    return rollback(pst)
+            ok_dc, dc = checked_sub_i128(cash_femto, cash_before_div)
+            ok_dr, dr = checked_sub_i128(receivable_femto, recv_before_div)
+            ok_dd, dd = checked_add_i128(dc, dr)
+            ok_dv, div_cash_femto = checked_add_i128(div_cash_femto, dd)
+            if not (ok_dc and ok_dr and ok_dd and ok_dv):
                 return rollback(V15_SIM_ARITH_OVERFLOW)
-            cn_has_band = True
-            if bar.open_px_i64 >= cn_upper_px:
-                has_contra = bar.has_contra_depth_at_limit != 0
-                if work_books is not None and bar_has_book_l2:
-                    ok_d, depth = _book_contra_depth_inside_band_py(
-                        work_books[i],
-                        1,
-                        cn_lower_px,
-                        cn_upper_px,
-                        cfg.open_ts_ns,
-                        cfg.rho_refill_q32,
-                    )
-                    if not ok_d:
-                        return rollback(V15_SIM_ARITH_OVERFLOW)
-                    cn_limit_ask_depth = depth
-                    if depth > 0:
-                        has_contra = True
-                if not has_contra:
-                    bits |= TRAD_BIT_LIMIT_UP
-            if bar.open_px_i64 <= cn_lower_px:
-                has_contra = bar.has_contra_depth_at_limit != 0
-                if work_books is not None and bar_has_book_l2:
-                    ok_d, depth = _book_contra_depth_inside_band_py(
-                        work_books[i],
-                        0,
-                        cn_lower_px,
-                        cn_upper_px,
-                        cfg.open_ts_ns,
-                        cfg.rho_refill_q32,
-                    )
-                    if not ok_d:
-                        return rollback(V15_SIM_ARITH_OVERFLOW)
-                    cn_limit_bid_depth = depth
-                    if depth > 0:
-                        has_contra = True
-                if not has_contra:
-                    bits |= TRAD_BIT_LIMIT_DOWN
-        asset.tradability_bits = bits
 
-        desired = bar.target_delta_qty_micro
-        exec_reason = V15_EXEC_NO_ORDER if desired == 0 else V15_EXEC_OK
-
-        if (bits & TRAD_BIT_HALTED) != 0:
-            desired = 0
-            exec_reason = V15_EXEC_HALTED
-        elif desired != 0 and bar.open_px_i64 <= 0:
-            desired = 0
-            exec_reason = V15_EXEC_HALTED
-        elif desired > 0 and (bits & TRAD_BIT_BUY_EXEC) == 0:
-            desired = 0
-            exec_reason = V15_EXEC_SIDE_FORBIDDEN
-        elif desired < 0 and (bits & TRAD_BIT_SELL_EXEC) == 0:
-            desired = 0
-            exec_reason = V15_EXEC_SIDE_FORBIDDEN
-        elif desired != 0:
+            if bar.new_session_day != 0:
+                asset.locked_buy_qty_micro = 0
             if asset.market_id == V15_MARKET_CN_A:
-                if desired > 0 and (bits & TRAD_BIT_LIMIT_UP) != 0:
-                    desired = 0
-                    exec_reason = V15_EXEC_LIMIT_UP
-                elif desired < 0 and (bits & TRAD_BIT_LIMIT_DOWN) != 0:
-                    desired = 0
-                    exec_reason = V15_EXEC_LIMIT_DOWN
-                elif desired < 0:
-                    want_sell = -desired
-                    if cn_limit_bid_depth >= 0 and want_sell > cn_limit_bid_depth:
-                        want_sell = cn_limit_bid_depth
-                        exec_reason = V15_EXEC_PARTIAL_CAP
-                    allowed_sell = want_sell
-                    if want_sell > asset.sellable_start_micro:
-                        allowed_sell = asset.sellable_start_micro
-                        exec_reason = V15_EXEC_CN_T1_LOCKED
-                    lot_sold = cn_sellable_qty_micro_py(
-                        allowed_sell,
-                        asset.sellable_start_micro,
-                        asset.lot_size_micro,
-                        asset.min_order_micro,
-                        asset.odd_lot_exit,
-                    )
-                    if lot_sold == 0 and exec_reason == V15_EXEC_OK:
-                        exec_reason = V15_EXEC_LOT_OR_MIN_REJECT
-                    desired = -lot_sold
+                diff_qty = asset.qty_micro - asset.locked_buy_qty_micro
+                if diff_qty <= 0:
+                    asset.sellable_start_micro = 0
+                elif diff_qty > I64_MAX:
+                    return rollback(V15_SIM_ARITH_OVERFLOW)
                 else:
-                    buy_cap = desired
-                    if cn_limit_ask_depth >= 0 and buy_cap > cn_limit_ask_depth:
-                        buy_cap = cn_limit_ask_depth
-                        exec_reason = V15_EXEC_PARTIAL_CAP
-                    lot = asset.lot_size_micro if asset.lot_size_micro > 0 else QTY_MICRO_SCALE
-                    rounded = (buy_cap // lot) * lot
-                    if rounded < asset.min_order_micro:
-                        rounded = 0
-                    if rounded == 0 and exec_reason == V15_EXEC_OK:
-                        exec_reason = V15_EXEC_LOT_OR_MIN_REJECT
-                    desired = rounded
-            elif asset.market_id == V15_MARKET_US_EQ:
-                ssr_on = ((bits & TRAD_BIT_SSR_ACTIVE) != 0) or (asset.ssr_countdown > 0)
-                if ssr_on and bar.uptick_flag == 0 and desired < 0:
-                    max_sell = asset.qty_micro if asset.qty_micro > 0 else 0
-                    if -desired > max_sell:
-                        desired = -max_sell
-                        exec_reason = V15_EXEC_SSR_BLOCKED
+                    asset.sellable_start_micro = diff_qty
+            else:
+                asset.sellable_start_micro = asset.qty_micro
 
-            # P0-5: Canonical SHORTABLE gate before matching
-            if desired < 0 and (bits & TRAD_BIT_SHORTABLE) == 0:
-                if asset.qty_micro + desired < 0:
-                    max_close = asset.qty_micro if asset.qty_micro > 0 else 0
-                    desired = -max_close
-                    exec_reason = V15_EXEC_NOT_SHORTABLE
+            asset.ow_trans_q32 = decay_i64_with_exp_neg(asset.ow_trans_q32, cfg.rho_ow_step_q32)
+            if work_books is not None and bar_has_book_l2:
+                bk = work_books[i]
+                bk.ow_trans_q32 = decay_i64_with_exp_neg(bk.ow_trans_q32, cfg.rho_ow_step_q32)
+                if bar.open_px_i64 > 0:
+                    pst = book_purge_crossed_overflow_py(bk, bar.open_px_i64, cfg.open_ts_ns)
+                    if pst != V15_SIM_OK:
+                        return rollback(pst)
+                if bk.bid_px_i64[0] > 0:
+                    pst = book_purge_crossed_overflow_py(bk, bk.bid_px_i64[0], cfg.open_ts_ns)
+                    if pst != V15_SIM_OK:
+                        return rollback(pst)
+                if bk.ask_px_i64[0] > 0:
+                    pst = book_purge_crossed_overflow_py(bk, bk.ask_px_i64[0], cfg.open_ts_ns)
+                    if pst != V15_SIM_OK:
+                        return rollback(pst)
+                if book_is_unset_ts_py(bk) or cfg.open_ts_ns > bk.last_ts_ns:
+                    bk.last_ts_ns = cfg.open_ts_ns
+                bk.has_committed_ts = 1
 
-            if desired != 0 and bar.max_part_qty_micro > 0:
-                abs_d = abs(desired)
-                if abs_d > bar.max_part_qty_micro:
-                    capped = bar.max_part_qty_micro
-                    if asset.market_id == V15_MARKET_CN_A:
+            bits = bar.bar_tradability_bits
+
+            if asset.delisted_permanently != 0:
+                if asset.qty_micro != 0:
+                    return rollback(V15_SIM_INVALID_ARGUMENT)
+                asset.tradability_bits = (
+                    bits & ~(TRAD_BIT_BUY_EXEC | TRAD_BIT_SELL_EXEC | TRAD_BIT_SHORTABLE)
+                ) | TRAD_BIT_DELIST_TERMINAL
+                trade.reason = V15_EXEC_DELISTED
+                continue
+            if (bits & TRAD_BIT_DELIST_TERMINAL) != 0:
+                asset.delisted_permanently = 1
+                asset.tradability_bits = bits
+                trade.reason = V15_EXEC_DELISTED
+                if asset.qty_micro != 0:
+                    rec_px = bar.delist_recovery_px_i64 if bar.delist_recovery_px_i64 >= 0 else 0
+                    ok_c, cash_femto = checked_add_i128(cash_femto, asset.qty_micro * rec_px)
+                    if not ok_c:
+                        return rollback(V15_SIM_ARITH_OVERFLOW)
+                    asset.qty_micro = 0
+                    asset.locked_buy_qty_micro = 0
+                    asset.sellable_start_micro = 0
+                asset.last_valid_mark_px_i64 = 0
+                asset.mark_is_stale = 0
+                continue
+
+            cn_upper_px = I64_MAX
+            cn_lower_px = 0
+            cn_has_band = False
+            cn_limit_ask_depth = -1
+            cn_limit_bid_depth = -1
+            if (
+                asset.market_id == V15_MARKET_CN_A
+                and bar.prev_close_px_i64 > 0
+                and bar.open_px_i64 > 0
+            ):
+                ok_lim, cn_upper_px, cn_lower_px = cn_causal_fen_limits_checked_py(
+                    bar.prev_close_px_i64, asset.board_type
+                )
+                if not ok_lim:
+                    return rollback(V15_SIM_ARITH_OVERFLOW)
+                cn_has_band = True
+                if bar.open_px_i64 >= cn_upper_px:
+                    has_contra = bar.has_contra_depth_at_limit != 0
+                    if work_books is not None and bar_has_book_l2:
+                        ok_d, depth = _book_contra_depth_inside_band_py(
+                            work_books[i],
+                            1,
+                            cn_lower_px,
+                            cn_upper_px,
+                            cfg.open_ts_ns,
+                            cfg.rho_refill_q32,
+                        )
+                        if not ok_d:
+                            return rollback(V15_SIM_ARITH_OVERFLOW)
+                        cn_limit_ask_depth = depth
+                        if depth > 0:
+                            has_contra = True
+                    if not has_contra:
+                        bits |= TRAD_BIT_LIMIT_UP
+                if bar.open_px_i64 <= cn_lower_px:
+                    has_contra = bar.has_contra_depth_at_limit != 0
+                    if work_books is not None and bar_has_book_l2:
+                        ok_d, depth = _book_contra_depth_inside_band_py(
+                            work_books[i],
+                            0,
+                            cn_lower_px,
+                            cn_upper_px,
+                            cfg.open_ts_ns,
+                            cfg.rho_refill_q32,
+                        )
+                        if not ok_d:
+                            return rollback(V15_SIM_ARITH_OVERFLOW)
+                        cn_limit_bid_depth = depth
+                        if depth > 0:
+                            has_contra = True
+                    if not has_contra:
+                        bits |= TRAD_BIT_LIMIT_DOWN
+            asset.tradability_bits = bits
+
+            desired = bar.target_delta_qty_micro
+            exec_reason = V15_EXEC_NO_ORDER if desired == 0 else V15_EXEC_OK
+
+            if (bits & TRAD_BIT_HALTED) != 0:
+                desired = 0
+                exec_reason = V15_EXEC_HALTED
+            elif desired != 0 and bar.open_px_i64 <= 0:
+                desired = 0
+                exec_reason = V15_EXEC_HALTED
+            elif desired > 0 and (bits & TRAD_BIT_BUY_EXEC) == 0:
+                desired = 0
+                exec_reason = V15_EXEC_SIDE_FORBIDDEN
+            elif desired < 0 and (bits & TRAD_BIT_SELL_EXEC) == 0:
+                desired = 0
+                exec_reason = V15_EXEC_SIDE_FORBIDDEN
+            elif desired != 0:
+                if asset.market_id == V15_MARKET_CN_A:
+                    if desired > 0 and (bits & TRAD_BIT_LIMIT_UP) != 0:
+                        desired = 0
+                        exec_reason = V15_EXEC_LIMIT_UP
+                    elif desired < 0 and (bits & TRAD_BIT_LIMIT_DOWN) != 0:
+                        desired = 0
+                        exec_reason = V15_EXEC_LIMIT_DOWN
+                    elif desired < 0:
+                        want_sell = -desired
+                        if cn_limit_bid_depth >= 0 and want_sell > cn_limit_bid_depth:
+                            want_sell = cn_limit_bid_depth
+                            exec_reason = V15_EXEC_PARTIAL_CAP
+                        allowed_sell = want_sell
+                        if want_sell > asset.sellable_start_micro:
+                            allowed_sell = asset.sellable_start_micro
+                            exec_reason = V15_EXEC_CN_T1_LOCKED
+                        lot_sold = cn_sellable_qty_micro_py(
+                            allowed_sell,
+                            asset.sellable_start_micro,
+                            asset.lot_size_micro,
+                            asset.min_order_micro,
+                            asset.odd_lot_exit,
+                        )
+                        if lot_sold == 0 and exec_reason == V15_EXEC_OK:
+                            exec_reason = V15_EXEC_LOT_OR_MIN_REJECT
+                        desired = -lot_sold
+                    else:
+                        buy_cap = desired
+                        if cn_limit_ask_depth >= 0 and buy_cap > cn_limit_ask_depth:
+                            buy_cap = cn_limit_ask_depth
+                            exec_reason = V15_EXEC_PARTIAL_CAP
                         lot = asset.lot_size_micro if asset.lot_size_micro > 0 else QTY_MICRO_SCALE
-                        if desired > 0:
-                            capped = (capped // lot) * lot
-                            if capped < asset.min_order_micro:
-                                capped = 0
-                        else:
-                            # 7B-P1-3 + 8B-P1-3: Reuse exact cn_sellable_qty_micro_py for BOTH
-                            # board lot & min_order_micro (incl. STAR 200-share minimum)!
-                            capped = cn_sellable_qty_micro_py(
-                                capped,
+                        rounded = (buy_cap // lot) * lot
+                        if rounded < asset.min_order_micro:
+                            rounded = 0
+                        if rounded == 0 and exec_reason == V15_EXEC_OK:
+                            exec_reason = V15_EXEC_LOT_OR_MIN_REJECT
+                        desired = rounded
+                elif asset.market_id == V15_MARKET_US_EQ:
+                    ssr_on = ((bits & TRAD_BIT_SSR_ACTIVE) != 0) or (asset.ssr_countdown > 0)
+                    if ssr_on and bar.uptick_flag == 0 and desired < 0:
+                        max_sell = asset.qty_micro if asset.qty_micro > 0 else 0
+                        if -desired > max_sell:
+                            desired = -max_sell
+                            exec_reason = V15_EXEC_SSR_BLOCKED
+
+                if desired < 0 and (bits & TRAD_BIT_SHORTABLE) == 0:
+                    if asset.qty_micro + desired < 0:
+                        max_close = asset.qty_micro if asset.qty_micro > 0 else 0
+                        desired = -max_close
+                        exec_reason = V15_EXEC_NOT_SHORTABLE
+
+                if desired != 0 and bar.max_part_qty_micro > 0:
+                    abs_d = abs(desired)
+                    if abs_d > bar.max_part_qty_micro:
+                        capped = bar.max_part_qty_micro
+                        if asset.market_id == V15_MARKET_CN_A:
+                            lot = (
+                                asset.lot_size_micro
+                                if asset.lot_size_micro > 0
+                                else QTY_MICRO_SCALE
+                            )
+                            if desired > 0:
+                                capped = (capped // lot) * lot
+                                if capped < asset.min_order_micro:
+                                    capped = 0
+                            else:
+                                capped = cn_sellable_qty_micro_py(
+                                    capped,
+                                    asset.sellable_start_micro,
+                                    asset.lot_size_micro,
+                                    asset.min_order_micro,
+                                    asset.odd_lot_exit,
+                                )
+                        desired = capped if desired > 0 else -capped
+                        if exec_reason == V15_EXEC_OK:
+                            exec_reason = V15_EXEC_PARTIAL_CAP
+
+            if desired != 0:
+                bk_obj = work_books[i] if work_books is not None else None
+                fst, exec_px, asset.ow_trans_q32, asset.ow_perm_q32 = _simulate_fill_px_py(
+                    cfg,
+                    bar,
+                    desired,
+                    asset.ow_trans_q32,
+                    asset.ow_perm_q32,
+                    bk_obj,
+                    bar_has_book_l2,
+                    cn_has_band,
+                    cn_lower_px,
+                    cn_upper_px,
+                    True,
+                )
+                if fst != V15_SIM_OK:
+                    return rollback(fst)
+
+                notional = desired * exec_px
+                abs_notional = abs(notional)
+                side_tax = bar.buy_tax_ppb if desired > 0 else bar.sell_tax_ppb
+                ok_fr, fee_rate_ppb = checked_add_i64(bar.commission_ppb, side_tax)
+                if not ok_fr:
+                    return rollback(V15_SIM_INVALID_ARGUMENT)
+                ok_fee, fee_u = mul_div_u128_ppb(abs_notional, fee_rate_ppb)
+                if not ok_fee or fee_u > I128_MAX:
+                    return rollback(V15_SIM_ARITH_OVERFLOW)
+                fee_i = fee_u
+                ok_q, new_qty = checked_add_i64(asset.qty_micro, desired)
+                ok_c1, cash_femto = checked_sub_i128(cash_femto, notional)
+                ok_c2, cash_femto = checked_sub_i128(cash_femto, fee_i)
+                ok_fe, fees_femto = checked_add_i128(fees_femto, fee_i)
+                ok_to, turnover_femto = checked_add_i128(turnover_femto, abs_notional)
+                if not (ok_q and ok_c1 and ok_c2 and ok_fe and ok_to):
+                    return rollback(V15_SIM_ARITH_OVERFLOW)
+                asset.qty_micro = new_qty
+
+                if asset.market_id == V15_MARKET_CN_A:
+                    if desired > 0:
+                        ok_lk, asset.locked_buy_qty_micro = checked_add_i64(
+                            asset.locked_buy_qty_micro, desired
+                        )
+                        if not ok_lk:
+                            return rollback(V15_SIM_ARITH_OVERFLOW)
+                    else:
+                        rem_sell = asset.sellable_start_micro + desired
+                        asset.sellable_start_micro = rem_sell if rem_sell > 0 else 0
+                else:
+                    asset.sellable_start_micro = asset.qty_micro
+
+                px_diff = exec_px - bar.open_px_i64
+                ok_ic, impact_cost = checked_mul_i128(desired, px_diff)
+                ok_it, impact_femto_total = checked_add_i128(impact_femto_total, impact_cost)
+                if not (ok_ic and ok_it):
+                    return rollback(V15_SIM_ARITH_OVERFLOW)
+
+                if exec_px > 0:
+                    asset.last_valid_mark_px_i64 = exec_px
+                trade.exec_qty_micro = desired
+                trade.exec_px_i64 = exec_px
+                trade.fee_femto = fee_i
+                trade.notional_femto = notional
+            trade.reason = exec_reason
+
+            if bar.close_px_i64 > 0:
+                effective_mark_px = bar.close_px_i64
+                asset.last_valid_mark_px_i64 = bar.close_px_i64
+                asset.mark_is_stale = 0
+            elif asset.qty_micro != 0:
+                if ex_div_applied and trade.exec_qty_micro == 0:
+                    if bar.open_px_i64 > 0:
+                        effective_mark_px = bar.open_px_i64
+                        asset.last_valid_mark_px_i64 = bar.open_px_i64
+                        asset.mark_is_stale = 1
+                    elif asset.last_valid_mark_px_i64 > 0:
+                        ok_adj, adj_px = checked_sub_i64(
+                            asset.last_valid_mark_px_i64, bar.dividend_px_i64
+                        )
+                        if not ok_adj or adj_px <= 0:
+                            return rollback(V15_SIM_UNVALUED_HOLDING)
+                        effective_mark_px = adj_px
+                        asset.last_valid_mark_px_i64 = adj_px
+                        asset.mark_is_stale = 1
+                    else:
+                        return rollback(V15_SIM_UNVALUED_HOLDING)
+                elif asset.last_valid_mark_px_i64 > 0:
+                    effective_mark_px = asset.last_valid_mark_px_i64
+                    asset.mark_is_stale = 1
+                else:
+                    return rollback(V15_SIM_UNVALUED_HOLDING)
+            else:
+                effective_mark_px = 0
+                asset.mark_is_stale = 0
+
+            if asset.qty_micro < 0 and bar.borrow_rate_ppb > 0 and effective_mark_px > 0:
+                short_notional = abs(asset.qty_micro * effective_mark_px)
+                ok_b, borrow_u = mul_div_u128_ppb(short_notional, bar.borrow_rate_ppb)
+                if not ok_b or borrow_u > I128_MAX:
+                    return rollback(V15_SIM_ARITH_OVERFLOW)
+                ok_c, cash_femto = checked_sub_i128(cash_femto, borrow_u)
+                ok_fe, fees_femto = checked_add_i128(fees_femto, borrow_u)
+                ok_bf, borrow_fees_femto = checked_add_i128(borrow_fees_femto, borrow_u)
+                if not (ok_c and ok_fe and ok_bf):
+                    return rollback(V15_SIM_ARITH_OVERFLOW)
+
+            if (
+                asset.market_id == V15_MARKET_CRYPTO_24X7
+                and asset.qty_micro != 0
+                and bar.funding_rate_ppb != 0
+                and effective_mark_px > 0
+            ):
+                signed_notional = asset.qty_micro * effective_mark_px
+                ok_f, funding_i = mul_div_i128_ppb(signed_notional, bar.funding_rate_ppb)
+                if not ok_f:
+                    return rollback(V15_SIM_ARITH_OVERFLOW)
+                ok_c, cash_femto = checked_sub_i128(cash_femto, funding_i)
+                ok_fe, fees_femto = checked_add_i128(fees_femto, funding_i)
+                ok_fp, funding_pnl_femto = checked_add_i128(funding_pnl_femto, funding_i)
+                if not (ok_c and ok_fe and ok_fp):
+                    return rollback(V15_SIM_ARITH_OVERFLOW)
+
+            if asset.market_id == V15_MARKET_US_EQ:
+                if bar.new_session_day != 0 and asset.ssr_countdown > 0:
+                    asset.ssr_countdown -= 1
+                if bar.prev_close_px_i64 > 0 and bar.close_px_i64 > 0:
+                    if bar.close_px_i64 * 10 <= bar.prev_close_px_i64 * 9:
+                        asset.ssr_countdown = 2
+
+            if asset.qty_micro != 0:
+                ok_m, mtm_femto = checked_add_i128(mtm_femto, asset.qty_micro * effective_mark_px)
+                if not ok_m:
+                    return rollback(V15_SIM_ARITH_OVERFLOW)
+    else:
+        # Strict Phase 1 Mode: exact 0-bit mirror of C++20 v15_step_world_v3_ex strict branch
+        bar_has_book = [False] * n_assets
+        ex_div_flags = [False] * n_assets
+        skip_delisted = [False] * n_assets
+        cn_has_band_v = [False] * n_assets
+        cn_lower_v = [0] * n_assets
+        cn_upper_v = [I64_MAX] * n_assets
+        cn_ask_depth_v = [-1] * n_assets
+        cn_bid_depth_v = [-1] * n_assets
+        pre_mark_v = [0] * n_assets
+        close_mark_v = [0] * n_assets
+        any_new_session_day = False
+
+        for i in range(n_assets):
+            asset = work_assets[i]
+            bar = bars[i]
+            trade = work_trades[i]
+
+            if bar.target_delta_qty_micro <= I64_MIN or bar.target_delta_qty_micro > I64_MAX:
+                return rollback(V15_SIM_ARITH_OVERFLOW)
+            if bar.new_session_day != 0:
+                any_new_session_day = True
+            bh_l2 = bool(bar.has_book_l2)
+
+            prng_st, prng_out = philox4x32_10_world_py(
+                cfg.world_seed, cfg.env_id, cfg.step_idx, asset.asset_uid, 1, 0
+            )
+            if prng_st != V15_SIM_OK:
+                return rollback(prng_st)
+            trade.philox_w0 = prng_out[0]
+
+            if asset.delisted_permanently != 0 and bar.allow_relist != 0:
+                if asset.listing_epoch_id >= U64_MAX:
+                    return rollback(V15_SIM_ARITH_OVERFLOW)
+                asset.delisted_permanently = 0
+                asset.listing_epoch_id += 1
+                asset.qty_micro = 0
+                asset.locked_buy_qty_micro = 0
+                asset.sellable_start_micro = 0
+                asset.ow_trans_q32 = 0
+                asset.ow_perm_q32 = 0
+                asset.last_valid_mark_px_i64 = 0
+                asset.mark_is_stale = 0
+                asset.ssr_countdown = 0
+                if work_books is not None:
+                    work_books[i] = FlatBookL2Py()
+                bh_l2 = False
+            bar_has_book[i] = bh_l2
+
+            cash_before_div = cash_femto
+            recv_before_div = receivable_femto
+            eff_ex_id = (
+                (
+                    (bar.ex_corp_event_id & U64_MAX)
+                    if bar.ex_corp_event_id != 0
+                    else _make_auto_corp_event_id_py(
+                        cfg.open_ts_ns, bar.dividend_px_i64, bar.currency_id & U32_MASK
+                    )
+                )
+                if bar.dividend_px_i64 > 0
+                else 0
+            )
+            same_bar_same_event = eff_ex_id != 0 and eff_ex_id == (bar.pay_corp_event_id & U64_MAX)
+            if not same_bar_same_event:
+                pst, receivable_femto, cash_femto = _process_pay_dividend_py(
+                    asset, bar, receivable_femto, cash_femto
+                )
+                if pst != V15_SIM_OK:
+                    return rollback(pst)
+            est, receivable_femto, cash_femto, ex_div_applied, same_bar_settled = (
+                _process_ex_dividend_py(
+                    asset, bar, cfg.open_ts_ns, receivable_femto, cash_femto, same_bar_same_event
+                )
+            )
+            if est != V15_SIM_OK:
+                return rollback(est)
+            if same_bar_same_event and not same_bar_settled:
+                pst, receivable_femto, cash_femto = _process_pay_dividend_py(
+                    asset, bar, receivable_femto, cash_femto
+                )
+                if pst != V15_SIM_OK:
+                    return rollback(pst)
+            ex_div_flags[i] = ex_div_applied
+            ok_dc, dc = checked_sub_i128(cash_femto, cash_before_div)
+            ok_dr, dr = checked_sub_i128(receivable_femto, recv_before_div)
+            ok_dd, dd = checked_add_i128(dc, dr)
+            ok_dv, div_cash_femto = checked_add_i128(div_cash_femto, dd)
+            if not (ok_dc and ok_dr and ok_dd and ok_dv):
+                return rollback(V15_SIM_ARITH_OVERFLOW)
+
+            if bar.new_session_day != 0:
+                asset.locked_buy_qty_micro = 0
+            if asset.market_id == V15_MARKET_CN_A:
+                diff_qty = asset.qty_micro - asset.locked_buy_qty_micro
+                if diff_qty <= 0:
+                    asset.sellable_start_micro = 0
+                elif diff_qty > I64_MAX:
+                    return rollback(V15_SIM_ARITH_OVERFLOW)
+                else:
+                    asset.sellable_start_micro = diff_qty
+            else:
+                asset.sellable_start_micro = asset.qty_micro
+
+            asset.ow_trans_q32 = decay_i64_with_exp_neg(asset.ow_trans_q32, cfg.rho_ow_step_q32)
+            if work_books is not None and bh_l2:
+                bk = work_books[i]
+                bk.ow_trans_q32 = decay_i64_with_exp_neg(bk.ow_trans_q32, cfg.rho_ow_step_q32)
+                if bar.open_px_i64 > 0:
+                    pst = book_purge_crossed_overflow_py(bk, bar.open_px_i64, cfg.open_ts_ns)
+                    if pst != V15_SIM_OK:
+                        return rollback(pst)
+                if bk.bid_px_i64[0] > 0:
+                    pst = book_purge_crossed_overflow_py(bk, bk.bid_px_i64[0], cfg.open_ts_ns)
+                    if pst != V15_SIM_OK:
+                        return rollback(pst)
+                if bk.ask_px_i64[0] > 0:
+                    pst = book_purge_crossed_overflow_py(bk, bk.ask_px_i64[0], cfg.open_ts_ns)
+                    if pst != V15_SIM_OK:
+                        return rollback(pst)
+                if book_is_unset_ts_py(bk) or cfg.open_ts_ns > bk.last_ts_ns:
+                    bk.last_ts_ns = cfg.open_ts_ns
+                bk.has_committed_ts = 1
+
+            bits = bar.bar_tradability_bits
+
+            if asset.delisted_permanently != 0:
+                if asset.qty_micro != 0:
+                    return rollback(V15_SIM_INVALID_ARGUMENT)
+                asset.tradability_bits = (
+                    bits & ~(TRAD_BIT_BUY_EXEC | TRAD_BIT_SELL_EXEC | TRAD_BIT_SHORTABLE)
+                ) | TRAD_BIT_DELIST_TERMINAL
+                trade.reason = V15_EXEC_DELISTED
+                skip_delisted[i] = True
+                continue
+            if (bits & TRAD_BIT_DELIST_TERMINAL) != 0:
+                asset.delisted_permanently = 1
+                asset.tradability_bits = bits
+                trade.reason = V15_EXEC_DELISTED
+                if asset.qty_micro != 0:
+                    rec_px = bar.delist_recovery_px_i64 if bar.delist_recovery_px_i64 >= 0 else 0
+                    ok_c, cash_femto = checked_add_i128(cash_femto, asset.qty_micro * rec_px)
+                    if not ok_c:
+                        return rollback(V15_SIM_ARITH_OVERFLOW)
+                    asset.qty_micro = 0
+                    asset.locked_buy_qty_micro = 0
+                    asset.sellable_start_micro = 0
+                asset.last_valid_mark_px_i64 = 0
+                asset.mark_is_stale = 0
+                skip_delisted[i] = True
+                continue
+
+            if (
+                asset.market_id == V15_MARKET_CN_A
+                and bar.prev_close_px_i64 > 0
+                and bar.open_px_i64 > 0
+            ):
+                ok_lim, upper_px, lower_px = cn_causal_fen_limits_checked_py(
+                    bar.prev_close_px_i64, asset.board_type
+                )
+                if not ok_lim:
+                    return rollback(V15_SIM_ARITH_OVERFLOW)
+                cn_has_band_v[i] = True
+                cn_upper_v[i] = upper_px
+                cn_lower_v[i] = lower_px
+                if bar.open_px_i64 >= upper_px:
+                    has_contra = bar.has_contra_depth_at_limit != 0
+                    if work_books is not None and bh_l2:
+                        ok_d, depth = _book_contra_depth_inside_band_py(
+                            work_books[i],
+                            1,
+                            lower_px,
+                            upper_px,
+                            cfg.open_ts_ns,
+                            cfg.rho_refill_q32,
+                        )
+                        if not ok_d:
+                            return rollback(V15_SIM_ARITH_OVERFLOW)
+                        cn_ask_depth_v[i] = depth
+                        if depth > 0:
+                            has_contra = True
+                    if not has_contra:
+                        bits |= TRAD_BIT_LIMIT_UP
+                if bar.open_px_i64 <= lower_px:
+                    has_contra = bar.has_contra_depth_at_limit != 0
+                    if work_books is not None and bh_l2:
+                        ok_d, depth = _book_contra_depth_inside_band_py(
+                            work_books[i],
+                            0,
+                            lower_px,
+                            upper_px,
+                            cfg.open_ts_ns,
+                            cfg.rho_refill_q32,
+                        )
+                        if not ok_d:
+                            return rollback(V15_SIM_ARITH_OVERFLOW)
+                        cn_bid_depth_v[i] = depth
+                        if depth > 0:
+                            has_contra = True
+                    if not has_contra:
+                        bits |= TRAD_BIT_LIMIT_DOWN
+            asset.tradability_bits = bits
+
+            if bar.open_px_i64 > 0:
+                pre_mark_v[i] = bar.open_px_i64
+            elif bar.close_px_i64 > 0:
+                pre_mark_v[i] = bar.close_px_i64
+            elif asset.last_valid_mark_px_i64 > 0:
+                pre_mark_v[i] = asset.last_valid_mark_px_i64
+            elif bar.prev_close_px_i64 > 0:
+                pre_mark_v[i] = bar.prev_close_px_i64
+
+        all_held_pre_valued = True
+        pre_mtm = 0
+        for i in range(n_assets):
+            if work_assets[i].qty_micro != 0:
+                if pre_mark_v[i] <= 0:
+                    all_held_pre_valued = False
+                    break
+                ok_pm, pre_mtm = checked_add_i128(
+                    pre_mtm, work_assets[i].qty_micro * pre_mark_v[i]
+                )
+                if not ok_pm:
+                    return rollback(V15_SIM_ARITH_OVERFLOW)
+        ok_pe1, pre_equity = checked_add_i128(cash_femto, receivable_femto)
+        ok_pe2, pre_equity = checked_add_i128(pre_equity, pre_mtm)
+        if not (ok_pe1 and ok_pe2):
+            return rollback(V15_SIM_ARITH_OVERFLOW)
+
+        if is_bankrupt != 0 or (all_held_pre_valued and pre_equity <= 0):
+            newly_bankrupt = is_bankrupt == 0
+            is_bankrupt = 1
+            margin_call_active = 1 if newly_bankrupt else 0
+            (
+                ast,
+                cash_femto,
+                receivable_femto,
+                fees_femto,
+                turnover_femto,
+                mtm_femto,
+                ruin_writeoff_femto,
+            ) = _absorb_bankruptcy_py(
+                work_assets,
+                bars,
+                pre_mark_v,
+                work_trades,
+                V15_EXEC_BANKRUPT_HALT,
+                cash_femto,
+                receivable_femto,
+                fees_femto,
+                turnover_femto,
+                mtm_femto,
+                ruin_writeoff_femto,
+            )
+            if ast != V15_SIM_OK:
+                return rollback(ast)
+            for i in range(n_assets):
+                asset = work_assets[i]
+                bar = bars[i]
+                if skip_delisted[i]:
+                    continue
+                if work_trades[i].exec_qty_micro == 0 and bar.target_delta_qty_micro != 0:
+                    work_trades[i].reason = V15_EXEC_BANKRUPT_HALT
+                if bar.close_px_i64 > 0:
+                    asset.last_valid_mark_px_i64 = bar.close_px_i64
+                asset.mark_is_stale = 0
+                if asset.market_id == V15_MARKET_US_EQ:
+                    open_trig = (
+                        bar.open_px_i64 > 0
+                        and bar.prev_close_px_i64 > 0
+                        and bar.open_px_i64 * 10 <= bar.prev_close_px_i64 * 9
+                    )
+                    low_trig = _bar_intraday_low_breached_ssr_py(bar)
+                    close_trig = (
+                        bar.prev_close_px_i64 > 0
+                        and bar.close_px_i64 > 0
+                        and bar.close_px_i64 * 10 <= bar.prev_close_px_i64 * 9
+                    )
+                    if open_trig or low_trig or close_trig:
+                        asset.ssr_countdown = 1
+                    elif bar.new_session_day != 0 and asset.ssr_countdown > 0:
+                        asset.ssr_countdown -= 1
+        else:
+            # Phase B1: Strictly causal open-of-bar execution across ALL assets
+            open_ssr_v = [False] * n_assets
+            for i in range(n_assets):
+                if skip_delisted[i]:
+                    continue
+                asset = work_assets[i]
+                bar = bars[i]
+                trade = work_trades[i]
+                bits = asset.tradability_bits
+                bh_l2 = bar_has_book[i]
+                cn_has_band = cn_has_band_v[i]
+                cn_lower_px = cn_lower_v[i]
+                cn_upper_px = cn_upper_v[i]
+                cn_limit_ask_depth = cn_ask_depth_v[i]
+                cn_limit_bid_depth = cn_bid_depth_v[i]
+
+                open_ssr_trig = (
+                    asset.market_id == V15_MARKET_US_EQ
+                    and bar.open_px_i64 > 0
+                    and bar.prev_close_px_i64 > 0
+                    and bar.open_px_i64 * 10 <= bar.prev_close_px_i64 * 9
+                )
+                open_ssr_v[i] = open_ssr_trig
+
+                desired = bar.target_delta_qty_micro
+                exec_reason = V15_EXEC_NO_ORDER if desired == 0 else V15_EXEC_OK
+
+                if (bits & TRAD_BIT_HALTED) != 0:
+                    desired = 0
+                    exec_reason = V15_EXEC_HALTED
+                elif desired != 0 and bar.open_px_i64 <= 0:
+                    desired = 0
+                    exec_reason = V15_EXEC_HALTED
+                elif desired > 0 and (bits & TRAD_BIT_BUY_EXEC) == 0:
+                    desired = 0
+                    exec_reason = V15_EXEC_SIDE_FORBIDDEN
+                elif desired < 0 and (bits & TRAD_BIT_SELL_EXEC) == 0:
+                    desired = 0
+                    exec_reason = V15_EXEC_SIDE_FORBIDDEN
+                elif desired != 0:
+                    if asset.market_id == V15_MARKET_CN_A:
+                        if desired > 0 and (bits & TRAD_BIT_LIMIT_UP) != 0:
+                            desired = 0
+                            exec_reason = V15_EXEC_LIMIT_UP
+                        elif desired < 0 and (bits & TRAD_BIT_LIMIT_DOWN) != 0:
+                            desired = 0
+                            exec_reason = V15_EXEC_LIMIT_DOWN
+                        elif desired < 0:
+                            want_sell = -desired
+                            if cn_limit_bid_depth >= 0 and want_sell > cn_limit_bid_depth:
+                                want_sell = cn_limit_bid_depth
+                                exec_reason = V15_EXEC_PARTIAL_CAP
+                            allowed_sell = want_sell
+                            if want_sell > asset.sellable_start_micro:
+                                allowed_sell = asset.sellable_start_micro
+                                exec_reason = V15_EXEC_CN_T1_LOCKED
+                            lot_sold = cn_sellable_qty_micro_py(
+                                allowed_sell,
                                 asset.sellable_start_micro,
                                 asset.lot_size_micro,
                                 asset.min_order_micro,
                                 asset.odd_lot_exit,
                             )
-                    desired = capped if desired > 0 else -capped
-                    if exec_reason == V15_EXEC_OK:
-                        exec_reason = V15_EXEC_PARTIAL_CAP
+                            if lot_sold == 0 and exec_reason == V15_EXEC_OK:
+                                exec_reason = V15_EXEC_LOT_OR_MIN_REJECT
+                            desired = -lot_sold
+                        else:
+                            buy_cap = desired
+                            if cn_limit_ask_depth >= 0 and buy_cap > cn_limit_ask_depth:
+                                buy_cap = cn_limit_ask_depth
+                                exec_reason = V15_EXEC_PARTIAL_CAP
+                            lot = (
+                                asset.lot_size_micro
+                                if asset.lot_size_micro > 0
+                                else QTY_MICRO_SCALE
+                            )
+                            rounded = (buy_cap // lot) * lot
+                            if rounded < asset.min_order_micro:
+                                rounded = 0
+                            if rounded == 0 and exec_reason == V15_EXEC_OK:
+                                exec_reason = V15_EXEC_LOT_OR_MIN_REJECT
+                            desired = rounded
+                    elif asset.market_id == V15_MARKET_US_EQ:
+                        ssr_on = (
+                            ((bits & TRAD_BIT_SSR_ACTIVE) != 0)
+                            or (asset.ssr_countdown > 0)
+                            or open_ssr_trig
+                        )
+                        if ssr_on and bar.uptick_flag == 0 and desired < 0:
+                            max_sell = asset.qty_micro if asset.qty_micro > 0 else 0
+                            if -desired > max_sell:
+                                desired = -max_sell
+                                exec_reason = V15_EXEC_SSR_BLOCKED
 
-        if desired != 0:
-            exec_px = bar.open_px_i64
-            q_for_ow = abs(desired)
+                    if desired < 0 and (bits & TRAD_BIT_SHORTABLE) == 0:
+                        if asset.qty_micro + desired < 0:
+                            max_close = asset.qty_micro if asset.qty_micro > 0 else 0
+                            desired = -max_close
+                            exec_reason = V15_EXEC_NOT_SHORTABLE
 
-            if work_books is not None and bar_has_book_l2:
-                bk = work_books[i]
-                side = 1 if desired > 0 else 0
-                lvl_px = bk.ask_px_i64 if side == 1 else bk.bid_px_i64
-                lvl_qty = bk.ask_qty_i64 if side == 1 else bk.bid_qty_i64
-                rem_q = q_for_ow
-                weighted_px_sum = 0
-                filled_from_book = 0
+                    if desired != 0 and bar.max_part_qty_micro > 0:
+                        abs_d = abs(desired)
+                        if abs_d > bar.max_part_qty_micro:
+                            capped = bar.max_part_qty_micro
+                            if asset.market_id == V15_MARKET_CN_A:
+                                lot = (
+                                    asset.lot_size_micro
+                                    if asset.lot_size_micro > 0
+                                    else QTY_MICRO_SCALE
+                                )
+                                if desired > 0:
+                                    capped = (capped // lot) * lot
+                                    if capped < asset.min_order_micro:
+                                        capped = 0
+                                else:
+                                    capped = cn_sellable_qty_micro_py(
+                                        capped,
+                                        asset.sellable_start_micro,
+                                        asset.lot_size_micro,
+                                        asset.min_order_micro,
+                                        asset.odd_lot_exit,
+                                    )
+                            desired = capped if desired > 0 else -capped
+                            if exec_reason == V15_EXEC_OK:
+                                exec_reason = V15_EXEC_PARTIAL_CAP
 
-                for lv in range(BOOK_MAX_LEVELS):
-                    if rem_q <= 0:
-                        break
-                    if lvl_px[lv] <= 0 or lvl_qty[lv] <= 0:
-                        continue
-                    # 9B-P1-7: Under an active CN band, enforce full two-sided [lower, upper]!
-                    if cn_has_band and (lvl_px[lv] < cn_lower_px or lvl_px[lv] > cn_upper_px):
-                        continue
-                    qst, v_eff, _ = book_query_and_deplete_level_py(
-                        bk,
-                        side,
-                        lvl_px[lv],
-                        lvl_qty[lv],
-                        cfg.open_ts_ns,
-                        cfg.rho_refill_q32,
-                        0,
-                        strict_overflow=bool(cfg.strict_depl_overflow),
+                if desired != 0 and not _is_strictly_risk_reducing_py(asset.qty_micro, desired):
+                    asset_mode = _resolve_asset_margin_mode_py(eff_margin_mode, asset.market_id)
+                    other_mtm = 0
+                    other_long = [0, 0, 0, 0]
+                    other_short = [0, 0, 0, 0]
+                    for j in range(n_assets):
+                        if j == i or work_assets[j].qty_micro == 0:
+                            continue
+                        mj = (
+                            pre_mark_v[j]
+                            if pre_mark_v[j] > 0
+                            else work_assets[j].last_valid_mark_px_i64
+                        )
+                        if mj <= 0:
+                            return rollback(V15_SIM_UNVALUED_HOLDING)
+                        pv = work_assets[j].qty_micro * mj
+                        ok_om, other_mtm = checked_add_i128(other_mtm, pv)
+                        if not ok_om:
+                            return rollback(V15_SIM_ARITH_OVERFLOW)
+                        mk = work_assets[j].market_id
+                        apv = abs(pv)
+                        if work_assets[j].qty_micro > 0:
+                            ok_ol, other_long[mk] = _checked_add_u128_py(other_long[mk], apv)
+                            if not ok_ol:
+                                return rollback(V15_SIM_ARITH_OVERFLOW)
+                        else:
+                            ok_os, other_short[mk] = _checked_add_u128_py(other_short[mk], apv)
+                            if not ok_os:
+                                return rollback(V15_SIM_ARITH_OVERFLOW)
+
+                    bk_obj = work_books[i] if work_books is not None else None
+
+                    bp_ctx = (
+                        cfg,
+                        asset,
+                        bar,
+                        bk_obj,
+                        bh_l2,
+                        cn_has_band,
+                        cn_lower_px,
+                        cn_upper_px,
+                        asset_mode,
+                        eff_margin_mode,
+                        eff_max_lev,
+                        cash_femto,
+                        receivable_femto,
+                        other_mtm,
+                        other_long,
+                        other_short,
                     )
-                    if qst != V15_SIM_OK:
-                        return rollback(qst)
-                    if v_eff <= 0:
-                        continue
-                    take = min(rem_q, v_eff)
-                    dst, _, _ = book_query_and_deplete_level_py(
-                        bk,
-                        side,
-                        lvl_px[lv],
-                        lvl_qty[lv],
-                        cfg.open_ts_ns,
-                        cfg.rho_refill_q32,
-                        take,
-                        strict_overflow=bool(cfg.strict_depl_overflow),
+                    full_st, full_ok = _eval_buying_power_cand_py(*bp_ctx, desired, True)
+                    if full_st != V15_SIM_OK:
+                        return rollback(full_st)
+                    if not full_ok:
+                        is_buy = desired > 0
+                        abs_des = abs(desired)
+                        lot_u = (
+                            asset.lot_size_micro
+                            if asset.lot_size_micro > 0
+                            else (QTY_MICRO_SCALE if asset.market_id == V15_MARKET_CN_A else 1)
+                        )
+                        max_k = abs_des // lot_u
+                        lo = 0
+                        hi = max_k
+                        best_k = 0
+                        while lo <= hi:
+                            mid = lo + ((hi - lo) >> 1)
+                            if mid == 0:
+                                lo = 1
+                                continue
+                            cand_abs = mid * lot_u
+                            if cand_abs > I64_MAX:
+                                hi = mid - 1
+                                continue
+                            cand_d = cand_abs if is_buy else -cand_abs
+                            mst, mid_ok = _eval_buying_power_cand_py(*bp_ctx, cand_d, False)
+                            if mst != V15_SIM_OK:
+                                return rollback(mst)
+                            if mid_ok:
+                                best_k = mid
+                                lo = mid + 1
+                            else:
+                                hi = mid - 1
+                        best_abs = best_k * lot_u
+                        if asset.market_id == V15_MARKET_CN_A and best_abs > 0:
+                            if is_buy and best_abs < asset.min_order_micro:
+                                best_abs = 0
+                            elif not is_buy:
+                                best_abs = cn_sellable_qty_micro_py(
+                                    best_abs,
+                                    asset.sellable_start_micro,
+                                    asset.lot_size_micro,
+                                    asset.min_order_micro,
+                                    asset.odd_lot_exit,
+                                )
+                        elif best_abs == 0 and (
+                            (asset.qty_micro > 0 and not is_buy) or (asset.qty_micro < 0 and is_buy)
+                        ):
+                            best_abs = min(abs_des, abs(asset.qty_micro))
+                        desired = best_abs if is_buy else -best_abs
+                        exec_reason = V15_EXEC_INSUFFICIENT_BUYING_POWER
+
+                if desired != 0:
+                    bk_obj = work_books[i] if work_books is not None else None
+                    fst, exec_px, asset.ow_trans_q32, asset.ow_perm_q32 = _simulate_fill_px_py(
+                        cfg,
+                        bar,
+                        desired,
+                        asset.ow_trans_q32,
+                        asset.ow_perm_q32,
+                        bk_obj,
+                        bh_l2,
+                        cn_has_band,
+                        cn_lower_px,
+                        cn_upper_px,
+                        True,
                     )
-                    if dst != V15_SIM_OK:
-                        return rollback(dst)
-                    ok_w, weighted_px_sum = checked_add_i128(weighted_px_sum, take * lvl_px[lv])
-                    ok_fb, filled_from_book = checked_add_i64(filled_from_book, take)
-                    if not (ok_w and ok_fb):
+                    if fst != V15_SIM_OK:
+                        return rollback(fst)
+
+                    notional = desired * exec_px
+                    abs_notional = abs(notional)
+                    side_tax = bar.buy_tax_ppb if desired > 0 else bar.sell_tax_ppb
+                    ok_fr, fee_rate_ppb = checked_add_i64(bar.commission_ppb, side_tax)
+                    if not ok_fr:
+                        return rollback(V15_SIM_INVALID_ARGUMENT)
+                    ok_fee, fee_u = mul_div_u128_ppb(abs_notional, fee_rate_ppb)
+                    if not ok_fee or fee_u > I128_MAX:
                         return rollback(V15_SIM_ARITH_OVERFLOW)
-                    rem_q -= take
-
-                q_for_ow = rem_q
-                if rem_q > 0:
-                    ow_st, nt, np_val, ov_px = _apply_ow_impact_checked_py(
-                        cfg, bar, desired, rem_q, asset.ow_trans_q32, asset.ow_perm_q32
-                    )
-                    if ow_st != V15_SIM_OK:
-                        return rollback(ow_st)
-                    # 9B-P1-7: Enforce CN daily price band AFTER analytical OW impact too!
-                    if cn_has_band:
-                        if ov_px > cn_upper_px:
-                            ov_px = cn_upper_px
-                        elif ov_px < cn_lower_px:
-                            ov_px = cn_lower_px
-                    asset.ow_trans_q32 = nt
-                    asset.ow_perm_q32 = np_val
-                    bk.ow_trans_q32 = nt
-                    bk.ow_perm_q32 = np_val
-                    ok_w, weighted_px_sum = checked_add_i128(weighted_px_sum, rem_q * ov_px)
-                    ok_fb, filled_from_book = checked_add_i64(filled_from_book, rem_q)
-                    if not (ok_w and ok_fb):
+                    fee_i = fee_u
+                    ok_q, new_qty = checked_add_i64(asset.qty_micro, desired)
+                    ok_c1, cash_femto = checked_sub_i128(cash_femto, notional)
+                    ok_c2, cash_femto = checked_sub_i128(cash_femto, fee_i)
+                    ok_fe, fees_femto = checked_add_i128(fees_femto, fee_i)
+                    ok_to, turnover_femto = checked_add_i128(turnover_femto, abs_notional)
+                    if not (ok_q and ok_c1 and ok_c2 and ok_fe and ok_to):
                         return rollback(V15_SIM_ARITH_OVERFLOW)
-                if filled_from_book > 0:
-                    ok_avg, avg_px = round_ties_even_div_i128(weighted_px_sum, filled_from_book)
-                    if not ok_avg or avg_px > I64_MAX:
+                    asset.qty_micro = new_qty
+
+                    if asset.market_id == V15_MARKET_CN_A:
+                        if desired > 0:
+                            ok_lk, asset.locked_buy_qty_micro = checked_add_i64(
+                                asset.locked_buy_qty_micro, desired
+                            )
+                            if not ok_lk:
+                                return rollback(V15_SIM_ARITH_OVERFLOW)
+                        else:
+                            rem_sell = asset.sellable_start_micro + desired
+                            asset.sellable_start_micro = rem_sell if rem_sell > 0 else 0
+                    else:
+                        asset.sellable_start_micro = asset.qty_micro
+
+                    px_diff = exec_px - bar.open_px_i64
+                    ok_ic, impact_cost = checked_mul_i128(desired, px_diff)
+                    ok_it, impact_femto_total = checked_add_i128(impact_femto_total, impact_cost)
+                    if not (ok_ic and ok_it):
                         return rollback(V15_SIM_ARITH_OVERFLOW)
-                    exec_px = avg_px if avg_px > 1 else 1
-            else:
-                ow_st, nt, np_val, exec_px = _apply_ow_impact_checked_py(
-                    cfg, bar, desired, q_for_ow, asset.ow_trans_q32, asset.ow_perm_q32
-                )
-                if ow_st != V15_SIM_OK:
-                    return rollback(ow_st)
-                # 9B-P1-7: Enforce CN daily price band AFTER analytical OW impact!
-                if cn_has_band:
-                    if exec_px > cn_upper_px:
-                        exec_px = cn_upper_px
-                    elif exec_px < cn_lower_px:
-                        exec_px = cn_lower_px
-                asset.ow_trans_q32 = nt
-                asset.ow_perm_q32 = np_val
 
-            notional = desired * exec_px
-            abs_notional = abs(notional)
-            side_tax = bar.buy_tax_ppb if desired > 0 else bar.sell_tax_ppb
-            ok_r, fee_rate_ppb = checked_add_i64(bar.commission_ppb, side_tax)
-            if not ok_r:
-                return rollback(V15_SIM_INVALID_ARGUMENT)
-            ok_f, fee_u = mul_div_u128_ppb(abs_notional, fee_rate_ppb)
-            if not ok_f or fee_u > I128_MAX:
-                return rollback(V15_SIM_ARITH_OVERFLOW)
+                    if exec_px > 0:
+                        asset.last_valid_mark_px_i64 = exec_px
+                    trade.exec_qty_micro = desired
+                    trade.exec_px_i64 = exec_px
+                    trade.fee_femto = fee_i
+                    trade.notional_femto = notional
+                trade.reason = exec_reason
 
-            ok_q, new_qty = checked_add_i64(asset.qty_micro, desired)
-            ok_c1, cash_femto = checked_sub_i128(cash_femto, notional)
-            ok_c2, cash_femto = checked_sub_i128(cash_femto, fee_u)
-            ok_fe, fees_femto = checked_add_i128(fees_femto, fee_u)
-            ok_to, turnover_femto = checked_add_i128(turnover_femto, abs_notional)
-            if not (ok_q and ok_c1 and ok_c2 and ok_fe and ok_to):
-                return rollback(V15_SIM_ARITH_OVERFLOW)
-            asset.qty_micro = new_qty
+            # Phase B2: Close-of-bar mark, borrow fees, separated funding, SSR & MTM
+            for i in range(n_assets):
+                if skip_delisted[i]:
+                    continue
+                asset = work_assets[i]
+                bar = bars[i]
+                trade = work_trades[i]
+                open_ssr_trig = open_ssr_v[i]
 
-            if asset.market_id == V15_MARKET_CN_A:
-                if desired > 0:
-                    ok_lk, asset.locked_buy_qty_micro = checked_add_i64(
-                        asset.locked_buy_qty_micro, desired
-                    )
-                    if not ok_lk:
-                        return rollback(V15_SIM_ARITH_OVERFLOW)
-                else:
-                    rem_sell = asset.sellable_start_micro + desired
-                    asset.sellable_start_micro = rem_sell if rem_sell > 0 else 0
-            else:
-                asset.sellable_start_micro = asset.qty_micro
-
-            ok_ic, impact_cost = checked_mul_i128(desired, exec_px - bar.open_px_i64)
-            ok_im, impact_femto_total = (
-                checked_add_i128(impact_femto_total, impact_cost) if ok_ic else (False, 0)
-            )
-            if not (ok_ic and ok_im):
-                return rollback(V15_SIM_ARITH_OVERFLOW)
-
-            if exec_px > 0:
-                asset.last_valid_mark_px_i64 = exec_px
-            trade.exec_qty_micro = desired
-            trade.exec_px_i64 = exec_px
-            trade.fee_femto = fee_u
-            trade.notional_femto = notional
-        trade.reason = exec_reason
-
-        # 2B-P0-5: Authoritative close mark (NEVER double-count ex-date dividend on missing close!)
-        if bar.close_px_i64 > 0:
-            effective_mark_px = bar.close_px_i64
-            asset.last_valid_mark_px_i64 = bar.close_px_i64
-            asset.mark_is_stale = 0
-        elif asset.qty_micro != 0:
-            if ex_div_applied and trade.exec_qty_micro == 0:
-                if bar.open_px_i64 > 0:
-                    effective_mark_px = bar.open_px_i64
-                    asset.last_valid_mark_px_i64 = bar.open_px_i64
-                    asset.mark_is_stale = 1
-                elif asset.last_valid_mark_px_i64 > 0:
-                    ok_adj, adj_px = checked_sub_i64(
-                        asset.last_valid_mark_px_i64, bar.dividend_px_i64
-                    )
-                    if not ok_adj or adj_px <= 0:
+                if bar.close_px_i64 > 0:
+                    effective_mark_px = bar.close_px_i64
+                    asset.last_valid_mark_px_i64 = bar.close_px_i64
+                    asset.mark_is_stale = 0
+                elif asset.qty_micro != 0:
+                    if ex_div_flags[i] and trade.exec_qty_micro == 0:
+                        if bar.open_px_i64 > 0:
+                            effective_mark_px = bar.open_px_i64
+                            asset.last_valid_mark_px_i64 = bar.open_px_i64
+                            asset.mark_is_stale = 1
+                        elif asset.last_valid_mark_px_i64 > 0:
+                            ok_adj, adj_px = checked_sub_i64(
+                                asset.last_valid_mark_px_i64, bar.dividend_px_i64
+                            )
+                            if not ok_adj or adj_px <= 0:
+                                return rollback(V15_SIM_UNVALUED_HOLDING)
+                            effective_mark_px = adj_px
+                            asset.last_valid_mark_px_i64 = adj_px
+                            asset.mark_is_stale = 1
+                        else:
+                            return rollback(V15_SIM_UNVALUED_HOLDING)
+                    elif asset.last_valid_mark_px_i64 > 0:
+                        effective_mark_px = asset.last_valid_mark_px_i64
+                        asset.mark_is_stale = 1
+                    else:
                         return rollback(V15_SIM_UNVALUED_HOLDING)
-                    effective_mark_px = adj_px
-                    asset.last_valid_mark_px_i64 = adj_px
-                    asset.mark_is_stale = 1
                 else:
-                    return rollback(V15_SIM_UNVALUED_HOLDING)
-            elif asset.last_valid_mark_px_i64 > 0:
-                effective_mark_px = asset.last_valid_mark_px_i64
-                asset.mark_is_stale = 1
-            else:
-                return rollback(V15_SIM_UNVALUED_HOLDING)
-        else:
-            effective_mark_px = 0
-            asset.mark_is_stale = 0
+                    effective_mark_px = 0
+                    asset.mark_is_stale = 0
+                close_mark_v[i] = effective_mark_px
 
-        if asset.qty_micro < 0 and bar.borrow_rate_ppb > 0 and effective_mark_px > 0:
-            short_notional = abs(asset.qty_micro * effective_mark_px)
-            ok_b, borrow_u = mul_div_u128_ppb(short_notional, bar.borrow_rate_ppb)
-            if not ok_b or borrow_u > I128_MAX:
-                return rollback(V15_SIM_ARITH_OVERFLOW)
-            ok_c, cash_femto = checked_sub_i128(cash_femto, borrow_u)
-            ok_fe, fees_femto = checked_add_i128(fees_femto, borrow_u)
-            if not (ok_c and ok_fe):
+                if asset.qty_micro < 0 and bar.borrow_rate_ppb > 0 and effective_mark_px > 0:
+                    short_notional = abs(asset.qty_micro * effective_mark_px)
+                    ok_b, borrow_u = mul_div_u128_ppb(short_notional, bar.borrow_rate_ppb)
+                    if not ok_b or borrow_u > I128_MAX:
+                        return rollback(V15_SIM_ARITH_OVERFLOW)
+                    ok_c, cash_femto = checked_sub_i128(cash_femto, borrow_u)
+                    ok_fe, fees_femto = checked_add_i128(fees_femto, borrow_u)
+                    ok_bf, borrow_fees_femto = checked_add_i128(borrow_fees_femto, borrow_u)
+                    if not (ok_c and ok_fe and ok_bf):
+                        return rollback(V15_SIM_ARITH_OVERFLOW)
+
+                if (
+                    asset.market_id == V15_MARKET_CRYPTO_24X7
+                    and asset.qty_micro != 0
+                    and bar.funding_rate_ppb != 0
+                    and effective_mark_px > 0
+                ):
+                    signed_notional = asset.qty_micro * effective_mark_px
+                    ok_f, funding_i = mul_div_i128_ppb(signed_notional, bar.funding_rate_ppb)
+                    if not ok_f:
+                        return rollback(V15_SIM_ARITH_OVERFLOW)
+                    ok_c, cash_femto = checked_sub_i128(cash_femto, funding_i)
+                    ok_fp, funding_pnl_femto = checked_add_i128(funding_pnl_femto, funding_i)
+                    if not (ok_c and ok_fp):
+                        return rollback(V15_SIM_ARITH_OVERFLOW)
+
+                if asset.market_id == V15_MARKET_US_EQ:
+                    low_trig = _bar_intraday_low_breached_ssr_py(bar)
+                    close_trig = (
+                        bar.prev_close_px_i64 > 0
+                        and bar.close_px_i64 > 0
+                        and bar.close_px_i64 * 10 <= bar.prev_close_px_i64 * 9
+                    )
+                    if open_ssr_trig or low_trig or close_trig:
+                        asset.ssr_countdown = 1
+                    elif bar.new_session_day != 0 and asset.ssr_countdown > 0:
+                        asset.ssr_countdown -= 1
+
+                if asset.qty_micro != 0:
+                    ok_m, mtm_femto = checked_add_i128(
+                        mtm_femto, asset.qty_micro * effective_mark_px
+                    )
+                    if not ok_m:
+                        return rollback(V15_SIM_ARITH_OVERFLOW)
+
+            if cash_femto < 0 and any_new_session_day:
+                ok_mi, int_u = mul_div_u128_ppb(abs(cash_femto), DEFAULT_MARGIN_DEBIT_DAILY_PPB)
+                if not ok_mi or int_u > I128_MAX:
+                    return rollback(V15_SIM_ARITH_OVERFLOW)
+                if int_u > 0:
+                    ok_c, cash_femto = checked_sub_i128(cash_femto, int_u)
+                    ok_fe, fees_femto = checked_add_i128(fees_femto, int_u)
+                    ok_m2, margin_interest_femto = checked_add_i128(margin_interest_femto, int_u)
+                    if not (ok_c and ok_fe and ok_m2):
+                        return rollback(V15_SIM_ARITH_OVERFLOW)
+
+            def _compute_post_maint() -> tuple[bool, int, int, int, list[int], list[int]]:
+                ok_e1, eq = checked_add_i128(cash_femto, receivable_femto)
+                ok_e2, eq = checked_add_i128(eq, mtm_femto)
+                if not (ok_e1 and ok_e2):
+                    return False, 0, 0, 0, [0, 0, 0, 0], [0, 0, 0, 0]
+                lm = [0, 0, 0, 0]
+                sm = [0, 0, 0, 0]
+                for j in range(n_assets):
+                    if work_assets[j].qty_micro == 0:
+                        continue
+                    apv = abs(work_assets[j].qty_micro * close_mark_v[j])
+                    mk = work_assets[j].market_id
+                    if work_assets[j].qty_micro > 0:
+                        ok_l, lm[mk] = _checked_add_u128_py(lm[mk], apv)
+                        if not ok_l:
+                            return False, 0, 0, 0, lm, sm
+                    else:
+                        ok_s, sm[mk] = _checked_add_u128_py(sm[mk], apv)
+                        if not ok_s:
+                            return False, 0, 0, 0, lm, sm
+                ok_cg, c_gross = _checked_add_u128_py(
+                    lm[V15_MARKET_CRYPTO_24X7], sm[V15_MARKET_CRYPTO_24X7]
+                )
+                if not ok_cg:
+                    return False, 0, 0, 0, lm, sm
+                ok_mr, _, m_req = _compute_portfolio_margin_reqs_py(
+                    eff_margin_mode, eff_max_lev, lm, sm
+                )
+                return ok_mr, eq, m_req, c_gross, lm, sm
+
+            ok_pm, post_eq, maint_req, crypto_gross, l_mkt, s_mkt = _compute_post_maint()
+            if not ok_pm:
                 return rollback(V15_SIM_ARITH_OVERFLOW)
 
-        if (
-            asset.market_id == V15_MARKET_CRYPTO_24X7
-            and asset.qty_micro != 0
-            and bar.funding_rate_ppb != 0
-            and effective_mark_px > 0
-        ):
-            signed_notional = asset.qty_micro * effective_mark_px
-            ok_fu, funding_i = mul_div_i128_ppb(signed_notional, bar.funding_rate_ppb)
-            if not ok_fu:
-                return rollback(V15_SIM_ARITH_OVERFLOW)
-            ok_c, cash_femto = checked_sub_i128(cash_femto, funding_i)
-            ok_fe, fees_femto = checked_add_i128(fees_femto, funding_i)
-            if not (ok_c and ok_fe):
-                return rollback(V15_SIM_ARITH_OVERFLOW)
+            if post_eq <= 0:
+                is_bankrupt = 1
+                margin_call_active = 1
+                (
+                    ast,
+                    cash_femto,
+                    receivable_femto,
+                    fees_femto,
+                    turnover_femto,
+                    mtm_femto,
+                    ruin_writeoff_femto,
+                ) = _absorb_bankruptcy_py(
+                    work_assets,
+                    bars,
+                    close_mark_v,
+                    work_trades,
+                    V15_EXEC_MARGIN_LIQUIDATION,
+                    cash_femto,
+                    receivable_femto,
+                    fees_femto,
+                    turnover_femto,
+                    mtm_femto,
+                    ruin_writeoff_femto,
+                )
+                if ast != V15_SIM_OK:
+                    return rollback(ast)
+            elif post_eq < maint_req:
+                margin_call_active = 1
+                max_rounds = 64 + 2 * n_assets
+                for rnd in range(max_rounds):
+                    if post_eq <= 0 or post_eq >= maint_req:
+                        break
+                    cands: list[tuple[int, int, int]] = []
+                    for j in range(n_assets):
+                        aj = work_assets[j]
+                        am = _resolve_asset_margin_mode_py(eff_margin_mode, aj.market_id)
+                        if (
+                            am == V15_MARGIN_CASH
+                            or aj.qty_micro == 0
+                            or skip_delisted[j]
+                            or (aj.tradability_bits & TRAD_BIT_HALTED) != 0
+                            or bars[j].close_px_i64 <= 0
+                            or close_mark_v[j] <= 0
+                        ):
+                            continue
+                        if aj.market_id == V15_MARKET_CN_A and aj.sellable_start_micro <= 0:
+                            continue
+                        abs_qj = abs(aj.qty_micro)
+                        if _round_liq_qty_py(aj, abs_qj, abs_qj) == 0:
+                            continue
+                        apv = abs(aj.qty_micro * close_mark_v[j])
+                        cands.append((-apv, aj.asset_uid, j))
+                    if not cands:
+                        break
+                    cands.sort()
 
-        if asset.market_id == V15_MARKET_US_EQ:
-            if bar.new_session_day != 0 and asset.ssr_countdown > 0:
-                asset.ssr_countdown -= 1
-            if bar.prev_close_px_i64 > 0 and bar.close_px_i64 > 0:
-                if bar.close_px_i64 * 10 <= bar.prev_close_px_i64 * 9:
-                    asset.ssr_countdown = 2
+                    deficit = maint_req - post_eq
+                    progressed = False
 
-        if asset.qty_micro != 0:
-            ok_m, mtm_femto = checked_add_i128(mtm_femto, asset.qty_micro * effective_mark_px)
-            if not ok_m:
-                return rollback(V15_SIM_ARITH_OVERFLOW)
+                    for _, _, c_idx in cands:
+                        mk = work_assets[c_idx].market_id
+                        amode = _resolve_asset_margin_mode_py(eff_margin_mode, mk)
+
+                        if amode == V15_MARGIN_PORTFOLIO:
+                            long_pos = -1
+                            short_pos = -1
+                            for k, (_, _, k_idx) in enumerate(cands):
+                                if work_assets[k_idx].market_id != mk:
+                                    continue
+                                if work_assets[k_idx].qty_micro > 0 and long_pos < 0:
+                                    long_pos = k
+                                elif work_assets[k_idx].qty_micro < 0 and short_pos < 0:
+                                    short_pos = k
+                            long_n = l_mkt[mk]
+                            short_n = s_mkt[mk]
+                            has_long = long_pos >= 0
+                            has_short = short_pos >= 0
+                            dom_long = long_n > short_n
+                            dom_short = short_n > long_n
+
+                            if (dom_long and has_long) or (dom_short and has_short):
+                                cd = cands[long_pos] if dom_long else cands[short_pos]
+                                cd_idx = cd[2]
+                                ad = work_assets[cd_idx]
+                                px_d = close_mark_v[cd_idx]
+                                lot_d = (
+                                    ad.lot_size_micro
+                                    if ad.lot_size_micro > 0
+                                    else (QTY_MICRO_SCALE if ad.market_id == V15_MARKET_CN_A else 1)
+                                )
+                                one_lot_not_d = min(U128_MAX, lot_d * px_d)
+                                imb = (long_n - short_n) if dom_long else (short_n - long_n)
+                                opp_exists = has_short if dom_long else has_long
+                                if imb >= one_lot_not_d or not opp_exists:
+                                    ok_f, fee_ppb = _exit_fee_ppb_for_asset_py(ad, bars[cd_idx])
+                                    if not ok_f:
+                                        return rollback(V15_SIM_INVALID_ARGUMENT)
+                                    abs_qd = abs(ad.qty_micro)
+                                    pm_net_mmr = 150_000_000
+                                    if fee_ppb >= pm_net_mmr or rnd >= 16:
+                                        want_q = abs_qd
+                                    else:
+                                        need_not = _ceil_notional_for_deficit_py(
+                                            deficit, pm_net_mmr - fee_ppb
+                                        )
+                                        if opp_exists and need_not > imb:
+                                            k_lots = imb // one_lot_not_d
+                                            want_q = min(U128_MAX, k_lots * lot_d)
+                                        else:
+                                            want_q = _ceil_div_int(need_not, px_d)
+                                        if rnd >= 2 and not opp_exists and want_q < abs_qd:
+                                            want_q = min(abs_qd, want_q * 2)
+                                    close_abs = _round_liq_qty_py(ad, want_q, abs_qd)
+                                    if close_abs > 0:
+                                        lq = -close_abs if ad.qty_micro > 0 else close_abs
+                                        (
+                                            lst,
+                                            cash_femto,
+                                            fees_femto,
+                                            turnover_femto,
+                                            mtm_femto,
+                                        ) = _apply_forced_close_trade_py(
+                                            ad,
+                                            bars[cd_idx],
+                                            work_trades[cd_idx],
+                                            lq,
+                                            px_d,
+                                            V15_EXEC_MARGIN_LIQUIDATION,
+                                            cash_femto,
+                                            fees_femto,
+                                            turnover_femto,
+                                            mtm_femto,
+                                            True,
+                                        )
+                                        if lst != V15_SIM_OK:
+                                            return rollback(lst)
+                                        progressed = True
+                                        break
+
+                            if has_long and has_short:
+                                cl = cands[long_pos]
+                                cs = cands[short_pos]
+                                cl_idx, cs_idx = cl[2], cs[2]
+                                al, as_ = work_assets[cl_idx], work_assets[cs_idx]
+                                px_l, px_s = close_mark_v[cl_idx], close_mark_v[cs_idx]
+                                abs_ql, abs_qs = abs(al.qty_micro), abs(as_.qty_micro)
+                                ok_fl, fl = _exit_fee_ppb_for_asset_py(al, bars[cl_idx])
+                                ok_fs, fs = _exit_fee_ppb_for_asset_py(as_, bars[cs_idx])
+                                if not (ok_fl and ok_fs):
+                                    return rollback(V15_SIM_INVALID_ARGUMENT)
+                                pair_fee = fl + fs
+                                pm_hedged_mmr = 100_000_000
+                                if pair_fee >= pm_hedged_mmr or rnd >= 16:
+                                    want_ql, want_qs = abs_ql, abs_qs
+                                else:
+                                    pair_not = _ceil_notional_for_deficit_py(
+                                        deficit, pm_hedged_mmr - pair_fee
+                                    )
+                                    max_pair_not = min(-cl[0], -cs[0])
+                                    if rnd >= 1:
+                                        lot_l = (
+                                            al.lot_size_micro
+                                            if al.lot_size_micro > 0
+                                            else (
+                                                QTY_MICRO_SCALE
+                                                if al.market_id == V15_MARKET_CN_A
+                                                else 1
+                                            )
+                                        )
+                                        lot_s = (
+                                            as_.lot_size_micro
+                                            if as_.lot_size_micro > 0
+                                            else (
+                                                QTY_MICRO_SCALE
+                                                if as_.market_id == V15_MARKET_CN_A
+                                                else 1
+                                            )
+                                        )
+                                        pad = max(
+                                            min(U128_MAX, lot_l * px_l),
+                                            min(U128_MAX, lot_s * px_s),
+                                        )
+                                        pair_not = min(U128_MAX, pair_not + pad)
+                                    if rnd >= 2 and pair_not < max_pair_not:
+                                        pair_not = min(max_pair_not, pair_not * 2)
+                                    pair_not = min(pair_not, max_pair_not)
+                                    want_ql = _ceil_div_int(pair_not, px_l)
+                                    want_qs = _ceil_div_int(pair_not, px_s)
+                                q_l = _round_liq_qty_py(al, want_ql, abs_ql)
+                                q_s = _round_liq_qty_py(as_, want_qs, abs_qs)
+                                if q_l > 0:
+                                    (
+                                        lst_l,
+                                        cash_femto,
+                                        fees_femto,
+                                        turnover_femto,
+                                        mtm_femto,
+                                    ) = _apply_forced_close_trade_py(
+                                        al,
+                                        bars[cl_idx],
+                                        work_trades[cl_idx],
+                                        -q_l,
+                                        px_l,
+                                        V15_EXEC_MARGIN_LIQUIDATION,
+                                        cash_femto,
+                                        fees_femto,
+                                        turnover_femto,
+                                        mtm_femto,
+                                        True,
+                                    )
+                                    if lst_l != V15_SIM_OK:
+                                        return rollback(lst_l)
+                                if q_s > 0:
+                                    (
+                                        lst_s,
+                                        cash_femto,
+                                        fees_femto,
+                                        turnover_femto,
+                                        mtm_femto,
+                                    ) = _apply_forced_close_trade_py(
+                                        as_,
+                                        bars[cs_idx],
+                                        work_trades[cs_idx],
+                                        q_s,
+                                        px_s,
+                                        V15_EXEC_MARGIN_LIQUIDATION,
+                                        cash_femto,
+                                        fees_femto,
+                                        turnover_femto,
+                                        mtm_femto,
+                                        True,
+                                    )
+                                    if lst_s != V15_SIM_OK:
+                                        return rollback(lst_s)
+                                if q_l > 0 or q_s > 0:
+                                    progressed = True
+                                    break
+                            continue
+
+                        aj = work_assets[c_idx]
+                        px = close_mark_v[c_idx]
+                        abs_q = abs(aj.qty_micro)
+                        ok_f, fee_ppb = _exit_fee_ppb_for_asset_py(aj, bars[c_idx])
+                        if not ok_f:
+                            return rollback(V15_SIM_INVALID_ARGUMENT)
+                        if amode == V15_MARGIN_REG_T:
+                            mmr_ppb = 250_000_000 if aj.qty_micro > 0 else 300_000_000
+                        elif amode == V15_MARGIN_CRYPTO_PERP:
+                            mmr_ppb = _crypto_mmr_ppb_py(crypto_gross)
+                        else:
+                            mmr_ppb = 0
+                        if fee_ppb >= mmr_ppb or rnd >= 16:
+                            want_q = abs_q
+                        else:
+                            target_not = _ceil_notional_for_deficit_py(deficit, mmr_ppb - fee_ppb)
+                            want_q = _ceil_div_int(target_not, px)
+                            if amode == V15_MARGIN_CRYPTO_PERP:
+                                min_partial = _ceil_div_int(abs_q, 4)
+                                if want_q < min_partial:
+                                    want_q = min_partial
+                            if rnd >= 2 and want_q < abs_q:
+                                want_q = min(abs_q, want_q * 2)
+                        close_abs = _round_liq_qty_py(aj, want_q, abs_q)
+                        if close_abs == 0:
+                            continue
+                        liq_qty = -close_abs if aj.qty_micro > 0 else close_abs
+                        lst, cash_femto, fees_femto, turnover_femto, mtm_femto = (
+                            _apply_forced_close_trade_py(
+                                aj,
+                                bars[c_idx],
+                                work_trades[c_idx],
+                                liq_qty,
+                                px,
+                                V15_EXEC_MARGIN_LIQUIDATION,
+                                cash_femto,
+                                fees_femto,
+                                turnover_femto,
+                                mtm_femto,
+                                True,
+                            )
+                        )
+                        if lst != V15_SIM_OK:
+                            return rollback(lst)
+                        progressed = True
+                        break
+
+                    if not progressed:
+                        break
+                    ok_pm, post_eq, maint_req, crypto_gross, l_mkt, s_mkt = _compute_post_maint()
+                    if not ok_pm:
+                        return rollback(V15_SIM_ARITH_OVERFLOW)
+
+                if post_eq <= 0:
+                    is_bankrupt = 1
+                    (
+                        ast,
+                        cash_femto,
+                        receivable_femto,
+                        fees_femto,
+                        turnover_femto,
+                        mtm_femto,
+                        ruin_writeoff_femto,
+                    ) = _absorb_bankruptcy_py(
+                        work_assets,
+                        bars,
+                        close_mark_v,
+                        work_trades,
+                        V15_EXEC_MARGIN_LIQUIDATION,
+                        cash_femto,
+                        receivable_femto,
+                        fees_femto,
+                        turnover_femto,
+                        mtm_femto,
+                        ruin_writeoff_femto,
+                    )
+                    if ast != V15_SIM_OK:
+                        return rollback(ast)
 
     ok_n1, nav_femto = checked_add_i128(cash_femto, receivable_femto)
     ok_n2, nav_femto = checked_add_i128(nav_femto, mtm_femto)
     if not (ok_n1 and ok_n2):
         return rollback(V15_SIM_ARITH_OVERFLOW)
 
-    # 8B-P2-2: Canonicalize inactive receivable & history slots on commit matching C++20!
     for wa in work_assets:
         for k in range(DIV_RECEIVABLE_SLOTS):
             if wa.div_receivables[k].corp_event_id == 0:
@@ -2519,9 +4109,18 @@ def step_world_v3_py(
         cfg_strict_depl_overflow=_check_u8_flag(
             cfg.strict_depl_overflow, "cfg.strict_depl_overflow"
         ),
+        cfg_enforce_margin_and_bankruptcy=1 if strict_mode else 0,
+        margin_mode=eff_margin_mode if strict_mode else 0,
+        max_leverage_x=eff_max_lev if strict_mode else 0,
+        is_bankrupt=is_bankrupt if strict_mode else 0,
+        margin_call_active=margin_call_active if strict_mode else 0,
+        funding_pnl_femto=funding_pnl_femto,
+        borrow_fees_femto=borrow_fees_femto,
+        margin_interest_femto=margin_interest_femto,
+        div_cash_femto=div_cash_femto,
+        realized_ruin_writeoff_femto=ruin_writeoff_femto,
     )
     return V15_SIM_OK, work_assets, next_acc, work_trades
-
 
 def sha256_state_digest_py(
     assets: Sequence[AssetStateV3Py],
@@ -2565,6 +4164,20 @@ def sha256_state_digest_py(
             _check_u8_flag(account.has_committed_avail_ts, "acc.has_committed_avail_ts"),
         )
     )
+    if account.cfg_enforce_margin_and_bankruptcy != 0:
+        h.update(
+            struct.pack(
+                "<BBBBB",
+                _check_u8_flag(
+                    account.cfg_enforce_margin_and_bankruptcy,
+                    "acc.cfg_enforce_margin_and_bankruptcy",
+                ),
+                _check_u8(account.margin_mode, "acc.margin_mode"),
+                _check_u8(account.max_leverage_x, "acc.max_leverage_x"),
+                _check_u8_flag(account.is_bankrupt, "acc.is_bankrupt"),
+                _check_u8_flag(account.margin_call_active, "acc.margin_call_active"),
+            )
+        )
     h.update(struct.pack("<B", 1 if books is not None else 0))
 
     for i in range(n_assets):
@@ -2827,7 +4440,8 @@ class CTypesBarInputV3(ct.Structure):
         ("has_book_l2", ct.c_uint8),
         ("has_contra_depth_at_limit", ct.c_uint8),
         ("allow_relist", ct.c_uint8),
-        ("reserved", ct.c_uint8 * 5),
+        ("ssr_low_flags", ct.c_uint8),
+        ("reserved", ct.c_uint8 * 4),
     ]
 
 
@@ -2849,7 +4463,22 @@ class CTypesAccountStateV3(ct.Structure):
         ("cfg_env_id", ct.c_uint32),
         ("cfg_strict_depl_overflow", ct.c_uint8),
         ("has_committed_avail_ts", ct.c_uint8),
-        ("reserved", ct.c_uint8 * 6),
+        ("cfg_enforce_margin_and_bankruptcy", ct.c_uint8),
+        ("margin_mode", ct.c_uint8),
+        ("max_leverage_x", ct.c_uint8),
+        ("is_bankrupt", ct.c_uint8),
+        ("margin_call_active", ct.c_uint8),
+        ("reserved", ct.c_uint8 * 1),
+    ]
+
+
+class CTypesAccountExtV3(ct.Structure):
+    _fields_ = [
+        ("funding_pnl_femto", CTypesI128Wire),
+        ("borrow_fees_femto", CTypesI128Wire),
+        ("margin_interest_femto", CTypesI128Wire),
+        ("div_cash_femto", CTypesI128Wire),
+        ("realized_ruin_writeoff_femto", CTypesI128Wire),
     ]
 
 
@@ -2878,7 +4507,10 @@ class CTypesStepConfigV3(ct.Structure):
         ("ow_lambda_trans_q32", ct.c_uint64),
         ("ow_lambda_perm_q32", ct.c_uint64),
         ("strict_depl_overflow", ct.c_uint8),
-        ("reserved", ct.c_uint8 * 7),
+        ("enforce_margin_and_bankruptcy", ct.c_uint8),
+        ("margin_mode", ct.c_uint8),
+        ("max_leverage_x", ct.c_uint8),
+        ("reserved", ct.c_uint8 * 4),
     ]
 
 
@@ -2924,6 +4556,7 @@ for _abi_cls, _exp_size, _exp_align in (
     (CTypesAssetStateV3, 1520, 8),
     (CTypesBarInputV3, 152, 8),
     (CTypesAccountStateV3, 160, 8),
+    (CTypesAccountExtV3, 80, 8),
     (CTypesTradeOutputV3, 56, 8),
     (CTypesStepConfigV3, 80, 8),
     (CTypesAbiLayout, 112, 4),
@@ -3164,6 +4797,15 @@ def _py_bar_to_ct(b: BarInputV3Py) -> CTypesBarInputV3:
             b.has_contra_depth_at_limit, "bar.has_contra_depth_at_limit"
         ),
         allow_relist=_check_u8_flag(b.allow_relist, "bar.allow_relist"),
+        ssr_low_flags=(
+            _check_u8(b.ssr_low_flags, "bar.ssr_low_flags")
+            if b.ssr_low_flags != 0
+            else (
+                (1 if b.low_px_i64 * 10 <= b.prev_close_px_i64 * 9 else 2)
+                if (b.low_px_i64 > 0 and b.prev_close_px_i64 > 0)
+                else 0
+            )
+        ),
     )
 
 
@@ -3193,10 +4835,29 @@ def _py_account_to_ct(acc: AccountStateV3Py) -> CTypesAccountStateV3:
         has_committed_avail_ts=_check_u8_flag(
             acc.has_committed_avail_ts, "acc.has_committed_avail_ts"
         ),
+        cfg_enforce_margin_and_bankruptcy=_check_u8_flag(
+            acc.cfg_enforce_margin_and_bankruptcy, "acc.cfg_enforce_margin_and_bankruptcy"
+        ),
+        margin_mode=_check_u8(acc.margin_mode, "acc.margin_mode"),
+        max_leverage_x=_check_u8(acc.max_leverage_x, "acc.max_leverage_x"),
+        is_bankrupt=_check_u8_flag(acc.is_bankrupt, "acc.is_bankrupt"),
+        margin_call_active=_check_u8_flag(acc.margin_call_active, "acc.margin_call_active"),
     )
 
 
-def _ct_account_to_py(acc: CTypesAccountStateV3) -> AccountStateV3Py:
+def _py_account_ext_to_ct(acc: AccountStateV3Py) -> CTypesAccountExtV3:
+    return CTypesAccountExtV3(
+        funding_pnl_femto=CTypesI128Wire.from_int(acc.funding_pnl_femto),
+        borrow_fees_femto=CTypesI128Wire.from_int(acc.borrow_fees_femto),
+        margin_interest_femto=CTypesI128Wire.from_int(acc.margin_interest_femto),
+        div_cash_femto=CTypesI128Wire.from_int(acc.div_cash_femto),
+        realized_ruin_writeoff_femto=CTypesI128Wire.from_int(acc.realized_ruin_writeoff_femto),
+    )
+
+
+def _ct_account_to_py(
+    acc: CTypesAccountStateV3, ext: CTypesAccountExtV3 | None = None
+) -> AccountStateV3Py:
     return AccountStateV3Py(
         cash_femto=acc.cash_femto.to_int(),
         receivable_femto=acc.receivable_femto.to_int(),
@@ -3214,6 +4875,18 @@ def _ct_account_to_py(acc: CTypesAccountStateV3) -> AccountStateV3Py:
         cfg_world_seed=int(acc.cfg_world_seed),
         cfg_env_id=int(acc.cfg_env_id),
         cfg_strict_depl_overflow=int(acc.cfg_strict_depl_overflow),
+        cfg_enforce_margin_and_bankruptcy=int(acc.cfg_enforce_margin_and_bankruptcy),
+        margin_mode=int(acc.margin_mode),
+        max_leverage_x=int(acc.max_leverage_x),
+        is_bankrupt=int(acc.is_bankrupt),
+        margin_call_active=int(acc.margin_call_active),
+        funding_pnl_femto=ext.funding_pnl_femto.to_int() if ext is not None else 0,
+        borrow_fees_femto=ext.borrow_fees_femto.to_int() if ext is not None else 0,
+        margin_interest_femto=ext.margin_interest_femto.to_int() if ext is not None else 0,
+        div_cash_femto=ext.div_cash_femto.to_int() if ext is not None else 0,
+        realized_ruin_writeoff_femto=(
+            ext.realized_ruin_writeoff_femto.to_int() if ext is not None else 0
+        ),
     )
 
 
@@ -3409,6 +5082,21 @@ class V15NativeWorldSimBridge:
             ct.POINTER(CTypesTradeOutputV3),
         ]
         self.lib.v15_step_world_v3.restype = ct.c_int32
+
+        self.lib.v15_step_world_v3_ex.argtypes = [
+            ct.POINTER(CTypesStepConfigV3),
+            ct.POINTER(CTypesAssetStateV3),
+            ct.POINTER(CTypesBarInputV3),
+            ct.POINTER(ct.c_int64),
+            ct.POINTER(CTypesAccountStateV3),
+            ct.POINTER(CTypesAccountExtV3),
+            ct.POINTER(CTypesFlatBookL2),
+            ct.POINTER(CTypesAssetStateV3),
+            ct.POINTER(CTypesAccountStateV3),
+            ct.POINTER(CTypesAccountExtV3),
+            ct.POINTER(CTypesTradeOutputV3),
+        ]
+        self.lib.v15_step_world_v3_ex.restype = ct.c_int32
 
         self.lib.v15_sha256_state_digest.argtypes = [
             ct.c_uint32,
@@ -3723,20 +5411,30 @@ class V15NativeWorldSimBridge:
             strict_depl_overflow=_check_u8_flag(
                 cfg.strict_depl_overflow, "cfg.strict_depl_overflow"
             ),
+            enforce_margin_and_bankruptcy=_check_u8_flag(
+                cfg.enforce_margin_and_bankruptcy, "cfg.enforce_margin_and_bankruptcy"
+            ),
+            margin_mode=_check_u8(cfg.margin_mode, "cfg.margin_mode"),
+            max_leverage_x=_check_u8(cfg.max_leverage_x, "cfg.max_leverage_x"),
         )
         c_prev = (CTypesAssetStateV3 * n)(*(_py_asset_to_ct(a) for a in prev_assets))
         c_bars = (CTypesBarInputV3 * n)(*(_py_bar_to_ct(b) for b in bars))
+        c_low_px = (ct.c_int64 * n)(*(_check_i64(b.low_px_i64, "bar.low_px_i64") for b in bars))
         c_prev_acc = _py_account_to_ct(prev_account)
+        c_prev_ext = _py_account_ext_to_ct(prev_account)
         c_next = (CTypesAssetStateV3 * n)()
         c_next_acc = CTypesAccountStateV3()
+        c_next_ext = CTypesAccountExtV3()
         c_trades = (CTypesTradeOutputV3 * n)()
 
         _assert_aligned_ptr(c_cfg, 8, "CTypesStepConfigV3")
         _assert_aligned_ptr(c_prev, 8, "CTypesAssetStateV3[prev]")
         _assert_aligned_ptr(c_bars, 8, "CTypesBarInputV3")
         _assert_aligned_ptr(c_prev_acc, 8, "CTypesAccountStateV3[prev]")
+        _assert_aligned_ptr(c_prev_ext, 8, "CTypesAccountExtV3[prev]")
         _assert_aligned_ptr(c_next, 8, "CTypesAssetStateV3[next]")
         _assert_aligned_ptr(c_next_acc, 8, "CTypesAccountStateV3[next]")
+        _assert_aligned_ptr(c_next_ext, 8, "CTypesAccountExtV3[next]")
         _assert_aligned_ptr(c_trades, 8, "CTypesTradeOutputV3")
 
         c_books_ptr = None
@@ -3747,14 +5445,17 @@ class V15NativeWorldSimBridge:
             c_books_ptr = c_books
 
         st = int(
-            self.lib.v15_step_world_v3(
+            self.lib.v15_step_world_v3_ex(
                 ct.byref(c_cfg),
                 c_prev,
                 c_bars,
+                c_low_px,
                 ct.byref(c_prev_acc),
+                ct.byref(c_prev_ext),
                 c_books_ptr,
                 c_next,
                 ct.byref(c_next_acc),
+                ct.byref(c_next_ext),
                 c_trades,
             )
         )
@@ -3774,7 +5475,7 @@ class V15NativeWorldSimBridge:
         return (
             st,
             [_ct_asset_to_py(c_next[i]) for i in range(n)],
-            _ct_account_to_py(c_next_acc),
+            _ct_account_to_py(c_next_acc, c_next_ext),
             [_ct_trade_to_py(c_trades[i]) for i in range(n)],
             digest_bytes,
         )

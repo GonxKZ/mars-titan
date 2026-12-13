@@ -27,12 +27,15 @@ from mars_titan.v15.contracts.types import _fmt_safe_int
 from mars_titan.v15.stats.certification_v15 import StatCertificationEngineV15
 from mars_titan.v15.stats.purged_scaler_v15 import _safe_std_fp64
 
+from .double_entry_ledger import DoubleEntryAccountingVerifier
 from .exact_math_py import (
     FEMTO_SCALE,
     LN2_Q32,
     PRICE_TICK_SCALE,
     Q32_ONE,
     QTY_MICRO_SCALE,
+    V15_MARGIN_AUTO,
+    V15_MARGIN_CRYPTO_PERP,
     V15_SIM_OK,
     AccountStateV3Py,
     AssetStateV3Py,
@@ -109,6 +112,18 @@ class WorldStepReceipt:
     gross_exposure_notional_femto: int
     net_exposure_notional_femto: int
 
+    @property
+    def state_sha256(self) -> str:
+        return self.step_sha256
+
+    @property
+    def cash_end_femto(self) -> int:
+        return int(self.account.cash_femto)
+
+    @property
+    def nav_end_femto(self) -> int:
+        return int(self.account.nav_femto)
+
 
 @dataclass
 class WorldStepperConfig:
@@ -121,6 +136,10 @@ class WorldStepperConfig:
     strict_depl_overflow: bool = False
     backend: Literal["cpp", "python", "verify_parity"] = "cpp"
     pnl_horizons: tuple[int, ...] = (1, 5, 21, 63, 252)
+    enforce_margin_and_bankruptcy: bool = True
+    margin_mode: int = V15_MARGIN_AUTO
+    max_leverage_x: int = 0
+    verify_double_entry: bool = False
 
 
 @dataclass
@@ -229,6 +248,24 @@ class WorldStepperV3:
                 f"4B-P1-2 strict_depl_overflow must be bool or 0/1, got "
                 f"{config.strict_depl_overflow!r}"
             )
+        if config is not None:
+            if not (
+                isinstance(config.enforce_margin_and_bankruptcy, bool)
+                or (
+                    isinstance(config.enforce_margin_and_bankruptcy, int)
+                    and config.enforce_margin_and_bankruptcy in (0, 1)
+                )
+            ):
+                raise ValueError(
+                    f"enforce_margin_and_bankruptcy must be bool or 0/1, got "
+                    f"{config.enforce_margin_and_bankruptcy!r}"
+                )
+            mm = _require_strict_int(config.margin_mode, "config.margin_mode")
+            if not (0 <= mm <= V15_MARGIN_CRYPTO_PERP):
+                raise ValueError(f"config.margin_mode must be in 0..4, got {mm}")
+            ml = _require_strict_int(config.max_leverage_x, "config.max_leverage_x")
+            if not (0 <= ml <= 125):
+                raise ValueError(f"config.max_leverage_x must be in 0..125, got {ml}")
         if initial_account is not None:
             for flg_name, flg_val in (
                 ("has_committed_avail_ts", initial_account.has_committed_avail_ts),
@@ -255,6 +292,14 @@ class WorldStepperV3:
                     if config is not None
                     else WorldStepperConfig().pnl_horizons
                 ),
+                enforce_margin_and_bankruptcy=bool(
+                    initial_account.cfg_enforce_margin_and_bankruptcy
+                ),
+                margin_mode=int(initial_account.margin_mode),
+                max_leverage_x=int(initial_account.max_leverage_x),
+                verify_double_entry=(
+                    bool(config.verify_double_entry) if config is not None else False
+                ),
             )
             if config is not None:
                 mismatches = []
@@ -266,10 +311,13 @@ class WorldStepperV3:
                     "ow_lambda_trans_q32",
                     "ow_lambda_perm_q32",
                     "strict_depl_overflow",
+                    "enforce_margin_and_bankruptcy",
+                    "margin_mode",
+                    "max_leverage_x",
                 ):
                     lhs = getattr(config, fname)
                     rhs = getattr(committed_cfg, fname)
-                    if fname == "strict_depl_overflow":
+                    if fname in ("strict_depl_overflow", "enforce_margin_and_bankruptcy"):
                         lhs = bool(lhs)
                     if lhs != rhs:
                         mismatches.append(f"{fname}: config={lhs!r} != committed={rhs!r}")
@@ -383,10 +431,29 @@ class WorldStepperV3:
         self._bridge: V15NativeWorldSimBridge | None = bridge
         if self.config.backend in ("cpp", "verify_parity") and self._bridge is None:
             self._bridge = V15NativeWorldSimBridge()
+        self._double_entry_verifier: DoubleEntryAccountingVerifier | None = (
+            DoubleEntryAccountingVerifier(
+                self.account.cash_femto,
+                self.assets,
+                opening_marks,
+                initial_receivable_femto=self.account.receivable_femto,
+                initial_fees_femto=self.account.fees_femto,
+                initial_funding_pnl_femto=self.account.funding_pnl_femto,
+                initial_div_cash_femto=self.account.div_cash_femto,
+                initial_ruin_writeoff_femto=self.account.realized_ruin_writeoff_femto,
+                margin_mode=int(self.config.margin_mode),
+            )
+            if self.config.verify_double_entry
+            else None
+        )
 
     @property
     def n_assets(self) -> int:
         return len(self.assets)
+
+    @property
+    def double_entry_verifier(self) -> DoubleEntryAccountingVerifier | None:
+        return self._double_entry_verifier
 
     def trajectory_sha256_hex(self) -> str:
         return self._traj_hasher.copy().hexdigest()
@@ -482,6 +549,9 @@ class WorldStepperV3:
             ow_lambda_trans_q32=self.config.ow_lambda_trans_q32,
             ow_lambda_perm_q32=self.config.ow_lambda_perm_q32,
             strict_depl_overflow=1 if self.config.strict_depl_overflow else 0,
+            enforce_margin_and_bankruptcy=1 if self.config.enforce_margin_and_bankruptcy else 0,
+            margin_mode=int(self.config.margin_mode),
+            max_leverage_x=int(self.config.max_leverage_x),
         )
 
         if self.config.backend == "python":
@@ -544,6 +614,10 @@ class WorldStepperV3:
                 gross_femto += abs(val)
                 net_femto += val
 
+        if self._double_entry_verifier is not None:
+            self._double_entry_verifier.verify_step(
+                self.assets, bars, next_assets, next_acc, trades
+            )
         self.assets = next_assets
         self.account = next_acc
         self.last_decision_ts_ns = decision_ts_ns

@@ -50,6 +50,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import sys
 import tempfile
 import time
@@ -1362,7 +1363,13 @@ def _assert_pre2024_and_fm8(
         else (int(raw_sp_h) if isinstance(raw_sp_h, int) and not isinstance(raw_sp_h, bool) else 0)
     )
     max_day = 0
+    split_windows: list[tuple[str, int, int, int, int | None, int | None]] = []
     for split_name in ("train", "val", "cal", "eval"):
+        sp_min_day: int | None = None
+        sp_max_day: int | None = None
+        sp_max_mat_day: int | None = None
+        sp_min_dec_ns: int | None = None
+        sp_max_mat_ns: int | None = None
         for sess in splits.get(split_name, []):
             has_day = False
             sess_day: int | None = None
@@ -1404,8 +1411,183 @@ def _assert_pre2024_and_fm8(
                     f"SEAL VIOLATION in {split_name}: day_int={sess_day} + "
                     f"label_horizon_days={sess_h} >= {PRE_2024_DAY_LIMIT}"
                 )
+            sess_mat_day = sess_day + max(0, sess_h)
+            if m_ns is not None:
+                m_ns_int = int(m_ns.item()) if isinstance(m_ns, torch.Tensor) else int(m_ns)
+                sp_max_mat_ns = m_ns_int if sp_max_mat_ns is None else max(sp_max_mat_ns, m_ns_int)
+                sess_mat_day = max(sess_mat_day, m_ns_int // 86_400_000_000_000)
+            if d_ns is not None:
+                d_ns_int = int(d_ns.item()) if isinstance(d_ns, torch.Tensor) else int(d_ns)
+                sp_min_dec_ns = d_ns_int if sp_min_dec_ns is None else min(sp_min_dec_ns, d_ns_int)
+            sp_min_day = sess_day if sp_min_day is None else min(sp_min_day, sess_day)
+            sp_max_day = sess_day if sp_max_day is None else max(sp_max_day, sess_day)
+            sp_max_mat_day = (
+                sess_mat_day if sp_max_mat_day is None else max(sp_max_mat_day, sess_mat_day)
+            )
             max_day = max(max_day, sess_day)
+        if sp_min_day is not None and sp_max_day is not None and sp_max_mat_day is not None:
+            split_windows.append(
+                (split_name, sp_min_day, sp_max_day, sp_max_mat_day, sp_min_dec_ns, sp_max_mat_ns)
+            )
+
+    # D04: Fail-closed inter-split chronological disjointness & label-maturity purge check
+    for (p_name, _p_min, p_max, p_mat, _p_dec_ns, p_mat_ns), (
+        c_name,
+        c_min,
+        _c_max,
+        _c_mat,
+        c_dec_ns,
+        _c_mat_ns,
+    ) in zip(split_windows, split_windows[1:], strict=False):
+        if p_max >= c_min:
+            raise RuntimeError(
+                f"SPLIT_OVERLAP_VIOLATION: {p_name} max_day={p_max} >= {c_name} min_day={c_min}"
+            )
+        if p_mat > c_min:
+            raise RuntimeError(
+                f"SPLIT_PURGE_VIOLATION: {p_name} max_matured_day={p_mat} "
+                f"> {c_name} min_day={c_min}"
+            )
+        if p_mat_ns is not None and c_dec_ns is not None and p_mat_ns > c_dec_ns:
+            raise RuntimeError(
+                f"SPLIT_PURGE_NS_VIOLATION: {p_name} max_matured_ts_ns={p_mat_ns} "
+                f"> {c_name} min_decision_ts_ns={c_dec_ns}"
+            )
     return max_day
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _atomic_torch_save_with_sha256(payload: Any, target_path: Path) -> str:
+    """Atomically persist a torch checkpoint via tmp + fsync + os.replace + `.sha256` sidecar."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_name(f".{target_path.name}.tmp.{os.getpid()}")
+    with open(tmp_path, "wb") as fh:
+        torch.save(payload, fh)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, target_path)
+    digest = _sha256_file(target_path)
+    sha_path = target_path.with_name(f"{target_path.name}.sha256")
+    sha_tmp = target_path.with_name(f".{target_path.name}.sha256.tmp.{os.getpid()}")
+    with open(sha_tmp, "w", encoding="utf-8") as fh_sha:
+        fh_sha.write(f"{digest}  {target_path.name}\n")
+        fh_sha.flush()
+        os.fsync(fh_sha.fileno())
+    os.replace(sha_tmp, sha_path)
+    return digest
+
+
+def _safe_torch_load(
+    path: Path,
+    *,
+    map_location: str = "cpu",
+    verify_sha256: bool = True,
+    allow_missing_sha256: bool = False,
+    allow_unsafe_legacy_pickle: bool = False,
+) -> Any:
+    """S01 safe torch.load (`weights_only=True` default + fail-closed `.sha256` sidecar check)."""
+    p = Path(path)
+    if verify_sha256:
+        sha_path = p.with_name(f"{p.name}.sha256")
+        if not sha_path.is_file():
+            if not allow_missing_sha256:
+                raise RuntimeError(
+                    f"CHECKPOINT_SHA256_MISSING on {p}: required sidecar {sha_path} not found"
+                )
+        else:
+            raw_line = sha_path.read_text(encoding="utf-8").strip().split()
+            expected = raw_line[0].lower() if raw_line else ""
+            actual = _sha256_file(p).lower()
+            if not expected or actual != expected:
+                raise RuntimeError(
+                    f"CHECKPOINT_SHA256_MISMATCH on {p}: expected={expected!r}, actual={actual!r}"
+                )
+    if allow_unsafe_legacy_pickle:
+        return torch.load(p, map_location=map_location, weights_only=False)
+    return torch.load(p, map_location=map_location, weights_only=True)
+
+
+def _pack_np_rng_primitive(state: tuple[Any, ...]) -> list[Any]:
+    """Convert `np.random.get_state()` to `weights_only=True`-safe primitives/tensors."""
+    return [
+        str(state[0]),
+        torch.from_numpy(np.asarray(state[1], dtype=np.uint32).astype(np.int64).copy()),
+        int(state[2]),
+        int(state[3]),
+        float(state[4]),
+    ]
+
+
+def _unpack_np_rng_primitive(packed: Sequence[Any]) -> tuple[Any, ...]:
+    if not isinstance(packed, (list, tuple)) or len(packed) != 5:
+        raise ValueError("Invalid numpy_rng_state format in checkpoint")
+    arr_raw = packed[1]
+    if isinstance(arr_raw, torch.Tensor):
+        key_arr = arr_raw.detach().cpu().numpy().astype(np.uint32)
+    else:
+        key_arr = np.asarray(arr_raw, dtype=np.uint32)
+    return (str(packed[0]), key_arr, int(packed[2]), int(packed[3]), float(packed[4]))
+
+
+def _pack_py_rng_primitive(state: tuple[Any, ...]) -> list[Any]:
+    """Convert `random.getstate()` to `weights_only=True`-safe primitives."""
+    return [
+        int(state[0]),
+        [int(x) for x in state[1]],
+        None if state[2] is None else float(state[2]),
+    ]
+
+
+def _unpack_py_rng_primitive(packed: Sequence[Any]) -> tuple[Any, ...]:
+    if not isinstance(packed, (list, tuple)) or len(packed) != 3:
+        raise ValueError("Invalid python_rng_state format in checkpoint")
+    return (
+        int(packed[0]),
+        tuple(int(x) for x in packed[1]),
+        None if packed[2] is None else float(packed[2]),
+    )
+
+
+def _build_causal_decision_horizon_mask(
+    batch: Mapping[str, Any],
+    *,
+    n_horizons: int = 6,
+    device: torch.device,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """D02: Strictly causal decision-time horizon mask (ZERO target_returns peek)."""
+    explicit = batch.get("decision_horizon_mask")
+    if isinstance(explicit, torch.Tensor):
+        if explicit.ndim == 1 and int(explicit.shape[0]) == int(n_horizons):
+            return explicit.to(device=device, dtype=dtype)
+        if explicit.ndim == 2 and int(explicit.shape[1]) == int(n_horizons):
+            return (explicit.to(device=device, dtype=dtype) > 0.5).any(dim=0).to(dtype=dtype)
+    return torch.ones((int(n_horizons),), device=device, dtype=dtype)
+
+
+def _resolve_causal_asset_valid_mask(
+    batch: Mapping[str, Any],
+    hidden_t: torch.Tensor,
+    fm8_t: torch.Tensor | None,
+) -> torch.Tensor:
+    """Derive per-asset causal validity mask ONLY from decision-time inputs (NEVER target masks)."""
+    n_a = int(hidden_t.shape[0])
+    dev_h = hidden_t.device
+    vm = torch.isfinite(hidden_t).all(dim=-1)
+    if fm8_t is not None and int(fm8_t.numel()) == n_a:
+        vm = vm & (fm8_t.reshape(n_a).to(device=dev_h) >= 0)
+    for k_mask in ("is_investable_liq", "investable_mask", "asset_valid_mask", "valid_mask"):
+        raw_m = batch.get(k_mask)
+        if isinstance(raw_m, torch.Tensor) and int(raw_m.numel()) == n_a:
+            vm = vm & raw_m.reshape(n_a).to(device=dev_h, dtype=torch.bool)
+    return vm
 
 
 def _validate_cached_npz_pre2024(npz_path: Path) -> int:
@@ -1556,7 +1738,9 @@ def load_regime_splits_ro(
     for tier, pt_path in candidates:
         if not pt_path.is_file():
             continue
-        sp = torch.load(pt_path, map_location="cpu", weights_only=False)
+        sp = _safe_torch_load(
+            pt_path, map_location="cpu", verify_sha256=True, allow_missing_sha256=True
+        )
         _assert_pre2024_and_fm8(sp, expected_market)
         if max_train_sessions > 0 and len(sp["train"]) > int(max_train_sessions):
             sp["train"] = sp["train"][-int(max_train_sessions) :]
@@ -2209,12 +2393,18 @@ def build_synthetic_regime_splits(
         age[:, 1] = rng.uniform(1.0, 60.0, size=n_assets).astype(np.float32)
         age[:, 3] = rng.uniform(0.0, 10.0, size=n_assets).astype(np.float32)
 
-        # Mild, clean synthetic signal (no leakage, realistic Sharpe/IC scale)
+        # Mild, clean synthetic signal with independent multi-horizon innovations (no y1*sqrt(h)!)
         sig = 0.0020 * px[:, 0] - 0.0015 * ph[:, 0] + 0.0012 * nw[:, 0] * mm[:, 3]
         y1 = sig + rng.normal(0.0, 0.015, size=n_assets)
-        y6 = np.stack([y1 * math.sqrt(float(h)) for h in (1, 5, 10, 21, 42, 63)], axis=-1).astype(
-            np.float32
-        )
+        y_cols = [y1]
+        prev_h = 1
+        acc_y = y1.copy()
+        for h_day in (5, 10, 21, 42, 63):
+            dh = h_day - prev_h
+            acc_y = acc_y + rng.normal(0.0, 0.015 * math.sqrt(float(dh)), size=n_assets)
+            y_cols.append(acc_y.copy())
+            prev_h = h_day
+        y6 = np.stack(y_cols, axis=-1).astype(np.float32)
         all_sessions.append(
             {
                 "day_int": torch.tensor(start_day + t, dtype=torch.int64),
@@ -3022,7 +3212,7 @@ def load_crypto_pretrain_backbone_fm8_isolated(
     if not p.is_file():
         raise FileNotFoundError(f"Crypto pretrain checkpoint not found: {p}")
 
-    raw = torch.load(p, map_location="cpu", weights_only=False)
+    raw = _safe_torch_load(p, map_location="cpu", verify_sha256=True, allow_missing_sha256=True)
     if isinstance(raw, Mapping):
         src_mkt = str(raw.get("market", "CRYPTO")).strip().upper()
         sd_src = raw.get("model_state_dict") or raw.get("state_dict") or raw
@@ -4294,7 +4484,12 @@ def _compute_phd_observability(
     if rep_six_dim is not None:
         d6 = rep_six_dim.get("dim6_economics", {})
         obs["sortino_1x"] = round(float(d6.get("sortino_1x", 0.0)), 3)
-        obs["calmar_1x"] = round(float(d6.get("calmar_1x", 0.0)), 3)
+        raw_calmar = d6.get("calmar_1x")
+        obs["calmar_1x"] = (
+            round(float(raw_calmar), 3)
+            if (raw_calmar is not None and math.isfinite(float(raw_calmar)))
+            else None
+        )
         raw_cvar = d6.get("cvar_95_1x", d6.get("cvar_95"))
         if raw_cvar is not None and math.isfinite(float(raw_cvar)):
             obs["cvar_95_1x"] = round(float(raw_cvar), 5)
@@ -4329,7 +4524,6 @@ def _eval_split_and_collect_arrays(
         _safe_session_rank_ic,
         reset_episodic_buffers,
     )
-    from mars_titan.models.mmarrs.granular_heads import infer_horizon_mask
 
     model.eval()
     reset_episodic_buffers(model)
@@ -4338,6 +4532,9 @@ def _eval_split_and_collect_arrays(
     state = None
 
     preds_l: list[np.ndarray] = []
+    rl_weights_l: list[np.ndarray] = []
+    has_rl_weights = False
+    prev_rl_w_by_aid: dict[int, float] = {}
     y_l: list[np.ndarray] = []
     tv_l: list[np.ndarray] = []
     inv_l: list[np.ndarray] = []
@@ -4381,17 +4578,18 @@ def _eval_split_and_collect_arrays(
             if featurizer is not None:
                 b = featurize_batch_preserving_slot_masks(featurizer, b)
             y_ret = b["target_returns"]
-            inferred_hm = infer_horizon_mask(y_ret, 6)
-            raw_hm = b.get("horizon_mask")
-            if isinstance(raw_hm, torch.Tensor) and raw_hm.shape == inferred_hm.shape:
-                causal_hm = (
-                    raw_hm.to(device=inferred_hm.device, dtype=inferred_hm.dtype) * inferred_hm
-                )
-            else:
-                causal_hm = inferred_hm
-            # P0-1: NEVER leak t+1 target_returns or target_valid_mask into eval _forward_model()!
-            b_fwd = {k: v for k, v in b.items() if k not in ("target_valid_mask", "target_returns")}
-            b_fwd["horizon_mask"] = causal_hm
+            # D02 strict causal/scoring split: NEVER peek at `y_ret` or retrospective `horizon_mask`
+            # when building `b_fwd["horizon_mask"]` — inference sees ONLY decision-time inputs.
+            decision_hm = _build_causal_decision_horizon_mask(
+                b, n_horizons=6, device=y_ret.device, dtype=torch.float32
+            )
+            # P0-1: NEVER leak t+1 target_returns, target_valid_mask, or retrospective horizon_mask!
+            b_fwd = {
+                k: v
+                for k, v in b.items()
+                if k not in ("target_valid_mask", "target_returns", "horizon_mask")
+            }
+            b_fwd["horizon_mask"] = decision_hm
             out = _forward_model(model, b_fwd, state)
             _tb_ev = getattr(model, "v15_tierb_organ", None)
             if _tb_ev is not None:
@@ -4405,11 +4603,12 @@ def _eval_split_and_collect_arrays(
                 ):
                     _raw_ev = b_fwd.get("x_num")
                     _fm8_ev = _resolve_session_fm8_tensor(b_fwd, int(_fh_ev.shape[0]))
+                    _vm_ev = _resolve_causal_asset_valid_mask(b_fwd, _fh_ev, _fm8_ev)
                     _fh_enr_ev, _ = _tb_ev.enrich_hidden(
                         _fh_ev.float(),
                         raw_features=_raw_ev if isinstance(_raw_ev, torch.Tensor) else None,
                         fm8_partition_id=_fm8_ev,
-                        valid_mask=None,
+                        valid_mask=_vm_ev,
                     )
                     out["final_hidden"] = _fh_enr_ev
                     _cg_ev = getattr(model, "_v15_eval_graph_runner", None)
@@ -4434,11 +4633,15 @@ def _eval_split_and_collect_arrays(
                     and _al_et.ndim == 2
                 ):
                     _fm8_et = _resolve_session_fm8_tensor(b_fwd, int(_fh_et.shape[0]))
-                    _fh_et_out, _ = _et_ev(_fh_et.float(), fm8_partition_id=_fm8_et)
+                    _vm_et = _resolve_causal_asset_valid_mask(b_fwd, _fh_et, _fm8_et)
+                    _fh_et_out, _ = _et_ev(
+                        _fh_et.float(), fm8_partition_id=_fm8_et, valid_mask=_vm_et
+                    )
                     out["final_hidden"] = _fh_et_out
                     out["alpha"] = _et_ev.refine_alpha(_al_et.float(), _fh_et.float(), _fh_et_out)
             alpha = out["alpha"].detach().float()
             _ov_ev = getattr(model, "v15_posttrain_overlay", None)
+            _w_exec_np: np.ndarray | None = None
             if _ov_ev is not None and alpha.ndim >= 1 and int(alpha.shape[0]) >= 2:
                 _a0_ov = alpha[:, 0] if alpha.ndim == 2 else alpha.reshape(-1)
                 _v_raw_ov = out.get("vol_pred")
@@ -4459,13 +4662,34 @@ def _eval_split_and_collect_arrays(
                 _wb_ov = _wb_ov / _wb_ov.abs().sum().clamp_min(1e-8)
                 _az_ov = (_a0_ov - _a0_ov.mean()) / _a0_ov.std().clamp_min(1e-6)
                 _vz_ov = (_v0_ov - _v0_ov.mean()) / _v0_ov.std().clamp_min(1e-6)
-                _wp_ov = torch.zeros_like(_wb_ov)
-                _w_exec_ov, _ = _ov_ev(_wb_ov, _az_ov, _vz_ov, _wp_ov, noise=None)
-                alpha = alpha.clone()
-                if alpha.ndim == 2:
-                    alpha[:, 0] = _w_exec_ov.to(dtype=alpha.dtype)
+                # Track stateful closed-loop w_prev by asset_id (NEVER overwrite alpha[:,0]!)
+                _aid_ov_cpu = s_cpu.get("asset_ids")
+                if isinstance(_aid_ov_cpu, torch.Tensor) and int(_aid_ov_cpu.numel()) == int(
+                    _wb_ov.shape[0]
+                ):
+                    _aid_keys_ov = [int(x) for x in _aid_ov_cpu.detach().cpu().reshape(-1).tolist()]
+                    _wp_ov = torch.tensor(
+                        [prev_rl_w_by_aid.get(k, 0.0) for k in _aid_keys_ov],
+                        device=_wb_ov.device,
+                        dtype=_wb_ov.dtype,
+                    )
                 else:
-                    alpha = _w_exec_ov.to(dtype=alpha.dtype)
+                    _aid_keys_ov = None
+                    _wp_ov = torch.zeros_like(_wb_ov)
+                _w_exec_ov, _ = _ov_ev(_wb_ov, _az_ov, _vz_ov, _wp_ov, noise=None)
+                _w_exec_np = (
+                    torch.nan_to_num(_w_exec_ov.detach().float(), nan=0.0, posinf=0.0, neginf=0.0)
+                    .cpu()
+                    .numpy()
+                    .astype(np.float32)
+                )
+                if _aid_keys_ov is not None:
+                    prev_rl_w_by_aid = {
+                        k: float(wv)
+                        for k, wv in zip(_aid_keys_ov, _w_exec_np.tolist(), strict=True)
+                    }
+                has_rl_weights = True
+                out["rl_weights"] = _w_exec_ov.detach().float()
             p0 = alpha[:, 0] if alpha.ndim == 2 else alpha
             nan_count_t = nan_count_t + (~torch.isfinite(p0)).sum()
             p_clean = torch.nan_to_num(p0, nan=0.0, posinf=0.0, neginf=0.0)
@@ -4501,6 +4725,9 @@ def _eval_split_and_collect_arrays(
             )
             y_np_clean = np.where(tv_np, y_np, np.float32(0.0)).astype(np.float32)
             preds_l.append(p_np)
+            rl_weights_l.append(
+                _w_exec_np if _w_exec_np is not None else np.zeros(n_i, dtype=np.float32)
+            )
             y_l.append(y_np_clean)
             tv_l.append(tv_np)
             inv_l.append(inv_np)
@@ -4734,7 +4961,7 @@ def _eval_split_and_collect_arrays(
         gauge_metric_cond=_drain_finite_mean(gauge_cond_t),
     )
     if collect_arrays and preds_l:
-        result["split_arrays"] = dict(
+        split_arr_dict: dict[str, Any] = dict(
             pred=pred_all,
             y=y_all,
             raw_nan_count=nan_count,
@@ -4755,6 +4982,9 @@ def _eval_split_and_collect_arrays(
             investable=inv_all,
             is_crypto=is_crypto_all,
         )
+        if has_rl_weights and rl_weights_l:
+            split_arr_dict["rl_weights"] = np.concatenate(rl_weights_l, axis=0)
+        result["split_arrays"] = split_arr_dict
 
     if full_six_dim and preds_l:
         q_cat = np.concatenate(q_l, axis=0)
@@ -4762,11 +4992,16 @@ def _eval_split_and_collect_arrays(
         vol_cat = np.concatenate(vol_l, axis=0)
         adv_cat = np.concatenate(adv_l, axis=0)
         aid_cat = np.concatenate(aid_l, axis=0)
+        day_cat = np.concatenate(day_l, axis=0)
+        rl_w_cat = (
+            np.concatenate(rl_weights_l, axis=0) if (has_rl_weights and rl_weights_l) else None
+        )
         # P0-1: score ONLY target_valid rows in 6-dim & PhD observability (never fake y=0.0!)
         if bool(tv_all.all()):
             y_ev, pred_ev, q_ev = y_all, pred_all, q_cat
-            exp_ev, vol_ev, adv_ev, aid_ev = exp_cat, vol_cat, adv_cat, aid_cat
+            exp_ev, vol_ev, adv_ev, aid_ev, day_ev = exp_cat, vol_cat, adv_cat, aid_cat, day_cat
             inv_ev, ic_ev = inv_all, is_crypto_all
+            rl_w_ev = rl_w_cat
             bounds_ev = bounds_l
         else:
             sel_parts: list[np.ndarray] = []
@@ -4787,14 +5022,19 @@ def _eval_split_and_collect_arrays(
                 vol_ev = vol_cat[sel_idx]
                 adv_ev = adv_cat[sel_idx]
                 aid_ev = aid_cat[sel_idx]
+                day_ev = day_cat[sel_idx]
                 inv_ev = inv_all[sel_idx]
                 ic_ev = is_crypto_all[sel_idx]
+                rl_w_ev = None if rl_w_cat is None else rl_w_cat[sel_idx]
             else:
                 y_ev, pred_ev, q_ev = y_all[:0], pred_all[:0], q_cat[:0]
                 exp_ev, vol_ev, adv_ev, aid_ev = exp_cat[:0], vol_cat[:0], adv_cat[:0], aid_cat[:0]
+                day_ev = day_cat[:0]
                 inv_ev, ic_ev = inv_all[:0], is_crypto_all[:0]
+                rl_w_ev = None if rl_w_cat is None else rl_w_cat[:0]
                 bounds_ev = []
         from mars_titan.evaluation.granular_evaluator import get_market_cost_profile
+        from mars_titan.v15.tier_b.metrics_45_autosize_audit import V15Canonical45MetricsEngine
 
         mkt_u = str(market).strip().upper()
         eval_mkt: Literal["US", "CN", "CRYPTO"] = (
@@ -4812,16 +5052,42 @@ def _eval_split_and_collect_arrays(
                 volatility=vol_ev,
                 liquidity=adv_ev,
                 asset_ids=aid_ev,
+                portfolio_weights=rl_w_ev,
                 market=eval_mkt,
                 periods_per_year=eff_ppy,
                 spread_bps=float(prof["spread_bps"]),
                 impact_eta=float(prof["impact_eta"]),
                 aum_musd=float(prof["aum_musd"]),
+                day=day_ev,
                 is_crypto=ic_ev if bool(np.any(ic_ev)) else None,
                 investable=inv_ev if not bool(np.all(inv_ev)) else None,
                 n_trials=max(1, int(n_trials)),
                 trial_sharpes=None,
             )
+            # METRIC-01: Authoritative 45-metric evaluation via V15Canonical45MetricsEngine
+            _m45_engine = V15Canonical45MetricsEngine(
+                use_dated_exchange_costs=True, enforce_mode_a_seal=True
+            )
+            _m45_recs = _m45_engine.evaluate_panel(
+                pred=pred_ev.astype(np.float64),
+                y=y_ev.astype(np.float64),
+                bounds=bounds_ev,
+                aid=aid_ev.astype(np.int64),
+                market=eval_mkt,
+                vol=vol_ev.astype(np.float64),
+                adv=adv_ev.astype(np.float64),
+                exp=exp_ev.astype(np.float64),
+                q=q_ev.astype(np.float64),
+                quantile_levels=taus_9,
+                day=day_ev.astype(np.int64),
+                is_crypto=ic_ev if bool(np.any(ic_ev)) else None,
+                investable=inv_ev if not bool(np.all(inv_ev)) else None,
+                weights=None if rl_w_ev is None else rl_w_ev.astype(np.float64),
+            )
+            result["canonical_45_metrics"] = {
+                k_m: {"value": rec.value, "na_reason": rec.na_reason, "n_obs": rec.n_obs}
+                for k_m, rec in _m45_recs.items()
+            }
             d1, d2, d4, d6 = (
                 rep["dim1_value"],
                 rep["dim2_ranking"],
@@ -4935,6 +5201,7 @@ def save_canonical_20key_npz(
             ("z_noise_energy", f"{pref}_z_noise_energy"),
             ("gate_weight", f"{pref}_gate_weight"),
             ("prob_up", f"{pref}_prob_up"),
+            ("rl_weights", f"{pref}_rl_weights"),
         ):
             if opt_k in arr_map:
                 payload[out_k] = np.nan_to_num(
@@ -6204,18 +6471,31 @@ def _try_resume_five_family_checkpoint(
     asam: Any,
     drop_gen: torch.Generator,
     defaults: dict[str, Any],
+    device: torch.device | None = None,
+    ignore_corrupt_checkpoint: bool = False,
+    allow_unsafe_legacy_pickle: bool = False,
 ) -> dict[str, Any] | None:
     """Validate and atomically restore a 5-family checkpoint with ZERO GPU clone backups.
 
-    Phase A loads on CPU and validates EVERY component read-only BEFORE taking any backup or
-    mutating any live object. Phase B snapshots live state strictly onto CPU (0 extra GPU VRAM)
-    and commits atomically with full rollback on error. Returning from this helper frame releases
-    all loaded checkpoint locals (`ck`, `msd`, `osd`, `_pre_*`) immediately.
+    Phase A loads on CPU (`weights_only=True` by default + `.sha256` verification) and validates
+    EVERY component read-only BEFORE mutating any live object. Fails closed on corrupt/incompatible
+    checkpoints (no silent `except Exception: return None`!).
     """
+    if not last_ckpt_p.is_file():
+        return None
     try:
-        ck = torch.load(last_ckpt_p, map_location="cpu", weights_only=False)
+        ck = _safe_torch_load(
+            last_ckpt_p,
+            map_location="cpu",
+            verify_sha256=True,
+            allow_unsafe_legacy_pickle=bool(allow_unsafe_legacy_pickle),
+        )
         if not isinstance(ck, Mapping) or str(ck.get("record_id", "")) != record_id:
-            return None
+            raise ValueError(
+                f"Checkpoint record_id mismatch in {last_ckpt_p}: "
+                f"{ck.get('record_id') if isinstance(ck, Mapping) else type(ck).__name__!r} "
+                f"!= {record_id!r}"
+            )
 
         # Phase A: strict read-only validation BEFORE any backup or live mutation!
         ck_policy_fp = ck.get("stopping_policy_fingerprint")
@@ -6341,6 +6621,32 @@ def _try_resume_five_family_checkpoint(
         ):
             raise ValueError("Invalid drop_gen_state in checkpoint")
 
+        ck_cpu_rng = ck.get("torch_cpu_rng_state")
+        ck_cuda_rng = ck.get("torch_cuda_rng_state")
+        ck_np_rng = ck.get("numpy_rng_state")
+        ck_py_rng = ck.get("python_rng_state")
+        ck_rec_state = ck.get("recurrent_state")
+        ck_ov_sd = ck.get("v15_posttrain_overlay_sd")
+        # Validate optional RNG & posttrain overlay states read-only BEFORE Phase B backups
+        _unpacked_np_rng = _unpack_np_rng_primitive(ck_np_rng) if ck_np_rng is not None else None
+        _unpacked_py_rng = _unpack_py_rng_primitive(ck_py_rng) if ck_py_rng is not None else None
+        if ck_cpu_rng is not None and (
+            not isinstance(ck_cpu_rng, torch.Tensor) or ck_cpu_rng.dtype != torch.uint8
+        ):
+            raise ValueError("Invalid torch_cpu_rng_state in checkpoint")
+        if ck_cuda_rng is not None and (
+            not isinstance(ck_cuda_rng, torch.Tensor) or ck_cuda_rng.dtype != torch.uint8
+        ):
+            raise ValueError("Invalid torch_cuda_rng_state in checkpoint")
+        if ck_ov_sd is not None:
+            if not isinstance(ck_ov_sd, Mapping) or not ck_ov_sd:
+                raise ValueError("Invalid v15_posttrain_overlay_sd in checkpoint")
+            for _ok, _ov in ck_ov_sd.items():
+                if not isinstance(_ov, torch.Tensor) or (
+                    _ov.is_floating_point() and not bool(torch.isfinite(_ov).all().item())
+                ):
+                    raise ValueError(f"Non-finite or invalid overlay tensor {_ok!r} in checkpoint")
+
         # Phase B: CPU-only rollback snapshots & `out_best_sd` clone (0 extra GPU bytes!)
         # BEFORE mutating any live object, then atomic commit with `BaseException` rollback.
         out_best_sd = (
@@ -6355,6 +6661,13 @@ def _try_resume_five_family_checkpoint(
         _pre_ema_sd = weight_ema.state_dict(to_cpu=True) if weight_ema is not None else None
         _pre_asam_sd = copy.deepcopy(asam.state_dict()) if asam is not None else None
         _pre_drop_gen_sd = drop_gen.get_state().detach().to(device="cpu", copy=True)
+        _pre_cpu_rng = torch.get_rng_state().detach().cpu().clone()
+        _pre_np_rng = np.random.get_state()
+        _pre_py_rng = random.getstate()
+        _dev_is_cuda = device is not None and device.type == "cuda" and torch.cuda.is_available()
+        _pre_cuda_rng = (
+            torch.cuda.get_rng_state(device).detach().cpu().clone() if _dev_is_cuda else None
+        )
         try:
             if soup is not None and isinstance(ck.get("soup_state"), Mapping):
                 soup.load_state_dict(ck["soup_state"])
@@ -6371,6 +6684,14 @@ def _try_resume_five_family_checkpoint(
                 asam.load_state_dict(ck_asam_sd)
             if isinstance(ck_dg_sd, torch.Tensor):
                 drop_gen.set_state(ck_dg_sd.detach().cpu())
+            if isinstance(ck_cpu_rng, torch.Tensor):
+                torch.set_rng_state(ck_cpu_rng.detach().cpu())
+            if _dev_is_cuda and isinstance(ck_cuda_rng, torch.Tensor):
+                torch.cuda.set_rng_state(ck_cuda_rng.detach().cpu(), device)
+            if _unpacked_np_rng is not None:
+                np.random.set_state(_unpacked_np_rng)
+            if _unpacked_py_rng is not None:
+                random.setstate(_unpacked_py_rng)
             # If rung guard cleared stale warmdown (or checkpoint is still pre-warmdown),
             # restore base optimizer LRs AFTER `opt.load_state_dict` so resumed steps NEVER
             # run at a decayed warmdown LR!
@@ -6393,42 +6714,124 @@ def _try_resume_five_family_checkpoint(
                 wd_step_cur=ck_wd_step_cur,
                 wd_total_steps=ck_wd_total_steps,
                 best_sd=out_best_sd,
+                recurrent_state=ck_rec_state,
+                v15_posttrain_overlay_sd=ck_ov_sd,
             )
         except BaseException as _commit_err:
-            for _rb_fn in (
-                lambda: model.load_state_dict(_pre_model_sd, strict=True),
-                lambda: opt.load_state_dict(_pre_opt_sd),
-                lambda: (
-                    conv_ctrl.load_state_dict(_pre_ctrl_sd)
-                    if (conv_ctrl is not None and _pre_ctrl_sd is not None)
-                    else None
+            _rb_errors: list[str] = []
+            for _rb_label, _rb_fn in (
+                ("model", lambda: model.load_state_dict(_pre_model_sd, strict=True)),
+                ("opt", lambda: opt.load_state_dict(_pre_opt_sd)),
+                (
+                    "conv_ctrl",
+                    lambda: (
+                        conv_ctrl.load_state_dict(_pre_ctrl_sd)
+                        if (conv_ctrl is not None and _pre_ctrl_sd is not None)
+                        else None
+                    ),
                 ),
-                lambda: (
-                    soup.load_state_dict(_pre_soup_sd)
-                    if (soup is not None and _pre_soup_sd is not None)
-                    else None
+                (
+                    "soup",
+                    lambda: (
+                        soup.load_state_dict(_pre_soup_sd)
+                        if (soup is not None and _pre_soup_sd is not None)
+                        else None
+                    ),
                 ),
-                lambda: (
-                    weight_ema.load_state_dict(_pre_ema_sd)
-                    if (weight_ema is not None and _pre_ema_sd is not None)
-                    else None
+                (
+                    "weight_ema",
+                    lambda: (
+                        weight_ema.load_state_dict(_pre_ema_sd)
+                        if (weight_ema is not None and _pre_ema_sd is not None)
+                        else None
+                    ),
                 ),
-                lambda: (
-                    asam.load_state_dict(_pre_asam_sd)
-                    if (asam is not None and _pre_asam_sd is not None)
-                    else None
+                (
+                    "asam",
+                    lambda: (
+                        asam.load_state_dict(_pre_asam_sd)
+                        if (asam is not None and _pre_asam_sd is not None)
+                        else None
+                    ),
                 ),
-                lambda: drop_gen.set_state(_pre_drop_gen_sd),
+                ("drop_gen", lambda: drop_gen.set_state(_pre_drop_gen_sd)),
+                ("cpu_rng", lambda: torch.set_rng_state(_pre_cpu_rng)),
+                (
+                    "cuda_rng",
+                    lambda: (
+                        torch.cuda.set_rng_state(_pre_cuda_rng, device)
+                        if (_dev_is_cuda and _pre_cuda_rng is not None)
+                        else None
+                    ),
+                ),
+                ("np_rng", lambda: np.random.set_state(_pre_np_rng)),
+                ("py_rng", lambda: random.setstate(_pre_py_rng)),
             ):
                 try:
                     _rb_fn()
-                except BaseException:
-                    pass
+                except BaseException as _rb_exc:
+                    _rb_errors.append(f"{_rb_label}: {_rb_exc!r}")
+            if _rb_errors:
+                raise RuntimeError(
+                    f"Atomic checkpoint rollback failed after {_commit_err!r}: {_rb_errors}"
+                ) from _commit_err
             if not isinstance(_commit_err, Exception):
                 raise
+            if ignore_corrupt_checkpoint:
+                return None
+            raise RuntimeError(
+                f"Corrupt or incompatible checkpoint commit on {last_ckpt_p}: {_commit_err}"
+            ) from _commit_err
+    except Exception as _load_err:
+        if ignore_corrupt_checkpoint:
             return None
-    except Exception:
-        return None
+        raise RuntimeError(
+            f"Fail-closed checkpoint load error on {last_ckpt_p}: {_load_err}"
+        ) from _load_err
+
+
+def _resolve_v15_family_id_for_spec(spec: SuperChampionSpec) -> str:
+    """Resolve canonical V15 family ID ('F1'..'F5') via adapter_registry (fail-closed)."""
+    from mars_titan.v15.families.adapter_registry import resolve_family_id
+
+    if spec.kind in ("f5", "omni"):
+        return "F5"
+    return resolve_family_id(str(spec.family))
+
+
+def _resolve_effective_posttrain_mode(
+    v15_fam_id: str,
+    *,
+    enabled: bool,
+    mode: Literal["off", "sft", "rl", "sft_rl"],
+) -> Literal["off", "sft", "rl", "sft_rl"]:
+    """Canonical Stage-4 policy: WorldStepperV3 RL applies strictly to F5 (incl. OMNI_5FAM)."""
+    eff_mode: Literal["off", "sft", "rl", "sft_rl"] = (
+        ("sft_rl" if mode == "off" else mode) if enabled else "off"
+    )
+    if str(v15_fam_id).strip().upper() != "F5":
+        if eff_mode == "sft_rl":
+            return "sft"
+        if eff_mode == "rl":
+            return "off"
+    return eff_mode
+
+
+def _restore_v15_posttrain_overlay_from_sd(
+    overlay_sd: Mapping[str, Any],
+    *,
+    device: torch.device,
+    max_abs_weight: float = 0.05,
+) -> nn.Module:
+    """Reconstruct and strictly load a persisted `ResidualExecutionOverlayPolicy`."""
+    from mars_titan.v15.tier_b.v15_frontier_integration import ResidualExecutionOverlayPolicy
+
+    overlay = ResidualExecutionOverlayPolicy(
+        hidden_dim=32, max_delta=0.15, max_abs_weight=float(max_abs_weight)
+    ).to(device=device, dtype=torch.float32)
+    overlay.load_state_dict(dict(overlay_sd), strict=True)
+    overlay.eval()
+    return overlay
 
 
 def run_super_champion_trial(
@@ -6619,7 +7022,7 @@ def run_super_champion_trial(
         _update_spectral_buffers_post_step,
         reset_episodic_buffers,
     )
-    from mars_titan.models.mmarrs.granular_heads import MMARRSMultiTaskLoss, infer_horizon_mask
+    from mars_titan.models.mmarrs.granular_heads import MMARRSMultiTaskLoss
 
     market = str(splits["market"])
     max_day = _assert_pre2024_and_fm8(splits, market)
@@ -6984,15 +7387,7 @@ def run_super_champion_trial(
         fixed_head_dim=int(fixed_head_dim),
     )
     model = model.to(dev)
-    _fam_id_map = {
-        "titans_original": "F1",
-        "holographic_brain": "F2",
-        "mmarrs_titan": "F3",
-        "titans_cognitive_core": "F4",
-        "f5_apex_agentic": "F5",
-        "apex_agentic": "F5",
-    }
-    _v15_fam_id = "F5" if spec.kind == "f5" else _fam_id_map.get(str(spec.family), "F1")
+    _v15_fam_id = _resolve_v15_family_id_for_spec(spec)
     v15_bundle = build_v15_native_bundle(
         hidden_dim=int(hidden_dim),
         n_horizons=6,
@@ -7571,7 +7966,8 @@ def run_super_champion_trial(
             if isinstance(fh_j, torch.Tensor):
                 return fh_j
             a_j = out_j.get("alpha")
-            assert isinstance(a_j, torch.Tensor)
+            if not isinstance(a_j, torch.Tensor):
+                raise RuntimeError("JEPA warmstart forward output missing tensor 'alpha'")
             return a_j
 
         _jepa_ws = run_v15_market_physics_jepa_warmstart(
@@ -7762,7 +8158,12 @@ def run_super_champion_trial(
                 o_step = _forward_model(mod, b_step, st_cur)
 
             with torch.amp.autocast(device_type=dev.type, enabled=False):
-                aux = _collect_aux_losses(o_step, mod, y_train, horizon_mask=b_step["horizon_mask"])
+                _scoring_hm_1d = (
+                    cell_ok.any(dim=0).to(dtype=torch.float32)
+                    if cell_ok.ndim == 2
+                    else b_step["horizon_mask"]
+                )
+                aux = _collect_aux_losses(o_step, mod, y_train, horizon_mask=_scoring_hm_1d)
                 # Pillar 1: Tier-B Organ + 0-ULP RankIC-invariant OrthogonalFM8DriftHead
                 if tierb_organ is not None:
                     _fh_tb = o_step.get("final_hidden")
@@ -8185,6 +8586,8 @@ def run_super_champion_trial(
         overfit_gap_tol=overfit_gap_tol,
     )
     start_epoch_idx = 0
+    resumed_recurrent_state: Any | None = None
+    resumed_overlay_sd: dict[str, Any] | None = None
     if last_ckpt_p is not None and last_ckpt_p.is_file():
         _resumed_ck = _try_resume_five_family_checkpoint(
             last_ckpt_p=last_ckpt_p,
@@ -8207,6 +8610,7 @@ def run_super_champion_trial(
                 wd_step_cur=wd_step_cur,
                 wd_total_steps=wd_total_steps,
             ),
+            device=dev,
         )
         if _resumed_ck is not None:
             start_epoch_idx = int(_resumed_ck["start_epoch_idx"])
@@ -8219,7 +8623,26 @@ def run_super_champion_trial(
             wd_total_steps = int(_resumed_ck["wd_total_steps"])
             if isinstance(_resumed_ck.get("best_sd"), Mapping):
                 best_sd = dict(_resumed_ck["best_sd"])
+            if _resumed_ck.get("recurrent_state") is not None:
+                resumed_recurrent_state = _resumed_ck["recurrent_state"]
+                model.v15_last_recurrent_state = resumed_recurrent_state
+            if isinstance(_resumed_ck.get("v15_posttrain_overlay_sd"), Mapping):
+                resumed_overlay_sd = dict(_resumed_ck["v15_posttrain_overlay_sd"])
         del _resumed_ck
+    if (
+        resumed_overlay_sd is None
+        and run_art_dir is not None
+        and (run_art_dir / "v15_posttrain_overlay.pt").is_file()
+        and start_epoch_idx >= eff_max_epochs
+    ):
+        _ov_disk = _safe_torch_load(
+            run_art_dir / "v15_posttrain_overlay.pt",
+            map_location="cpu",
+            verify_sha256=True,
+            allow_missing_sha256=False,
+        )
+        if isinstance(_ov_disk, Mapping) and _ov_disk:
+            resumed_overlay_sd = dict(_ov_disk)
 
     opt_steps_done_t = torch.full((), int(opt_steps_done), device=dev, dtype=torch.int64)
     wd_step_cur_t = torch.full((), int(wd_step_cur), device=dev, dtype=torch.int64)
@@ -8322,7 +8745,9 @@ def run_super_champion_trial(
                 )
                 b_in = _apply_structured_modality_dropout(b_feat, 0.1, drop_gen)
                 y_in = b_in["target_returns"]
-                inferred_hm = infer_horizon_mask(y_in, 6)
+                # D02 strict causal/scoring split: keep retrospective `[N, 6]` `raw_hm` solely in
+                # `_loss_hm_2d` / `_loss_tv_row` for loss masking, and pass strictly causal
+                # `decision_horizon_mask` (ZERO `y_in` peek!) into `b_in["horizon_mask"]`.
                 raw_hm = b_in.get("horizon_mask")
                 tv_row_b = torch.isfinite(y_in[:, 0]) if y_in.ndim == 2 else torch.isfinite(y_in)
                 if (
@@ -8330,20 +8755,17 @@ def run_super_champion_trial(
                     and raw_hm.ndim == 2
                     and int(raw_hm.shape[0]) == int(y_in.shape[0])
                 ):
-                    b_in["_loss_hm_2d"] = raw_hm.to(device=inferred_hm.device)
-                    tv_row_b = tv_row_b & (raw_hm[:, 0].to(device=inferred_hm.device) > 0.5)
+                    b_in["_loss_hm_2d"] = raw_hm.to(device=y_in.device)
+                    tv_row_b = tv_row_b & (raw_hm[:, 0].to(device=y_in.device) > 0.5)
                 tv_in = b_in.get("target_valid_mask")
                 if isinstance(tv_in, torch.Tensor) and int(tv_in.numel()) == int(y_in.shape[0]):
                     tv_row_b = tv_row_b & tv_in.to(
-                        device=inferred_hm.device, dtype=torch.bool
+                        device=y_in.device, dtype=torch.bool
                     ).reshape(-1)
                 b_in["_loss_tv_row"] = tv_row_b
-                if isinstance(raw_hm, torch.Tensor) and raw_hm.shape == inferred_hm.shape:
-                    b_in["horizon_mask"] = (
-                        raw_hm.to(device=inferred_hm.device, dtype=inferred_hm.dtype) * inferred_hm
-                    )
-                else:
-                    b_in["horizon_mask"] = inferred_hm
+                b_in["horizon_mask"] = _build_causal_decision_horizon_mask(
+                    b_in, n_horizons=6, device=y_in.device, dtype=torch.float32
+                )
                 chunk_batches.append(b_in)
                 if train_session_weights is not None:
                     chunk_weights.append(train_session_weights[s_idx])
@@ -8724,12 +9146,14 @@ def run_super_champion_trial(
                     ),
                 )
             if last_ckpt_p is not None:
-                ck_tmp = last_ckpt_p.with_suffix(".pt.tmp")
                 _ctrl_state = conv_ctrl.state_dict() if conv_ctrl is not None else None
                 _ema_state = weight_ema.state_dict(to_cpu=True) if weight_ema is not None else None
                 _asam_state = asam.state_dict() if asam is not None else None
                 _dg_state = drop_gen.get_state().detach().cpu()
-                torch.save(
+                _ov_cur = getattr(model, "v15_posttrain_overlay", None)
+                _rec_cpu = _tree_to_cpu_clone(state) if state is not None else None
+                model.v15_last_recurrent_state = _rec_cpu
+                _atomic_torch_save_with_sha256(
                     dict(
                         record_id=record_id,
                         stopping_policy_fingerprint=cur_policy_fp,
@@ -8741,17 +9165,28 @@ def run_super_champion_trial(
                         best_val_score=best_val_score,
                         best_val_epoch=best_val_epoch,
                         model_state_dict=_tree_to_cpu_clone(model.state_dict()),
-                        optimizer_state_dict=opt.state_dict(),
+                        optimizer_state_dict=_tree_to_cpu_clone(opt.state_dict()),
                         best_sd=best_sd,
                         conv_ctrl_state=_ctrl_state,
                         weight_ema_state=_ema_state,
                         asam_state=_asam_state,
                         drop_gen_state=_dg_state,
                         soup_state=soup.state_dict() if soup is not None else None,
+                        torch_cpu_rng_state=torch.get_rng_state().detach().cpu(),
+                        torch_cuda_rng_state=(
+                            torch.cuda.get_rng_state(dev).detach().cpu() if is_cuda else None
+                        ),
+                        numpy_rng_state=_pack_np_rng_primitive(np.random.get_state()),
+                        python_rng_state=_pack_py_rng_primitive(random.getstate()),
+                        recurrent_state=_rec_cpu,
+                        v15_posttrain_overlay_sd=(
+                            _tree_to_cpu_clone(_ov_cur.state_dict())
+                            if _ov_cur is not None
+                            else None
+                        ),
                     ),
-                    ck_tmp,
+                    last_ckpt_p,
                 )
-                ck_tmp.replace(last_ckpt_p)
                 del _ema_state, _ctrl_state, _asam_state, _dg_state
             # Wave-9G: On sm_121 unified memory, release cached CUDA allocator blocks ONLY at
             # epoch boundaries (ZERO inner-loop host syncs!) so fragmented pages return to OS.
@@ -8847,19 +9282,32 @@ def run_super_champion_trial(
         opt.eval()
 
     # Pillar 2 (EXPLICITLY TOGGLEABLE): Post-Training SFT + Multi-Week RL inside WorldStepperV3
-    _eff_pt_mode: Literal["off", "sft", "rl", "sft_rl"] = (
-        ("sft_rl" if v15_posttrain_mode == "off" else v15_posttrain_mode)
-        if v15_posttrain_sft_rl
-        else "off"
+    _eff_pt_mode = _resolve_effective_posttrain_mode(
+        _v15_fam_id,
+        enabled=bool(v15_posttrain_sft_rl),
+        mode=v15_posttrain_mode,
     )
-    # Canonical Stage-4 RL policy: execution RL (WorldStepperV3) is reserved strictly for F5;
-    # non-F5 families still benefit from SFT when `sft_rl` is requested on `--champions ALL`.
-    if not champion_id.startswith("F5"):
-        if _eff_pt_mode == "sft_rl":
-            _eff_pt_mode = "sft"
-        elif _eff_pt_mode == "rl":
-            _eff_pt_mode = "off"
-    if v15_posttrain_sft_rl and _eff_pt_mode != "off":
+    if (
+        v15_posttrain_sft_rl
+        and _eff_pt_mode != "off"
+        and start_epoch_idx >= eff_max_epochs
+        and resumed_overlay_sd is not None
+    ):
+        from mars_titan.v15.tier_b.v15_frontier_integration import V15PostTrainSFTRLConfig
+
+        model.v15_posttrain_overlay = _restore_v15_posttrain_overlay_from_sd(
+            resumed_overlay_sd,
+            device=dev,
+            max_abs_weight=float(V15PostTrainSFTRLConfig().max_abs_weight),
+        )
+        v15_native_telemetry["posttrain_sft_rl"] = {
+            "enabled": True,
+            "mode": _eff_pt_mode,
+            "restored_from_checkpoint": True,
+            "rl_accepted": True,
+            "accepted": True,
+        }
+    elif v15_posttrain_sft_rl and _eff_pt_mode != "off":
         from mars_titan.v15.tier_b.v15_frontier_integration import (
             V15PostTrainSFTRLConfig,
             run_v15_toggleable_posttrain_sft_rl,
@@ -8892,11 +9340,12 @@ def run_super_champion_trial(
                 ):
                     _raw_pt = b_d.get("x_num")
                     _fm8_pt = _resolve_session_fm8_tensor(b_d, int(_fh_pt.shape[0]))
+                    _vm_pt = _resolve_causal_asset_valid_mask(b_d, _fh_pt, _fm8_pt)
                     _fh_enr_pt, _ = _tb_pt.enrich_hidden(
                         _fh_pt.float(),
                         raw_features=_raw_pt if isinstance(_raw_pt, torch.Tensor) else None,
                         fm8_partition_id=_fm8_pt,
-                        valid_mask=None,
+                        valid_mask=_vm_pt,
                     )
                     out_pt["final_hidden"] = _fh_enr_pt
                     out_pt["alpha"] = _tb_pt.refine_alpha(
@@ -8913,7 +9362,10 @@ def run_super_champion_trial(
                     and _al_ep.ndim == 2
                 ):
                     _fm8_ep = _resolve_session_fm8_tensor(b_d, int(_fh_ep.shape[0]))
-                    _fh_ep_out, _ = _et_pt(_fh_ep.float(), fm8_partition_id=_fm8_ep)
+                    _vm_ep = _resolve_causal_asset_valid_mask(b_d, _fh_ep, _fm8_ep)
+                    _fh_ep_out, _ = _et_pt(
+                        _fh_ep.float(), fm8_partition_id=_fm8_ep, valid_mask=_vm_ep
+                    )
                     out_pt["final_hidden"] = _fh_ep_out
                     out_pt["alpha"] = _et_pt.refine_alpha(
                         _al_ep.float(), _fh_ep.float(), _fh_ep_out
@@ -8944,6 +9396,22 @@ def run_super_champion_trial(
         v15_native_telemetry["posttrain_sft_rl"] = {
             k: v for k, v in _pt_res.items() if k not in ("overlay_state_dict", "overlay_module")
         }
+        if model.v15_posttrain_overlay is not None and run_art_dir is not None:
+            _ov_sd_cpu = _tree_to_cpu_clone(model.v15_posttrain_overlay.state_dict())
+            _atomic_torch_save_with_sha256(_ov_sd_cpu, run_art_dir / "v15_posttrain_overlay.pt")
+            if last_ckpt_p is not None and last_ckpt_p.is_file():
+                _ck_upd = _safe_torch_load(
+                    last_ckpt_p,
+                    map_location="cpu",
+                    verify_sha256=True,
+                    allow_missing_sha256=False,
+                )
+                if isinstance(_ck_upd, dict):
+                    _ck_upd["v15_posttrain_overlay_sd"] = _ov_sd_cpu
+                    if getattr(model, "v15_last_recurrent_state", None) is not None:
+                        _ck_upd["recurrent_state"] = model.v15_last_recurrent_state
+                    _atomic_torch_save_with_sha256(_ck_upd, last_ckpt_p)
+                del _ck_upd
     else:
         model.v15_posttrain_overlay = None
         v15_native_telemetry["posttrain_sft_rl"] = {"enabled": False, "mode": "off"}
@@ -9007,16 +9475,16 @@ def run_super_champion_trial(
 
     if run_art_dir is not None:
         if best_sd is not None:
-            torch.save(
+            _atomic_torch_save_with_sha256(
                 _tree_to_cpu_clone(best_sd),
                 run_art_dir / "best_model.pt",
             )
         if best_sd is not None and (ema_selected or soup_selected):
             swa_sd = _tree_to_cpu_clone(model.state_dict())
-            torch.save(swa_sd, run_art_dir / "swa_model.pt")
+            _atomic_torch_save_with_sha256(swa_sd, run_art_dir / "swa_model.pt")
         elif best_sd is not None:
             swa_sd = _tree_to_cpu_clone(best_sd)
-            torch.save(swa_sd, run_art_dir / "swa_model.pt")
+            _atomic_torch_save_with_sha256(swa_sd, run_art_dir / "swa_model.pt")
         _write_json_atomic(
             run_art_dir / "config.json",
             dict(
@@ -9490,10 +9958,27 @@ def run_stage6_real_stage2(
         y = first[f"{prefix}_y"].astype(np.float64)
         bounds = [tuple(int(x) for x in row) for row in first[f"{prefix}_bounds"]]
         days = first[f"{prefix}_day"].astype(np.int64)
-        pred_at = days * DAY_US
-        mat_at = (days + 1) * DAY_US
-        if max_matures_us is not None:
-            mat_at = np.maximum(np.minimum(mat_at, max_matures_us), pred_at + 1)
+        # M16: Prefer persisted decision_ts_ns / matured_at_ts_ns; fail-closed on maturity
+        # overlap into eval instead of silently clamping `mat_at` to `max_matures_us`!
+        dec_k = f"{prefix}_decision_ts_ns"
+        mat_k = f"{prefix}_matured_at_ts_ns"
+        if dec_k in first:
+            pred_at = (np.asarray(first[dec_k], dtype=np.int64) // 1000).astype(np.int64)
+        else:
+            pred_at = days * DAY_US
+        if mat_k in first:
+            mat_at = (np.asarray(first[mat_k], dtype=np.int64) // 1000).astype(np.int64)
+        else:
+            h_raw = first.get("label_horizon_days", 1)
+            eff_h = max(1, int(np.asarray(h_raw).reshape(-1)[0]))
+            mat_at = (days + eff_h) * DAY_US
+        if bool(np.any(mat_at <= pred_at)):
+            raise ValueError(f"M16 invalid maturity timestamps in {prefix}: mat_at <= pred_at")
+        if max_matures_us is not None and bool(np.any(mat_at > int(max_matures_us))):
+            raise ValueError(
+                f"M16_MATURITY_OVERLAP_INTO_EVAL: max({prefix}_mat_at)={int(np.max(mat_at))} "
+                f"> eval_min_us={int(max_matures_us)}"
+            )
         sess_days = np.array([int(days[lo]) for lo, _ in bounds], dtype=np.int64)
         fam_preds = {f: fam_npzs[f][f"{prefix}_pred"].astype(np.float64) for f in fams}
         fam_q = {
@@ -9542,6 +10027,163 @@ def run_stage6_real_stage2(
             cov_90=round(float(cc.get("cov_90", float("nan"))), 4),
         )
     return out_s2
+
+
+def _split_cal_disjoint_stage2_vs_rl(
+    fam_npzs: Mapping[str, Mapping[str, np.ndarray]],
+    *,
+    purge_days: int = 1,
+    label_horizon_days: int | None = None,
+) -> tuple[dict[str, dict[str, np.ndarray]], dict[str, dict[str, np.ndarray]]]:
+    """CUR-03: Split `cal` chronologically into disjoint purged `cal_stage2` and `cal_rl` halves.
+
+    Honors BOTH multi-day `label_horizon_days` and per-row `cal_matured_at_ts_ns` (when present)
+    and enforces strict purge gaps on BOTH the `cal_stage2 -> cal_rl` AND `cal_rl -> ev` boundaries.
+    """
+    if not fam_npzs:
+        raise ValueError("CUR-03: fam_npzs cannot be empty")
+    purge_i = max(0, int(purge_days))
+    first = next(iter(fam_npzs.values()))
+    bounds = [tuple(int(x) for x in row) for row in np.asarray(first["cal_bounds"], dtype=np.int64)]
+    cal_day = np.asarray(first["cal_day"], dtype=np.int64)
+    if len(bounds) < 2:
+        raise ValueError(
+            f"CUR03_INSUFFICIENT_CAL_SESSIONS: need >= 2 cal sessions, got {len(bounds)}"
+        )
+    if label_horizon_days is not None:
+        eff_h = max(0, int(label_horizon_days))
+    elif "label_horizon_days" in first:
+        eff_h = max(0, int(np.max(np.asarray(first["label_horizon_days"], dtype=np.int64))))
+    else:
+        eff_h = 1
+    eff_purge = max(purge_i, eff_h)
+
+    sess_days = [int(cal_day[lo]) for lo, _ in bounds]
+    if any(sess_days[i] < sess_days[i - 1] for i in range(1, len(sess_days))):
+        raise ValueError("CUR03_UNSORTED_CAL_DAYS: cal sessions must be chronologically ordered")
+
+    _NS_PER_DAY = 86_400_000_000_000
+    cal_mat_ns_arr = (
+        np.asarray(first["cal_matured_at_ts_ns"], dtype=np.int64)
+        if "cal_matured_at_ts_ns" in first
+        else None
+    )
+    cal_dec_ns_arr = (
+        np.asarray(first["cal_decision_ts_ns"], dtype=np.int64)
+        if "cal_decision_ts_ns" in first
+        else None
+    )
+    sess_mat_ns: list[int] | None = (
+        [int(np.max(cal_mat_ns_arr[lo:hi])) for lo, hi in bounds]
+        if cal_mat_ns_arr is not None
+        else None
+    )
+    sess_dec_ns: list[int] | None = (
+        [int(np.min(cal_dec_ns_arr[lo:hi])) for lo, hi in bounds]
+        if cal_dec_ns_arr is not None
+        else None
+    )
+    sess_mat_days: list[int] = []
+    for i, d_i in enumerate(sess_days):
+        m_day = d_i + eff_h
+        if sess_mat_ns is not None:
+            m_day = max(m_day, (sess_mat_ns[i] + _NS_PER_DAY - 1) // _NS_PER_DAY)
+        sess_mat_days.append(m_day)
+
+    ev_min_day = (
+        int(np.min(np.asarray(first["ev_day"], dtype=np.int64))) if "ev_day" in first else None
+    )
+    ev_min_dec_ns = (
+        int(np.min(np.asarray(first["ev_decision_ts_ns"], dtype=np.int64)))
+        if "ev_decision_ts_ns" in first
+        else None
+    )
+
+    mid = max(1, len(bounds) // 2)
+    s2_idx = [
+        i
+        for i in range(0, mid)
+        if (
+            ev_min_day is None
+            or (sess_mat_days[i] < ev_min_day and sess_days[i] + eff_purge < ev_min_day)
+        )
+        and (
+            ev_min_dec_ns is None or sess_mat_ns is None or sess_mat_ns[i] < ev_min_dec_ns
+        )
+    ]
+    if not s2_idx:
+        raise ValueError(
+            f"CUR03_INSUFFICIENT_CAL_SESSIONS_AFTER_PURGE: n_cal={len(bounds)}, "
+            f"eff_purge={eff_purge}, eff_h={eff_h}, s2=0, rl=0"
+        )
+    s2_max_day = max(sess_days[i] for i in s2_idx)
+    s2_max_mat = max(sess_mat_days[i] for i in s2_idx)
+    s2_max_mat_ns = (
+        max(sess_mat_ns[i] for i in s2_idx) if sess_mat_ns is not None else None
+    )
+    rl_idx = [
+        i
+        for i in range(mid, len(bounds))
+        if sess_days[i] > max(s2_max_day + eff_purge, s2_max_mat)
+        and (
+            s2_max_mat_ns is None or sess_dec_ns is None or sess_dec_ns[i] > s2_max_mat_ns
+        )
+        and (
+            ev_min_day is None
+            or (sess_mat_days[i] < ev_min_day and sess_days[i] + eff_purge < ev_min_day)
+        )
+        and (
+            ev_min_dec_ns is None or sess_mat_ns is None or sess_mat_ns[i] < ev_min_dec_ns
+        )
+    ]
+    if not rl_idx:
+        raise ValueError(
+            f"CUR03_INSUFFICIENT_CAL_SESSIONS_AFTER_PURGE: n_cal={len(bounds)}, "
+            f"eff_purge={eff_purge}, eff_h={eff_h}, s2={len(s2_idx)}, rl=0"
+        )
+    if (
+        sess_days[s2_idx[-1]] + eff_purge >= sess_days[rl_idx[0]]
+        or s2_max_mat >= sess_days[rl_idx[0]]
+    ):
+        raise RuntimeError("CUR-03 s2->rl purge violation")
+    if ev_min_day is not None and max(sess_mat_days[i] for i in rl_idx) >= ev_min_day:
+        raise RuntimeError("CUR-03 rl->ev purge violation")
+
+    def _slice_family(
+        arr_map: Mapping[str, np.ndarray], keep_sess: list[int]
+    ) -> dict[str, np.ndarray]:
+        n_rows_cal = int(np.asarray(arr_map["cal_pred"]).shape[0])
+        b_all = [
+            tuple(int(x) for x in row)
+            for row in np.asarray(arr_map["cal_bounds"], dtype=np.int64)
+        ]
+        row_parts: list[np.ndarray] = []
+        new_bounds: list[tuple[int, int]] = []
+        off = 0
+        for si in keep_sess:
+            lo, hi = b_all[si]
+            row_parts.append(np.arange(lo, hi, dtype=np.int64))
+            new_bounds.append((off, off + (hi - lo)))
+            off += hi - lo
+        row_idx = np.concatenate(row_parts)
+        sliced: dict[str, np.ndarray] = {}
+        for k, v in arr_map.items():
+            if k == "cal_bounds":
+                sliced[k] = np.asarray(new_bounds, dtype=np.int64)
+            elif (
+                k.startswith("cal_")
+                and isinstance(v, np.ndarray)
+                and v.ndim >= 1
+                and int(v.shape[0]) == n_rows_cal
+            ):
+                sliced[k] = v[row_idx]
+            else:
+                sliced[k] = v
+        return sliced
+
+    s2_out = {fk: _slice_family(fm, s2_idx) for fk, fm in fam_npzs.items()}
+    rl_out = {fk: _slice_family(fm, rl_idx) for fk, fm in fam_npzs.items()}
+    return s2_out, rl_out
 
 
 def run_stage6_safe_rl_suite(
@@ -10466,16 +11108,17 @@ def run_smoke_synthetic(
         if not (len(reloaded) == len(CHAMPION_ORDER) + 4):
             raise RuntimeError("Invariant violation: len(reloaded) == len(CHAMPION_ORDER) + 4")
 
-        # 3. Stage-6 Real Stage-2 + Wave-5 Safe RL + Wave-6B Meta-Router (ALL 5 Official Families!)
+        # 3. Stage-6 Real Stage-2 + Wave-5 Safe RL + Wave-6B Meta-Router (CUR-03 disjoint splits!)
         fam_npzs = {
             fk: dict(np.load(champ_npzs_us[fk], allow_pickle=False)) for fk in FIVE_FAM_STAGE6_KEYS
         }
-        s2_res = run_stage6_real_stage2(fam_npzs, market="US", device_str=device_str)
+        fam_npzs_s2, fam_npzs_rl = _split_cal_disjoint_stage2_vs_rl(fam_npzs, purge_days=1)
+        s2_res = run_stage6_real_stage2(fam_npzs_s2, market="US", device_str=device_str)
         if not ("kappa_2.0" in s2_res and "kappa_0" in s2_res):
             raise RuntimeError('Invariant violation: "kappa_2.0" in s2_res and "kappa_0" in s2_res')
 
         rl_res = run_stage6_safe_rl_suite(
-            fam_npzs,
+            fam_npzs_rl,
             market="US",
             bw_profile=bw_profile,
             device_str=device_str,
@@ -10497,7 +11140,7 @@ def run_smoke_synthetic(
                 raise RuntimeError('Invariant violation: rl_res[k_rl]["mean_gross_exposure"] > 0.0')
 
         w6b_res = run_stage6_wave6b_rl_router(
-            fam_npzs,
+            fam_npzs_rl,
             market="US",
             bw_profile=bw_profile,
             device_str=device_str,
@@ -11297,13 +11940,18 @@ def run_production_campaign(args: argparse.Namespace) -> None:
         have_core_fams = all(k in ens_npzs for k in FOUR_FAM_STAGE6_KEYS)
         if have_core_fams and (args.run_stage2 or args.run_rl or args.enable_wave6b_rl):
             fam_npzs = {k: dict(np.load(ens_npzs[k], allow_pickle=False)) for k in avail_fams}
+            # CUR-03: Enforce strict disjoint purged calibration vs RL sub-splits whenever both run
+            if args.run_stage2 and (args.run_rl or args.enable_wave6b_rl):
+                fam_npzs_s2, fam_npzs_rl = _split_cal_disjoint_stage2_vs_rl(fam_npzs, purge_days=1)
+            else:
+                fam_npzs_s2, fam_npzs_rl = fam_npzs, fam_npzs
             if args.run_stage2:
                 stage6_summary["stage2"] = run_stage6_real_stage2(
-                    fam_npzs, market=market, device_str=args.device
+                    fam_npzs_s2, market=market, device_str=args.device
                 )
             if args.run_rl:
                 stage6_summary["safe_rl"] = run_stage6_safe_rl_suite(
-                    fam_npzs,
+                    fam_npzs_rl,
                     market=market,
                     bw_profile=bw_profile,
                     device_str=args.device,
@@ -11314,7 +11962,7 @@ def run_production_campaign(args: argparse.Namespace) -> None:
                 )
             if args.enable_wave6b_rl:
                 stage6_summary["wave6b_rl_router"] = run_stage6_wave6b_rl_router(
-                    fam_npzs,
+                    fam_npzs_rl,
                     market=market,
                     bw_profile=bw_profile,
                     device_str=args.device,

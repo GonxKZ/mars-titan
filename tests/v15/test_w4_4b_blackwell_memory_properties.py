@@ -380,7 +380,8 @@ def test_mem_bug03_four_distinct_hardware_tiers_and_2x_ddp_vs_fsdp_zero2() -> No
     hw_2x_fsdp = m45.get_hardware_profile("2x_rtx_pro_6000_192g", sharding_mode="fsdp")
     hw_2x_zero2 = m45.get_hardware_profile("2x_rtx_pro_6000_192g", sharding_mode="zero2")
     hw_gb10 = m45.get_hardware_profile("dgx_gb10_unified_le117g")
-    hw_h100 = m45.get_hardware_profile("h100_80g")
+    hw_5050 = m45.get_hardware_profile("rtx_5050_sm120")
+    hw_b200 = m45.get_hardware_profile("b200_sm100")
 
     assert hw_1x.profile_id == "1x_rtx_pro_6000_96g"
     assert hw_1x.num_gpus == 1
@@ -402,11 +403,23 @@ def test_mem_bug03_four_distinct_hardware_tiers_and_2x_ddp_vs_fsdp_zero2() -> No
     assert hw_gb10.effective_is_unified_memory is True
     assert hw_gb10.usable_vram_gb <= 117.0
 
-    assert hw_h100.profile_id == "h100_80g"
-    assert hw_h100.num_gpus == 1
-    assert hw_h100.vram_gb == pytest.approx(80.0)
-    assert hw_h100.effective_per_device_usable_vram_gb == pytest.approx(72.0)
-    assert hw_h100.effective_is_unified_memory is False
+    # G05 Blackwell-only contract: local RTX 5050 (sm_120) & A4 B200 (sm_100) supported;
+    # Hopper H100 (sm_90) MUST fail closed!
+    assert hw_5050.profile_id == "rtx_5050_sm120"
+    assert hw_5050.num_gpus == 1
+    assert hw_5050.vram_gb == pytest.approx(8.0)
+    assert hw_5050.effective_per_device_usable_vram_gb == pytest.approx(6.37)
+    assert hw_5050.sms == 20
+    assert hw_5050.effective_is_unified_memory is False
+
+    assert hw_b200.profile_id == "b200_sm100"
+    assert hw_b200.num_gpus == 1
+    assert hw_b200.vram_gb == pytest.approx(180.0)
+    assert hw_b200.effective_per_device_usable_vram_gb == pytest.approx(160.0)
+    assert hw_b200.effective_is_unified_memory is False
+
+    with pytest.raises(ValueError, match="UNSUPPORTED_HOPPER_HARDWARE"):
+        m45.get_hardware_profile("h100_80g")
 
     # All 5 canonical 4B families across 2x RTX PRO 6000 DDP vs FSDP vs ZeRO-2 vs 1x Offload
     host_256g = 256 * GIB_BYTES

@@ -670,6 +670,518 @@ inline void sha256_update_i128_wire(Sha256 &h, const V15I128Wire &w) noexcept {
 } // namespace
 } // namespace mars_titan::v15
 
+
+namespace mars_titan::v15 {
+namespace {
+// ---------------------------------------------------------------------------
+// Phase 1 (P0.5) Exact i128/u128 Margin, Buying Power, Liquidation & SSR Helpers
+// ---------------------------------------------------------------------------
+inline bool checked_add_u128(u128 a, u128 b, u128 &out) noexcept {
+    if (b > U128_MAX - a) {
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+inline uint8_t resolve_asset_margin_mode(uint8_t port_mode, uint8_t market_id) noexcept {
+    if (port_mode != V15_MARGIN_AUTO) {
+        return port_mode;
+    }
+    if (market_id == V15_MARKET_CN_A) {
+        return V15_MARGIN_CASH;
+    }
+    if (market_id == V15_MARKET_US_EQ) {
+        return V15_MARGIN_REG_T;
+    }
+    if (market_id == V15_MARKET_CRYPTO_24X7) {
+        return V15_MARGIN_CRYPTO_PERP;
+    }
+    return V15_MARGIN_CASH;
+}
+
+inline uint32_t resolve_max_leverage(uint8_t mode, uint8_t cfg_max_lev) noexcept {
+    if (mode == V15_MARGIN_CASH) {
+        return 1U;
+    }
+    if (cfg_max_lev > 0U) {
+        return static_cast<uint32_t>(cfg_max_lev);
+    }
+    if (mode == V15_MARGIN_REG_T) {
+        return 2U;
+    }
+    if (mode == V15_MARGIN_PORTFOLIO) {
+        return 6U;
+    }
+    if (mode == V15_MARGIN_CRYPTO_PERP) {
+        return 10U;
+    }
+    return 1U;
+}
+
+inline uint64_t crypto_mmr_ppb(u128 gross_femto) noexcept {
+    constexpr u128 T1 = static_cast<u128>(50'000ULL) * static_cast<u128>(FEMTO_SCALE);
+    constexpr u128 T2 = static_cast<u128>(250'000ULL) * static_cast<u128>(FEMTO_SCALE);
+    constexpr u128 T3 = static_cast<u128>(1'000'000ULL) * static_cast<u128>(FEMTO_SCALE);
+    constexpr u128 T4 = static_cast<u128>(5'000'000ULL) * static_cast<u128>(FEMTO_SCALE);
+    if (gross_femto <= T1) {
+        return 4'000'000ULL;
+    }
+    if (gross_femto <= T2) {
+        return 5'000'000ULL;
+    }
+    if (gross_femto <= T3) {
+        return 10'000'000ULL;
+    }
+    if (gross_femto <= T4) {
+        return 25'000'000ULL;
+    }
+    return 50'000'000ULL;
+}
+
+inline u128 ceil_div_u128(u128 num, u128 den) noexcept {
+    const u128 q = num / den;
+    const u128 r = num % den;
+    return q + (r != 0U ? u128{1} : u128{0});
+}
+
+inline bool compute_bucket_init_req_checked(uint8_t mode, uint8_t cfg_max_lev, u128 long_n,
+                                            u128 short_n, u128 &out) noexcept {
+    u128 gross = 0;
+    if (!checked_add_u128(long_n, short_n, gross)) {
+        return false;
+    }
+    if (gross == 0U) {
+        out = 0;
+        return true;
+    }
+    const uint32_t max_lev = resolve_max_leverage(mode, cfg_max_lev);
+    if (mode == V15_MARGIN_CASH) {
+        out = gross;
+        return true;
+    }
+    const u128 lev_req = ceil_div_u128(gross, static_cast<u128>(max_lev));
+    if (mode == V15_MARGIN_PORTFOLIO) {
+        const u128 net = (long_n >= short_n) ? (long_n - short_n) : (short_n - long_n);
+        const u128 hedged = (long_n <= short_n) ? long_n : short_n;
+        u128 t1 = 0;
+        u128 t2 = 0;
+        u128 num = 0;
+        if (!checked_mul_u128(net, u128{15}, t1) || !checked_mul_u128(hedged, u128{10}, t2) ||
+            !checked_add_u128(t1, t2, num)) {
+            return false;
+        }
+        const u128 pm_req = ceil_div_u128(num, u128{100});
+        out = (pm_req > lev_req) ? pm_req : lev_req;
+        return true;
+    }
+    out = lev_req;
+    return true;
+}
+
+inline bool compute_bucket_maint_req_checked(uint8_t mode, u128 long_n, u128 short_n,
+                                             u128 &out) noexcept {
+    u128 gross = 0;
+    if (!checked_add_u128(long_n, short_n, gross)) {
+        return false;
+    }
+    if (gross == 0U || mode == V15_MARGIN_CASH) {
+        out = 0;
+        return true;
+    }
+    if (mode == V15_MARGIN_REG_T) {
+        u128 t1 = 0;
+        u128 t2 = 0;
+        u128 num = 0;
+        if (!checked_mul_u128(long_n, u128{25}, t1) || !checked_mul_u128(short_n, u128{30}, t2) ||
+            !checked_add_u128(t1, t2, num)) {
+            return false;
+        }
+        out = num / u128{100};
+        return true;
+    }
+    if (mode == V15_MARGIN_PORTFOLIO) {
+        const u128 net = (long_n >= short_n) ? (long_n - short_n) : (short_n - long_n);
+        const u128 hedged = (long_n <= short_n) ? long_n : short_n;
+        u128 t1 = 0;
+        u128 t2 = 0;
+        u128 num = 0;
+        if (!checked_mul_u128(net, u128{15}, t1) || !checked_mul_u128(hedged, u128{10}, t2) ||
+            !checked_add_u128(t1, t2, num)) {
+            return false;
+        }
+        out = num / u128{100};
+        return true;
+    }
+    if (mode == V15_MARGIN_CRYPTO_PERP) {
+        return mul_div_u128_ppb(gross, crypto_mmr_ppb(gross), out);
+    }
+    out = 0;
+    return true;
+}
+
+inline bool compute_portfolio_margin_reqs_checked(uint8_t eff_mode, uint8_t eff_max_lev,
+                                                  const u128 long_by_mkt[4],
+                                                  const u128 short_by_mkt[4], u128 &init_out,
+                                                  u128 &maint_out) noexcept {
+    init_out = 0;
+    maint_out = 0;
+    for (uint8_t m = V15_MARKET_US_EQ; m <= V15_MARKET_CRYPTO_24X7; ++m) {
+        const uint8_t amode = resolve_asset_margin_mode(eff_mode, m);
+        u128 bi = 0;
+        u128 bm = 0;
+        if (!compute_bucket_init_req_checked(amode, eff_max_lev, long_by_mkt[m], short_by_mkt[m],
+                                             bi) ||
+            !compute_bucket_maint_req_checked(amode, long_by_mkt[m], short_by_mkt[m], bm) ||
+            !checked_add_u128(init_out, bi, init_out) ||
+            !checked_add_u128(maint_out, bm, maint_out)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool is_strictly_risk_reducing(int64_t q_old, int64_t delta) noexcept {
+    if (delta == 0LL) {
+        return true;
+    }
+    const i128 q_new = static_cast<i128>(q_old) + static_cast<i128>(delta);
+    return (q_old > 0LL && delta < 0LL && q_new >= 0) ||
+           (q_old < 0LL && delta > 0LL && q_new <= 0);
+}
+
+inline V15SimStatus simulate_fill_px_checked(const V15StepConfigV3 &cfg, const V15BarInputV3 &bar,
+                                             int64_t desired, int64_t &ow_trans_q32,
+                                             int64_t &ow_perm_q32, V15FlatBookL2 *bk_ptr,
+                                             bool bar_has_book_l2, bool cn_has_band,
+                                             int64_t cn_lower_px, int64_t cn_upper_px,
+                                             bool mutate_state, int64_t &exec_px_out) noexcept {
+    int64_t local_ow_t = ow_trans_q32;
+    int64_t local_ow_p = ow_perm_q32;
+    V15FlatBookL2 local_bk{};
+    V15FlatBookL2 *use_bk = nullptr;
+    if (bk_ptr != nullptr && bar_has_book_l2) {
+        if (mutate_state) {
+            use_bk = bk_ptr;
+        } else {
+            local_bk = *bk_ptr;
+            use_bk = &local_bk;
+        }
+    }
+
+    int64_t exec_px = bar.open_px_i64;
+    int64_t q_for_ow = static_cast<int64_t>(abs_i64_to_u64(desired));
+
+    if (use_bk != nullptr) {
+        auto &bk = *use_bk;
+        const uint8_t side = (desired > 0LL) ? 1U : 0U;
+        const int64_t *lvl_px = (side == 1U) ? bk.ask_px_i64 : bk.bid_px_i64;
+        const int64_t *lvl_qty = (side == 1U) ? bk.ask_qty_i64 : bk.bid_qty_i64;
+        int64_t rem_q = q_for_ow;
+        i128 weighted_px_sum = 0;
+        int64_t filled_from_book = 0LL;
+
+        for (uint32_t lv = 0U; lv < BOOK_MAX_LEVELS && rem_q > 0LL; ++lv) {
+            if (lvl_px[lv] <= 0LL || lvl_qty[lv] <= 0LL) {
+                continue;
+            }
+            if (cn_has_band && (lvl_px[lv] < cn_lower_px || lvl_px[lv] > cn_upper_px)) {
+                continue;
+            }
+            int64_t v_eff = 0LL;
+            int64_t ded = 0LL;
+            const auto qst = book_query_and_deplete_level(
+                bk, side, lvl_px[lv], lvl_qty[lv], cfg.open_ts_ns, cfg.rho_refill_q32, 0LL,
+                cfg.strict_depl_overflow != 0U, v_eff, ded);
+            if (qst != V15_SIM_OK) {
+                return qst;
+            }
+            if (v_eff <= 0LL) {
+                continue;
+            }
+            const int64_t take = std::min(rem_q, v_eff);
+            int64_t post_fill_eff = 0LL;
+            int64_t post_fill_ded = 0LL;
+            const auto dst = book_query_and_deplete_level(
+                bk, side, lvl_px[lv], lvl_qty[lv], cfg.open_ts_ns, cfg.rho_refill_q32, take,
+                cfg.strict_depl_overflow != 0U, post_fill_eff, post_fill_ded);
+            if (dst != V15_SIM_OK) {
+                return dst;
+            }
+            if (!checked_add_i128(weighted_px_sum, mul_i64_to_i128(take, lvl_px[lv]),
+                                  weighted_px_sum) ||
+                !checked_add_i64(filled_from_book, take, filled_from_book)) {
+                return V15_SIM_ARITH_OVERFLOW;
+            }
+            rem_q -= take;
+        }
+        q_for_ow = rem_q;
+        if (rem_q > 0LL) {
+            int64_t ov_px = bar.open_px_i64;
+            const auto ow_st = apply_ow_impact_checked(cfg, bar, desired, rem_q, local_ow_t,
+                                                       local_ow_p, ov_px);
+            if (ow_st != V15_SIM_OK) {
+                return ow_st;
+            }
+            if (cn_has_band) {
+                if (ov_px > cn_upper_px) {
+                    ov_px = cn_upper_px;
+                } else if (ov_px < cn_lower_px) {
+                    ov_px = cn_lower_px;
+                }
+            }
+            bk.ow_trans_q32 = local_ow_t;
+            bk.ow_perm_q32 = local_ow_p;
+            if (!checked_add_i128(weighted_px_sum, mul_i64_to_i128(rem_q, ov_px),
+                                  weighted_px_sum) ||
+                !checked_add_i64(filled_from_book, rem_q, filled_from_book)) {
+                return V15_SIM_ARITH_OVERFLOW;
+            }
+        }
+        if (filled_from_book > 0LL) {
+            i128 avg_px = 0;
+            if (!round_ties_even_div_i128(weighted_px_sum, static_cast<i128>(filled_from_book),
+                                          avg_px) ||
+                avg_px > static_cast<i128>(std::numeric_limits<int64_t>::max())) {
+                return V15_SIM_ARITH_OVERFLOW;
+            }
+            exec_px = (avg_px > 1) ? static_cast<int64_t>(avg_px) : 1LL;
+        }
+    } else {
+        const auto ow_st =
+            apply_ow_impact_checked(cfg, bar, desired, q_for_ow, local_ow_t, local_ow_p, exec_px);
+        if (ow_st != V15_SIM_OK) {
+            return ow_st;
+        }
+        if (cn_has_band) {
+            if (exec_px > cn_upper_px) {
+                exec_px = cn_upper_px;
+            } else if (exec_px < cn_lower_px) {
+                exec_px = cn_lower_px;
+            }
+        }
+    }
+
+    if (mutate_state) {
+        ow_trans_q32 = local_ow_t;
+        ow_perm_q32 = local_ow_p;
+    }
+    exec_px_out = exec_px;
+    return V15_SIM_OK;
+}
+
+inline bool bar_intraday_low_breached_ssr(const V15BarInputV3 &bar, int64_t explicit_low_px,
+                                          bool has_explicit_low) noexcept {
+    if (bar.prev_close_px_i64 <= 0LL) {
+        return false;
+    }
+    const i128 rhs = static_cast<i128>(bar.prev_close_px_i64) * 9;
+    if (has_explicit_low && explicit_low_px > 0LL) {
+        return (static_cast<i128>(explicit_low_px) * 10) <= rhs;
+    }
+    if (bar.ssr_low_flags == 1U) {
+        return true;
+    }
+    if (bar.ssr_low_flags == 2U) {
+        return false;
+    }
+    int64_t eff_low = 0LL;
+    if (bar.open_px_i64 > 0LL && bar.close_px_i64 > 0LL) {
+        eff_low = std::min(bar.open_px_i64, bar.close_px_i64);
+    } else {
+        eff_low = std::max(bar.open_px_i64, bar.close_px_i64);
+    }
+    if (eff_low <= 0LL) {
+        return false;
+    }
+    return (static_cast<i128>(eff_low) * 10) <= rhs;
+}
+
+inline V15SimStatus apply_forced_close_trade_checked(
+    V15AssetStateV3 &asset, const V15BarInputV3 &bar, V15TradeOutputV3 &trade, int64_t liq_qty,
+    int64_t liq_px, uint32_t liq_reason, i128 &cash_femto, i128 &fees_femto, i128 &turnover_femto,
+    i128 &mtm_femto, bool update_mtm) noexcept {
+    if (liq_qty == 0LL) {
+        return V15_SIM_OK;
+    }
+    const i128 notional = mul_i64_to_i128(liq_qty, liq_px);
+    const u128 abs_notional = abs_i128_to_u128(notional);
+    int64_t fee_rate_ppb = 0LL;
+    const int64_t side_tax = (liq_qty > 0LL) ? bar.buy_tax_ppb : bar.sell_tax_ppb;
+    if (!checked_add_i64(bar.commission_ppb, side_tax, fee_rate_ppb)) {
+        return V15_SIM_INVALID_ARGUMENT;
+    }
+    uint64_t tot_rate_u = static_cast<uint64_t>(fee_rate_ppb);
+    if (asset.market_id == V15_MARKET_CRYPTO_24X7) {
+        if (tot_rate_u > std::numeric_limits<uint64_t>::max() - CRYPTO_LIQ_FEE_PPB) {
+            return V15_SIM_ARITH_OVERFLOW;
+        }
+        tot_rate_u += CRYPTO_LIQ_FEE_PPB;
+    }
+    u128 fee_u = 0;
+    if (!mul_div_u128_ppb(abs_notional, tot_rate_u, fee_u) ||
+        fee_u > static_cast<u128>(I128_MAX)) {
+        return V15_SIM_ARITH_OVERFLOW;
+    }
+    const i128 fee_i = static_cast<i128>(fee_u);
+    int64_t new_qty = 0LL;
+    if (!checked_add_i64(asset.qty_micro, liq_qty, new_qty) ||
+        !checked_sub_i128(cash_femto, notional, cash_femto) ||
+        !checked_sub_i128(cash_femto, fee_i, cash_femto) ||
+        !checked_add_i128(fees_femto, fee_i, fees_femto) ||
+        !checked_add_i128(turnover_femto, static_cast<i128>(abs_notional), turnover_femto)) {
+        return V15_SIM_ARITH_OVERFLOW;
+    }
+    if (update_mtm) {
+        if (!checked_add_i128(mtm_femto, notional, mtm_femto)) {
+            return V15_SIM_ARITH_OVERFLOW;
+        }
+    }
+    asset.qty_micro = new_qty;
+    if (asset.market_id == V15_MARKET_CN_A) {
+        if (new_qty == 0LL) {
+            asset.locked_buy_qty_micro = 0LL;
+            asset.sellable_start_micro = 0LL;
+        } else if (liq_qty < 0LL) {
+            const i128 rem_sell =
+                static_cast<i128>(asset.sellable_start_micro) + static_cast<i128>(liq_qty);
+            asset.sellable_start_micro = (rem_sell > 0) ? static_cast<int64_t>(rem_sell) : 0LL;
+        }
+    } else {
+        asset.sellable_start_micro = new_qty;
+    }
+
+    // Additive trade receipt so Delta_qty * P_close - trade.notional_femto stays 0-femto exact!
+    int64_t next_exec_qty = 0LL;
+    i128 next_fee = 0;
+    i128 next_notional = 0;
+    if (!checked_add_i64(trade.exec_qty_micro, liq_qty, next_exec_qty) ||
+        !checked_add_i128(trade.fee_femto.to_i128(), fee_i, next_fee) ||
+        !checked_add_i128(trade.notional_femto.to_i128(), notional, next_notional)) {
+        return V15_SIM_ARITH_OVERFLOW;
+    }
+    if (trade.exec_qty_micro == 0LL) {
+        trade.exec_px_i64 = liq_px;
+    }
+    trade.exec_qty_micro = next_exec_qty;
+    trade.fee_femto = V15I128Wire::from_i128(next_fee);
+    trade.notional_femto = V15I128Wire::from_i128(next_notional);
+    trade.reason = liq_reason;
+    return V15_SIM_OK;
+}
+
+inline uint64_t exit_fee_ppb_for_asset_checked(const V15AssetStateV3 &asset,
+                                               const V15BarInputV3 &bar,
+                                               bool &ok_out) noexcept {
+    int64_t base_ppb = 0LL;
+    const int64_t side_tax = (asset.qty_micro > 0LL) ? bar.sell_tax_ppb : bar.buy_tax_ppb;
+    if (!checked_add_i64(bar.commission_ppb, side_tax, base_ppb) || base_ppb < 0LL) {
+        ok_out = false;
+        return 0ULL;
+    }
+    uint64_t tot = static_cast<uint64_t>(base_ppb);
+    if (asset.market_id == V15_MARKET_CRYPTO_24X7) {
+        if (tot > std::numeric_limits<uint64_t>::max() - CRYPTO_LIQ_FEE_PPB) {
+            ok_out = false;
+            return 0ULL;
+        }
+        tot += CRYPTO_LIQ_FEE_PPB;
+    }
+    ok_out = true;
+    return tot;
+}
+
+inline u128 ceil_notional_for_deficit_u128(u128 deficit, uint64_t net_rate_ppb) noexcept {
+    if (net_rate_ppb == 0ULL) {
+        return U128_MAX;
+    }
+    constexpr u128 PPB_U128 = static_cast<u128>(1'000'000'000ULL);
+    if (deficit > U128_MAX / PPB_U128) {
+        return U128_MAX;
+    }
+    return ceil_div_u128(deficit * PPB_U128, static_cast<u128>(net_rate_ppb));
+}
+
+inline uint64_t round_liq_qty_u64(const V15AssetStateV3 &asset, u128 want_q_u,
+                                  uint64_t abs_q) noexcept {
+    if (want_q_u == 0U || abs_q == 0ULL) {
+        return 0ULL;
+    }
+    uint64_t close_abs =
+        (want_q_u >= static_cast<u128>(abs_q)) ? abs_q : static_cast<uint64_t>(want_q_u);
+    const uint64_t lot_u = static_cast<uint64_t>(
+        (asset.lot_size_micro > 0LL)
+            ? asset.lot_size_micro
+            : ((asset.market_id == V15_MARKET_CN_A) ? QTY_MICRO_SCALE : 1LL));
+    if (close_abs < abs_q && lot_u > 1ULL) {
+        const uint64_t rem = close_abs % lot_u;
+        if (rem != 0ULL) {
+            const uint64_t bump = lot_u - rem;
+            close_abs = (bump > abs_q - close_abs) ? abs_q : (close_abs + bump);
+        }
+    }
+    if (asset.market_id == V15_MARKET_CN_A) {
+        close_abs = static_cast<uint64_t>(cn_sellable_qty_micro(
+            static_cast<int64_t>(close_abs), asset.sellable_start_micro, asset.lot_size_micro,
+            asset.min_order_micro, asset.odd_lot_exit));
+    }
+    return close_abs;
+}
+
+inline V15SimStatus absorb_bankruptcy_checked(
+    uint32_t n_assets, std::vector<V15AssetStateV3> &work_assets, const V15BarInputV3 *bars,
+    const std::vector<int64_t> &liq_marks, std::vector<V15TradeOutputV3> &work_trades,
+    uint32_t liq_reason, i128 &cash_femto, i128 &receivable_femto, i128 &fees_femto,
+    i128 &turnover_femto, i128 &mtm_femto, i128 &ruin_writeoff_femto) noexcept {
+    for (uint32_t i = 0U; i < n_assets; ++i) {
+        auto &asset = work_assets[i];
+        if (asset.qty_micro == 0LL) {
+            continue;
+        }
+        int64_t px = liq_marks[i];
+        if (px <= 0LL) {
+            px = (bars[i].close_px_i64 > 0LL) ? bars[i].close_px_i64 : asset.last_valid_mark_px_i64;
+        }
+        if (px <= 0LL) {
+            return V15_SIM_UNVALUED_HOLDING;
+        }
+        const int64_t liq_qty = -asset.qty_micro;
+        const auto lst = apply_forced_close_trade_checked(
+            asset, bars[i], work_trades[i], liq_qty, px, liq_reason, cash_femto, fees_femto,
+            turnover_femto, mtm_femto, false);
+        if (lst != V15_SIM_OK) {
+            return lst;
+        }
+        asset.locked_buy_qty_micro = 0LL;
+        asset.sellable_start_micro = 0LL;
+    }
+    // Clear unsettled dividend receivables and absorb remaining deficit so terminal NAV == 0 forever!
+    for (uint32_t i = 0U; i < n_assets; ++i) {
+        for (uint32_t k = 0U; k < DIV_RECEIVABLE_SLOTS; ++k) {
+            if (work_assets[i].div_receivables[k].corp_event_id != 0ULL &&
+                work_assets[i].div_receivables[k].settled == 0U) {
+                work_assets[i].div_receivables[k] = V15DividendReceivableSlot{};
+            }
+        }
+    }
+    i128 rem_eq = 0;
+    if (!checked_add_i128(cash_femto, receivable_femto, rem_eq)) {
+        return V15_SIM_ARITH_OVERFLOW;
+    }
+    i128 writeoff = 0;
+    if (!checked_sub_i128(i128{0}, rem_eq, writeoff) ||
+        !checked_add_i128(ruin_writeoff_femto, writeoff, ruin_writeoff_femto)) {
+        return V15_SIM_ARITH_OVERFLOW;
+    }
+    cash_femto = 0;
+    receivable_femto = 0;
+    mtm_femto = 0;
+    return V15_SIM_OK;
+}
+
+} // namespace
+} // namespace mars_titan::v15
+
 extern "C" {
 
 void v15_get_abi_layout(mars_titan::v15::V15AbiLayout *out_layout) {
@@ -821,14 +1333,17 @@ int32_t v15_book_query_and_deplete(mars_titan::v15::V15FlatBookL2 *book, uint8_t
                                         *v_eff_out, *deducted_out);
 }
 
-int32_t v15_step_world_v3(const mars_titan::v15::V15StepConfigV3 *cfg,
-                          const mars_titan::v15::V15AssetStateV3 *prev_assets,
-                          const mars_titan::v15::V15BarInputV3 *bars,
-                          const mars_titan::v15::V15AccountStateV3 *prev_account,
-                          mars_titan::v15::V15FlatBookL2 *books,
-                          mars_titan::v15::V15AssetStateV3 *next_assets,
-                          mars_titan::v15::V15AccountStateV3 *next_account,
-                          mars_titan::v15::V15TradeOutputV3 *trades) {
+int32_t v15_step_world_v3_ex(const mars_titan::v15::V15StepConfigV3 *cfg,
+                             const mars_titan::v15::V15AssetStateV3 *prev_assets,
+                             const mars_titan::v15::V15BarInputV3 *bars,
+                             const int64_t *bar_low_px_i64,
+                             const mars_titan::v15::V15AccountStateV3 *prev_account,
+                             const mars_titan::v15::V15AccountExtV3 *prev_ext,
+                             mars_titan::v15::V15FlatBookL2 *books,
+                             mars_titan::v15::V15AssetStateV3 *next_assets,
+                             mars_titan::v15::V15AccountStateV3 *next_account,
+                             mars_titan::v15::V15AccountExtV3 *next_ext,
+                             mars_titan::v15::V15TradeOutputV3 *trades) {
     using namespace mars_titan::v15;
     try {
     if (cfg == nullptr || prev_assets == nullptr || bars == nullptr || prev_account == nullptr ||
@@ -836,15 +1351,32 @@ int32_t v15_step_world_v3(const mars_titan::v15::V15StepConfigV3 *cfg,
         return V15_SIM_INVALID_ARGUMENT;
     }
     const uint32_t n_assets = cfg->n_assets;
-    // 4B-P1-2 + S1-P2-13: Enforce strict {0, 1} boolean flags & reject INT64_MIN / INT64_MIN+1 clocks!
+    // 4B-P1-2 + S1-P2-13 + Phase 1: Enforce strict flag ranges & reject sentinel clocks!
     if (n_assets == 0U || is_ts_sentinel_i64(cfg->decision_ts_ns) ||
         is_ts_sentinel_i64(cfg->open_ts_ns) || is_ts_sentinel_i64(cfg->close_ts_ns) ||
         (prev_account->has_committed_avail_ts != 0U &&
          is_ts_sentinel_i64(prev_account->last_committed_avail_ts_ns)) ||
         cfg->open_ts_ns < cfg->decision_ts_ns ||
         cfg->close_ts_ns < cfg->open_ts_ns || cfg->strict_depl_overflow > 1U ||
-        prev_account->cfg_strict_depl_overflow > 1U || prev_account->has_committed_avail_ts > 1U) {
+        cfg->enforce_margin_and_bankruptcy > 1U || cfg->margin_mode > V15_MARGIN_CRYPTO_PERP ||
+        cfg->max_leverage_x > 125U || prev_account->cfg_strict_depl_overflow > 1U ||
+        prev_account->has_committed_avail_ts > 1U ||
+        prev_account->cfg_enforce_margin_and_bankruptcy > 1U ||
+        prev_account->margin_mode > V15_MARGIN_CRYPTO_PERP ||
+        prev_account->max_leverage_x > 125U || prev_account->is_bankrupt > 1U ||
+        prev_account->margin_call_active > 1U) {
         return V15_SIM_INVALID_ARGUMENT;
+    }
+    // Phase 1 Defect 3: Reject mid-episode mutation of committed margin configuration
+    // while preserving zero-initialized cfg inheritance for unmodified v15_rollout_soa.cpp.
+    if (prev_account->has_committed_avail_ts != 0U) {
+        if ((cfg->enforce_margin_and_bankruptcy == 1U &&
+             prev_account->cfg_enforce_margin_and_bankruptcy == 0U) ||
+            (cfg->margin_mode != V15_MARGIN_AUTO &&
+             cfg->margin_mode != prev_account->margin_mode) ||
+            (cfg->max_leverage_x != 0U && cfg->max_leverage_x != prev_account->max_leverage_x)) {
+            return V15_SIM_INVALID_ARGUMENT;
+        }
     }
     std::size_t na_bytes = 0;
     std::size_t tr_bytes = 0;
@@ -864,7 +1396,14 @@ int32_t v15_step_world_v3(const mars_titan::v15::V15StepConfigV3 *cfg,
         (books != nullptr &&
          (ws_ranges_overlap(books, bk_bytes, next_assets, na_bytes) ||
           ws_ranges_overlap(books, bk_bytes, trades, tr_bytes) ||
-          ws_ranges_overlap(books, bk_bytes, next_account, sizeof(V15AccountStateV3))))) {
+          ws_ranges_overlap(books, bk_bytes, next_account, sizeof(V15AccountStateV3)))) ||
+        (next_ext != nullptr &&
+         (ws_ranges_overlap(next_ext, sizeof(V15AccountExtV3), next_assets, na_bytes) ||
+          ws_ranges_overlap(next_ext, sizeof(V15AccountExtV3), trades, tr_bytes) ||
+          ws_ranges_overlap(next_ext, sizeof(V15AccountExtV3), next_account,
+                            sizeof(V15AccountStateV3)) ||
+          (books != nullptr &&
+           ws_ranges_overlap(next_ext, sizeof(V15AccountExtV3), books, bk_bytes))))) {
         return V15_SIM_INVALID_ARGUMENT;
     }
     // 9B-P1-9: Unconditionally reject reused/rewound Philox step_idx counter!
@@ -877,6 +1416,13 @@ int32_t v15_step_world_v3(const mars_titan::v15::V15StepConfigV3 *cfg,
          cfg->close_ts_ns <= prev_account->last_committed_avail_ts_ns)) {
         return V15_SIM_INVALID_ARGUMENT;
     }
+
+    const bool strict_mode = (cfg->enforce_margin_and_bankruptcy != 0U) ||
+                             (prev_account->cfg_enforce_margin_and_bankruptcy != 0U);
+    const uint8_t eff_margin_mode =
+        (cfg->margin_mode != 0U) ? cfg->margin_mode : prev_account->margin_mode;
+    const uint8_t eff_max_lev =
+        (cfg->max_leverage_x != 0U) ? cfg->max_leverage_x : prev_account->max_leverage_x;
 
     // Working buffers for atomic rollback semantics on any arithmetic/counter/overflow error.
     std::vector<V15AssetStateV3> work_assets(prev_assets, prev_assets + n_assets);
@@ -893,10 +1439,19 @@ int32_t v15_step_world_v3(const mars_titan::v15::V15StepConfigV3 *cfg,
     i128 impact_femto_total = prev_account->realized_impact_femto.to_i128();
     i128 mtm_femto = 0;
 
+    i128 funding_pnl_femto = (prev_ext != nullptr) ? prev_ext->funding_pnl_femto.to_i128() : i128{0};
+    i128 borrow_fees_femto = (prev_ext != nullptr) ? prev_ext->borrow_fees_femto.to_i128() : i128{0};
+    i128 margin_interest_femto =
+        (prev_ext != nullptr) ? prev_ext->margin_interest_femto.to_i128() : i128{0};
+    i128 div_cash_femto = (prev_ext != nullptr) ? prev_ext->div_cash_femto.to_i128() : i128{0};
+    i128 ruin_writeoff_femto =
+        (prev_ext != nullptr) ? prev_ext->realized_ruin_writeoff_femto.to_i128() : i128{0};
+    uint8_t is_bankrupt = strict_mode ? prev_account->is_bankrupt : 0U;
+    uint8_t margin_call_active = 0U;
+
     // 11B-P1-2: Full 0..n_assets-1 INVALID_ARGUMENT preflight BEFORE INT64_MIN / execution
-    // so direct C++20 ABI matches Python `_validate_step_wire_ranges` error precedence bit-for-bit!
     std::unordered_set<int64_t> seen_asset_uids;
-    seen_asset_uids.reserve(n_assets);
+    seen_asset_uids.reserve(static_cast<std::size_t>(n_assets) * 2U);
 
     for (uint32_t i = 0U; i < n_assets; ++i) {
         const auto &asset = work_assets[i];
@@ -906,7 +1461,6 @@ int32_t v15_step_world_v3(const mars_titan::v15::V15StepConfigV3 *cfg,
             return V15_SIM_INVALID_ARGUMENT;
         }
 
-        // 10B-P1-6 + 11B-P1-1: Enforce strict market_id in [1..3] AND board_type in [0..4]!
         if (asset.market_id < V15_MARKET_US_EQ || asset.market_id > V15_MARKET_CRYPTO_24X7 ||
             asset.board_type > V15_CN_BOARD_IPO_UNLIMITED ||
             (bar.bar_tradability_bits & TRAD_BITS_RESERVED_MASK) != 0U ||
@@ -917,6 +1471,8 @@ int32_t v15_step_world_v3(const mars_titan::v15::V15StepConfigV3 *cfg,
             asset.odd_lot_exit > 1U || asset.delisted_permanently > 1U ||
             asset.mark_is_stale > 1U || bar.uptick_flag > 1U || bar.new_session_day > 1U ||
             bar.has_book_l2 > 1U || bar.has_contra_depth_at_limit > 1U || bar.allow_relist > 1U ||
+            bar.ssr_low_flags > 2U ||
+            (bar_low_px_i64 != nullptr && bar_low_px_i64[i] < 0LL) ||
             (books != nullptr && work_books[i].has_committed_ts > 1U) ||
             (bar.has_book_l2 != 0U && books == nullptr) ||
             asset.locked_buy_qty_micro < 0LL ||
@@ -940,581 +1496,1710 @@ int32_t v15_step_world_v3(const mars_titan::v15::V15StepConfigV3 *cfg,
         }
     }
 
-    for (uint32_t i = 0U; i < n_assets; ++i) {
-        auto &asset = work_assets[i];
-        const auto &bar = bars[i];
-        auto &trade = work_trades[i];
-        trade = V15TradeOutputV3{0, 0, V15I128Wire{0, 0}, V15I128Wire{0, 0}, V15_EXEC_NO_ORDER, 0};
+    if (!strict_mode) {
+        // Legacy ABI mode: bit-for-bit preserved execution path (08152b1b... golden SHA-256)
+        for (uint32_t i = 0U; i < n_assets; ++i) {
+            auto &asset = work_assets[i];
+            const auto &bar = bars[i];
+            auto &trade = work_trades[i];
+            trade = V15TradeOutputV3{0, 0, V15I128Wire{0, 0}, V15I128Wire{0, 0}, V15_EXEC_NO_ORDER, 0};
 
-        // P0-3: INT64_MIN desired quantity has no representable positive magnitude.
-        if (bar.target_delta_qty_micro == std::numeric_limits<int64_t>::min()) {
-            return V15_SIM_ARITH_OVERFLOW;
-        }
-        bool bar_has_book_l2 = (bar.has_book_l2 != 0U);
-
-        // 1. Counter-based Philox4x32-10 draw keyed on 64-bit asset_uid + step_idx
-        std::array<uint32_t, 4> prng_out{};
-        const auto prng_st = philox4x32_10_world(cfg->world_seed, cfg->env_id, cfg->step_idx,
-                                                 asset.asset_uid, 1U, 0U, prng_out);
-        if (prng_st != V15_SIM_OK) {
-            return prng_st;
-        }
-        trade.philox_w0 = prng_out[0];
-
-        // 1b. 2B-P1-3 + P0-4(b) + 6B-P2-2: Explicit allow_relist=1 resets execution & L2 book state
-        // while PRESERVING unpaid dividend receivables & dedup history (overflow-checked epoch!).
-        if (asset.delisted_permanently != 0U && bar.allow_relist != 0U) {
-            if (asset.listing_epoch_id == std::numeric_limits<uint64_t>::max()) {
+            if (bar.target_delta_qty_micro == std::numeric_limits<int64_t>::min()) {
                 return V15_SIM_ARITH_OVERFLOW;
             }
-            asset.delisted_permanently = 0U;
-            asset.listing_epoch_id += 1ULL;
-            asset.qty_micro = 0LL;
-            asset.locked_buy_qty_micro = 0LL;
-            asset.sellable_start_micro = 0LL;
-            asset.ow_trans_q32 = 0LL;
-            asset.ow_perm_q32 = 0LL;
-            asset.last_valid_mark_px_i64 = 0LL;
-            asset.mark_is_stale = 0U;
-            asset.ssr_countdown = 0U;
-            if (books != nullptr) {
-                // Wipe raw bid/ask prices & quantities, timestamps, depletion, overflow & OW state!
-                work_books[i] = V15FlatBookL2{};
-                work_books[i].last_ts_ns = std::numeric_limits<int64_t>::min();
-            }
-            // Stale pre-relist L2 quotes must NEVER price trades on the relist bar!
-            bar_has_book_l2 = false;
-        }
+            bool bar_has_book_l2 = (bar.has_book_l2 != 0U);
 
-        // 2. P0-4 + 5B-P0-1 + 3B-P1-2: Unforgettable corporate-event ledger (long/short/flat)
-        const uint64_t eff_ex_id =
-            (bar.dividend_px_i64 > 0LL)
-                ? (bar.ex_corp_event_id != 0ULL
-                       ? bar.ex_corp_event_id
-                       : make_auto_corp_event_id(cfg->open_ts_ns, bar.dividend_px_i64,
-                                                 bar.currency_id))
-                : 0ULL;
-        const bool same_bar_same_event =
-            (eff_ex_id != 0ULL && eff_ex_id == bar.pay_corp_event_id);
-        if (!same_bar_same_event) {
-            const auto pst =
-                process_pay_dividend_checked(asset, bar, receivable_femto, cash_femto);
-            if (pst != V15_SIM_OK) {
-                return pst;
+            std::array<uint32_t, 4> prng_out{};
+            const auto prng_st = philox4x32_10_world(cfg->world_seed, cfg->env_id, cfg->step_idx,
+                                                     asset.asset_uid, 1U, 0U, prng_out);
+            if (prng_st != V15_SIM_OK) {
+                return prng_st;
             }
-        }
-        bool ex_div_applied = false;
-        bool same_bar_settled = false;
-        {
-            const auto est = process_ex_dividend_checked(asset, bar, cfg->open_ts_ns,
-                                                         receivable_femto, cash_femto,
-                                                         ex_div_applied, same_bar_same_event,
-                                                         same_bar_settled);
-            if (est != V15_SIM_OK) {
-                return est;
-            }
-        }
-        if (same_bar_same_event && !same_bar_settled) {
-            const auto pst =
-                process_pay_dividend_checked(asset, bar, receivable_femto, cash_femto);
-            if (pst != V15_SIM_OK) {
-                return pst;
-            }
-        }
+            trade.philox_w0 = prng_out[0];
 
-        // 3. T+1 settlement day rollover & sellable inventory computation (widened i128 safe)
-        if (bar.new_session_day != 0U) {
-            asset.locked_buy_qty_micro = 0LL;
-        }
-        if (asset.market_id == V15_MARKET_CN_A) {
-            const i128 diff_qty =
-                static_cast<i128>(asset.qty_micro) - static_cast<i128>(asset.locked_buy_qty_micro);
-            if (diff_qty <= 0) {
-                asset.sellable_start_micro = 0LL;
-            } else {
-                int64_t sellable_i64 = 0LL;
-                if (!narrow_i128_to_i64(diff_qty, sellable_i64)) {
+            if (asset.delisted_permanently != 0U && bar.allow_relist != 0U) {
+                if (asset.listing_epoch_id == std::numeric_limits<uint64_t>::max()) {
                     return V15_SIM_ARITH_OVERFLOW;
                 }
-                asset.sellable_start_micro = sellable_i64;
-            }
-        } else {
-            asset.sellable_start_micro = asset.qty_micro;
-        }
-
-        // 4. Obizhaeva-Wang transient resilience decay & book extreme-price crossing purge
-        asset.ow_trans_q32 = decay_i64_with_exp_neg(asset.ow_trans_q32, cfg->rho_ow_step_q32);
-        if (books != nullptr && bar_has_book_l2) {
-            auto &bk = work_books[i];
-            bk.ow_trans_q32 = decay_i64_with_exp_neg(bk.ow_trans_q32, cfg->rho_ow_step_q32);
-            if (bar.open_px_i64 > 0LL) {
-                const auto pst = book_purge_crossed_overflow(bk, bar.open_px_i64, cfg->open_ts_ns);
-                if (pst != V15_SIM_OK) {
-                    return pst;
-                }
-            }
-            if (bk.bid_px_i64[0] > 0LL) {
-                const auto pst = book_purge_crossed_overflow(bk, bk.bid_px_i64[0], cfg->open_ts_ns);
-                if (pst != V15_SIM_OK) {
-                    return pst;
-                }
-            }
-            if (bk.ask_px_i64[0] > 0LL) {
-                const auto pst = book_purge_crossed_overflow(bk, bk.ask_px_i64[0], cfg->open_ts_ns);
-                if (pst != V15_SIM_OK) {
-                    return pst;
-                }
-            }
-            // 5B-P1-1: Commit book timestamp on every committed L2 step (even at t=0 / zero-fill!)
-            if (book_is_unset_ts(bk) || cfg->open_ts_ns > bk.last_ts_ns) {
-                bk.last_ts_ns = cfg->open_ts_ns;
-            }
-            bk.has_committed_ts = 1U;
-            std::memset(bk.reserved, 0, sizeof(bk.reserved));
-        }
-
-        uint16_t bits = bar.bar_tradability_bits;
-
-        // 5. P0-5: Persistent terminal delisting state (cannot reopen without explicit allow_relist)
-        if (asset.delisted_permanently != 0U) {
-            if (asset.qty_micro != 0LL) {
-                return V15_SIM_INVALID_ARGUMENT;
-            }
-            asset.tradability_bits = static_cast<uint16_t>(
-                (bits & ~static_cast<uint16_t>(TRAD_BIT_BUY_EXEC | TRAD_BIT_SELL_EXEC |
-                                               TRAD_BIT_SHORTABLE)) |
-                TRAD_BIT_DELIST_TERMINAL);
-            trade.reason = V15_EXEC_DELISTED;
-            continue;
-        }
-        if ((bits & TRAD_BIT_DELIST_TERMINAL) != 0U) {
-            asset.delisted_permanently = 1U;
-            asset.tradability_bits = bits;
-            trade.reason = V15_EXEC_DELISTED;
-            if (asset.qty_micro != 0LL) {
-                const int64_t rec_px =
-                    bar.delist_recovery_px_i64 >= 0LL ? bar.delist_recovery_px_i64 : 0LL;
-                const i128 proceeds = mul_i64_to_i128(asset.qty_micro, rec_px);
-                if (!checked_add_i128(cash_femto, proceeds, cash_femto)) {
-                    return V15_SIM_ARITH_OVERFLOW;
-                }
+                asset.delisted_permanently = 0U;
+                asset.listing_epoch_id += 1ULL;
                 asset.qty_micro = 0LL;
                 asset.locked_buy_qty_micro = 0LL;
                 asset.sellable_start_micro = 0LL;
+                asset.ow_trans_q32 = 0LL;
+                asset.ow_perm_q32 = 0LL;
+                asset.last_valid_mark_px_i64 = 0LL;
+                asset.mark_is_stale = 0U;
+                asset.ssr_countdown = 0U;
+                if (books != nullptr) {
+                    work_books[i] = V15FlatBookL2{};
+                    work_books[i].last_ts_ns = std::numeric_limits<int64_t>::min();
+                }
+                bar_has_book_l2 = false;
             }
-            asset.last_valid_mark_px_i64 = 0LL;
-            asset.mark_is_stale = 0U;
-            continue;
-        }
 
-        // 6. Causal CN open-price limit check (strictly open_px vs prev_close, NEVER close_px!)
-        // P0-7: Distinguish price-band touch with executable contra-side depth vs locked queue.
-        int64_t cn_upper_px = std::numeric_limits<int64_t>::max();
-        int64_t cn_lower_px = 0LL;
-        bool cn_has_band = false;
-        int64_t cn_limit_ask_depth = -1LL;  // >= 0 when touching upper band with L2 book
-        int64_t cn_limit_bid_depth = -1LL;  // >= 0 when touching lower band with L2 book
-        if (asset.market_id == V15_MARKET_CN_A && bar.prev_close_px_i64 > 0LL &&
-            bar.open_px_i64 > 0LL) {
-            if (!cn_causal_fen_limits(bar.prev_close_px_i64, asset.board_type, cn_upper_px,
-                                      cn_lower_px)) {
-                return V15_SIM_ARITH_OVERFLOW;
-            }
-            cn_has_band = true;
-            if (bar.open_px_i64 >= cn_upper_px) {
-                bool has_contra = (bar.has_contra_depth_at_limit != 0U);
-                if (books != nullptr && bar_has_book_l2) {
-                    int64_t depth = 0LL;
-                    if (!book_contra_depth_inside_band(work_books[i], 1U, cn_lower_px, cn_upper_px,
-                                                       cfg->open_ts_ns, cfg->rho_refill_q32,
-                                                       depth)) {
-                        return V15_SIM_ARITH_OVERFLOW;
-                    }
-                    cn_limit_ask_depth = depth;
-                    if (depth > 0LL) {
-                        has_contra = true;
-                    }
-                }
-                if (!has_contra) {
-                    bits = static_cast<uint16_t>(bits | TRAD_BIT_LIMIT_UP);
+            const i128 cash_before_div = cash_femto;
+            const i128 recv_before_div = receivable_femto;
+            const uint64_t eff_ex_id =
+                (bar.dividend_px_i64 > 0LL)
+                    ? (bar.ex_corp_event_id != 0ULL
+                           ? bar.ex_corp_event_id
+                           : make_auto_corp_event_id(cfg->open_ts_ns, bar.dividend_px_i64,
+                                                     bar.currency_id))
+                    : 0ULL;
+            const bool same_bar_same_event =
+                (eff_ex_id != 0ULL && eff_ex_id == bar.pay_corp_event_id);
+            if (!same_bar_same_event) {
+                const auto pst =
+                    process_pay_dividend_checked(asset, bar, receivable_femto, cash_femto);
+                if (pst != V15_SIM_OK) {
+                    return pst;
                 }
             }
-            if (bar.open_px_i64 <= cn_lower_px) {
-                bool has_contra = (bar.has_contra_depth_at_limit != 0U);
-                if (books != nullptr && bar_has_book_l2) {
-                    int64_t depth = 0LL;
-                    if (!book_contra_depth_inside_band(work_books[i], 0U, cn_lower_px, cn_upper_px,
-                                                       cfg->open_ts_ns, cfg->rho_refill_q32,
-                                                       depth)) {
-                        return V15_SIM_ARITH_OVERFLOW;
-                    }
-                    cn_limit_bid_depth = depth;
-                    if (depth > 0LL) {
-                        has_contra = true;
-                    }
-                }
-                if (!has_contra) {
-                    bits = static_cast<uint16_t>(bits | TRAD_BIT_LIMIT_DOWN);
+            bool ex_div_applied = false;
+            bool same_bar_settled = false;
+            {
+                const auto est = process_ex_dividend_checked(
+                    asset, bar, cfg->open_ts_ns, receivable_femto, cash_femto, ex_div_applied,
+                    same_bar_same_event, same_bar_settled);
+                if (est != V15_SIM_OK) {
+                    return est;
                 }
             }
-        }
-        asset.tradability_bits = bits;
+            if (same_bar_same_event && !same_bar_settled) {
+                const auto pst =
+                    process_pay_dividend_checked(asset, bar, receivable_femto, cash_femto);
+                if (pst != V15_SIM_OK) {
+                    return pst;
+                }
+            }
+            if (next_ext != nullptr) {
+                i128 dc = 0;
+                i128 dr = 0;
+                i128 dd = 0;
+                if (!checked_sub_i128(cash_femto, cash_before_div, dc) ||
+                    !checked_sub_i128(receivable_femto, recv_before_div, dr) ||
+                    !checked_add_i128(dc, dr, dd) ||
+                    !checked_add_i128(div_cash_femto, dd, div_cash_femto)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+            }
 
-        // 7. Order execution (enforces halt, side bits, shortability, limits, T+1, SSR, lot, ADV)
-        int64_t desired = bar.target_delta_qty_micro;
-        uint32_t exec_reason = (desired == 0LL) ? V15_EXEC_NO_ORDER : V15_EXEC_OK;
-
-        if ((bits & TRAD_BIT_HALTED) != 0U) {
-            desired = 0LL;
-            exec_reason = V15_EXEC_HALTED;
-        } else if (desired != 0LL && bar.open_px_i64 <= 0LL) {
-            desired = 0LL;
-            exec_reason = V15_EXEC_HALTED;
-        } else if (desired > 0LL && (bits & TRAD_BIT_BUY_EXEC) == 0U) {
-            // P0-5: Canonical BUY_EXEC gate before matching
-            desired = 0LL;
-            exec_reason = V15_EXEC_SIDE_FORBIDDEN;
-        } else if (desired < 0LL && (bits & TRAD_BIT_SELL_EXEC) == 0U) {
-            // P0-5: Canonical SELL_EXEC gate before matching
-            desired = 0LL;
-            exec_reason = V15_EXEC_SIDE_FORBIDDEN;
-        } else if (desired != 0LL) {
+            if (bar.new_session_day != 0U) {
+                asset.locked_buy_qty_micro = 0LL;
+            }
             if (asset.market_id == V15_MARKET_CN_A) {
-                if (desired > 0LL && (bits & TRAD_BIT_LIMIT_UP) != 0U) {
-                    desired = 0LL;
-                    exec_reason = V15_EXEC_LIMIT_UP;
-                } else if (desired < 0LL && (bits & TRAD_BIT_LIMIT_DOWN) != 0U) {
-                    desired = 0LL;
-                    exec_reason = V15_EXEC_LIMIT_DOWN;
-                } else if (desired < 0LL) {
-                    int64_t want_sell = static_cast<int64_t>(abs_i64_to_u64(desired));
-                    if (cn_limit_bid_depth >= 0LL && want_sell > cn_limit_bid_depth) {
-                        want_sell = cn_limit_bid_depth;
-                        exec_reason = V15_EXEC_PARTIAL_CAP;
-                    }
-                    int64_t allowed_sell = want_sell;
-                    if (want_sell > asset.sellable_start_micro) {
-                        allowed_sell = asset.sellable_start_micro;
-                        exec_reason = V15_EXEC_CN_T1_LOCKED;
-                    }
-                    const int64_t lot_sold = cn_sellable_qty_micro(
-                        allowed_sell, asset.sellable_start_micro, asset.lot_size_micro,
-                        asset.min_order_micro, asset.odd_lot_exit);
-                    if (lot_sold == 0LL && exec_reason == V15_EXEC_OK) {
-                        exec_reason = V15_EXEC_LOT_OR_MIN_REJECT;
-                    }
-                    desired = -lot_sold;
+                const i128 diff_qty = static_cast<i128>(asset.qty_micro) -
+                                      static_cast<i128>(asset.locked_buy_qty_micro);
+                if (diff_qty <= 0) {
+                    asset.sellable_start_micro = 0LL;
                 } else {
-                    int64_t buy_cap = desired;
-                    if (cn_limit_ask_depth >= 0LL && buy_cap > cn_limit_ask_depth) {
-                        buy_cap = cn_limit_ask_depth;
-                        exec_reason = V15_EXEC_PARTIAL_CAP;
-                    }
-                    const int64_t lot =
-                        (asset.lot_size_micro > 0LL) ? asset.lot_size_micro : QTY_MICRO_SCALE;
-                    int64_t rounded = (buy_cap / lot) * lot;
-                    if (rounded < asset.min_order_micro) {
-                        rounded = 0LL;
-                    }
-                    if (rounded == 0LL && exec_reason == V15_EXEC_OK) {
-                        exec_reason = V15_EXEC_LOT_OR_MIN_REJECT;
-                    }
-                    desired = rounded;
-                }
-            } else if (asset.market_id == V15_MARKET_US_EQ) {
-                const bool ssr_on =
-                    ((bits & TRAD_BIT_SSR_ACTIVE) != 0U) || (asset.ssr_countdown > 0U);
-                if (ssr_on && bar.uptick_flag == 0U && desired < 0LL) {
-                    const int64_t max_sell = asset.qty_micro > 0LL ? asset.qty_micro : 0LL;
-                    const uint64_t want_sell_u = abs_i64_to_u64(desired);
-                    if (want_sell_u > static_cast<uint64_t>(max_sell)) {
-                        desired = -max_sell;
-                        exec_reason = V15_EXEC_SSR_BLOCKED;
-                    }
-                }
-            }
-
-            // P0-5: Canonical SHORTABLE gate before matching (never open/expand short if clear!)
-            if (desired < 0LL && (bits & TRAD_BIT_SHORTABLE) == 0U) {
-                const i128 projected =
-                    static_cast<i128>(asset.qty_micro) + static_cast<i128>(desired);
-                if (projected < 0) {
-                    const int64_t max_close = (asset.qty_micro > 0LL) ? asset.qty_micro : 0LL;
-                    desired = -max_close;
-                    exec_reason = V15_EXEC_NOT_SHORTABLE;
-                }
-            }
-
-            // ADV participation cap (7B-P1-3 + 8B-P1-3: CN_A sells reuse exact cn_sellable_qty_micro
-            // enforcing BOTH board lot & min_order_micro incl. STAR 200-share minimum!)
-            if (desired != 0LL && bar.max_part_qty_micro > 0LL) {
-                const uint64_t abs_d = abs_i64_to_u64(desired);
-                if (abs_d > static_cast<uint64_t>(bar.max_part_qty_micro)) {
-                    int64_t capped = bar.max_part_qty_micro;
-                    if (asset.market_id == V15_MARKET_CN_A) {
-                        const int64_t lot =
-                            (asset.lot_size_micro > 0LL) ? asset.lot_size_micro : QTY_MICRO_SCALE;
-                        if (desired > 0LL) {
-                            capped = (capped / lot) * lot;
-                            if (capped < asset.min_order_micro) {
-                                capped = 0LL;
-                            }
-                        } else {
-                            capped = cn_sellable_qty_micro(
-                                capped, asset.sellable_start_micro, asset.lot_size_micro,
-                                asset.min_order_micro, asset.odd_lot_exit);
-                        }
-                    }
-                    desired = desired > 0LL ? capped : -capped;
-                    if (exec_reason == V15_EXEC_OK) {
-                        exec_reason = V15_EXEC_PARTIAL_CAP;
-                    }
-                }
-            }
-        }
-
-        // Execute fill if desired != 0
-        if (desired != 0LL) {
-            int64_t exec_px = bar.open_px_i64;
-            int64_t q_for_ow = static_cast<int64_t>(abs_i64_to_u64(desired));
-
-            if (books != nullptr && bar_has_book_l2) {
-                auto &bk = work_books[i];
-                const uint8_t side = (desired > 0LL) ? 1U : 0U;  // Buy hits ask (1), sell hits bid (0)
-                const int64_t *lvl_px = (side == 1U) ? bk.ask_px_i64 : bk.bid_px_i64;
-                const int64_t *lvl_qty = (side == 1U) ? bk.ask_qty_i64 : bk.bid_qty_i64;
-                int64_t rem_q = q_for_ow;
-                i128 weighted_px_sum = 0;
-                int64_t filled_from_book = 0LL;
-
-                for (uint32_t lv = 0U; lv < BOOK_MAX_LEVELS && rem_q > 0LL; ++lv) {
-                    if (lvl_px[lv] <= 0LL || lvl_qty[lv] <= 0LL) {
-                        continue;
-                    }
-                    // 9B-P1-7: Under an active CN band, enforce full two-sided [lower, upper]!
-                    if (cn_has_band && (lvl_px[lv] < cn_lower_px || lvl_px[lv] > cn_upper_px)) {
-                        continue;
-                    }
-                    int64_t v_eff = 0LL;
-                    int64_t ded = 0LL;
-                    const auto qst = book_query_and_deplete_level(
-                        bk, side, lvl_px[lv], lvl_qty[lv], cfg->open_ts_ns, cfg->rho_refill_q32,
-                        0LL, cfg->strict_depl_overflow != 0U, v_eff, ded);
-                    if (qst != V15_SIM_OK) {
-                        return qst;
-                    }
-                    if (v_eff <= 0LL) {
-                        continue;
-                    }
-                    const int64_t take = std::min(rem_q, v_eff);
-                    int64_t post_fill_eff = 0LL;
-                    int64_t post_fill_ded = 0LL;
-                    const auto dst = book_query_and_deplete_level(
-                        bk, side, lvl_px[lv], lvl_qty[lv], cfg->open_ts_ns, cfg->rho_refill_q32,
-                        take, cfg->strict_depl_overflow != 0U, post_fill_eff, post_fill_ded);
-                    if (dst != V15_SIM_OK) {
-                        return dst;
-                    }
-                    if (!checked_add_i128(weighted_px_sum, mul_i64_to_i128(take, lvl_px[lv]),
-                                          weighted_px_sum) ||
-                        !checked_add_i64(filled_from_book, take, filled_from_book)) {
+                    int64_t sellable_i64 = 0LL;
+                    if (!narrow_i128_to_i64(diff_qty, sellable_i64)) {
                         return V15_SIM_ARITH_OVERFLOW;
                     }
-                    rem_q -= take;
-                }
-                q_for_ow = rem_q;  // Zero double-counting: OW impact applies only to overflow > L10
-                if (rem_q > 0LL) {
-                    int64_t ov_px = bar.open_px_i64;
-                    const auto ow_st = apply_ow_impact_checked(
-                        *cfg, bar, desired, rem_q, asset.ow_trans_q32, asset.ow_perm_q32, ov_px);
-                    if (ow_st != V15_SIM_OK) {
-                        return ow_st;
-                    }
-                    // 9B-P1-7: Enforce CN daily price band AFTER analytical OW impact too!
-                    if (cn_has_band) {
-                        if (ov_px > cn_upper_px) {
-                            ov_px = cn_upper_px;
-                        } else if (ov_px < cn_lower_px) {
-                            ov_px = cn_lower_px;
-                        }
-                    }
-                    bk.ow_trans_q32 = asset.ow_trans_q32;
-                    bk.ow_perm_q32 = asset.ow_perm_q32;
-                    if (!checked_add_i128(weighted_px_sum, mul_i64_to_i128(rem_q, ov_px),
-                                          weighted_px_sum) ||
-                        !checked_add_i64(filled_from_book, rem_q, filled_from_book)) {
-                        return V15_SIM_ARITH_OVERFLOW;
-                    }
-                }
-                if (filled_from_book > 0LL) {
-                    i128 avg_px = 0;
-                    if (!round_ties_even_div_i128(weighted_px_sum,
-                                                  static_cast<i128>(filled_from_book), avg_px) ||
-                        avg_px > static_cast<i128>(std::numeric_limits<int64_t>::max())) {
-                        return V15_SIM_ARITH_OVERFLOW;
-                    }
-                    exec_px = (avg_px > 1) ? static_cast<int64_t>(avg_px) : 1LL;
-                }
-            } else {
-                // Analytical M2 mode: exact square-root OW transient + permanent impact
-                const auto ow_st = apply_ow_impact_checked(
-                    *cfg, bar, desired, q_for_ow, asset.ow_trans_q32, asset.ow_perm_q32, exec_px);
-                if (ow_st != V15_SIM_OK) {
-                    return ow_st;
-                }
-                // 9B-P1-7: Enforce CN daily price band AFTER analytical OW impact!
-                if (cn_has_band) {
-                    if (exec_px > cn_upper_px) {
-                        exec_px = cn_upper_px;
-                    } else if (exec_px < cn_lower_px) {
-                        exec_px = cn_lower_px;
-                    }
-                }
-            }
-
-            // Cash, fee, turnover & inventory updates in exact i128 femto-cash
-            const i128 notional = mul_i64_to_i128(desired, exec_px);
-            const u128 abs_notional = abs_i128_to_u128(notional);
-            int64_t fee_rate_ppb = 0LL;
-            const int64_t side_tax = (desired > 0LL) ? bar.buy_tax_ppb : bar.sell_tax_ppb;
-            if (!checked_add_i64(bar.commission_ppb, side_tax, fee_rate_ppb)) {
-                return V15_SIM_INVALID_ARGUMENT;
-            }
-            u128 fee_u = 0;
-            if (!mul_div_u128_ppb(abs_notional, static_cast<uint64_t>(fee_rate_ppb), fee_u) ||
-                fee_u > static_cast<u128>(I128_MAX)) {
-                return V15_SIM_ARITH_OVERFLOW;
-            }
-            const i128 fee_i = static_cast<i128>(fee_u);
-            int64_t new_qty = 0LL;
-            if (!checked_add_i64(asset.qty_micro, desired, new_qty) ||
-                !checked_sub_i128(cash_femto, notional, cash_femto) ||
-                !checked_sub_i128(cash_femto, fee_i, cash_femto) ||
-                !checked_add_i128(fees_femto, fee_i, fees_femto) ||
-                !checked_add_i128(turnover_femto, static_cast<i128>(abs_notional),
-                                  turnover_femto)) {
-                return V15_SIM_ARITH_OVERFLOW;
-            }
-            asset.qty_micro = new_qty;
-
-            if (asset.market_id == V15_MARKET_CN_A) {
-                if (desired > 0LL) {
-                    if (!checked_add_i64(asset.locked_buy_qty_micro, desired,
-                                         asset.locked_buy_qty_micro)) {
-                        return V15_SIM_ARITH_OVERFLOW;
-                    }
-                } else {
-                    const i128 rem_sell =
-                        static_cast<i128>(asset.sellable_start_micro) + static_cast<i128>(desired);
-                    asset.sellable_start_micro = (rem_sell > 0) ? static_cast<int64_t>(rem_sell) : 0LL;
+                    asset.sellable_start_micro = sellable_i64;
                 }
             } else {
                 asset.sellable_start_micro = asset.qty_micro;
             }
 
-            // Widen price diff to i128 before multiplying by desired (zero signed-int64 overflow!)
-            const i128 px_diff = static_cast<i128>(exec_px) - static_cast<i128>(bar.open_px_i64);
-            i128 impact_cost = 0;
-            if (!checked_mul_i128(static_cast<i128>(desired), px_diff, impact_cost) ||
-                !checked_add_i128(impact_femto_total, impact_cost, impact_femto_total)) {
-                return V15_SIM_ARITH_OVERFLOW;
-            }
-
-            if (exec_px > 0LL) {
-                asset.last_valid_mark_px_i64 = exec_px;
-            }
-            trade.exec_qty_micro = desired;
-            trade.exec_px_i64 = exec_px;
-            trade.fee_femto = V15I128Wire::from_i128(fee_i);
-            trade.notional_femto = V15I128Wire::from_i128(notional);
-        }
-        trade.reason = exec_reason;
-
-        // 2B-P0-5: Resolve authoritative close mark — NEVER value held inventory at 0, and
-        // on ex-date with missing close NEVER carry forward unadjusted cum-div mark!
-        int64_t effective_mark_px = 0LL;
-        if (bar.close_px_i64 > 0LL) {
-            effective_mark_px = bar.close_px_i64;
-            asset.last_valid_mark_px_i64 = bar.close_px_i64;
-            asset.mark_is_stale = 0U;
-        } else if (asset.qty_micro != 0LL) {
-            if (ex_div_applied && trade.exec_qty_micro == 0LL) {
+            asset.ow_trans_q32 = decay_i64_with_exp_neg(asset.ow_trans_q32, cfg->rho_ow_step_q32);
+            if (books != nullptr && bar_has_book_l2) {
+                auto &bk = work_books[i];
+                bk.ow_trans_q32 = decay_i64_with_exp_neg(bk.ow_trans_q32, cfg->rho_ow_step_q32);
                 if (bar.open_px_i64 > 0LL) {
-                    effective_mark_px = bar.open_px_i64;
-                    asset.last_valid_mark_px_i64 = bar.open_px_i64;
-                    asset.mark_is_stale = 1U;
-                } else if (asset.last_valid_mark_px_i64 > 0LL) {
-                    int64_t adj_px = 0LL;
-                    if (!checked_sub_i64(asset.last_valid_mark_px_i64, bar.dividend_px_i64,
-                                         adj_px) ||
-                        adj_px <= 0LL) {
+                    const auto pst = book_purge_crossed_overflow(bk, bar.open_px_i64, cfg->open_ts_ns);
+                    if (pst != V15_SIM_OK) {
+                        return pst;
+                    }
+                }
+                if (bk.bid_px_i64[0] > 0LL) {
+                    const auto pst = book_purge_crossed_overflow(bk, bk.bid_px_i64[0], cfg->open_ts_ns);
+                    if (pst != V15_SIM_OK) {
+                        return pst;
+                    }
+                }
+                if (bk.ask_px_i64[0] > 0LL) {
+                    const auto pst = book_purge_crossed_overflow(bk, bk.ask_px_i64[0], cfg->open_ts_ns);
+                    if (pst != V15_SIM_OK) {
+                        return pst;
+                    }
+                }
+                if (book_is_unset_ts(bk) || cfg->open_ts_ns > bk.last_ts_ns) {
+                    bk.last_ts_ns = cfg->open_ts_ns;
+                }
+                bk.has_committed_ts = 1U;
+                std::memset(bk.reserved, 0, sizeof(bk.reserved));
+            }
+
+            uint16_t bits = bar.bar_tradability_bits;
+
+            if (asset.delisted_permanently != 0U) {
+                if (asset.qty_micro != 0LL) {
+                    return V15_SIM_INVALID_ARGUMENT;
+                }
+                asset.tradability_bits = static_cast<uint16_t>(
+                    (bits & ~static_cast<uint16_t>(TRAD_BIT_BUY_EXEC | TRAD_BIT_SELL_EXEC |
+                                                   TRAD_BIT_SHORTABLE)) |
+                    TRAD_BIT_DELIST_TERMINAL);
+                trade.reason = V15_EXEC_DELISTED;
+                continue;
+            }
+            if ((bits & TRAD_BIT_DELIST_TERMINAL) != 0U) {
+                asset.delisted_permanently = 1U;
+                asset.tradability_bits = bits;
+                trade.reason = V15_EXEC_DELISTED;
+                if (asset.qty_micro != 0LL) {
+                    const int64_t rec_px =
+                        bar.delist_recovery_px_i64 >= 0LL ? bar.delist_recovery_px_i64 : 0LL;
+                    const i128 proceeds = mul_i64_to_i128(asset.qty_micro, rec_px);
+                    if (!checked_add_i128(cash_femto, proceeds, cash_femto)) {
+                        return V15_SIM_ARITH_OVERFLOW;
+                    }
+                    asset.qty_micro = 0LL;
+                    asset.locked_buy_qty_micro = 0LL;
+                    asset.sellable_start_micro = 0LL;
+                }
+                asset.last_valid_mark_px_i64 = 0LL;
+                asset.mark_is_stale = 0U;
+                continue;
+            }
+
+            int64_t cn_upper_px = std::numeric_limits<int64_t>::max();
+            int64_t cn_lower_px = 0LL;
+            bool cn_has_band = false;
+            int64_t cn_limit_ask_depth = -1LL;
+            int64_t cn_limit_bid_depth = -1LL;
+            if (asset.market_id == V15_MARKET_CN_A && bar.prev_close_px_i64 > 0LL &&
+                bar.open_px_i64 > 0LL) {
+                if (!cn_causal_fen_limits(bar.prev_close_px_i64, asset.board_type, cn_upper_px,
+                                          cn_lower_px)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+                cn_has_band = true;
+                if (bar.open_px_i64 >= cn_upper_px) {
+                    bool has_contra = (bar.has_contra_depth_at_limit != 0U);
+                    if (books != nullptr && bar_has_book_l2) {
+                        int64_t depth = 0LL;
+                        if (!book_contra_depth_inside_band(work_books[i], 1U, cn_lower_px,
+                                                           cn_upper_px, cfg->open_ts_ns,
+                                                           cfg->rho_refill_q32, depth)) {
+                            return V15_SIM_ARITH_OVERFLOW;
+                        }
+                        cn_limit_ask_depth = depth;
+                        if (depth > 0LL) {
+                            has_contra = true;
+                        }
+                    }
+                    if (!has_contra) {
+                        bits = static_cast<uint16_t>(bits | TRAD_BIT_LIMIT_UP);
+                    }
+                }
+                if (bar.open_px_i64 <= cn_lower_px) {
+                    bool has_contra = (bar.has_contra_depth_at_limit != 0U);
+                    if (books != nullptr && bar_has_book_l2) {
+                        int64_t depth = 0LL;
+                        if (!book_contra_depth_inside_band(work_books[i], 0U, cn_lower_px,
+                                                           cn_upper_px, cfg->open_ts_ns,
+                                                           cfg->rho_refill_q32, depth)) {
+                            return V15_SIM_ARITH_OVERFLOW;
+                        }
+                        cn_limit_bid_depth = depth;
+                        if (depth > 0LL) {
+                            has_contra = true;
+                        }
+                    }
+                    if (!has_contra) {
+                        bits = static_cast<uint16_t>(bits | TRAD_BIT_LIMIT_DOWN);
+                    }
+                }
+            }
+            asset.tradability_bits = bits;
+
+            int64_t desired = bar.target_delta_qty_micro;
+            uint32_t exec_reason = (desired == 0LL) ? V15_EXEC_NO_ORDER : V15_EXEC_OK;
+
+            if ((bits & TRAD_BIT_HALTED) != 0U) {
+                desired = 0LL;
+                exec_reason = V15_EXEC_HALTED;
+            } else if (desired != 0LL && bar.open_px_i64 <= 0LL) {
+                desired = 0LL;
+                exec_reason = V15_EXEC_HALTED;
+            } else if (desired > 0LL && (bits & TRAD_BIT_BUY_EXEC) == 0U) {
+                desired = 0LL;
+                exec_reason = V15_EXEC_SIDE_FORBIDDEN;
+            } else if (desired < 0LL && (bits & TRAD_BIT_SELL_EXEC) == 0U) {
+                desired = 0LL;
+                exec_reason = V15_EXEC_SIDE_FORBIDDEN;
+            } else if (desired != 0LL) {
+                if (asset.market_id == V15_MARKET_CN_A) {
+                    if (desired > 0LL && (bits & TRAD_BIT_LIMIT_UP) != 0U) {
+                        desired = 0LL;
+                        exec_reason = V15_EXEC_LIMIT_UP;
+                    } else if (desired < 0LL && (bits & TRAD_BIT_LIMIT_DOWN) != 0U) {
+                        desired = 0LL;
+                        exec_reason = V15_EXEC_LIMIT_DOWN;
+                    } else if (desired < 0LL) {
+                        int64_t want_sell = static_cast<int64_t>(abs_i64_to_u64(desired));
+                        if (cn_limit_bid_depth >= 0LL && want_sell > cn_limit_bid_depth) {
+                            want_sell = cn_limit_bid_depth;
+                            exec_reason = V15_EXEC_PARTIAL_CAP;
+                        }
+                        int64_t allowed_sell = want_sell;
+                        if (want_sell > asset.sellable_start_micro) {
+                            allowed_sell = asset.sellable_start_micro;
+                            exec_reason = V15_EXEC_CN_T1_LOCKED;
+                        }
+                        const int64_t lot_sold = cn_sellable_qty_micro(
+                            allowed_sell, asset.sellable_start_micro, asset.lot_size_micro,
+                            asset.min_order_micro, asset.odd_lot_exit);
+                        if (lot_sold == 0LL && exec_reason == V15_EXEC_OK) {
+                            exec_reason = V15_EXEC_LOT_OR_MIN_REJECT;
+                        }
+                        desired = -lot_sold;
+                    } else {
+                        int64_t buy_cap = desired;
+                        if (cn_limit_ask_depth >= 0LL && buy_cap > cn_limit_ask_depth) {
+                            buy_cap = cn_limit_ask_depth;
+                            exec_reason = V15_EXEC_PARTIAL_CAP;
+                        }
+                        const int64_t lot =
+                            (asset.lot_size_micro > 0LL) ? asset.lot_size_micro : QTY_MICRO_SCALE;
+                        int64_t rounded = (buy_cap / lot) * lot;
+                        if (rounded < asset.min_order_micro) {
+                            rounded = 0LL;
+                        }
+                        if (rounded == 0LL && exec_reason == V15_EXEC_OK) {
+                            exec_reason = V15_EXEC_LOT_OR_MIN_REJECT;
+                        }
+                        desired = rounded;
+                    }
+                } else if (asset.market_id == V15_MARKET_US_EQ) {
+                    const bool ssr_on =
+                        ((bits & TRAD_BIT_SSR_ACTIVE) != 0U) || (asset.ssr_countdown > 0U);
+                    if (ssr_on && bar.uptick_flag == 0U && desired < 0LL) {
+                        const int64_t max_sell = asset.qty_micro > 0LL ? asset.qty_micro : 0LL;
+                        const uint64_t want_sell_u = abs_i64_to_u64(desired);
+                        if (want_sell_u > static_cast<uint64_t>(max_sell)) {
+                            desired = -max_sell;
+                            exec_reason = V15_EXEC_SSR_BLOCKED;
+                        }
+                    }
+                }
+
+                if (desired < 0LL && (bits & TRAD_BIT_SHORTABLE) == 0U) {
+                    const i128 projected =
+                        static_cast<i128>(asset.qty_micro) + static_cast<i128>(desired);
+                    if (projected < 0) {
+                        const int64_t max_close = (asset.qty_micro > 0LL) ? asset.qty_micro : 0LL;
+                        desired = -max_close;
+                        exec_reason = V15_EXEC_NOT_SHORTABLE;
+                    }
+                }
+
+                if (desired != 0LL && bar.max_part_qty_micro > 0LL) {
+                    const uint64_t abs_d = abs_i64_to_u64(desired);
+                    if (abs_d > static_cast<uint64_t>(bar.max_part_qty_micro)) {
+                        int64_t capped = bar.max_part_qty_micro;
+                        if (asset.market_id == V15_MARKET_CN_A) {
+                            const int64_t lot = (asset.lot_size_micro > 0LL)
+                                                    ? asset.lot_size_micro
+                                                    : QTY_MICRO_SCALE;
+                            if (desired > 0LL) {
+                                capped = (capped / lot) * lot;
+                                if (capped < asset.min_order_micro) {
+                                    capped = 0LL;
+                                }
+                            } else {
+                                capped = cn_sellable_qty_micro(
+                                    capped, asset.sellable_start_micro, asset.lot_size_micro,
+                                    asset.min_order_micro, asset.odd_lot_exit);
+                            }
+                        }
+                        desired = desired > 0LL ? capped : -capped;
+                        if (exec_reason == V15_EXEC_OK) {
+                            exec_reason = V15_EXEC_PARTIAL_CAP;
+                        }
+                    }
+                }
+            }
+
+            if (desired != 0LL) {
+                int64_t exec_px = bar.open_px_i64;
+                V15FlatBookL2 *bk_ptr = (books != nullptr) ? &work_books[i] : nullptr;
+                const auto fst = simulate_fill_px_checked(
+                    *cfg, bar, desired, asset.ow_trans_q32, asset.ow_perm_q32, bk_ptr,
+                    bar_has_book_l2, cn_has_band, cn_lower_px, cn_upper_px, true, exec_px);
+                if (fst != V15_SIM_OK) {
+                    return fst;
+                }
+
+                const i128 notional = mul_i64_to_i128(desired, exec_px);
+                const u128 abs_notional = abs_i128_to_u128(notional);
+                int64_t fee_rate_ppb = 0LL;
+                const int64_t side_tax = (desired > 0LL) ? bar.buy_tax_ppb : bar.sell_tax_ppb;
+                if (!checked_add_i64(bar.commission_ppb, side_tax, fee_rate_ppb)) {
+                    return V15_SIM_INVALID_ARGUMENT;
+                }
+                u128 fee_u = 0;
+                if (!mul_div_u128_ppb(abs_notional, static_cast<uint64_t>(fee_rate_ppb), fee_u) ||
+                    fee_u > static_cast<u128>(I128_MAX)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+                const i128 fee_i = static_cast<i128>(fee_u);
+                int64_t new_qty = 0LL;
+                if (!checked_add_i64(asset.qty_micro, desired, new_qty) ||
+                    !checked_sub_i128(cash_femto, notional, cash_femto) ||
+                    !checked_sub_i128(cash_femto, fee_i, cash_femto) ||
+                    !checked_add_i128(fees_femto, fee_i, fees_femto) ||
+                    !checked_add_i128(turnover_femto, static_cast<i128>(abs_notional),
+                                      turnover_femto)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+                asset.qty_micro = new_qty;
+
+                if (asset.market_id == V15_MARKET_CN_A) {
+                    if (desired > 0LL) {
+                        if (!checked_add_i64(asset.locked_buy_qty_micro, desired,
+                                             asset.locked_buy_qty_micro)) {
+                            return V15_SIM_ARITH_OVERFLOW;
+                        }
+                    } else {
+                        const i128 rem_sell = static_cast<i128>(asset.sellable_start_micro) +
+                                              static_cast<i128>(desired);
+                        asset.sellable_start_micro =
+                            (rem_sell > 0) ? static_cast<int64_t>(rem_sell) : 0LL;
+                    }
+                } else {
+                    asset.sellable_start_micro = asset.qty_micro;
+                }
+
+                const i128 px_diff = static_cast<i128>(exec_px) - static_cast<i128>(bar.open_px_i64);
+                i128 impact_cost = 0;
+                if (!checked_mul_i128(static_cast<i128>(desired), px_diff, impact_cost) ||
+                    !checked_add_i128(impact_femto_total, impact_cost, impact_femto_total)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+
+                if (exec_px > 0LL) {
+                    asset.last_valid_mark_px_i64 = exec_px;
+                }
+                trade.exec_qty_micro = desired;
+                trade.exec_px_i64 = exec_px;
+                trade.fee_femto = V15I128Wire::from_i128(fee_i);
+                trade.notional_femto = V15I128Wire::from_i128(notional);
+            }
+            trade.reason = exec_reason;
+
+            int64_t effective_mark_px = 0LL;
+            if (bar.close_px_i64 > 0LL) {
+                effective_mark_px = bar.close_px_i64;
+                asset.last_valid_mark_px_i64 = bar.close_px_i64;
+                asset.mark_is_stale = 0U;
+            } else if (asset.qty_micro != 0LL) {
+                if (ex_div_applied && trade.exec_qty_micro == 0LL) {
+                    if (bar.open_px_i64 > 0LL) {
+                        effective_mark_px = bar.open_px_i64;
+                        asset.last_valid_mark_px_i64 = bar.open_px_i64;
+                        asset.mark_is_stale = 1U;
+                    } else if (asset.last_valid_mark_px_i64 > 0LL) {
+                        int64_t adj_px = 0LL;
+                        if (!checked_sub_i64(asset.last_valid_mark_px_i64, bar.dividend_px_i64,
+                                             adj_px) ||
+                            adj_px <= 0LL) {
+                            return V15_SIM_UNVALUED_HOLDING;
+                        }
+                        effective_mark_px = adj_px;
+                        asset.last_valid_mark_px_i64 = adj_px;
+                        asset.mark_is_stale = 1U;
+                    } else {
                         return V15_SIM_UNVALUED_HOLDING;
                     }
-                    effective_mark_px = adj_px;
-                    asset.last_valid_mark_px_i64 = adj_px;
+                } else if (asset.last_valid_mark_px_i64 > 0LL) {
+                    effective_mark_px = asset.last_valid_mark_px_i64;
                     asset.mark_is_stale = 1U;
                 } else {
                     return V15_SIM_UNVALUED_HOLDING;
                 }
-            } else if (asset.last_valid_mark_px_i64 > 0LL) {
-                effective_mark_px = asset.last_valid_mark_px_i64;
-                asset.mark_is_stale = 1U;
             } else {
-                return V15_SIM_UNVALUED_HOLDING;
+                effective_mark_px = 0LL;
+                asset.mark_is_stale = 0U;
             }
-        } else {
-            effective_mark_px = 0LL;
-            asset.mark_is_stale = 0U;
-        }
 
-        // 8. Short borrow fee accrual (US/equities) & Crypto perpetual funding settlement
-        if (asset.qty_micro < 0LL && bar.borrow_rate_ppb > 0LL && effective_mark_px > 0LL) {
-            const u128 short_notional =
-                abs_i128_to_u128(mul_i64_to_i128(asset.qty_micro, effective_mark_px));
-            u128 borrow_u = 0;
-            if (!mul_div_u128_ppb(short_notional, static_cast<uint64_t>(bar.borrow_rate_ppb),
-                                  borrow_u) ||
-                borrow_u > static_cast<u128>(I128_MAX)) {
-                return V15_SIM_ARITH_OVERFLOW;
+            if (asset.qty_micro < 0LL && bar.borrow_rate_ppb > 0LL && effective_mark_px > 0LL) {
+                const u128 short_notional =
+                    abs_i128_to_u128(mul_i64_to_i128(asset.qty_micro, effective_mark_px));
+                u128 borrow_u = 0;
+                if (!mul_div_u128_ppb(short_notional, static_cast<uint64_t>(bar.borrow_rate_ppb),
+                                      borrow_u) ||
+                    borrow_u > static_cast<u128>(I128_MAX)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+                const i128 borrow_i = static_cast<i128>(borrow_u);
+                if (!checked_sub_i128(cash_femto, borrow_i, cash_femto) ||
+                    !checked_add_i128(fees_femto, borrow_i, fees_femto) ||
+                    !checked_add_i128(borrow_fees_femto, borrow_i, borrow_fees_femto)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
             }
-            const i128 borrow_i = static_cast<i128>(borrow_u);
-            if (!checked_sub_i128(cash_femto, borrow_i, cash_femto) ||
-                !checked_add_i128(fees_femto, borrow_i, fees_femto)) {
-                return V15_SIM_ARITH_OVERFLOW;
+            if (asset.market_id == V15_MARKET_CRYPTO_24X7 && asset.qty_micro != 0LL &&
+                bar.funding_rate_ppb != 0LL && effective_mark_px > 0LL) {
+                const i128 signed_notional = mul_i64_to_i128(asset.qty_micro, effective_mark_px);
+                i128 funding_i = 0;
+                if (!mul_div_i128_ppb(signed_notional, bar.funding_rate_ppb, funding_i)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+                if (!checked_sub_i128(cash_femto, funding_i, cash_femto) ||
+                    !checked_add_i128(fees_femto, funding_i, fees_femto) ||
+                    !checked_add_i128(funding_pnl_femto, funding_i, funding_pnl_femto)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
             }
-        }
-        if (asset.market_id == V15_MARKET_CRYPTO_24X7 && asset.qty_micro != 0LL &&
-            bar.funding_rate_ppb != 0LL && effective_mark_px > 0LL) {
-            const i128 signed_notional = mul_i64_to_i128(asset.qty_micro, effective_mark_px);
-            i128 funding_i = 0;
-            if (!mul_div_i128_ppb(signed_notional, bar.funding_rate_ppb, funding_i)) {
-                return V15_SIM_ARITH_OVERFLOW;
-            }
-            if (!checked_sub_i128(cash_femto, funding_i, cash_femto) ||
-                !checked_add_i128(fees_femto, funding_i, fees_femto)) {
-                return V15_SIM_ARITH_OVERFLOW;
-            }
-        }
 
-        // 9. US SEC Rule 201 SSR state transition for NEXT session (causal end-of-day update)
-        if (asset.market_id == V15_MARKET_US_EQ) {
-            if (bar.new_session_day != 0U && asset.ssr_countdown > 0U) {
-                asset.ssr_countdown = static_cast<uint8_t>(asset.ssr_countdown - 1U);
+            if (asset.market_id == V15_MARKET_US_EQ) {
+                if (bar.new_session_day != 0U && asset.ssr_countdown > 0U) {
+                    asset.ssr_countdown = static_cast<uint8_t>(asset.ssr_countdown - 1U);
+                }
+                if (bar.prev_close_px_i64 > 0LL && bar.close_px_i64 > 0LL) {
+                    const i128 lhs = static_cast<i128>(bar.close_px_i64) * 10;
+                    const i128 rhs = static_cast<i128>(bar.prev_close_px_i64) * 9;
+                    if (lhs <= rhs) {
+                        asset.ssr_countdown = 2U;
+                    }
+                }
             }
-            if (bar.prev_close_px_i64 > 0LL && bar.close_px_i64 > 0LL) {
-                const i128 lhs = static_cast<i128>(bar.close_px_i64) * 10;
-                const i128 rhs = static_cast<i128>(bar.prev_close_px_i64) * 9;
-                if (lhs <= rhs) {
-                    asset.ssr_countdown = 2U;
+
+            if (asset.qty_micro != 0LL) {
+                const i128 pos_val = mul_i64_to_i128(asset.qty_micro, effective_mark_px);
+                if (!checked_add_i128(mtm_femto, pos_val, mtm_femto)) {
+                    return V15_SIM_ARITH_OVERFLOW;
                 }
             }
         }
+    } else {
+        // -------------------------------------------------------------------
+        // Strict Phase 1 Mode: Real Buying Power / Margin / Absorbing Bankruptcy
+        // / Intraday -10% SEC Rule 201 SSR (countdown=1) / Monotonic Fees
+        // -------------------------------------------------------------------
+        std::vector<uint8_t> bar_has_book(n_assets, 0U);
+        std::vector<uint8_t> ex_div_flags(n_assets, 0U);
+        std::vector<uint8_t> skip_delisted(n_assets, 0U);
+        std::vector<uint8_t> cn_has_band_v(n_assets, 0U);
+        std::vector<int64_t> cn_lower_v(n_assets, 0LL);
+        std::vector<int64_t> cn_upper_v(n_assets, std::numeric_limits<int64_t>::max());
+        std::vector<int64_t> cn_ask_depth_v(n_assets, -1LL);
+        std::vector<int64_t> cn_bid_depth_v(n_assets, -1LL);
+        std::vector<int64_t> pre_mark_v(n_assets, 0LL);
+        std::vector<int64_t> close_mark_v(n_assets, 0LL);
+        bool any_new_session_day = false;
 
-        // 10. Mark-to-market equity valuation at session close (never drops held pos on close<=0!)
-        if (asset.qty_micro != 0LL) {
-            const i128 pos_val = mul_i64_to_i128(asset.qty_micro, effective_mark_px);
-            if (!checked_add_i128(mtm_femto, pos_val, mtm_femto)) {
+        // Phase A: Session open prep across all assets (Philox, relist, dividends, T+1, OW, delist, CN limits)
+        for (uint32_t i = 0U; i < n_assets; ++i) {
+            auto &asset = work_assets[i];
+            const auto &bar = bars[i];
+            auto &trade = work_trades[i];
+            trade = V15TradeOutputV3{0, 0, V15I128Wire{0, 0}, V15I128Wire{0, 0}, V15_EXEC_NO_ORDER, 0};
+
+            if (bar.target_delta_qty_micro == std::numeric_limits<int64_t>::min()) {
                 return V15_SIM_ARITH_OVERFLOW;
+            }
+            if (bar.new_session_day != 0U) {
+                any_new_session_day = true;
+            }
+            bool bh_l2 = (bar.has_book_l2 != 0U);
+
+            std::array<uint32_t, 4> prng_out{};
+            const auto prng_st = philox4x32_10_world(cfg->world_seed, cfg->env_id, cfg->step_idx,
+                                                     asset.asset_uid, 1U, 0U, prng_out);
+            if (prng_st != V15_SIM_OK) {
+                return prng_st;
+            }
+            trade.philox_w0 = prng_out[0];
+
+            if (asset.delisted_permanently != 0U && bar.allow_relist != 0U) {
+                if (asset.listing_epoch_id == std::numeric_limits<uint64_t>::max()) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+                asset.delisted_permanently = 0U;
+                asset.listing_epoch_id += 1ULL;
+                asset.qty_micro = 0LL;
+                asset.locked_buy_qty_micro = 0LL;
+                asset.sellable_start_micro = 0LL;
+                asset.ow_trans_q32 = 0LL;
+                asset.ow_perm_q32 = 0LL;
+                asset.last_valid_mark_px_i64 = 0LL;
+                asset.mark_is_stale = 0U;
+                asset.ssr_countdown = 0U;
+                if (books != nullptr) {
+                    work_books[i] = V15FlatBookL2{};
+                    work_books[i].last_ts_ns = std::numeric_limits<int64_t>::min();
+                }
+                bh_l2 = false;
+            }
+            bar_has_book[i] = bh_l2 ? 1U : 0U;
+
+            const i128 cash_before_div = cash_femto;
+            const i128 recv_before_div = receivable_femto;
+            const uint64_t eff_ex_id =
+                (bar.dividend_px_i64 > 0LL)
+                    ? (bar.ex_corp_event_id != 0ULL
+                           ? bar.ex_corp_event_id
+                           : make_auto_corp_event_id(cfg->open_ts_ns, bar.dividend_px_i64,
+                                                     bar.currency_id))
+                    : 0ULL;
+            const bool same_bar_same_event =
+                (eff_ex_id != 0ULL && eff_ex_id == bar.pay_corp_event_id);
+            if (!same_bar_same_event) {
+                const auto pst =
+                    process_pay_dividend_checked(asset, bar, receivable_femto, cash_femto);
+                if (pst != V15_SIM_OK) {
+                    return pst;
+                }
+            }
+            bool ex_div_applied = false;
+            bool same_bar_settled = false;
+            {
+                const auto est = process_ex_dividend_checked(
+                    asset, bar, cfg->open_ts_ns, receivable_femto, cash_femto, ex_div_applied,
+                    same_bar_same_event, same_bar_settled);
+                if (est != V15_SIM_OK) {
+                    return est;
+                }
+            }
+            if (same_bar_same_event && !same_bar_settled) {
+                const auto pst =
+                    process_pay_dividend_checked(asset, bar, receivable_femto, cash_femto);
+                if (pst != V15_SIM_OK) {
+                    return pst;
+                }
+            }
+            ex_div_flags[i] = ex_div_applied ? 1U : 0U;
+            {
+                i128 dc = 0;
+                i128 dr = 0;
+                i128 dd = 0;
+                if (!checked_sub_i128(cash_femto, cash_before_div, dc) ||
+                    !checked_sub_i128(receivable_femto, recv_before_div, dr) ||
+                    !checked_add_i128(dc, dr, dd) ||
+                    !checked_add_i128(div_cash_femto, dd, div_cash_femto)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+            }
+
+            if (bar.new_session_day != 0U) {
+                asset.locked_buy_qty_micro = 0LL;
+            }
+            if (asset.market_id == V15_MARKET_CN_A) {
+                const i128 diff_qty = static_cast<i128>(asset.qty_micro) -
+                                      static_cast<i128>(asset.locked_buy_qty_micro);
+                if (diff_qty <= 0) {
+                    asset.sellable_start_micro = 0LL;
+                } else {
+                    int64_t sellable_i64 = 0LL;
+                    if (!narrow_i128_to_i64(diff_qty, sellable_i64)) {
+                        return V15_SIM_ARITH_OVERFLOW;
+                    }
+                    asset.sellable_start_micro = sellable_i64;
+                }
+            } else {
+                asset.sellable_start_micro = asset.qty_micro;
+            }
+
+            asset.ow_trans_q32 = decay_i64_with_exp_neg(asset.ow_trans_q32, cfg->rho_ow_step_q32);
+            if (books != nullptr && bh_l2) {
+                auto &bk = work_books[i];
+                bk.ow_trans_q32 = decay_i64_with_exp_neg(bk.ow_trans_q32, cfg->rho_ow_step_q32);
+                if (bar.open_px_i64 > 0LL) {
+                    const auto pst = book_purge_crossed_overflow(bk, bar.open_px_i64, cfg->open_ts_ns);
+                    if (pst != V15_SIM_OK) {
+                        return pst;
+                    }
+                }
+                if (bk.bid_px_i64[0] > 0LL) {
+                    const auto pst = book_purge_crossed_overflow(bk, bk.bid_px_i64[0], cfg->open_ts_ns);
+                    if (pst != V15_SIM_OK) {
+                        return pst;
+                    }
+                }
+                if (bk.ask_px_i64[0] > 0LL) {
+                    const auto pst = book_purge_crossed_overflow(bk, bk.ask_px_i64[0], cfg->open_ts_ns);
+                    if (pst != V15_SIM_OK) {
+                        return pst;
+                    }
+                }
+                if (book_is_unset_ts(bk) || cfg->open_ts_ns > bk.last_ts_ns) {
+                    bk.last_ts_ns = cfg->open_ts_ns;
+                }
+                bk.has_committed_ts = 1U;
+                std::memset(bk.reserved, 0, sizeof(bk.reserved));
+            }
+
+            uint16_t bits = bar.bar_tradability_bits;
+
+            if (asset.delisted_permanently != 0U) {
+                if (asset.qty_micro != 0LL) {
+                    return V15_SIM_INVALID_ARGUMENT;
+                }
+                asset.tradability_bits = static_cast<uint16_t>(
+                    (bits & ~static_cast<uint16_t>(TRAD_BIT_BUY_EXEC | TRAD_BIT_SELL_EXEC |
+                                                   TRAD_BIT_SHORTABLE)) |
+                    TRAD_BIT_DELIST_TERMINAL);
+                trade.reason = V15_EXEC_DELISTED;
+                skip_delisted[i] = 1U;
+                continue;
+            }
+            if ((bits & TRAD_BIT_DELIST_TERMINAL) != 0U) {
+                asset.delisted_permanently = 1U;
+                asset.tradability_bits = bits;
+                trade.reason = V15_EXEC_DELISTED;
+                if (asset.qty_micro != 0LL) {
+                    const int64_t rec_px =
+                        bar.delist_recovery_px_i64 >= 0LL ? bar.delist_recovery_px_i64 : 0LL;
+                    const i128 proceeds = mul_i64_to_i128(asset.qty_micro, rec_px);
+                    if (!checked_add_i128(cash_femto, proceeds, cash_femto)) {
+                        return V15_SIM_ARITH_OVERFLOW;
+                    }
+                    asset.qty_micro = 0LL;
+                    asset.locked_buy_qty_micro = 0LL;
+                    asset.sellable_start_micro = 0LL;
+                }
+                asset.last_valid_mark_px_i64 = 0LL;
+                asset.mark_is_stale = 0U;
+                skip_delisted[i] = 1U;
+                continue;
+            }
+
+            if (asset.market_id == V15_MARKET_CN_A && bar.prev_close_px_i64 > 0LL &&
+                bar.open_px_i64 > 0LL) {
+                int64_t upper_px = std::numeric_limits<int64_t>::max();
+                int64_t lower_px = 0LL;
+                if (!cn_causal_fen_limits(bar.prev_close_px_i64, asset.board_type, upper_px,
+                                          lower_px)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+                cn_has_band_v[i] = 1U;
+                cn_upper_v[i] = upper_px;
+                cn_lower_v[i] = lower_px;
+                if (bar.open_px_i64 >= upper_px) {
+                    bool has_contra = (bar.has_contra_depth_at_limit != 0U);
+                    if (books != nullptr && bh_l2) {
+                        int64_t depth = 0LL;
+                        if (!book_contra_depth_inside_band(work_books[i], 1U, lower_px, upper_px,
+                                                           cfg->open_ts_ns, cfg->rho_refill_q32,
+                                                           depth)) {
+                            return V15_SIM_ARITH_OVERFLOW;
+                        }
+                        cn_ask_depth_v[i] = depth;
+                        if (depth > 0LL) {
+                            has_contra = true;
+                        }
+                    }
+                    if (!has_contra) {
+                        bits = static_cast<uint16_t>(bits | TRAD_BIT_LIMIT_UP);
+                    }
+                }
+                if (bar.open_px_i64 <= lower_px) {
+                    bool has_contra = (bar.has_contra_depth_at_limit != 0U);
+                    if (books != nullptr && bh_l2) {
+                        int64_t depth = 0LL;
+                        if (!book_contra_depth_inside_band(work_books[i], 0U, lower_px, upper_px,
+                                                           cfg->open_ts_ns, cfg->rho_refill_q32,
+                                                           depth)) {
+                            return V15_SIM_ARITH_OVERFLOW;
+                        }
+                        cn_bid_depth_v[i] = depth;
+                        if (depth > 0LL) {
+                            has_contra = true;
+                        }
+                    }
+                    if (!has_contra) {
+                        bits = static_cast<uint16_t>(bits | TRAD_BIT_LIMIT_DOWN);
+                    }
+                }
+            }
+            asset.tradability_bits = bits;
+
+            int64_t pm = 0LL;
+            if (bar.open_px_i64 > 0LL) {
+                pm = bar.open_px_i64;
+            } else if (bar.close_px_i64 > 0LL) {
+                pm = bar.close_px_i64;
+            } else if (asset.last_valid_mark_px_i64 > 0LL) {
+                pm = asset.last_valid_mark_px_i64;
+            } else if (bar.prev_close_px_i64 > 0LL) {
+                pm = bar.prev_close_px_i64;
+            }
+            pre_mark_v[i] = pm;
+        }
+
+        // Phase A.5: Pre-Step Absorbing Bankruptcy Gate
+        bool all_held_pre_valued = true;
+        i128 pre_mtm = 0;
+        for (uint32_t i = 0U; i < n_assets; ++i) {
+            if (work_assets[i].qty_micro != 0LL) {
+                if (pre_mark_v[i] <= 0LL) {
+                    all_held_pre_valued = false;
+                    break;
+                }
+                if (!checked_add_i128(pre_mtm, mul_i64_to_i128(work_assets[i].qty_micro, pre_mark_v[i]),
+                                      pre_mtm)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+            }
+        }
+        i128 pre_equity = 0;
+        if (!checked_add_i128(cash_femto, receivable_femto, pre_equity) ||
+            !checked_add_i128(pre_equity, pre_mtm, pre_equity)) {
+            return V15_SIM_ARITH_OVERFLOW;
+        }
+
+        if (is_bankrupt != 0U || (all_held_pre_valued && pre_equity <= 0)) {
+            const bool newly_bankrupt = (is_bankrupt == 0U);
+            is_bankrupt = 1U;
+            margin_call_active = newly_bankrupt ? 1U : 0U;
+            const auto ast = absorb_bankruptcy_checked(
+                n_assets, work_assets, bars, pre_mark_v, work_trades, V15_EXEC_BANKRUPT_HALT,
+                cash_femto, receivable_femto, fees_femto, turnover_femto, mtm_femto,
+                ruin_writeoff_femto);
+            if (ast != V15_SIM_OK) {
+                return ast;
+            }
+            for (uint32_t i = 0U; i < n_assets; ++i) {
+                auto &asset = work_assets[i];
+                const auto &bar = bars[i];
+                if (skip_delisted[i] != 0U) {
+                    continue;
+                }
+                if (work_trades[i].exec_qty_micro == 0LL && bar.target_delta_qty_micro != 0LL) {
+                    work_trades[i].reason = V15_EXEC_BANKRUPT_HALT;
+                }
+                if (bar.close_px_i64 > 0LL) {
+                    asset.last_valid_mark_px_i64 = bar.close_px_i64;
+                }
+                asset.mark_is_stale = 0U;
+                if (asset.market_id == V15_MARKET_US_EQ) {
+                    const bool open_trig =
+                        (bar.open_px_i64 > 0LL && bar.prev_close_px_i64 > 0LL &&
+                         static_cast<i128>(bar.open_px_i64) * 10 <=
+                             static_cast<i128>(bar.prev_close_px_i64) * 9);
+                    const bool low_trig = bar_intraday_low_breached_ssr(
+                        bar, (bar_low_px_i64 != nullptr) ? bar_low_px_i64[i] : 0LL,
+                        bar_low_px_i64 != nullptr);
+                    const bool close_trig =
+                        (bar.prev_close_px_i64 > 0LL && bar.close_px_i64 > 0LL &&
+                         static_cast<i128>(bar.close_px_i64) * 10 <=
+                             static_cast<i128>(bar.prev_close_px_i64) * 9);
+                    if (open_trig || low_trig || close_trig) {
+                        asset.ssr_countdown = 1U;
+                    } else if (bar.new_session_day != 0U && asset.ssr_countdown > 0U) {
+                        asset.ssr_countdown = static_cast<uint8_t>(asset.ssr_countdown - 1U);
+                    }
+                }
+            }
+        } else {
+            // Phase B1: Strictly Causal Open-of-Bar Orders, Buying Power & Execution (ALL assets)
+            // Zero reads of close_px_i64 / low_px_i64 across any asset during open execution!
+            std::vector<uint8_t> open_ssr_v(n_assets, 0U);
+            for (uint32_t i = 0U; i < n_assets; ++i) {
+                if (skip_delisted[i] != 0U) {
+                    continue;
+                }
+                auto &asset = work_assets[i];
+                const auto &bar = bars[i];
+                auto &trade = work_trades[i];
+                const uint16_t bits = asset.tradability_bits;
+                const bool bh_l2 = (bar_has_book[i] != 0U);
+                const bool cn_has_band = (cn_has_band_v[i] != 0U);
+                const int64_t cn_lower_px = cn_lower_v[i];
+                const int64_t cn_upper_px = cn_upper_v[i];
+                const int64_t cn_limit_ask_depth = cn_ask_depth_v[i];
+                const int64_t cn_limit_bid_depth = cn_bid_depth_v[i];
+
+                const bool open_ssr_trig =
+                    (asset.market_id == V15_MARKET_US_EQ && bar.open_px_i64 > 0LL &&
+                     bar.prev_close_px_i64 > 0LL &&
+                     static_cast<i128>(bar.open_px_i64) * 10 <=
+                         static_cast<i128>(bar.prev_close_px_i64) * 9);
+                open_ssr_v[i] = open_ssr_trig ? 1U : 0U;
+
+                int64_t desired = bar.target_delta_qty_micro;
+                uint32_t exec_reason = (desired == 0LL) ? V15_EXEC_NO_ORDER : V15_EXEC_OK;
+
+                if ((bits & TRAD_BIT_HALTED) != 0U) {
+                    desired = 0LL;
+                    exec_reason = V15_EXEC_HALTED;
+                } else if (desired != 0LL && bar.open_px_i64 <= 0LL) {
+                    desired = 0LL;
+                    exec_reason = V15_EXEC_HALTED;
+                } else if (desired > 0LL && (bits & TRAD_BIT_BUY_EXEC) == 0U) {
+                    desired = 0LL;
+                    exec_reason = V15_EXEC_SIDE_FORBIDDEN;
+                } else if (desired < 0LL && (bits & TRAD_BIT_SELL_EXEC) == 0U) {
+                    desired = 0LL;
+                    exec_reason = V15_EXEC_SIDE_FORBIDDEN;
+                } else if (desired != 0LL) {
+                    if (asset.market_id == V15_MARKET_CN_A) {
+                        if (desired > 0LL && (bits & TRAD_BIT_LIMIT_UP) != 0U) {
+                            desired = 0LL;
+                            exec_reason = V15_EXEC_LIMIT_UP;
+                        } else if (desired < 0LL && (bits & TRAD_BIT_LIMIT_DOWN) != 0U) {
+                            desired = 0LL;
+                            exec_reason = V15_EXEC_LIMIT_DOWN;
+                        } else if (desired < 0LL) {
+                            int64_t want_sell = static_cast<int64_t>(abs_i64_to_u64(desired));
+                            if (cn_limit_bid_depth >= 0LL && want_sell > cn_limit_bid_depth) {
+                                want_sell = cn_limit_bid_depth;
+                                exec_reason = V15_EXEC_PARTIAL_CAP;
+                            }
+                            int64_t allowed_sell = want_sell;
+                            if (want_sell > asset.sellable_start_micro) {
+                                allowed_sell = asset.sellable_start_micro;
+                                exec_reason = V15_EXEC_CN_T1_LOCKED;
+                            }
+                            const int64_t lot_sold = cn_sellable_qty_micro(
+                                allowed_sell, asset.sellable_start_micro, asset.lot_size_micro,
+                                asset.min_order_micro, asset.odd_lot_exit);
+                            if (lot_sold == 0LL && exec_reason == V15_EXEC_OK) {
+                                exec_reason = V15_EXEC_LOT_OR_MIN_REJECT;
+                            }
+                            desired = -lot_sold;
+                        } else {
+                            int64_t buy_cap = desired;
+                            if (cn_limit_ask_depth >= 0LL && buy_cap > cn_limit_ask_depth) {
+                                buy_cap = cn_limit_ask_depth;
+                                exec_reason = V15_EXEC_PARTIAL_CAP;
+                            }
+                            const int64_t lot = (asset.lot_size_micro > 0LL)
+                                                    ? asset.lot_size_micro
+                                                    : QTY_MICRO_SCALE;
+                            int64_t rounded = (buy_cap / lot) * lot;
+                            if (rounded < asset.min_order_micro) {
+                                rounded = 0LL;
+                            }
+                            if (rounded == 0LL && exec_reason == V15_EXEC_OK) {
+                                exec_reason = V15_EXEC_LOT_OR_MIN_REJECT;
+                            }
+                            desired = rounded;
+                        }
+                    } else if (asset.market_id == V15_MARKET_US_EQ) {
+                        const bool ssr_on = ((bits & TRAD_BIT_SSR_ACTIVE) != 0U) ||
+                                            (asset.ssr_countdown > 0U) || open_ssr_trig;
+                        if (ssr_on && bar.uptick_flag == 0U && desired < 0LL) {
+                            const int64_t max_sell = asset.qty_micro > 0LL ? asset.qty_micro : 0LL;
+                            const uint64_t want_sell_u = abs_i64_to_u64(desired);
+                            if (want_sell_u > static_cast<uint64_t>(max_sell)) {
+                                desired = -max_sell;
+                                exec_reason = V15_EXEC_SSR_BLOCKED;
+                            }
+                        }
+                    }
+
+                    if (desired < 0LL && (bits & TRAD_BIT_SHORTABLE) == 0U) {
+                        const i128 projected =
+                            static_cast<i128>(asset.qty_micro) + static_cast<i128>(desired);
+                        if (projected < 0) {
+                            const int64_t max_close = (asset.qty_micro > 0LL) ? asset.qty_micro : 0LL;
+                            desired = -max_close;
+                            exec_reason = V15_EXEC_NOT_SHORTABLE;
+                        }
+                    }
+
+                    if (desired != 0LL && bar.max_part_qty_micro > 0LL) {
+                        const uint64_t abs_d = abs_i64_to_u64(desired);
+                        if (abs_d > static_cast<uint64_t>(bar.max_part_qty_micro)) {
+                            int64_t capped = bar.max_part_qty_micro;
+                            if (asset.market_id == V15_MARKET_CN_A) {
+                                const int64_t lot = (asset.lot_size_micro > 0LL)
+                                                        ? asset.lot_size_micro
+                                                        : QTY_MICRO_SCALE;
+                                if (desired > 0LL) {
+                                    capped = (capped / lot) * lot;
+                                    if (capped < asset.min_order_micro) {
+                                        capped = 0LL;
+                                    }
+                                } else {
+                                    capped = cn_sellable_qty_micro(
+                                        capped, asset.sellable_start_micro, asset.lot_size_micro,
+                                        asset.min_order_micro, asset.odd_lot_exit);
+                                }
+                            }
+                            desired = desired > 0LL ? capped : -capped;
+                            if (exec_reason == V15_EXEC_OK) {
+                                exec_reason = V15_EXEC_PARTIAL_CAP;
+                            }
+                        }
+                    }
+                }
+
+                // Pre-Trade Buying Power & Initial Margin Gate (pure i128, zero floats)
+                if (desired != 0LL && !is_strictly_risk_reducing(asset.qty_micro, desired)) {
+                    const uint8_t asset_mode =
+                        resolve_asset_margin_mode(eff_margin_mode, asset.market_id);
+                    i128 other_mtm = 0;
+                    u128 other_long[4] = {0, 0, 0, 0};
+                    u128 other_short[4] = {0, 0, 0, 0};
+                    for (uint32_t j = 0U; j < n_assets; ++j) {
+                        if (j == i || work_assets[j].qty_micro == 0LL) {
+                            continue;
+                        }
+                        const int64_t mj =
+                            (pre_mark_v[j] > 0LL) ? pre_mark_v[j] : work_assets[j].last_valid_mark_px_i64;
+                        if (mj <= 0LL) {
+                            return V15_SIM_UNVALUED_HOLDING;
+                        }
+                        const i128 pv = mul_i64_to_i128(work_assets[j].qty_micro, mj);
+                        if (!checked_add_i128(other_mtm, pv, other_mtm)) {
+                            return V15_SIM_ARITH_OVERFLOW;
+                        }
+                        const uint8_t mk = work_assets[j].market_id;
+                        const u128 apv = abs_i128_to_u128(pv);
+                        if (work_assets[j].qty_micro > 0LL) {
+                            if (!checked_add_u128(other_long[mk], apv, other_long[mk])) {
+                                return V15_SIM_ARITH_OVERFLOW;
+                            }
+                        } else {
+                            if (!checked_add_u128(other_short[mk], apv, other_short[mk])) {
+                                return V15_SIM_ARITH_OVERFLOW;
+                            }
+                        }
+                    }
+
+                    V15FlatBookL2 *bk_ptr = (books != nullptr) ? &work_books[i] : nullptr;
+                    auto eval_cand = [&](int64_t cand_delta, bool strict_ovf,
+                                         bool &ok_out) noexcept -> V15SimStatus {
+                        if (cand_delta == 0LL ||
+                            is_strictly_risk_reducing(asset.qty_micro, cand_delta)) {
+                            ok_out = true;
+                            return V15_SIM_OK;
+                        }
+                        int64_t cand_q = 0LL;
+                        if (!checked_add_i64(asset.qty_micro, cand_delta, cand_q)) {
+                            if (strict_ovf) {
+                                return V15_SIM_ARITH_OVERFLOW;
+                            }
+                            ok_out = false;
+                            return V15_SIM_OK;
+                        }
+                        if (asset_mode == V15_MARGIN_CASH && cand_q < 0LL) {
+                            ok_out = false;
+                            return V15_SIM_OK;
+                        }
+                        int64_t c_px = bar.open_px_i64;
+                        const auto pst = simulate_fill_px_checked(
+                            *cfg, bar, cand_delta, asset.ow_trans_q32, asset.ow_perm_q32, bk_ptr,
+                            bh_l2, cn_has_band, cn_lower_px, cn_upper_px, false, c_px);
+                        if (pst != V15_SIM_OK) {
+                            if (strict_ovf) {
+                                return pst;
+                            }
+                            ok_out = false;
+                            return V15_SIM_OK;
+                        }
+                        const i128 c_notional = mul_i64_to_i128(cand_delta, c_px);
+                        const u128 c_abs_not = abs_i128_to_u128(c_notional);
+                        int64_t fr_ppb = 0LL;
+                        const int64_t stax = (cand_delta > 0LL) ? bar.buy_tax_ppb : bar.sell_tax_ppb;
+                        if (!checked_add_i64(bar.commission_ppb, stax, fr_ppb)) {
+                            return V15_SIM_INVALID_ARGUMENT;
+                        }
+                        u128 c_fee_u = 0;
+                        if (!mul_div_u128_ppb(c_abs_not, static_cast<uint64_t>(fr_ppb), c_fee_u) ||
+                            c_fee_u > static_cast<u128>(I128_MAX)) {
+                            if (strict_ovf) {
+                                return V15_SIM_ARITH_OVERFLOW;
+                            }
+                            ok_out = false;
+                            return V15_SIM_OK;
+                        }
+                        const i128 c_fee = static_cast<i128>(c_fee_u);
+                        i128 c_cash = 0;
+                        if (!checked_sub_i128(cash_femto, c_notional, c_cash) ||
+                            !checked_sub_i128(c_cash, c_fee, c_cash)) {
+                            if (strict_ovf) {
+                                return V15_SIM_ARITH_OVERFLOW;
+                            }
+                            ok_out = false;
+                            return V15_SIM_OK;
+                        }
+                        const i128 c_pos_val = mul_i64_to_i128(cand_q, bar.open_px_i64);
+                        i128 c_eq = 0;
+                        if (!checked_add_i128(c_cash, receivable_femto, c_eq) ||
+                            !checked_add_i128(c_eq, other_mtm, c_eq) ||
+                            !checked_add_i128(c_eq, c_pos_val, c_eq)) {
+                            if (strict_ovf) {
+                                return V15_SIM_ARITH_OVERFLOW;
+                            }
+                            ok_out = false;
+                            return V15_SIM_OK;
+                        }
+                        if (c_eq <= 0) {
+                            ok_out = false;
+                            return V15_SIM_OK;
+                        }
+                        if (asset_mode == V15_MARGIN_CASH) {
+                            ok_out = (c_cash >= 0);
+                            return V15_SIM_OK;
+                        }
+                        u128 tot_long[4] = {other_long[0], other_long[1], other_long[2],
+                                            other_long[3]};
+                        u128 tot_short[4] = {other_short[0], other_short[1], other_short[2],
+                                             other_short[3]};
+                        const u128 apv = abs_i128_to_u128(c_pos_val);
+                        if (cand_q > 0LL) {
+                            if (!checked_add_u128(tot_long[asset.market_id], apv,
+                                                  tot_long[asset.market_id])) {
+                                ok_out = false;
+                                return V15_SIM_OK;
+                            }
+                        } else if (cand_q < 0LL) {
+                            if (!checked_add_u128(tot_short[asset.market_id], apv,
+                                                  tot_short[asset.market_id])) {
+                                ok_out = false;
+                                return V15_SIM_OK;
+                            }
+                        }
+                        u128 init_req = 0;
+                        u128 maint_req_unused = 0;
+                        if (!compute_portfolio_margin_reqs_checked(
+                                eff_margin_mode, eff_max_lev, tot_long, tot_short, init_req,
+                                maint_req_unused)) {
+                            ok_out = false;
+                            return V15_SIM_OK;
+                        }
+                        ok_out = (static_cast<u128>(c_eq) >= init_req);
+                        return V15_SIM_OK;
+                    };
+
+                    bool full_ok = false;
+                    const auto full_st = eval_cand(desired, true, full_ok);
+                    if (full_st != V15_SIM_OK) {
+                        return full_st;
+                    }
+                    if (!full_ok) {
+                        const bool is_buy = (desired > 0LL);
+                        const uint64_t abs_des = abs_i64_to_u64(desired);
+                        const uint64_t lot_u = static_cast<uint64_t>(
+                            (asset.lot_size_micro > 0LL)
+                                ? asset.lot_size_micro
+                                : ((asset.market_id == V15_MARKET_CN_A) ? QTY_MICRO_SCALE : 1LL));
+                        const uint64_t max_k = abs_des / lot_u;
+                        uint64_t lo = 0ULL;
+                        uint64_t hi = max_k;
+                        uint64_t best_k = 0ULL;
+                        while (lo <= hi) {
+                            const uint64_t mid = lo + ((hi - lo) >> 1U);
+                            if (mid == 0ULL) {
+                                lo = 1ULL;
+                                continue;
+                            }
+                            const uint64_t cand_abs = mid * lot_u;
+                            if (cand_abs > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                                hi = mid - 1ULL;
+                                continue;
+                            }
+                            const int64_t cand_d = is_buy ? static_cast<int64_t>(cand_abs)
+                                                          : -static_cast<int64_t>(cand_abs);
+                            bool mid_ok = false;
+                            const auto mst = eval_cand(cand_d, false, mid_ok);
+                            if (mst != V15_SIM_OK) {
+                                return mst;
+                            }
+                            if (mid_ok) {
+                                best_k = mid;
+                                lo = mid + 1ULL;
+                            } else {
+                                if (mid == 0ULL) {
+                                    break;
+                                }
+                                hi = mid - 1ULL;
+                            }
+                        }
+                        uint64_t best_abs = best_k * lot_u;
+                        if (asset.market_id == V15_MARKET_CN_A && best_abs > 0ULL) {
+                            if (is_buy && best_abs < static_cast<uint64_t>(asset.min_order_micro)) {
+                                best_abs = 0ULL;
+                            } else if (!is_buy) {
+                                best_abs = static_cast<uint64_t>(cn_sellable_qty_micro(
+                                    static_cast<int64_t>(best_abs), asset.sellable_start_micro,
+                                    asset.lot_size_micro, asset.min_order_micro,
+                                    asset.odd_lot_exit));
+                            }
+                        } else if (best_abs == 0ULL &&
+                                   ((asset.qty_micro > 0LL && !is_buy) ||
+                                    (asset.qty_micro < 0LL && is_buy))) {
+                            // Risk-reducing close floor when sign-flipping an odd-lot position
+                            best_abs = std::min(abs_des, abs_i64_to_u64(asset.qty_micro));
+                        }
+                        desired = is_buy ? static_cast<int64_t>(best_abs)
+                                         : -static_cast<int64_t>(best_abs);
+                        exec_reason = V15_EXEC_INSUFFICIENT_BUYING_POWER;
+                    }
+                }
+
+                if (desired != 0LL) {
+                    int64_t exec_px = bar.open_px_i64;
+                    V15FlatBookL2 *bk_ptr = (books != nullptr) ? &work_books[i] : nullptr;
+                    const auto fst = simulate_fill_px_checked(
+                        *cfg, bar, desired, asset.ow_trans_q32, asset.ow_perm_q32, bk_ptr, bh_l2,
+                        cn_has_band, cn_lower_px, cn_upper_px, true, exec_px);
+                    if (fst != V15_SIM_OK) {
+                        return fst;
+                    }
+
+                    const i128 notional = mul_i64_to_i128(desired, exec_px);
+                    const u128 abs_notional = abs_i128_to_u128(notional);
+                    int64_t fee_rate_ppb = 0LL;
+                    const int64_t side_tax = (desired > 0LL) ? bar.buy_tax_ppb : bar.sell_tax_ppb;
+                    if (!checked_add_i64(bar.commission_ppb, side_tax, fee_rate_ppb)) {
+                        return V15_SIM_INVALID_ARGUMENT;
+                    }
+                    u128 fee_u = 0;
+                    if (!mul_div_u128_ppb(abs_notional, static_cast<uint64_t>(fee_rate_ppb),
+                                          fee_u) ||
+                        fee_u > static_cast<u128>(I128_MAX)) {
+                        return V15_SIM_ARITH_OVERFLOW;
+                    }
+                    const i128 fee_i = static_cast<i128>(fee_u);
+                    int64_t new_qty = 0LL;
+                    if (!checked_add_i64(asset.qty_micro, desired, new_qty) ||
+                        !checked_sub_i128(cash_femto, notional, cash_femto) ||
+                        !checked_sub_i128(cash_femto, fee_i, cash_femto) ||
+                        !checked_add_i128(fees_femto, fee_i, fees_femto) ||
+                        !checked_add_i128(turnover_femto, static_cast<i128>(abs_notional),
+                                          turnover_femto)) {
+                        return V15_SIM_ARITH_OVERFLOW;
+                    }
+                    asset.qty_micro = new_qty;
+
+                    if (asset.market_id == V15_MARKET_CN_A) {
+                        if (desired > 0LL) {
+                            if (!checked_add_i64(asset.locked_buy_qty_micro, desired,
+                                                 asset.locked_buy_qty_micro)) {
+                                return V15_SIM_ARITH_OVERFLOW;
+                            }
+                        } else {
+                            const i128 rem_sell = static_cast<i128>(asset.sellable_start_micro) +
+                                                  static_cast<i128>(desired);
+                            asset.sellable_start_micro =
+                                (rem_sell > 0) ? static_cast<int64_t>(rem_sell) : 0LL;
+                        }
+                    } else {
+                        asset.sellable_start_micro = asset.qty_micro;
+                    }
+
+                    const i128 px_diff =
+                        static_cast<i128>(exec_px) - static_cast<i128>(bar.open_px_i64);
+                    i128 impact_cost = 0;
+                    if (!checked_mul_i128(static_cast<i128>(desired), px_diff, impact_cost) ||
+                        !checked_add_i128(impact_femto_total, impact_cost, impact_femto_total)) {
+                        return V15_SIM_ARITH_OVERFLOW;
+                    }
+
+                    if (exec_px > 0LL) {
+                        asset.last_valid_mark_px_i64 = exec_px;
+                    }
+                    trade.exec_qty_micro = desired;
+                    trade.exec_px_i64 = exec_px;
+                    trade.fee_femto = V15I128Wire::from_i128(fee_i);
+                    trade.notional_femto = V15I128Wire::from_i128(notional);
+                }
+                trade.reason = exec_reason;
+            }
+
+            // Phase B2: Close-of-Bar Mark, Short Borrow Fee, Separated Funding, Intraday SSR & MTM
+            for (uint32_t i = 0U; i < n_assets; ++i) {
+                if (skip_delisted[i] != 0U) {
+                    continue;
+                }
+                auto &asset = work_assets[i];
+                const auto &bar = bars[i];
+                const auto &trade = work_trades[i];
+                const bool open_ssr_trig = (open_ssr_v[i] != 0U);
+
+                int64_t effective_mark_px = 0LL;
+                if (bar.close_px_i64 > 0LL) {
+                    effective_mark_px = bar.close_px_i64;
+                    asset.last_valid_mark_px_i64 = bar.close_px_i64;
+                    asset.mark_is_stale = 0U;
+                } else if (asset.qty_micro != 0LL) {
+                    if (ex_div_flags[i] != 0U && trade.exec_qty_micro == 0LL) {
+                        if (bar.open_px_i64 > 0LL) {
+                            effective_mark_px = bar.open_px_i64;
+                            asset.last_valid_mark_px_i64 = bar.open_px_i64;
+                            asset.mark_is_stale = 1U;
+                        } else if (asset.last_valid_mark_px_i64 > 0LL) {
+                            int64_t adj_px = 0LL;
+                            if (!checked_sub_i64(asset.last_valid_mark_px_i64, bar.dividend_px_i64,
+                                                 adj_px) ||
+                                adj_px <= 0LL) {
+                                return V15_SIM_UNVALUED_HOLDING;
+                            }
+                            effective_mark_px = adj_px;
+                            asset.last_valid_mark_px_i64 = adj_px;
+                            asset.mark_is_stale = 1U;
+                        } else {
+                            return V15_SIM_UNVALUED_HOLDING;
+                        }
+                    } else if (asset.last_valid_mark_px_i64 > 0LL) {
+                        effective_mark_px = asset.last_valid_mark_px_i64;
+                        asset.mark_is_stale = 1U;
+                    } else {
+                        return V15_SIM_UNVALUED_HOLDING;
+                    }
+                } else {
+                    effective_mark_px = 0LL;
+                    asset.mark_is_stale = 0U;
+                }
+                close_mark_v[i] = effective_mark_px;
+
+                if (asset.qty_micro < 0LL && bar.borrow_rate_ppb > 0LL && effective_mark_px > 0LL) {
+                    const u128 short_notional =
+                        abs_i128_to_u128(mul_i64_to_i128(asset.qty_micro, effective_mark_px));
+                    u128 borrow_u = 0;
+                    if (!mul_div_u128_ppb(short_notional, static_cast<uint64_t>(bar.borrow_rate_ppb),
+                                          borrow_u) ||
+                        borrow_u > static_cast<u128>(I128_MAX)) {
+                        return V15_SIM_ARITH_OVERFLOW;
+                    }
+                    const i128 borrow_i = static_cast<i128>(borrow_u);
+                    if (!checked_sub_i128(cash_femto, borrow_i, cash_femto) ||
+                        !checked_add_i128(fees_femto, borrow_i, fees_femto) ||
+                        !checked_add_i128(borrow_fees_femto, borrow_i, borrow_fees_femto)) {
+                        return V15_SIM_ARITH_OVERFLOW;
+                    }
+                }
+
+                // Signed perpetual funding: debits/credits cash & funding_pnl_femto; NEVER mutates fees_femto!
+                if (asset.market_id == V15_MARKET_CRYPTO_24X7 && asset.qty_micro != 0LL &&
+                    bar.funding_rate_ppb != 0LL && effective_mark_px > 0LL) {
+                    const i128 signed_notional =
+                        mul_i64_to_i128(asset.qty_micro, effective_mark_px);
+                    i128 funding_i = 0;
+                    if (!mul_div_i128_ppb(signed_notional, bar.funding_rate_ppb, funding_i)) {
+                        return V15_SIM_ARITH_OVERFLOW;
+                    }
+                    if (!checked_sub_i128(cash_femto, funding_i, cash_femto) ||
+                        !checked_add_i128(funding_pnl_femto, funding_i, funding_pnl_femto)) {
+                        return V15_SIM_ARITH_OVERFLOW;
+                    }
+                }
+
+                // Exact US SEC Rule 201 intraday -10% SSR (trigger day + 1 next trading day)
+                if (asset.market_id == V15_MARKET_US_EQ) {
+                    const bool low_trig = bar_intraday_low_breached_ssr(
+                        bar, (bar_low_px_i64 != nullptr) ? bar_low_px_i64[i] : 0LL,
+                        bar_low_px_i64 != nullptr);
+                    const bool close_trig =
+                        (bar.prev_close_px_i64 > 0LL && bar.close_px_i64 > 0LL &&
+                         static_cast<i128>(bar.close_px_i64) * 10 <=
+                             static_cast<i128>(bar.prev_close_px_i64) * 9);
+                    if (open_ssr_trig || low_trig || close_trig) {
+                        asset.ssr_countdown = 1U;
+                    } else if (bar.new_session_day != 0U && asset.ssr_countdown > 0U) {
+                        asset.ssr_countdown = static_cast<uint8_t>(asset.ssr_countdown - 1U);
+                    }
+                }
+
+                if (asset.qty_micro != 0LL) {
+                    const i128 pos_val = mul_i64_to_i128(asset.qty_micro, effective_mark_px);
+                    if (!checked_add_i128(mtm_femto, pos_val, mtm_femto)) {
+                        return V15_SIM_ARITH_OVERFLOW;
+                    }
+                }
+            }
+
+            // Phase C: Margin Debit Financing Interest + Post-MTM Maintenance Liquidation / Bankruptcy
+            if (cash_femto < 0 && any_new_session_day) {
+                const u128 debit_u = abs_i128_to_u128(cash_femto);
+                u128 int_u = 0;
+                if (!mul_div_u128_ppb(debit_u, DEFAULT_MARGIN_DEBIT_DAILY_PPB, int_u) ||
+                    int_u > static_cast<u128>(I128_MAX)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+                const i128 int_i = static_cast<i128>(int_u);
+                if (int_i > 0) {
+                    if (!checked_sub_i128(cash_femto, int_i, cash_femto) ||
+                        !checked_add_i128(fees_femto, int_i, fees_femto) ||
+                        !checked_add_i128(margin_interest_femto, int_i, margin_interest_femto)) {
+                        return V15_SIM_ARITH_OVERFLOW;
+                    }
+                }
+            }
+
+            auto compute_post_maint = [&](i128 &eq_out, u128 &maint_out,
+                                          u128 &crypto_gross_out, u128 l_mkt_out[4],
+                                          u128 s_mkt_out[4]) noexcept -> bool {
+                if (!checked_add_i128(cash_femto, receivable_femto, eq_out) ||
+                    !checked_add_i128(eq_out, mtm_femto, eq_out)) {
+                    return false;
+                }
+                for (uint32_t m = 0U; m < 4U; ++m) {
+                    l_mkt_out[m] = 0;
+                    s_mkt_out[m] = 0;
+                }
+                for (uint32_t j = 0U; j < n_assets; ++j) {
+                    if (work_assets[j].qty_micro == 0LL) {
+                        continue;
+                    }
+                    const u128 apv = abs_i128_to_u128(
+                        mul_i64_to_i128(work_assets[j].qty_micro, close_mark_v[j]));
+                    const uint8_t mk = work_assets[j].market_id;
+                    if (work_assets[j].qty_micro > 0LL) {
+                        if (!checked_add_u128(l_mkt_out[mk], apv, l_mkt_out[mk])) {
+                            return false;
+                        }
+                    } else {
+                        if (!checked_add_u128(s_mkt_out[mk], apv, s_mkt_out[mk])) {
+                            return false;
+                        }
+                    }
+                }
+                if (!checked_add_u128(l_mkt_out[V15_MARKET_CRYPTO_24X7],
+                                      s_mkt_out[V15_MARKET_CRYPTO_24X7], crypto_gross_out)) {
+                    return false;
+                }
+                u128 init_unused = 0;
+                return compute_portfolio_margin_reqs_checked(eff_margin_mode, eff_max_lev,
+                                                             l_mkt_out, s_mkt_out, init_unused,
+                                                             maint_out);
+            };
+
+            i128 post_eq = 0;
+            u128 maint_req = 0;
+            u128 crypto_gross = 0;
+            u128 l_mkt[4] = {0, 0, 0, 0};
+            u128 s_mkt[4] = {0, 0, 0, 0};
+            if (!compute_post_maint(post_eq, maint_req, crypto_gross, l_mkt, s_mkt)) {
+                return V15_SIM_ARITH_OVERFLOW;
+            }
+
+            if (post_eq <= 0) {
+                is_bankrupt = 1U;
+                margin_call_active = 1U;
+                const auto ast = absorb_bankruptcy_checked(
+                    n_assets, work_assets, bars, close_mark_v, work_trades,
+                    V15_EXEC_MARGIN_LIQUIDATION, cash_femto, receivable_femto, fees_femto,
+                    turnover_femto, mtm_femto, ruin_writeoff_femto);
+                if (ast != V15_SIM_OK) {
+                    return ast;
+                }
+            } else if (static_cast<u128>(post_eq) < maint_req) {
+                margin_call_active = 1U;
+                struct LiqCand {
+                    u128 abs_notional;
+                    int64_t asset_uid;
+                    uint32_t idx;
+                };
+                const uint32_t max_rounds = 64U + 2U * n_assets;
+                for (uint32_t round = 0U; round < max_rounds; ++round) {
+                    if (post_eq <= 0 || static_cast<u128>(post_eq) >= maint_req) {
+                        break;
+                    }
+                    std::vector<LiqCand> cands;
+                    cands.reserve(n_assets);
+                    for (uint32_t j = 0U; j < n_assets; ++j) {
+                        const auto &aj = work_assets[j];
+                        const uint8_t am = resolve_asset_margin_mode(eff_margin_mode, aj.market_id);
+                        if (am == V15_MARGIN_CASH || aj.qty_micro == 0LL ||
+                            skip_delisted[j] != 0U ||
+                            (aj.tradability_bits & TRAD_BIT_HALTED) != 0U ||
+                            bars[j].close_px_i64 <= 0LL || close_mark_v[j] <= 0LL) {
+                            continue;
+                        }
+                        if (aj.market_id == V15_MARKET_CN_A && aj.sellable_start_micro <= 0LL) {
+                            continue;
+                        }
+                        const uint64_t abs_q_j = abs_i64_to_u64(aj.qty_micro);
+                        if (round_liq_qty_u64(aj, static_cast<u128>(abs_q_j), abs_q_j) == 0ULL) {
+                            continue;
+                        }
+                        const u128 apv =
+                            abs_i128_to_u128(mul_i64_to_i128(aj.qty_micro, close_mark_v[j]));
+                        cands.push_back(LiqCand{apv, aj.asset_uid, j});
+                    }
+                    if (cands.empty()) {
+                        break;
+                    }
+                    std::sort(cands.begin(), cands.end(),
+                              [](const LiqCand &a, const LiqCand &b) noexcept {
+                                  if (a.abs_notional != b.abs_notional) {
+                                      return a.abs_notional > b.abs_notional;
+                                  }
+                                  return a.asset_uid < b.asset_uid;
+                              });
+
+                    const u128 deficit = maint_req - static_cast<u128>(post_eq);
+                    bool progressed = false;
+
+                    // Choose first actionable candidate (handling PM hedged pairs cleanly!)
+                    for (std::size_t ci = 0U; ci < cands.size(); ++ci) {
+                        const auto &c = cands[ci];
+                        const uint8_t mk = work_assets[c.idx].market_id;
+                        const uint8_t amode = resolve_asset_margin_mode(eff_margin_mode, mk);
+
+                        if (amode == V15_MARGIN_PORTFOLIO) {
+                            // Locate largest liquid long & short candidates in market mk
+                            int32_t long_pos = -1;
+                            int32_t short_pos = -1;
+                            for (std::size_t k = 0U; k < cands.size(); ++k) {
+                                if (work_assets[cands[k].idx].market_id != mk) {
+                                    continue;
+                                }
+                                if (work_assets[cands[k].idx].qty_micro > 0LL && long_pos < 0) {
+                                    long_pos = static_cast<int32_t>(k);
+                                } else if (work_assets[cands[k].idx].qty_micro < 0LL &&
+                                           short_pos < 0) {
+                                    short_pos = static_cast<int32_t>(k);
+                                }
+                            }
+                            const u128 L = l_mkt[mk];
+                            const u128 S = s_mkt[mk];
+                            const bool has_long = (long_pos >= 0);
+                            const bool has_short = (short_pos >= 0);
+                            const bool dom_long = (L > S);
+                            const bool dom_short = (S > L);
+
+                            // Sub-case PM-1: Unbalanced dominant side liquid -> reduce |L - S| first
+                            if ((dom_long && has_long) || (dom_short && has_short)) {
+                                const auto &cd =
+                                    dom_long ? cands[static_cast<std::size_t>(long_pos)]
+                                             : cands[static_cast<std::size_t>(short_pos)];
+                                auto &ad = work_assets[cd.idx];
+                                const int64_t px_d = close_mark_v[cd.idx];
+                                const uint64_t lot_d = static_cast<uint64_t>(
+                                    (ad.lot_size_micro > 0LL)
+                                        ? ad.lot_size_micro
+                                        : ((ad.market_id == V15_MARKET_CN_A) ? QTY_MICRO_SCALE
+                                                                             : 1LL));
+                                u128 one_lot_not_d = U128_MAX;
+                                checked_mul_u128(static_cast<u128>(lot_d),
+                                                 static_cast<u128>(px_d), one_lot_not_d);
+                                const u128 imb = dom_long ? (L - S) : (S - L);
+                                const bool opp_exists = dom_long ? has_short : has_long;
+                                if (imb >= one_lot_not_d || !opp_exists) {
+                                    bool ok_f = false;
+                                    const uint64_t fee_ppb =
+                                        exit_fee_ppb_for_asset_checked(ad, bars[cd.idx], ok_f);
+                                    if (!ok_f) {
+                                        return V15_SIM_INVALID_ARGUMENT;
+                                    }
+                                    const uint64_t abs_qd = abs_i64_to_u64(ad.qty_micro);
+                                    constexpr uint64_t PM_NET_MMR_PPB = 150'000'000ULL;
+                                    u128 want_q = 0;
+                                    if (fee_ppb >= PM_NET_MMR_PPB || round >= 16U) {
+                                        want_q = static_cast<u128>(abs_qd);
+                                    } else {
+                                        const u128 need_not = ceil_notional_for_deficit_u128(
+                                            deficit, PM_NET_MMR_PPB - fee_ppb);
+                                        if (opp_exists && need_not > imb) {
+                                            // Exact floor lots to eliminate imbalance without flip
+                                            const u128 k_lots = imb / one_lot_not_d;
+                                            u128 q_fl = U128_MAX;
+                                            checked_mul_u128(k_lots, static_cast<u128>(lot_d),
+                                                             q_fl);
+                                            want_q = q_fl;
+                                        } else {
+                                            want_q = ceil_div_u128(need_not,
+                                                                   static_cast<u128>(px_d));
+                                        }
+                                        if (round >= 2U && !opp_exists &&
+                                            want_q < static_cast<u128>(abs_qd)) {
+                                            want_q = std::min(static_cast<u128>(abs_qd),
+                                                              want_q * u128{2});
+                                        }
+                                    }
+                                    const uint64_t close_abs =
+                                        round_liq_qty_u64(ad, want_q, abs_qd);
+                                    if (close_abs > 0ULL) {
+                                        const int64_t lq =
+                                            (ad.qty_micro > 0LL)
+                                                ? -static_cast<int64_t>(close_abs)
+                                                : static_cast<int64_t>(close_abs);
+                                        const auto lst = apply_forced_close_trade_checked(
+                                            ad, bars[cd.idx], work_trades[cd.idx], lq, px_d,
+                                            V15_EXEC_MARGIN_LIQUIDATION, cash_femto, fees_femto,
+                                            turnover_femto, mtm_femto, true);
+                                        if (lst != V15_SIM_OK) {
+                                            return lst;
+                                        }
+                                        progressed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            // Sub-case PM-2: Balanced hedged pair -> step down BOTH legs together
+                            if (has_long && has_short) {
+                                const auto &cl = cands[static_cast<std::size_t>(long_pos)];
+                                const auto &cs = cands[static_cast<std::size_t>(short_pos)];
+                                auto &al = work_assets[cl.idx];
+                                auto &as = work_assets[cs.idx];
+                                const int64_t px_l = close_mark_v[cl.idx];
+                                const int64_t px_s = close_mark_v[cs.idx];
+                                const uint64_t abs_ql = abs_i64_to_u64(al.qty_micro);
+                                const uint64_t abs_qs = abs_i64_to_u64(as.qty_micro);
+                                bool ok_fl = false;
+                                bool ok_fs = false;
+                                const uint64_t fl =
+                                    exit_fee_ppb_for_asset_checked(al, bars[cl.idx], ok_fl);
+                                const uint64_t fs =
+                                    exit_fee_ppb_for_asset_checked(as, bars[cs.idx], ok_fs);
+                                if (!ok_fl || !ok_fs) {
+                                    return V15_SIM_INVALID_ARGUMENT;
+                                }
+                                const u128 pair_fee_u =
+                                    static_cast<u128>(fl) + static_cast<u128>(fs);
+                                constexpr u128 PM_HEDGED_MMR_PPB = u128{100'000'000ULL};
+                                u128 want_ql = 0;
+                                u128 want_qs = 0;
+                                if (pair_fee_u >= PM_HEDGED_MMR_PPB || round >= 16U) {
+                                    want_ql = static_cast<u128>(abs_ql);
+                                    want_qs = static_cast<u128>(abs_qs);
+                                } else {
+                                    const uint64_t net_pair_ppb =
+                                        static_cast<uint64_t>(PM_HEDGED_MMR_PPB - pair_fee_u);
+                                    u128 pair_not =
+                                        ceil_notional_for_deficit_u128(deficit, net_pair_ppb);
+                                    const u128 max_pair_not =
+                                        std::min(cl.abs_notional, cs.abs_notional);
+                                    if (round >= 1U) {
+                                        const uint64_t lot_l = static_cast<uint64_t>(
+                                            (al.lot_size_micro > 0LL)
+                                                ? al.lot_size_micro
+                                                : ((al.market_id == V15_MARKET_CN_A)
+                                                       ? QTY_MICRO_SCALE
+                                                       : 1LL));
+                                        const uint64_t lot_s = static_cast<uint64_t>(
+                                            (as.lot_size_micro > 0LL)
+                                                ? as.lot_size_micro
+                                                : ((as.market_id == V15_MARKET_CN_A)
+                                                       ? QTY_MICRO_SCALE
+                                                       : 1LL));
+                                        u128 not_l1 = U128_MAX;
+                                        u128 not_s1 = U128_MAX;
+                                        checked_mul_u128(static_cast<u128>(lot_l),
+                                                         static_cast<u128>(px_l), not_l1);
+                                        checked_mul_u128(static_cast<u128>(lot_s),
+                                                         static_cast<u128>(px_s), not_s1);
+                                        const u128 pad = std::max(not_l1, not_s1);
+                                        pair_not = (pair_not > U128_MAX - pad) ? U128_MAX
+                                                                               : (pair_not + pad);
+                                    }
+                                    if (round >= 2U && pair_not < max_pair_not) {
+                                        pair_not =
+                                            (pair_not > max_pair_not / u128{2}) ? max_pair_not
+                                                                                : (pair_not * u128{2});
+                                    }
+                                    if (pair_not > max_pair_not) {
+                                        pair_not = max_pair_not;
+                                    }
+                                    want_ql = ceil_div_u128(pair_not, static_cast<u128>(px_l));
+                                    want_qs = ceil_div_u128(pair_not, static_cast<u128>(px_s));
+                                }
+                                const uint64_t q_l = round_liq_qty_u64(al, want_ql, abs_ql);
+                                const uint64_t q_s = round_liq_qty_u64(as, want_qs, abs_qs);
+                                if (q_l > 0ULL) {
+                                    const auto lst_l = apply_forced_close_trade_checked(
+                                        al, bars[cl.idx], work_trades[cl.idx],
+                                        -static_cast<int64_t>(q_l), px_l,
+                                        V15_EXEC_MARGIN_LIQUIDATION, cash_femto, fees_femto,
+                                        turnover_femto, mtm_femto, true);
+                                    if (lst_l != V15_SIM_OK) {
+                                        return lst_l;
+                                    }
+                                }
+                                if (q_s > 0ULL) {
+                                    const auto lst_s = apply_forced_close_trade_checked(
+                                        as, bars[cs.idx], work_trades[cs.idx],
+                                        static_cast<int64_t>(q_s), px_s,
+                                        V15_EXEC_MARGIN_LIQUIDATION, cash_femto, fees_femto,
+                                        turnover_femto, mtm_femto, true);
+                                    if (lst_s != V15_SIM_OK) {
+                                        return lst_s;
+                                    }
+                                }
+                                if (q_l > 0ULL || q_s > 0ULL) {
+                                    progressed = true;
+                                    break;
+                                }
+                            }
+                            // Strictly subordinate hedged leg while dominant side is halted:
+                            // closing it would increase maint_req (+5% net), so skip to next cand.
+                            continue;
+                        }
+
+                        // Single-leg Reg-T / Crypto-Perp liquidation
+                        auto &aj = work_assets[c.idx];
+                        const int64_t px = close_mark_v[c.idx];
+                        const uint64_t abs_q = abs_i64_to_u64(aj.qty_micro);
+                        bool ok_f = false;
+                        const uint64_t fee_ppb =
+                            exit_fee_ppb_for_asset_checked(aj, bars[c.idx], ok_f);
+                        if (!ok_f) {
+                            return V15_SIM_INVALID_ARGUMENT;
+                        }
+                        uint64_t mmr_ppb = 0ULL;
+                        if (amode == V15_MARGIN_REG_T) {
+                            mmr_ppb = (aj.qty_micro > 0LL) ? 250'000'000ULL : 300'000'000ULL;
+                        } else if (amode == V15_MARGIN_CRYPTO_PERP) {
+                            mmr_ppb = crypto_mmr_ppb(crypto_gross);
+                        }
+                        u128 want_q_u = 0;
+                        if (fee_ppb >= mmr_ppb || round >= 16U) {
+                            // Exit fee >= marginal MMR (e.g. Crypto Tier-1 0.4% vs 0.5% liq fee):
+                            // partial close widens deficit; close full leg cleanly!
+                            want_q_u = static_cast<u128>(abs_q);
+                        } else {
+                            const u128 target_not =
+                                ceil_notional_for_deficit_u128(deficit, mmr_ppb - fee_ppb);
+                            want_q_u = ceil_div_u128(target_not, static_cast<u128>(px));
+                            if (amode == V15_MARGIN_CRYPTO_PERP) {
+                                const u128 min_partial =
+                                    ceil_div_u128(static_cast<u128>(abs_q), u128{4});
+                                if (want_q_u < min_partial) {
+                                    want_q_u = min_partial;
+                                }
+                            }
+                            if (round >= 2U && want_q_u < static_cast<u128>(abs_q)) {
+                                want_q_u = std::min(static_cast<u128>(abs_q),
+                                                    want_q_u * u128{2});
+                            }
+                        }
+                        const uint64_t close_abs = round_liq_qty_u64(aj, want_q_u, abs_q);
+                        if (close_abs == 0ULL) {
+                            continue;
+                        }
+                        const int64_t liq_qty = (aj.qty_micro > 0LL)
+                                                    ? -static_cast<int64_t>(close_abs)
+                                                    : static_cast<int64_t>(close_abs);
+                        const auto lst = apply_forced_close_trade_checked(
+                            aj, bars[c.idx], work_trades[c.idx], liq_qty, px,
+                            V15_EXEC_MARGIN_LIQUIDATION, cash_femto, fees_femto, turnover_femto,
+                            mtm_femto, true);
+                        if (lst != V15_SIM_OK) {
+                            return lst;
+                        }
+                        progressed = true;
+                        break;
+                    }
+
+                    if (!progressed) {
+                        break;
+                    }
+                    if (!compute_post_maint(post_eq, maint_req, crypto_gross, l_mkt, s_mkt)) {
+                        return V15_SIM_ARITH_OVERFLOW;
+                    }
+                }
+                if (post_eq <= 0) {
+                    is_bankrupt = 1U;
+                    const auto ast = absorb_bankruptcy_checked(
+                        n_assets, work_assets, bars, close_mark_v, work_trades,
+                        V15_EXEC_MARGIN_LIQUIDATION, cash_femto, receivable_femto, fees_femto,
+                        turnover_femto, mtm_femto, ruin_writeoff_femto);
+                    if (ast != V15_SIM_OK) {
+                        return ast;
+                    }
+                }
             }
         }
     }
@@ -1547,7 +3232,6 @@ int32_t v15_step_world_v3(const mars_titan::v15::V15StepConfigV3 *cfg,
     std::copy(work_assets.begin(), work_assets.end(), next_assets);
     std::copy(work_trades.begin(), work_trades.end(), trades);
     if (books != nullptr) {
-        // 6B-P2-1: Zero book.reserved[0..6] unconditionally on output (even when has_book_l2==0).
         for (auto &bk : work_books) {
             std::memset(bk.reserved, 0, sizeof(bk.reserved));
         }
@@ -1569,13 +3253,45 @@ int32_t v15_step_world_v3(const mars_titan::v15::V15StepConfigV3 *cfg,
     next_account->cfg_env_id = cfg->env_id;
     next_account->cfg_strict_depl_overflow = cfg->strict_depl_overflow;
     next_account->has_committed_avail_ts = 1U;
-    std::memset(next_account->reserved, 0, sizeof(next_account->reserved));
+    if (strict_mode) {
+        next_account->cfg_enforce_margin_and_bankruptcy = 1U;
+        next_account->margin_mode = eff_margin_mode;
+        next_account->max_leverage_x = eff_max_lev;
+        next_account->is_bankrupt = is_bankrupt;
+        next_account->margin_call_active = margin_call_active;
+    } else {
+        next_account->cfg_enforce_margin_and_bankruptcy = 0U;
+        next_account->margin_mode = 0U;
+        next_account->max_leverage_x = 0U;
+        next_account->is_bankrupt = 0U;
+        next_account->margin_call_active = 0U;
+    }
+    next_account->reserved[0] = 0U;
+    if (next_ext != nullptr) {
+        next_ext->funding_pnl_femto = V15I128Wire::from_i128(funding_pnl_femto);
+        next_ext->borrow_fees_femto = V15I128Wire::from_i128(borrow_fees_femto);
+        next_ext->margin_interest_femto = V15I128Wire::from_i128(margin_interest_femto);
+        next_ext->div_cash_femto = V15I128Wire::from_i128(div_cash_femto);
+        next_ext->realized_ruin_writeoff_femto = V15I128Wire::from_i128(ruin_writeoff_femto);
+    }
     return V15_SIM_OK;
     } catch (const std::bad_alloc &) {
         return V15_SIM_ALLOC_FAILED;
     } catch (...) {
         return V15_SIM_INTERNAL_ERROR;
     }
+}
+
+int32_t v15_step_world_v3(const mars_titan::v15::V15StepConfigV3 *cfg,
+                          const mars_titan::v15::V15AssetStateV3 *prev_assets,
+                          const mars_titan::v15::V15BarInputV3 *bars,
+                          const mars_titan::v15::V15AccountStateV3 *prev_account,
+                          mars_titan::v15::V15FlatBookL2 *books,
+                          mars_titan::v15::V15AssetStateV3 *next_assets,
+                          mars_titan::v15::V15AccountStateV3 *next_account,
+                          mars_titan::v15::V15TradeOutputV3 *trades) {
+    return v15_step_world_v3_ex(cfg, prev_assets, bars, nullptr, prev_account, nullptr, books,
+                                next_assets, next_account, nullptr, trades);
 }
 
 int32_t mt_simulation_step_v3(const mars_titan::v15::V15StepConfigV3 *cfg,
@@ -1619,6 +3335,13 @@ void v15_sha256_full_state_digest(uint32_t n_assets, const mars_titan::v15::V15A
         sha256_update_u32_le(h, account->cfg_env_id);
         sha256_update_u8(h, account->cfg_strict_depl_overflow);
         sha256_update_u8(h, account->has_committed_avail_ts);
+        if (account->cfg_enforce_margin_and_bankruptcy != 0U) {
+            sha256_update_u8(h, account->cfg_enforce_margin_and_bankruptcy);
+            sha256_update_u8(h, account->margin_mode);
+            sha256_update_u8(h, account->max_leverage_x);
+            sha256_update_u8(h, account->is_bankrupt);
+            sha256_update_u8(h, account->margin_call_active);
+        }
     }
     sha256_update_u8(h, books != nullptr ? 1U : 0U);
     for (uint32_t i = 0U; i < n_assets; ++i) {

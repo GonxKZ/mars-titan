@@ -32,6 +32,7 @@ import copy
 import logging
 import math
 import os
+import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -43,11 +44,29 @@ from torch.utils import checkpoint as torch_checkpoint
 
 from mars_titan.models.mmarrs.hardware_blackwell import BlackwellRuntimeConfig
 
-HardwareTarget = Literal["sm_120", "sm_121", "sm_90", "cpu"]
+
+class UnsupportedHardwareError(RuntimeError):
+    """Raised when an unsupported/non-Blackwell GPU or unauthorized CPU fallback is detected."""
+
+
+HardwareTarget = Literal["sm_120_rtx5050", "sm_120", "sm_100", "sm_121", "sm_90", "cpu"]
 PrecisionMode = Literal["fp32_strict", "tf32", "bf16"]
 MarketCode = Literal["US", "CN"]
 
-VALID_HARDWARE_TARGETS: tuple[HardwareTarget, ...] = ("sm_120", "sm_121", "sm_90", "cpu")
+BLACKWELL_ONLY_HARDWARE_TARGETS: tuple[HardwareTarget, ...] = (
+    "sm_120_rtx5050",
+    "sm_120",
+    "sm_100",
+    "sm_121",
+)
+VALID_HARDWARE_TARGETS: tuple[HardwareTarget, ...] = (
+    "sm_120_rtx5050",
+    "sm_120",
+    "sm_100",
+    "sm_121",
+    "sm_90",
+    "cpu",
+)
 VALID_PRECISION_MODES: tuple[PrecisionMode, ...] = ("fp32_strict", "tf32", "bf16")
 VALID_MARKETS: tuple[MarketCode, ...] = ("US", "CN")
 DEFAULT_CUDA_ALLOCATOR_CONF: str = "expandable_segments:True,garbage_collection_threshold:0.6"
@@ -543,12 +562,27 @@ def resolve_sm120_safe_vram_fraction(
 
 
 _HARDWARE_TARGET_ALIASES: dict[str, HardwareTarget] = {
+    "sm_120_rtx5050": "sm_120_rtx5050",
+    "rtx_5050": "sm_120_rtx5050",
+    "rtx5050": "sm_120_rtx5050",
+    "rtx_5050_8gb": "sm_120_rtx5050",
+    "rtx_5050_laptop": "sm_120_rtx5050",
+    "gb207": "sm_120_rtx5050",
     "sm_120": "sm_120",
     "rtx_pro_6000": "sm_120",
     "rtx_pro_6000_blackwell": "sm_120",
+    "rtx_pro_6000_96gb": "sm_120",
+    "g4_standard_48": "sm_120",
+    "g4_standard_96": "sm_120",
     "colab_g4": "sm_120",
     "colab_g4_rtx_pro_6000": "sm_120",
     "gb202": "sm_120",
+    "sm_100": "sm_100",
+    "b200": "sm_100",
+    "b200_a4": "sm_100",
+    "b200_180gb": "sm_100",
+    "hgx_b200": "sm_100",
+    "a4_highgpu": "sm_100",
     "sm_121": "sm_121",
     "dgx_gb10": "sm_121",
     "gb10": "sm_121",
@@ -613,6 +647,28 @@ class HardwareSpec:
 
 
 HARDWARE_SPECS: dict[HardwareTarget, HardwareSpec] = {
+    "sm_120_rtx5050": HardwareSpec(
+        target="sm_120_rtx5050",
+        name="NVIDIA GeForce RTX 5050 Laptop GPU (Local 8 GB Lab)",
+        arch="sm_120",
+        die="GB207",
+        memory_topology="discrete_gddr7",
+        vram_gb=8.0,
+        usable_vram_gb=6.5,  # Reserve 1.5 GB for CUDA ctx + allocator + WSL2/desktop headroom
+        sms=20,
+        cuda_cores=2560,
+        smem_kb_per_sm=128,
+        max_dynamic_smem_kb_per_cta=96,
+        l2_cache_mb=24,
+        bandwidth_gbs=384.0,
+        fp32_strict_tflops=13.63,
+        fp32_ridge_flop_per_byte=35.5,
+        bf16_tflops=109.0,
+        ccu_per_hour=0.0,
+        total_ccu_budget=0.0,
+        max_mps_workers=1,
+        fp32_speedup_vs_gb10=0.44,
+    ),
     "sm_120": HardwareSpec(
         target="sm_120",
         name="NVIDIA RTX PRO 6000 Blackwell (Colab G4 / PCIe Server)",
@@ -634,6 +690,28 @@ HARDWARE_SPECS: dict[HardwareTarget, HardwareSpec] = {
         total_ccu_budget=2000.0,
         max_mps_workers=8,
         fp32_speedup_vs_gb10=3.2,
+    ),
+    "sm_100": HardwareSpec(
+        target="sm_100",
+        name="NVIDIA B200 180GB HBM3e (GCP A4 Contingency)",
+        arch="sm_100",
+        die="GB200",
+        memory_topology="discrete_hbm3",
+        vram_gb=180.0,
+        usable_vram_gb=160.0,  # Reserve 20 GB for CUDA ctx + allocator + NCCL headroom
+        sms=148,
+        cuda_cores=18944,
+        smem_kb_per_sm=228,
+        max_dynamic_smem_kb_per_cta=227,
+        l2_cache_mb=96,
+        bandwidth_gbs=7700.0,
+        fp32_strict_tflops=75.0,
+        fp32_ridge_flop_per_byte=9.7,
+        bf16_tflops=2250.0,
+        ccu_per_hour=0.0,
+        total_ccu_budget=0.0,
+        max_mps_workers=1,
+        fp32_speedup_vs_gb10=2.42,
     ),
     "sm_121": HardwareSpec(
         target="sm_121",
@@ -881,7 +959,7 @@ class BlackwellProfile:
             env["CMAKE_CUDA_ARCHITECTURES"] = self.cuda_arch_list.replace(".", "")
             env["PYTORCH_CUDA_ALLOC_CONF"] = self.allocator_conf
             env["CUDA_MODULE_LOADING"] = self.cuda_module_loading
-            if self.target in ("sm_120", "sm_90"):
+            if self.target in ("sm_120", "sm_120_rtx5050", "sm_100", "sm_90"):
                 env["CUDA_DEVICE_MAX_CONNECTIONS"] = "8"
         if self.target in ("sm_120", "sm_90") and self.mps_enabled:
             env["CUDA_MPS_PIPE_DIRECTORY"] = self.mps_pipe_dir
@@ -897,7 +975,8 @@ class BlackwellProfile:
             compile_mode=self.compile_mode,
             use_triton_fused_ops=self.use_triton_fused_ops and self.target != "cpu",
             use_fused_adamw=self.use_fused_adamw and self.target != "cpu",
-            use_pinned_prefetch=self.use_pinned_prefetch and self.target in ("sm_120", "sm_90"),
+            use_pinned_prefetch=self.use_pinned_prefetch
+            and self.target in ("sm_120", "sm_120_rtx5050", "sm_100", "sm_90"),
             router_lr_scale=self.router_lr_scale,
             vram_fraction_per_worker=self.vram_fraction_per_worker,
             allocator_conf=self.allocator_conf,
@@ -912,18 +991,28 @@ def detect_hardware_target(
     device_name: str | None = None,
     compute_capability: tuple[int, int] | None = None,
     vram_gb: float | None = None,
+    sm_count: int | None = None,
+    strict_blackwell: bool = False,
 ) -> tuple[HardwareTarget, dict[str, Any]]:
-    """Auto-detect `sm_120` (RTX PRO 6000) vs `sm_121` (DGX GB10) vs `cpu`.
+    """Auto-detect Blackwell silicon (`sm_120_rtx5050`, `sm_120`, `sm_100`, `sm_121`) vs `cpu`.
 
-    Optional `(device_name, compute_capability, vram_gb)` overrides allow deterministic
-    simulation and unit testing on CPU-only machines without touching CUDA.
+    Disambiguates `sm_120` **RTX 5050 Laptop (8 GiB, 20 SMs)** vs **RTX PRO 6000 (96 GiB, 188 SMs)**
+    and natively recognizes contingency **B200 (`sm_100`, 180 GiB)**. When `strict_blackwell=True`,
+    fails closed with `UnsupportedHardwareError` on Hopper (`sm_90`), Ada (`sm_89`), Ampere
+    (`sm_80`), unverified `sm_120` SKUs, or missing CUDA (no silent CPU fallback).
     """
-    simulating = device_name is not None or compute_capability is not None or vram_gb is not None
+    simulating = (
+        device_name is not None
+        or compute_capability is not None
+        or vram_gb is not None
+        or sm_count is not None
+    )
     if simulating:
         name = str(device_name or "")
         cc = tuple(int(x) for x in compute_capability) if compute_capability is not None else (0, 0)
         cc_pair = (cc[0], cc[1])
         mem_gb = float(vram_gb) if vram_gb is not None else 0.0
+        sms = int(sm_count) if sm_count is not None else 0
         has_gpu = bool(name or cc_pair != (0, 0))
     else:
         has_gpu = bool(torch.cuda.is_available())
@@ -932,50 +1021,219 @@ def detect_hardware_target(
             name = str(props.name)
             cc_pair = (int(props.major), int(props.minor))
             mem_gb = float(props.total_memory) / (1024.0**3)
+            sms = int(getattr(props, "multi_processor_count", 0))
         else:
             name = "cpu"
             cc_pair = (0, 0)
             mem_gb = 0.0
+            sms = 0
 
     if not has_gpu or name.strip().lower() == "cpu":
+        if strict_blackwell:
+            raise UnsupportedHardwareError(
+                "Blackwell CUDA GPU required (strict_blackwell=True); "
+                "silent CPU fallback is forbidden."
+            )
         return "cpu", dict(
             device_name="cpu",
             compute_capability=(0, 0),
             vram_gb=0.0,
+            sm_count=0,
             is_native_blackwell=False,
         )
 
     lname = name.lower()
-    if cc_pair == (12, 1) or "gb10" in lname or "spark" in lname:
+    if strict_blackwell and cc_pair != (0, 0) and cc_pair not in ((10, 0), (12, 0), (12, 1)):
+        raise UnsupportedHardwareError(
+            f"Unsupported non-Blackwell GPU {name!r} (cc={cc_pair}, vram_gb={mem_gb:.1f}); "
+            "Hopper (sm_90 H100/H200), Ada (sm_89), Ampere (sm_80 A100), "
+            "and unverified cards are forbidden."
+        )
+    if cc_pair == (12, 1) or (cc_pair == (0, 0) and ("gb10" in lname or "spark" in lname)):
         return "sm_121", dict(
             device_name=name or HARDWARE_SPECS["sm_121"].name,
             compute_capability=cc_pair if cc_pair != (0, 0) else (12, 1),
             vram_gb=mem_gb if mem_gb > 0.0 else HARDWARE_SPECS["sm_121"].vram_gb,
+            sm_count=sms if sms > 0 else HARDWARE_SPECS["sm_121"].sms,
             is_native_blackwell=True,
         )
-    if cc_pair == (12, 0) or "rtx pro 6000" in lname or "gb202" in lname:
-        return "sm_120", dict(
-            device_name=name or HARDWARE_SPECS["sm_120"].name,
-            compute_capability=cc_pair if cc_pair != (0, 0) else (12, 0),
-            vram_gb=mem_gb if mem_gb > 0.0 else HARDWARE_SPECS["sm_120"].vram_gb,
+    if cc_pair == (10, 0) or (cc_pair == (0, 0) and "b200" in lname):
+        if strict_blackwell:
+            if (mem_gb > 0.0 and mem_gb < 170.0) or (sms > 0 and sms < 132):
+                raise UnsupportedHardwareError(
+                    f"Unverified sm_100 GPU {name!r} "
+                    f"(vram_gb={mem_gb:.1f}, sms={sms}); requires B200 (>=170 GiB, >=132 SMs)."
+                )
+            if any(bad in lname for bad in ("h100", "h200", "b100")):
+                raise UnsupportedHardwareError(
+                    f"Unsupported non-B200 GPU {name!r} on sm_100 under strict_blackwell=True."
+                )
+        return "sm_100", dict(
+            device_name=name or HARDWARE_SPECS["sm_100"].name,
+            compute_capability=cc_pair if cc_pair != (0, 0) else (10, 0),
+            vram_gb=mem_gb if mem_gb > 0.0 else HARDWARE_SPECS["sm_100"].vram_gb,
+            sm_count=sms if sms > 0 else HARDWARE_SPECS["sm_100"].sms,
             is_native_blackwell=True,
+        )
+    if cc_pair == (12, 0) or (
+        cc_pair == (0, 0)
+        and ("rtx 5050" in lname or "rtx pro 6000" in lname or "gb202" in lname)
+    ):
+        is_unverified_consumer = bool(
+            re.search(r"\brtx\s*50(?:60|70|80|90)\b|\b50(?:60|70|80|90)\b", lname)
+        )
+        if strict_blackwell and is_unverified_consumer:
+            raise UnsupportedHardwareError(
+                f"Unverified sm_120 consumer GPU SKU {name!r} "
+                f"(vram_gb={mem_gb:.1f}, sms={sms}); only verified RTX 5050 "
+                "(8 GiB, 20 SMs) and RTX PRO 6000 (>=88 GiB, >=150 SMs) permitted."
+            )
+        if strict_blackwell:
+            # Fail closed: require consistent verified SKU identity + physical bounds
+            vram_ok_5050 = mem_gb == 0.0 or (6.0 <= mem_gb <= 10.0)
+            sms_ok_5050 = sms == 0 or (16 <= sms <= 24)
+            id_5050 = (
+                "5050" in lname
+                or "gb207" in lname
+                or (not lname and 6.0 <= mem_gb <= 10.0 and 16 <= sms <= 24)
+            )
+            is_5050 = id_5050 and vram_ok_5050 and sms_ok_5050
+
+            vram_ok_pro6000 = mem_gb == 0.0 or mem_gb >= 88.0
+            sms_ok_pro6000 = sms == 0 or sms >= 150
+            id_pro6000 = (
+                "rtx pro 6000" in lname
+                or "pro 6000" in lname
+                or "gb202" in lname
+                or (not lname and mem_gb >= 88.0 and sms >= 150)
+            )
+            is_pro6000 = id_pro6000 and vram_ok_pro6000 and sms_ok_pro6000 and not is_5050
+        else:
+            vram_ok_5050 = mem_gb == 0.0 or mem_gb <= 10.0
+            sms_ok_5050 = sms == 0 or sms <= 24
+            is_5050 = (
+                not is_unverified_consumer
+                and vram_ok_5050
+                and sms_ok_5050
+                and (
+                    "5050" in lname
+                    or "gb207" in lname
+                    or (0.0 < mem_gb <= 10.0)
+                    or (0 < sms <= 24)
+                )
+            )
+            is_pro6000 = not is_5050
+        if is_5050:
+            return "sm_120_rtx5050", dict(
+                device_name=name or HARDWARE_SPECS["sm_120_rtx5050"].name,
+                compute_capability=cc_pair if cc_pair != (0, 0) else (12, 0),
+                vram_gb=mem_gb if mem_gb > 0.0 else HARDWARE_SPECS["sm_120_rtx5050"].vram_gb,
+                sm_count=sms if sms > 0 else HARDWARE_SPECS["sm_120_rtx5050"].sms,
+                is_native_blackwell=True,
+            )
+        if is_pro6000 or not strict_blackwell:
+            return "sm_120", dict(
+                device_name=name or HARDWARE_SPECS["sm_120"].name,
+                compute_capability=cc_pair if cc_pair != (0, 0) else (12, 0),
+                vram_gb=mem_gb if mem_gb > 0.0 else HARDWARE_SPECS["sm_120"].vram_gb,
+                sm_count=sms if sms > 0 else HARDWARE_SPECS["sm_120"].sms,
+                is_native_blackwell=True,
+            )
+        raise UnsupportedHardwareError(
+            f"Unverified sm_120 GPU SKU {name!r} (vram_gb={mem_gb:.1f}, sms={sms}); "
+            "only verified RTX 5050 (<=10 GiB, <=24 SMs) and RTX PRO 6000 "
+            "(>=88 GiB, >=150 SMs) permitted."
+        )
+    if strict_blackwell:
+        raise UnsupportedHardwareError(
+            f"Unsupported non-Blackwell GPU {name!r} (cc={cc_pair}, vram_gb={mem_gb:.1f}); "
+            "Hopper (sm_90 H100/H200), Ada (sm_89), Ampere (sm_80 A100), "
+            "and unverified cards are forbidden."
         )
     if cc_pair == (9, 0) or "h100" in lname or "gh100" in lname:
         return "sm_90", dict(
             device_name=name or HARDWARE_SPECS["sm_90"].name,
             compute_capability=cc_pair if cc_pair != (0, 0) else (9, 0),
             vram_gb=mem_gb if mem_gb > 0.0 else HARDWARE_SPECS["sm_90"].vram_gb,
+            sm_count=sms if sms > 0 else HARDWARE_SPECS["sm_90"].sms,
             is_native_blackwell=False,
         )
     # Non-Blackwell discrete CUDA fallback uses discrete sm_120 memory discipline with flag=False
-    is_bw = cc_pair >= (12, 0)
-    fallback_target: HardwareTarget = "sm_121" if (is_bw and cc_pair[1] >= 1) else "sm_120"
+    is_bw = cc_pair in ((10, 0), (12, 0), (12, 1))
+    fallback_target: HardwareTarget = (
+        "sm_121" if cc_pair == (12, 1) else ("sm_100" if cc_pair == (10, 0) else "sm_120")
+    )
     return fallback_target, dict(
         device_name=name or f"cuda_sm_{cc_pair[0]}{cc_pair[1]}",
         compute_capability=cc_pair,
         vram_gb=mem_gb if mem_gb > 0.0 else HARDWARE_SPECS[fallback_target].vram_gb,
+        sm_count=sms,
         is_native_blackwell=is_bw,
     )
+
+
+def assert_blackwell_hardware_only(
+    *,
+    device_index: int = 0,
+    allow_cpu: bool = False,
+    device_name: str | None = None,
+    compute_capability: tuple[int, int] | None = None,
+    vram_gb: float | None = None,
+    sm_count: int | None = None,
+    check_all_visible: bool = False,
+) -> tuple[HardwareTarget, dict[str, Any]]:
+    """Fail-closed Blackwell-only hardware gate (rejects Hopper sm_90/Ada/A100/unknown/silent CPU).
+
+    Accepts ONLY verified Blackwell profiles:
+      - `sm_120_rtx5050` (RTX 5050 Laptop 8 GiB, 20 SMs)
+      - `sm_120` (RTX PRO 6000 Blackwell 96 GiB, 188 SMs; 1x g4-standard-48 & 2x g4-standard-96)
+      - `sm_100` (B200 A4 contingency 180 GiB HBM3e, 148 SMs)
+      - `sm_121` (DGX Spark GB10 archived reference)
+    """
+    simulating = (
+        device_name is not None
+        or compute_capability is not None
+        or vram_gb is not None
+        or sm_count is not None
+    )
+    if allow_cpu and (
+        (
+            simulating
+            and str(device_name or "").strip().lower() == "cpu"
+            and compute_capability in (None, (0, 0))
+        )
+        or (not simulating and not torch.cuda.is_available())
+    ):
+        return "cpu", dict(
+            device_name="cpu",
+            compute_capability=(0, 0),
+            vram_gb=0.0,
+            sm_count=0,
+            is_native_blackwell=False,
+        )
+
+    target, info = detect_hardware_target(
+        device_index=device_index,
+        device_name=device_name,
+        compute_capability=compute_capability,
+        vram_gb=vram_gb,
+        sm_count=sm_count,
+        strict_blackwell=True,
+    )
+    if target not in BLACKWELL_ONLY_HARDWARE_TARGETS:
+        raise UnsupportedHardwareError(
+            f"Resolved target {target!r} is not in BLACKWELL_ONLY_HARDWARE_TARGETS="
+            f"{BLACKWELL_ONLY_HARDWARE_TARGETS}"
+        )
+    if check_all_visible and not simulating and torch.cuda.is_available():
+        n_dev = int(torch.cuda.device_count())
+        for idx in range(n_dev):
+            t_i, _ = detect_hardware_target(device_index=idx, strict_blackwell=True)
+            if t_i not in BLACKWELL_ONLY_HARDWARE_TARGETS:
+                raise UnsupportedHardwareError(
+                    f"Visible CUDA device cuda:{idx} resolved to non-Blackwell target {t_i!r}"
+                )
+    return target, info
 
 
 def build_blackwell_profile(
@@ -993,6 +1251,8 @@ def build_blackwell_profile(
     device_name: str | None = None,
     compute_capability: tuple[int, int] | None = None,
     vram_gb: float | None = None,
+    sm_count: int | None = None,
+    strict_blackwell: bool = False,
 ) -> BlackwellProfile:
     """Build a platform-exact `BlackwellProfile` defaulting strictly to IEEE `FP32`."""
     if not isinstance(target, str):
@@ -1010,6 +1270,8 @@ def build_blackwell_profile(
             device_name=device_name,
             compute_capability=compute_capability,
             vram_gb=vram_gb,
+            sm_count=sm_count,
+            strict_blackwell=strict_blackwell,
         )
     else:
         target_norm = str(target).strip().lower()
@@ -1020,9 +1282,16 @@ def build_blackwell_profile(
                 f"aliases {tuple(_HARDWARE_TARGET_ALIASES)}, or 'auto'"
             )
         resolved = resolved_alias
+        if strict_blackwell and resolved not in BLACKWELL_ONLY_HARDWARE_TARGETS:
+            raise UnsupportedHardwareError(
+                f"Hardware target {target!r} ({resolved!r}) rejected under strict_blackwell=True; "
+                f"allowed Blackwell targets: {BLACKWELL_ONLY_HARDWARE_TARGETS}"
+            )
         spec = HARDWARE_SPECS[resolved]
         default_cc = {
+            "sm_120_rtx5050": (12, 0),
             "sm_120": (12, 0),
+            "sm_100": (10, 0),
             "sm_121": (12, 1),
             "sm_90": (9, 0),
             "cpu": (0, 0),
@@ -1031,7 +1300,69 @@ def build_blackwell_profile(
             device_name=device_name or spec.name,
             compute_capability=compute_capability or default_cc,
             vram_gb=float(vram_gb) if vram_gb is not None else spec.vram_gb,
-            is_native_blackwell=resolved in ("sm_120", "sm_121"),
+            sm_count=int(sm_count) if sm_count is not None else spec.sms,
+            is_native_blackwell=resolved in BLACKWELL_ONLY_HARDWARE_TARGETS,
+        )
+
+    if resolved == "sm_120_rtx5050":
+        return BlackwellProfile(
+            target="sm_120_rtx5050",
+            precision=prec,
+            deterministic=deterministic,
+            compile_mode=validated_compile,
+            compile_dynamic=compile_dynamic,
+            use_triton_fused_ops=True,
+            use_fused_adamw=True,
+            use_pinned_prefetch=True,
+            non_blocking_h2d=True,
+            gc_freeze_after_step0=(
+                True if gc_freeze_after_step0 is None else bool(gc_freeze_after_step0)
+            ),
+            session_store_mode="slab64",
+            allocator_conf=(
+                allocator_conf if allocator_conf is not None else DEFAULT_CUDA_ALLOCATOR_CONF
+            ),
+            cuda_arch_list="12.0",
+            cuda_module_loading="LAZY",
+            omp_num_threads=2,
+            mkl_num_threads=2,
+            mps_enabled=False,
+            vram_fraction_per_worker=(
+                0.80 if vram_fraction_per_worker is None else vram_fraction_per_worker
+            ),
+            is_native_blackwell=bool(det["is_native_blackwell"]),
+            detected_device_name=str(det["device_name"]),
+            detected_compute_capability=tuple(det["compute_capability"]),  # type: ignore[arg-type]
+            detected_vram_gb=float(det["vram_gb"]),
+        )
+    if resolved == "sm_100":
+        return BlackwellProfile(
+            target="sm_100",
+            precision=prec,
+            deterministic=deterministic,
+            compile_mode=validated_compile,
+            compile_dynamic=compile_dynamic,
+            use_triton_fused_ops=True,
+            use_fused_adamw=True,
+            use_pinned_prefetch=True,
+            non_blocking_h2d=True,
+            gc_freeze_after_step0=(
+                True if gc_freeze_after_step0 is None else bool(gc_freeze_after_step0)
+            ),
+            session_store_mode="gpu_resident",
+            allocator_conf=(
+                allocator_conf if allocator_conf is not None else DEFAULT_CUDA_ALLOCATOR_CONF
+            ),
+            cuda_arch_list="10.0",
+            cuda_module_loading="LAZY",
+            omp_num_threads=4,
+            mkl_num_threads=4,
+            mps_enabled=False,
+            vram_fraction_per_worker=vram_fraction_per_worker,
+            is_native_blackwell=bool(det["is_native_blackwell"]),
+            detected_device_name=str(det["device_name"]),
+            detected_compute_capability=tuple(det["compute_capability"]),  # type: ignore[arg-type]
+            detected_vram_gb=float(det["vram_gb"]),
         )
 
     if resolved == "sm_120":
@@ -1383,11 +1714,15 @@ def apply_blackwell_fp32_profile(
                 os.environ[k] = v
                 applied_env[k] = v
 
-    if prof.precision == "fp32_strict":
-        _apply_strict_ieee_fp32_knobs()
+    if prof.precision != "fp32_strict":
+        raise ValueError(
+            f"Strict IEEE-754 FP32 violation: reduced precision {prof.precision!r} "
+            "(tf32/bf16/fp16/fp8) is forbidden in apply_blackwell_fp32_profile."
+        )
+    _apply_strict_ieee_fp32_knobs()
     _safe_set_legacy_precision_flags(
-        matmul_precision=prof.matmul_precision,
-        allow_tf32=prof.allow_tf32,
+        matmul_precision="highest",
+        allow_tf32=False,
     )
     be = getattr(torch, "backends", None)
     cudnn_be = getattr(be, "cudnn", None) if be is not None else None
@@ -1464,15 +1799,15 @@ def blackwell_precision_context(
     else:
         dev = torch.device(device)
 
+    if prec != "fp32_strict":
+        raise ValueError(
+            f"Strict IEEE-754 FP32 violation: reduced precision {prec!r} "
+            "(tf32/bf16/fp16/fp8) is forbidden in blackwell_precision_context."
+        )
+
     prev = _snapshot_torch_precision_flags()
     try:
-        if prec == "fp32_strict":
-            _apply_strict_ieee_fp32_knobs()
-        else:
-            _safe_set_legacy_precision_flags(
-                matmul_precision="high",
-                allow_tf32=(prec == "tf32"),
-            )
+        _apply_strict_ieee_fp32_knobs()
         be = getattr(torch, "backends", None)
         cudnn_be = getattr(be, "cudnn", None) if be is not None else None
         if cudnn_be is not None and det:
@@ -1483,22 +1818,14 @@ def blackwell_precision_context(
                 pass
 
         with contextlib.ExitStack() as stack:
-            if prec == "bf16" and dev.type in ("cuda", "cpu"):
-                stack.enter_context(
-                    torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=True)
-                )
-            elif prec == "fp32_strict":
-                stack.enter_context(torch.amp.autocast(device_type="cpu", enabled=False))
-                stack.enter_context(torch.amp.autocast(device_type="cuda", enabled=False))
-                if dev.type not in ("cpu", "cuda"):
-                    stack.enter_context(torch.amp.autocast(device_type=dev.type, enabled=False))
-            else:
+            stack.enter_context(torch.amp.autocast(device_type="cpu", enabled=False))
+            stack.enter_context(torch.amp.autocast(device_type="cuda", enabled=False))
+            if dev.type not in ("cpu", "cuda"):
                 stack.enter_context(torch.amp.autocast(device_type=dev.type, enabled=False))
 
             attn_mod = getattr(torch.nn, "attention", None)
             if (
-                prec == "fp32_strict"
-                and attn_mod is not None
+                attn_mod is not None
                 and getattr(attn_mod, "sdpa_kernel", None) is not None
                 and getattr(attn_mod, "SDPBackend", None) is not None
             ):
@@ -2294,8 +2621,12 @@ def build_inductor_cache_key(
     hidden_dim: int = 1024,
     precision: str = "fp32_strict",
     cache_root: str | os.PathLike[str] | None = None,
+    device_name: str | None = None,
+    sm_count: int | None = None,
+    vram_gb: float | None = None,
+    ftz_disabled: bool = True,
 ) -> dict[str, Any]:
-    """Construct persistent `(git_sha, sm_arch, D_bucket)` TorchInductor & Triton cache keys."""
+    """Construct device-separated Inductor & Triton cache keys (5050 / PRO 6000 / B200)."""
     sha = (
         _sanitize_cache_token(git_sha, max_len=12, fallback="nogit")
         if git_sha is not None
@@ -2304,15 +2635,43 @@ def build_inductor_cache_key(
     arch = _sanitize_cache_token(sm_arch, max_len=16, fallback="cpu")
     d_bucket = resolve_d_bucket(hidden_dim)
     prec = normalize_precision_mode(precision)
+
+    # Resolve device identity so sm_120 RTX 5050 (8G/20SM) and RTX PRO 6000 NEVER collide!
+    spec_fallback = HARDWARE_SPECS.get(
+        _HARDWARE_TARGET_ALIASES.get(str(sm_arch).strip().lower(), "sm_120"),  # type: ignore[arg-type]
+        HARDWARE_SPECS["sm_120"],
+    )
+    raw_dev = device_name if device_name is not None else spec_fallback.name
+    eff_sms = int(sm_count) if sm_count is not None else int(spec_fallback.sms)
+    eff_vram = (
+        int(round(float(vram_gb))) if vram_gb is not None else int(round(spec_fallback.vram_gb))
+    )
+    dev_slug = _sanitize_cache_token(
+        re.sub(r"[^a-z0-9]+", "", str(raw_dev).lower()),
+        max_len=24,
+        fallback=arch,
+    )
+    ftz_tag = "ftz0" if ftz_disabled else "ftz1"
+
     key_tuple = (sha, arch, d_bucket)
-    cache_key = f"{sha}_{arch}_{d_bucket}_{prec}"
+    device_key_tuple = (
+        sha,
+        arch,
+        dev_slug,
+        f"sm{eff_sms}",
+        f"{eff_vram}g",
+        ftz_tag,
+        d_bucket,
+        prec,
+    )
+    cache_key = f"{sha}_{arch}_{dev_slug}_sm{eff_sms}_{eff_vram}g_{ftz_tag}_{d_bucket}_{prec}"
 
     if cache_root is not None:
         root_str = str(Path(cache_root))
     else:
         default_root = (
             "/content/work/inductor_cache"
-            if arch in ("sm_120", "sm_90")
+            if arch in ("sm_120", "sm_100", "sm_90")
             else "/tmp/mars_titan_inductor_cache"
         )
         root_str = os.environ.get("MARS_TITAN_INDUCTOR_CACHE_ROOT", default_root)
@@ -2321,9 +2680,14 @@ def build_inductor_cache_key(
     return dict(
         git_sha=sha,
         sm_arch=arch,
+        device_slug=dev_slug,
+        sm_count=eff_sms,
+        vram_gb=eff_vram,
+        ftz_tag=ftz_tag,
         d_bucket=d_bucket,
         precision=prec,
         cache_key_tuple=key_tuple,
+        device_cache_key_tuple=device_key_tuple,
         cache_key=cache_key,
         inductor_cache_dir=inductor_dir,
         triton_cache_dir=triton_dir,
@@ -2462,8 +2826,12 @@ class WideModelActivationAndVRAMController:
 
     @property
     def min_headroom_gb(self) -> float:
+        if self.target == "sm_120_rtx5050":
+            return 1.5  # 8.0 - 6.5 GB local laptop VRAM reserve
         if self.target == "sm_120":
             return 12.0
+        if self.target == "sm_100":
+            return 20.0  # 180.0 - 160.0 GB HBM3e headroom
         if self.target == "sm_90":
             return 8.0  # 80.0 - 72.0 GB
         if self.target == "sm_121":
@@ -2659,6 +3027,10 @@ class WideModelActivationAndVRAMController:
             hidden_dim=hidden_dim,
             precision="fp32_strict",
             cache_root=cache_root if cache_root is not None else self.cache_root,
+            device_name=self.profile.detected_device_name,
+            sm_count=self.spec.sms,
+            vram_gb=self.profile.detected_vram_gb,
+            ftz_disabled=True,
         )
         env_updates = {
             "TORCHINDUCTOR_CACHE_DIR": info["inductor_cache_dir"],
@@ -2986,6 +3358,7 @@ class WideModelActivationAndVRAMController:
 
 
 __all__ = [
+    "BLACKWELL_ONLY_HARDWARE_TARGETS",
     "BlackwellProfile",
     "DEFAULT_CUDA_ALLOCATOR_CONF",
     "DEFAULT_MAX_UNIFIED_SYSTEM_GIB",
@@ -3006,6 +3379,7 @@ __all__ = [
     "SM120_SAFE_MAX_PARALLEL",
     "SM120_SAFE_VRAM_FRACTION_MPS2",
     "SM120_SAFE_VRAM_FRACTION_SINGLE",
+    "UnsupportedHardwareError",
     "VALID_HARDWARE_TARGETS",
     "VALID_MARKETS",
     "VALID_PRECISION_MODES",
@@ -3015,6 +3389,7 @@ __all__ = [
     "WideModelActivationAndVRAMController",
     "WideModelRuntimePlan",
     "apply_blackwell_fp32_profile",
+    "assert_blackwell_hardware_only",
     "blackwell_precision_context",
     "budget_full_universe_fp32",
     "build_blackwell_profile",

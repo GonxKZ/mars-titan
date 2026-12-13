@@ -142,19 +142,21 @@ export function curveFacets(runs, { metric = "mae", series = null, window = null
   for (const [model, members] of families) {
     const steps = [...new Set(members.flatMap(m => m.history.map(p => p.step)))].sort((a, b) => a - b);
     const position = new Map(steps.map((step, index) => [step, index]));
-    let low = Infinity, high = -Infinity, points = 0;
+    let low = Infinity, high = -Infinity, minPositive = Infinity, points = 0;
     const lines = members.map(({ run, history }) => {
       const y = new Array(steps.length).fill(null);
       for (const point of history) {
-        y[position.get(point.step)] = point[key];
-        low = Math.min(low, point[key]);
-        high = Math.max(high, point[key]);
+        const value = point[key];
+        y[position.get(point.step)] = value;
+        low = Math.min(low, value);
+        high = Math.max(high, value);
+        if (value > 0) minPositive = Math.min(minPositive, value);
         points++;
       }
       return { run, y, best: run.metadata?.best_epoch ?? null };
     });
     lines.sort((a, b) => (a.run.seed ?? Infinity) - (b.run.seed ?? Infinity) || a.run.run_id.localeCompare(b.run.run_id));
-    facets.push({ model, x: steps, lines, low, high, points });
+    facets.push({ model, x: steps, lines, low, high, minPositive: Number.isFinite(minPositive) ? minPositive : null, points });
   }
   facets.sort((a, b) => b.lines.length - a.lines.length || a.model.localeCompare(b.model));
   return facets;

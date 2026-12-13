@@ -57,11 +57,14 @@ from torch import Tensor, nn
 from .wave6_frontier_innovations_sota import PrecisionWeightedToolConsensus
 
 __all__ = [
+    "CANONICAL_FM8_PART_IDS_9",
     "MASSIVE_TOOL_CATALOG_32",
     "NUM_ARSENAL_DOMAINS",
     "NUM_ARSENAL_TOOLS",
     "TOOL_DOMAINS_8",
     "TOOL_NAMES_32",
+    "VERIFIED_6_TOOL_CODES",
+    "VERIFIED_6_TOOL_INDICES",
     "Arsenal32AttachmentHandle",
     "MassiveArsenal32Config",
     "MassiveQuantToolArsenal32",
@@ -72,7 +75,24 @@ __all__ = [
 
 VALID_MARKETS: tuple[str, ...] = ("US", "CN", "CRYPTO")
 _US_COST_2X: float = 10.0e-4  # 2 * 5 bps
-_CN_COST_2X: float = 30.0e-4  # 2 * (5 bps + 10 bps CN A-share stamp tax)
+_CN_COST_2X: float = 20.0e-4  # 2 * (5 bps comm + 5 bps post-2023-08-28 CN stamp duty)
+_CRYPTO_COST_2X: float = 12.0e-4  # 2 * 6 bps spot/perp taker + funding baseline
+CANONICAL_FM8_PART_IDS_9: tuple[int, ...] = (17, 18, 22, 23, 35, 38, 39, 52, 53)
+_CANONICAL_FM8_COST_2X_9: tuple[float, ...] = (
+    _US_COST_2X,
+    _US_COST_2X,
+    _US_COST_2X,
+    _US_COST_2X,
+    _CN_COST_2X,
+    _CN_COST_2X,
+    _CN_COST_2X,
+    _CRYPTO_COST_2X,
+    _CRYPTO_COST_2X,
+)
+_NUM_FM8_BUCKETS: int = len(CANONICAL_FM8_PART_IDS_9)
+# Minimal semantically verified 6-tool subset for Experiment B (Astra #45 §3/§5)
+VERIFIED_6_TOOL_CODES: tuple[str, ...] = ("T01", "T03", "T09", "T11", "T13", "T17")
+VERIFIED_6_TOOL_INDICES: tuple[int, ...] = (0, 2, 8, 10, 12, 16)
 
 TOOL_DOMAINS_8: tuple[str, ...] = (
     "trend_momentum",
@@ -96,6 +116,11 @@ class ToolSpec32:
     domain: str
     name: str
     description: str
+
+    @property
+    def canonical_id(self) -> str:
+        """Namespaced tool ID (`ARSENAL32_T01..ARSENAL32_T32`) avoiding bare `T11..T14` collisions."""
+        return f"ARSENAL32_{self.code}"
 
 
 MASSIVE_TOOL_CATALOG_32: tuple[ToolSpec32, ...] = (
@@ -175,34 +200,111 @@ def _sanitize(x: Tensor, fill: float = 0.0, clip: float | None = None) -> Tensor
 
 
 def _safe_col(x: Tensor | None, idx: int, n: int, dev: torch.device, cd: torch.dtype) -> Tensor:
-    """Safely extract 1D column `idx % cols` from `[N, C]` tensor without host syncs."""
-    if x is None or x.ndim < 2 or int(x.shape[0]) != n or int(x.shape[-1]) == 0:
+    """Safely extract 1D column `idx` from `[N, C]` tensor (zeros if out-of-range; NO modulo wrap)."""
+    if x is None or x.ndim < 2 or int(x.shape[0]) != n or idx < 0 or idx >= int(x.shape[-1]):
         return torch.zeros(n, device=dev, dtype=cd)
-    c = int(x.shape[-1])
-    return _sanitize(x[:, idx % c].to(device=dev, dtype=cd), 0.0, clip=50.0)
+    return _sanitize(x[:, idx].to(device=dev, dtype=cd), 0.0, clip=50.0)
 
 
 def _safe_slice_mean(
-    x: Tensor | None, start: int, end: int, n: int, dev: torch.device, cd: torch.dtype
+    x: Tensor | None,
+    start: int,
+    end: int,
+    n: int,
+    dev: torch.device,
+    cd: torch.dtype,
+    *,
+    strict_range: bool = False,
 ) -> Tensor:
     if x is None or x.ndim < 2 or int(x.shape[0]) != n or int(x.shape[-1]) == 0:
         return torch.zeros(n, device=dev, dtype=cd)
     c = int(x.shape[-1])
+    if strict_range and start >= c:
+        return torch.zeros(n, device=dev, dtype=cd)
     lo = min(start, c - 1)
     hi = max(lo + 1, min(end, c))
     return _sanitize(x[:, lo:hi].to(device=dev, dtype=cd), 0.0, clip=50.0).mean(dim=-1)
 
 
+def _build_fm8_part_weights(
+    fm8_part_id: Tensor | None,
+    w_row: Tensor,
+    canon_ids: Tensor,
+) -> Tensor | None:
+    """Build `[N, 9]` masked FM-8 partition indicator matrix (`0` host syncs, `0` loops)."""
+    if fm8_part_id is None:
+        return None
+    pid = fm8_part_id.reshape(-1, 1).to(device=w_row.device, dtype=torch.int64)
+    c9 = canon_ids.to(device=w_row.device).reshape(1, -1)
+    return (pid == c9).to(dtype=w_row.dtype) * w_row
+
+
+def _seg_mean_1d(x: Tensor, w_row_1d: Tensor, w_sum: Tensor, pm: Tensor | None) -> Tensor:
+    """Broadcast per-FM-8-partition masked mean `[N]` (`0-ULP` cross-market isolation)."""
+    if pm is None:
+        x_s = torch.where(w_row_1d > 0.5, x, torch.zeros_like(x))
+        return (x_s.sum() / w_sum).expand_as(x)
+    pm_bool = pm > 0.5
+    x_k = torch.where(pm_bool, x.unsqueeze(-1), torch.zeros_like(pm))
+    mu_k = x_k.sum(dim=0) / pm.sum(dim=0).clamp_min(1.0)
+    return torch.where(pm_bool, mu_k.unsqueeze(0), torch.zeros_like(pm)).sum(dim=-1)
+
+
+def _seg_std_1d(
+    x: Tensor,
+    mu: Tensor,
+    w_row_1d: Tensor,
+    w_sum: Tensor,
+    pm: Tensor | None,
+    eps2: float = 1e-4,
+) -> Tensor:
+    """Broadcast per-FM-8-partition masked std `[N]` (`0-ULP` cross-market isolation)."""
+    sq = (x - mu).square()
+    if pm is None:
+        sq_s = torch.where(w_row_1d > 0.5, sq, torch.zeros_like(sq))
+        return torch.sqrt(sq_s.sum() / w_sum + eps2).expand_as(x)
+    pm_bool = pm > 0.5
+    sq_k = torch.where(pm_bool, sq.unsqueeze(-1), torch.zeros_like(pm))
+    var_k = sq_k.sum(dim=0) / pm.sum(dim=0).clamp_min(1.0)
+    sd_k = torch.sqrt(var_k + eps2)
+    return torch.where(pm_bool, sd_k.unsqueeze(0), torch.zeros_like(pm)).sum(dim=-1).clamp_min(
+        math.sqrt(eps2)
+    )
+
+
 def _safe_xsec_zscore_2d(x: Tensor, w_row: Tensor, eps: float = 1e-4) -> Tensor:
     """Vectorized zero-sync cross-sectional z-score across `[N, C]` masked by `w_row [N, 1]`."""
+    w_bool = w_row > 0.5
+    x_s = torch.where(w_bool, x, torch.zeros_like(x))
     w_sum = w_row.sum(dim=0, keepdim=True)  # [1, 1]
     has_xsec = w_sum > 1.0
     inv_w = 1.0 / w_sum.clamp_min(1.0)
-    mu = (x * w_row).sum(dim=0, keepdim=True) * inv_w
-    xc = x - mu
-    var = (xc * xc * w_row).sum(dim=0, keepdim=True) * inv_w
+    mu = x_s.sum(dim=0, keepdim=True) * inv_w
+    xc = torch.where(w_bool, x_s - mu, torch.zeros_like(x_s))
+    var = (xc * xc).sum(dim=0, keepdim=True) * inv_w
     sd = torch.sqrt(var + eps * eps)
     z = torch.where(has_xsec, xc / sd, torch.zeros_like(xc))
+    return 2.5 * torch.tanh(z / 2.5) * w_row
+
+
+def _safe_xsec_zscore_2d_fm8(
+    x: Tensor, w_row: Tensor, pm: Tensor | None, eps: float = 1e-4
+) -> Tensor:
+    """Per-FM-8-partition masked z-score `[N, C]` (`0` syncs, literal `0-ULP` cross-market)."""
+    if pm is None:
+        return _safe_xsec_zscore_2d(x, w_row, eps=eps)
+    pm_bool = (pm > 0.5).unsqueeze(-1)  # [N, 9, 1]
+    z0 = torch.zeros((1, 1, 1), device=x.device, dtype=x.dtype)
+    x_k = torch.where(pm_bool, x.unsqueeze(1), z0)  # [N, 9, C]
+    p_cnt = pm.sum(dim=0)  # [9]
+    has_xsec_k = p_cnt > 1.0  # [9]
+    inv_cnt = 1.0 / p_cnt.clamp_min(1.0)  # [9]
+    mu_kc = x_k.sum(dim=0) * inv_cnt.unsqueeze(-1)  # [9, C]
+    xc_k = torch.where(pm_bool, x_k - mu_kc.unsqueeze(0), z0)  # [N, 9, C]
+    var_kc = (xc_k * xc_k).sum(dim=0) * inv_cnt.unsqueeze(-1)  # [9, C]
+    sd_kc = torch.sqrt(var_kc + eps * eps)  # [9, C]
+    inv_sd_kc = torch.where(has_xsec_k.unsqueeze(-1), 1.0 / sd_kc, torch.zeros_like(sd_kc))
+    z = (xc_k * inv_sd_kc.unsqueeze(0)).sum(dim=1)  # [N, C]
     return 2.5 * torch.tanh(z / 2.5) * w_row
 
 
@@ -226,14 +328,27 @@ class MassiveArsenal32Config:
     domain_inertia_decay: float = 0.85
     domain_inertia_gate_init: float = 0.30
     domain_churn_weight: float = 0.02
+    # Phase 1 (F4-04 / Exp B): explicit STALE_PIT policy & optional verified tool subset selector
+    allow_stale_pit: bool = False
+    active_tool_indices: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.market not in VALID_MARKETS:
             raise ValueError(f"FM-8 invalid market {self.market!r}; valid: {VALID_MARKETS}")
         if self.hidden_dim < 8:
             raise ValueError(f"hidden_dim must be >= 8; got {self.hidden_dim}")
-        if self.top_k < 2 or self.top_k > NUM_ARSENAL_TOOLS:
+        if self.top_k < 1 or self.top_k > NUM_ARSENAL_TOOLS:
+            raise ValueError(f"top_k must be in [1, {NUM_ARSENAL_TOOLS}]; got {self.top_k}")
+        if self.active_tool_indices is None and self.top_k < 2:
             raise ValueError(f"top_k must be in [2, {NUM_ARSENAL_TOOLS}]; got {self.top_k}")
+        if self.active_tool_indices is not None:
+            for ti in self.active_tool_indices:
+                if not isinstance(ti, int) or isinstance(ti, bool) or not (0 <= ti < NUM_ARSENAL_TOOLS):
+                    raise ValueError(f"Invalid active_tool_indices element: {ti!r}")
+            if len(self.active_tool_indices) > 0 and self.top_k > len(self.active_tool_indices):
+                raise ValueError(
+                    f"top_k={self.top_k} exceeds len(active_tool_indices)={len(self.active_tool_indices)}"
+                )
         if self.tool_rank < 4:
             raise ValueError(f"tool_rank must be >= 4; got {self.tool_rank}")
         if self.n_clusters < 2:
@@ -261,13 +376,31 @@ class VectorizedMarketSignalBank32(nn.Module):
         market: Literal["US", "CN", "CRYPTO"] = "US",
         n_clusters: int = 16,
         eps: float = 1e-6,
+        allow_stale_pit: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_dim = int(hidden_dim)
         self.market = market
         self.n_clusters = int(n_clusters)
         self.eps = float(eps)
-        self.cost_2x_base = _CN_COST_2X if market == "CN" else _US_COST_2X
+        self.allow_stale_pit = bool(allow_stale_pit)
+        if market == "CN":
+            self.cost_2x_base = _CN_COST_2X
+        elif market == "CRYPTO":
+            self.cost_2x_base = _CRYPTO_COST_2X
+        else:
+            self.cost_2x_base = _US_COST_2X
+
+        # Fixed canonical 9-partition FM-8 buffers (zero runtime torch.tensor calls, 0 syncs)
+        fm8_ids = torch.empty(_NUM_FM8_BUCKETS, dtype=torch.int64)
+        fm8_costs = torch.empty(_NUM_FM8_BUCKETS, dtype=torch.float32)
+        for idx_p, (pid_v, cost_v) in enumerate(
+            zip(CANONICAL_FM8_PART_IDS_9, _CANONICAL_FM8_COST_2X_9, strict=True)
+        ):
+            fm8_ids[idx_p] = pid_v
+            fm8_costs[idx_p] = cost_v
+        self.register_buffer("fm8_part_ids_buf", fm8_ids)
+        self.register_buffer("fm8_cost_2x_buf", fm8_costs)
 
         # O(N * M) emergent cluster anchors for T14 (strictly zero N x N matrices!)
         k = torch.arange(self.n_clusters, dtype=torch.float32).unsqueeze(1)
@@ -285,7 +418,9 @@ class VectorizedMarketSignalBank32(nn.Module):
         batch: Mapping[str, Any] | None = None,
         prev_alpha: Tensor | None = None,
         valid_row_w: Tensor | None = None,
+        fm8_partition_id: Tensor | None = None,
         v15_coupling_enabled: bool = False,
+        allow_stale_pit: bool | None = None,
     ) -> Tensor:
         """Compute all 32 normalized causal market-casuistry signals `[N, 32]` (`0` loops)."""
         dev = h.device
@@ -301,8 +436,18 @@ class VectorizedMarketSignalBank32(nn.Module):
             w_row = torch.isfinite(h).all(dim=-1).to(dtype=cd).unsqueeze(-1)
         else:
             w_row = valid_row_w.to(device=dev, dtype=cd).reshape(n, 1)
+        w1 = w_row.squeeze(-1)
+        w_bool = w1 > 0.5
         w_sum = w_row.sum().clamp_min(1.0)
         b = batch if isinstance(batch, Mapping) else {}
+
+        fm8_pid = fm8_partition_id
+        if fm8_pid is None and isinstance(b.get("fm8_partition_id"), Tensor):
+            cand_pid = b.get("fm8_partition_id")
+            if isinstance(cand_pid, Tensor) and int(cand_pid.numel()) == n:
+                fm8_pid = cand_pid
+        pm = _build_fm8_part_weights(fm8_pid, w_row, self.fm8_part_ids_buf)
+        eff_allow_stale = self.allow_stale_pit if allow_stale_pit is None else bool(allow_stale_pit)
 
         prices = b.get("prices") if isinstance(b.get("prices"), Tensor) else None
         funds = b.get("fundamentals") if isinstance(b.get("fundamentals"), Tensor) else None
@@ -316,20 +461,38 @@ class VectorizedMarketSignalBank32(nn.Module):
         exp_t = b.get("exposures") if isinstance(b.get("exposures"), Tensor) else None
         rmt_t = b.get("rmt_loadings") if isinstance(b.get("rmt_loadings"), Tensor) else None
 
-        # Modality presence mask [N, 5] & staleness age [N, 5] (100% blackout safe)
-        raw_mm = b.get("modality_mask")
-        if not isinstance(raw_mm, Tensor):
-            raw_mm = b.get("modality_present")
-        if isinstance(raw_mm, Tensor) and int(raw_mm.shape[0]) == n and raw_mm.ndim >= 2:
-            mm_c = raw_mm[:, :5].to(device=dev, dtype=cd)
-            if int(mm_c.shape[1]) < 5:
-                pad_m = torch.ones((n, 5 - int(mm_c.shape[1])), device=dev, dtype=cd)
-                mm_c = torch.cat((mm_c, pad_m), dim=-1)
+        # Modality presence mask [N, 5] & staleness age [N, 5] (100% blackout safe, explicit EraTag policy)
+        raw_era = b.get("modality_era_tags")
+        if isinstance(raw_era, Tensor) and int(raw_era.shape[0]) == n and raw_era.ndim >= 2:
+            et_c = raw_era[:, :5].to(device=dev, dtype=cd)
+            if int(et_c.shape[1]) < 5:
+                pad_e = torch.ones((n, 5 - int(et_c.shape[1])), device=dev, dtype=cd)
+                et_c = torch.cat((et_c, pad_e), dim=-1)
+            # EraTag: -1=ERA_ABSENT -> 0.0; 0=STALE_PIT -> 1.0 ONLY if allow_stale_pit=True; 1=FRESH -> 1.0
+            et_thresh = -0.5 if eff_allow_stale else 0.5
             mm = torch.where(
-                torch.isfinite(mm_c) & (mm_c > 0.5), torch.ones_like(mm_c), torch.zeros_like(mm_c)
+                torch.isfinite(et_c) & (et_c > et_thresh),
+                torch.ones_like(et_c),
+                torch.zeros_like(et_c),
             )
         else:
-            mm = torch.ones((n, 5), device=dev, dtype=cd)
+            raw_mm = b.get("modality_mask")
+            if not isinstance(raw_mm, Tensor):
+                raw_mm = b.get("modality_present")
+            if isinstance(raw_mm, Tensor) and int(raw_mm.shape[0]) == n and raw_mm.ndim >= 2:
+                mm_c = raw_mm[:, :5].to(device=dev, dtype=cd)
+                if int(mm_c.shape[1]) < 5:
+                    pad_m = torch.ones((n, 5 - int(mm_c.shape[1])), device=dev, dtype=cd)
+                    mm_c = torch.cat((mm_c, pad_m), dim=-1)
+                is_int_era = raw_mm.dtype in (torch.int8, torch.int16, torch.int32, torch.int64)
+                thresh = -0.5 if (is_int_era and eff_allow_stale) else 0.5
+                mm = torch.where(
+                    torch.isfinite(mm_c) & (mm_c > thresh),
+                    torch.ones_like(mm_c),
+                    torch.zeros_like(mm_c),
+                )
+            else:
+                mm = torch.ones((n, 5), device=dev, dtype=cd)
 
         raw_age = b.get("modality_age")
         if isinstance(raw_age, Tensor) and int(raw_age.shape[0]) == n and raw_age.ndim >= 2:
@@ -361,14 +524,14 @@ class VectorizedMarketSignalBank32(nn.Module):
         path_tv = p0.abs() + (p1 - p0).abs() + (p2 - p1).abs() + 1e-4
         t02 = (p0 + p1 + p2) / path_tv  # trend_efficiency_ratio
         t03 = (0.6 * p1 + 0.4 * p2) / (vol * 20.0 + 0.1)  # vol_adjusted_momentum_slope
-        t04 = (p0 - p2) - ((p0 - p2) * w_row.squeeze(-1)).sum() / w_sum  # xsec_mom_accel
+        t04 = (p0 - p2) - _seg_mean_1d(p0 - p2, w1, w_sum, pm)  # xsec_mom_accel
 
         # Domain 1: Reversion / Traps (T05-T08)
         liq_col = _safe_col(p_src, 5, n, dev, cd)
         t05 = -p0 * torch.sigmoid(liq_col)  # short_term_liquidity_reversal
         t06 = F.relu(p0) * F.relu(-p3) - F.relu(-p0) * F.relu(p3)  # false_breakout_bull_trap
-        p0_mu = (p0 * w_row.squeeze(-1)).sum() / w_sum
-        p0_sd = torch.sqrt(((p0 - p0_mu).square() * w_row.squeeze(-1)).sum() / w_sum + 1e-4)
+        p0_mu = _seg_mean_1d(p0, w1, w_sum, pm)
+        p0_sd = _seg_std_1d(p0, p0_mu, w1, w_sum, pm, 1e-4)
         p0_z = ((p0 - p0_mu) / p0_sd).clamp(-4.0, 4.0)
         t07 = -(p0_z * p0_z * p0_z) / 8.0  # extreme_zscore_skew_dislocation
         rng_col = _safe_col(p_src, 6, n, dev, cd).abs() + 0.1
@@ -380,17 +543,48 @@ class VectorizedMarketSignalBank32(nn.Module):
             adv = _sanitize(adv_raw.reshape(n).to(device=dev, dtype=cd), 1e7).clamp(1e4, 1e12)
         else:
             adv = torch.exp(16.0 + liq_col.clamp(-4.0, 4.0))
-        log_adv = torch.log1p(adv)
+        log_adv = torch.where(w_bool, torch.log1p(adv), torch.zeros(n, device=dev, dtype=cd))
         t09 = p0.abs() / log_adv.clamp_min(1.0)  # amihud_kyle_impact
         vol_chg = _safe_col(p_src, 7, n, dev, cd)
-        t10 = vol_chg - (vol_chg * w_row.squeeze(-1)).sum() / w_sum  # volume_surprise_spike
+        t10 = vol_chg - _seg_mean_1d(vol_chg, w1, w_sum, pm)  # volume_surprise_spike
         part = (1e6 / adv).clamp(1e-6, 0.25)
-        cost_2x = self.cost_2x_base + 0.20 * vol * torch.sqrt(part)
+        if pm is not None:
+            pm_bool_c = pm > 0.5
+            cost_base = torch.where(
+                pm_bool_c,
+                self.fm8_cost_2x_buf.to(device=dev, dtype=cd).unsqueeze(0),
+                torch.zeros_like(pm),
+            ).sum(dim=-1)
+        else:
+            cost_base = self.cost_2x_base
+        cost_2x = cost_base + 0.20 * vol * torch.sqrt(part)
         t11 = (t01.abs() * 0.02 - cost_2x) / vol.clamp_min(1e-4)  # turnover_sr2x_net_edge
-        t12 = _safe_col(p_src, 8, n, dev, cd).abs() - _safe_col(p_src, 9, n, dev, cd).abs()
+        # T12: true causal Corwin-Schultz (2012) 2-bar high-low spread when explicit 2-bar H/L
+        # `[N, 4] = (H_t, L_t, H_{t-1}, L_{t-1})` is provided; explicitly disabled (0.0) otherwise.
+        cs_hl2 = b.get("corwin_schultz_hl2")
+        if isinstance(cs_hl2, Tensor) and cs_hl2.ndim >= 2 and int(cs_hl2.shape[0]) == n and int(cs_hl2.shape[-1]) >= 4:
+            hl4 = cs_hl2[:, :4].to(device=dev, dtype=cd)
+            hl_ok = torch.isfinite(hl4).all(dim=-1) & (hl4 > 0.0).all(dim=-1) & (hl4[:, 0] >= hl4[:, 1]) & (hl4[:, 2] >= hl4[:, 3])
+            safe_one = torch.ones(n, device=dev, dtype=cd)
+            h_t = torch.where(hl_ok, hl4[:, 0], safe_one)
+            l_t = torch.where(hl_ok, hl4[:, 1], safe_one)
+            h_p = torch.where(hl_ok, hl4[:, 2], safe_one)
+            l_p = torch.where(hl_ok, hl4[:, 3], safe_one)
+            beta_cs = torch.log(h_p / l_p).square() + torch.log(h_t / l_t).square()
+            gamma_cs = torch.log(torch.maximum(h_t, h_p) / torch.minimum(l_t, l_p)).square()
+            cs_denom = 3.0 - 2.0 * math.sqrt(2.0)
+            alpha_cs = (
+                (math.sqrt(2.0) - 1.0) * torch.sqrt(beta_cs.clamp_min(0.0)) / cs_denom
+                - torch.sqrt((gamma_cs / cs_denom).clamp_min(0.0))
+            ).clamp(-10.0, 10.0)
+            ea_cs = torch.exp(alpha_cs)
+            s_cs = (2.0 * (ea_cs - 1.0) / (1.0 + ea_cs)).clamp_min(0.0)
+            t12 = torch.where(hl_ok & w_bool, s_cs, torch.zeros(n, device=dev, dtype=cd))
+        else:
+            t12 = torch.zeros(n, device=dev, dtype=cd)
 
-        # Domain 3: Factor / Graph Structure (T13-T16, strictly O(N * M), 0 N x N!)
-        mkt_mean = (t01 * w_row.squeeze(-1)).sum() / w_sum
+        # Domain 3: Factor / Graph Structure (T13-T16, strictly O(N * M), 0 N x N, 0-ULP FM-8!)
+        mkt_mean = _seg_mean_1d(t01, w1, w_sum, pm)
         exp0 = _safe_col(exp_t, 0, n, dev, cd) if exp_t is not None else h_s[3]
         t13 = t01 - (0.5 + 0.5 * torch.tanh(exp0)) * mkt_mean  # dynamic_market_beta_resid
         anc = self.cluster_anchors.to(device=dev, dtype=cd)  # [M, D]
@@ -405,24 +599,49 @@ class VectorizedMarketSignalBank32(nn.Module):
         eps_anc = ((self.eps / s_anc_safe) / s_anc_safe).clamp_min(1e-30)
         anc_u = anc_sc * torch.rsqrt((anc_sc * anc_sc).sum(dim=-1, keepdim=True) + eps_anc)
         c_aff = F.softmax((hc_u @ anc_u.transpose(0, 1) * 2.5).clamp(-10.0, 10.0), dim=-1)  # [N, M]
-        c_w = c_aff * w_row
-        c_mass = c_w.sum(dim=0, keepdim=True).clamp_min(1e-4)
-        c_mom = (c_w.transpose(0, 1) @ t01.unsqueeze(-1)).squeeze(-1) / c_mass.squeeze(0)  # [M]
-        t14 = t01 - (c_aff @ c_mom)  # emergent_cluster_leader (asset vs its emergent cluster)
-        h_cent = (hc * w_row).sum(dim=0, keepdim=True) / w_sum
+        if pm is None:
+            c_w = torch.where(w_bool.unsqueeze(-1), c_aff, torch.zeros_like(c_aff))
+            c_mass = c_w.sum(dim=0, keepdim=True).clamp_min(1e-4)
+            c_mom = (c_w.transpose(0, 1) @ t01.unsqueeze(-1)).squeeze(-1) / c_mass.squeeze(0)  # [M]
+            t14 = t01 - (c_aff @ c_mom)  # emergent_cluster_leader
+            hc_m = torch.where(w_bool.unsqueeze(-1), hc, torch.zeros_like(hc))
+            h_cent = hc_m.sum(dim=0, keepdim=True) / w_sum
+        else:
+            pm_b3 = (pm > 0.5).unsqueeze(-1)  # [N, 9, 1]
+            z0_3 = torch.zeros((1, 1, 1), device=dev, dtype=cd)
+            cw_k = torch.where(pm_b3, c_aff.unsqueeze(1), z0_3)  # [N, 9, M]
+            cmass_km = cw_k.sum(dim=0).clamp_min(1e-4)  # [9, M]
+            t01_3 = torch.where(pm_b3, t01.unsqueeze(1).unsqueeze(-1), z0_3)  # [N, 9, 1]
+            cmom_km = (cw_k * t01_3).sum(dim=0) / cmass_km  # [9, M]
+            c_leader = (cw_k * cmom_km.unsqueeze(0)).sum(dim=-1).sum(dim=-1)  # [N]
+            t14 = t01 - c_leader
+            hc_k = torch.where(pm_b3, hc.unsqueeze(1), z0_3)  # [N, 9, D]
+            hcent_kd = hc_k.sum(dim=0) / pm.sum(dim=0).clamp_min(1.0).unsqueeze(-1)  # [9, D]
+            h_cent = torch.where(pm_b3, hcent_kd.unsqueeze(0), z0_3).sum(dim=1)  # [N, D]
         t15 = torch.sqrt((hc - h_cent).square().mean(dim=-1) + self.eps)  # xsec_dispersion
-        large_w = torch.softmax((log_adv - log_adv.mean()).clamp(-6.0, 6.0), dim=0) * w_row.squeeze(
-            -1
+        # T16 (F4-02 fix): pre-arithmetic NaN/invalid masking + FM-8 segmented softmax
+        log_adv_mu = _seg_mean_1d(log_adv, w1, w_sum, pm)
+        adv_rel = torch.where(
+            w_bool, (log_adv - log_adv_mu).clamp(-6.0, 6.0), torch.zeros(n, device=dev, dtype=cd)
         )
-        large_sig = (large_w * t01).sum() / large_w.sum().clamp_min(1e-6)
-        small_gate = torch.sigmoid(-(log_adv - log_adv.mean()))
+        if pm is None:
+            adv_exp = torch.where(w_bool, torch.exp(adv_rel), torch.zeros(n, device=dev, dtype=cd))
+            large_sig = (adv_exp * t01).sum() / adv_exp.sum().clamp_min(1e-6)
+        else:
+            pm_b2 = pm > 0.5
+            z0_2 = torch.zeros_like(pm)
+            exp_k = torch.where(pm_b2, torch.exp(adv_rel).unsqueeze(-1), z0_2)
+            t01_k = torch.where(pm_b2, t01.unsqueeze(-1), z0_2)
+            sig_k = (exp_k * t01_k).sum(dim=0) / exp_k.sum(dim=0).clamp_min(1e-6)  # [9]
+            large_sig = torch.where(pm_b2, sig_k.unsqueeze(0), z0_2).sum(dim=-1)
+        small_gate = torch.where(w_bool, torch.sigmoid(-adv_rel), torch.zeros(n, device=dev, dtype=cd))
         t16 = small_gate * (large_sig - t01)  # large_to_small_spillover
 
         # Domain 4: Volatility / Tail Risk (T17-T20)
         phys_s = physics if (physics is not None and int(physics.shape[0]) == n) else hc
         t17 = -F.relu(-p0) * (1.0 + vol * 10.0)  # downside_semivar_cvar_shield
         vov = _safe_col(phys_s, 0, n, dev, cd).abs()
-        t18 = vov - (vov * w_row.squeeze(-1)).sum() / w_sum  # vol_of_vol_regime_transition
+        t18 = vov - _seg_mean_1d(vov, w1, w_sum, pm)  # vol_of_vol_regime_transition
         t19 = (p0.square() - (p1.abs() * p2.abs())) / (vol * vol * 100.0 + 0.1)  # jump_vs_cont
         dd_vel = F.relu(-p0) + 0.5 * F.relu(-p1)
         t20 = -dd_vel / (vol * 10.0 + 0.05)  # drawdown_velocity_pressure
@@ -432,8 +651,11 @@ class VectorizedMarketSignalBank32(nn.Module):
         f_val = (
             _safe_slice_mean(funds, 0, 8, n, dev, cd) if funds is not None else h_s[4]
         ) * m_fund
+        has_qual_slice = funds is not None and funds.ndim >= 2 and int(funds.shape[-1]) > 8
         f_qual = (
-            _safe_slice_mean(funds, 8, 16, n, dev, cd) if funds is not None else h_s[5]
+            _safe_slice_mean(funds, 8, 16, n, dev, cd, strict_range=True)
+            if has_qual_slice
+            else h_s[5]
         ) * m_fund
         t21 = f_val  # value_earnings_yield_pit
         t22 = f_qual  # quality_distress_shield
@@ -447,20 +669,19 @@ class VectorizedMarketSignalBank32(nn.Module):
             _safe_slice_mean(news, 0, 12, n, dev, cd) if news is not None else h_s[6]
         ) * m_news
         if charts is not None:
-            if v15_coupling_enabled:
-                # CE-DENOISE-4 (#2245): read today's bar (t=63: [-8:]) vs t-1 ([-16:-8]);
-                # when ch_c <= 8 there is no distinct t-1 bar -> zero c_wick (no overlap/sign flip).
-                ch_c = int(charts.shape[-1]) if charts.ndim >= 2 else 0
+            ch_c = int(charts.shape[-1]) if charts.ndim >= 2 else 0
+            if v15_coupling_enabled and ch_c > 16:
+                # CE-DENOISE-4 (#2245): 512-d (64x8) V15 candle sequence -> today [-8:] vs t-1 [-16:-8].
                 c_body = _safe_slice_mean(charts, max(0, ch_c - 8), ch_c, n, dev, cd) * m_chrt
-                if ch_c > 8:
-                    c_wick = (
-                        _safe_slice_mean(charts, max(0, ch_c - 16), ch_c - 8, n, dev, cd) * m_chrt
-                    )
-                else:
-                    c_wick = torch.zeros(n, device=dev, dtype=cd)
+                c_wick = _safe_slice_mean(charts, max(0, ch_c - 16), ch_c - 8, n, dev, cd) * m_chrt
             else:
+                # V14 16-col charts.npy ([0:8]=body, [8:16]=wick) — zero sign flip under V15 coupling!
                 c_body = _safe_slice_mean(charts, 0, 8, n, dev, cd) * m_chrt
-                c_wick = _safe_slice_mean(charts, 8, 16, n, dev, cd) * m_chrt
+                c_wick = (
+                    _safe_slice_mean(charts, 8, 16, n, dev, cd, strict_range=True) * m_chrt
+                    if ch_c > 8
+                    else torch.zeros(n, device=dev, dtype=cd)
+                )
         else:
             c_body = h_s[7] * m_chrt
             c_wick = (-h_s[7]) * m_chrt
@@ -523,7 +744,7 @@ class VectorizedMarketSignalBank32(nn.Module):
             ),
             dim=-1,
         )  # [N, 32]
-        z_32 = _safe_xsec_zscore_2d(raw_32, w_row)
+        z_32 = _safe_xsec_zscore_2d_fm8(raw_32, w_row, pm)
         scale = F.softplus(self.signal_scale.to(device=dev, dtype=cd)).unsqueeze(0)
         return z_32 * scale
 
@@ -561,7 +782,16 @@ class MassiveQuantToolArsenal32(nn.Module):
             market=self.config.market,
             n_clusters=self.config.n_clusters,
             eps=self.eps,
+            allow_stale_pit=self.config.allow_stale_pit,
         )
+        # Optional verified tool subset mask (`active_tool_indices=None` => all 32 active)
+        self.has_tool_subset = self.config.active_tool_indices is not None
+        act_mask = torch.ones(t_cnt, dtype=torch.float32)
+        if self.config.active_tool_indices is not None:
+            act_mask.zero_()
+            for ti in self.config.active_tool_indices:
+                act_mask[int(ti)] = 1.0
+        self.register_buffer("active_tool_mask", act_mask)
         self.h_norm = nn.LayerNorm(d)
         self.h_down = nn.Linear(d, r)
         nn.init.normal_(self.h_down.weight, std=0.5 / math.sqrt(float(d)))
@@ -603,6 +833,15 @@ class MassiveQuantToolArsenal32(nn.Module):
             "domain_logit_init_traces",
             torch.zeros((1, 1), dtype=torch.float32),
         )
+        # Per-FM-8-partition causal inertia buffers (0-ULP cross-market isolation)
+        self.register_buffer(
+            "domain_logit_ema_traces_fm8",
+            torch.zeros((_NUM_FM8_BUCKETS, dom_cnt), dtype=torch.float32),
+        )
+        self.register_buffer(
+            "domain_logit_init_traces_fm8",
+            torch.zeros((_NUM_FM8_BUCKETS, 1), dtype=torch.float32),
+        )
         if self.use_domain_inertia:
             g_frac = max(0.02, min(0.98, float(self.config.domain_inertia_gate_init) / 0.85))
             g_logit0 = math.log(g_frac / (1.0 - g_frac))
@@ -618,6 +857,17 @@ class MassiveQuantToolArsenal32(nn.Module):
         self.register_buffer("grpo_loto_updates", torch.zeros(1, dtype=torch.float32))
         self.register_buffer(
             "tool_usage_ema", torch.full((t_cnt,), 1.0 / float(t_cnt), dtype=torch.float32)
+        )
+        # Per-FM-8-partition balance & GRPO-LOTO buffers (0-ULP cross-market training isolation)
+        self.register_buffer(
+            "router_balance_bias_fm8", torch.zeros((_NUM_FM8_BUCKETS, t_cnt), dtype=torch.float32)
+        )
+        self.register_buffer(
+            "grpo_loto_prior_bias_fm8", torch.zeros((_NUM_FM8_BUCKETS, t_cnt), dtype=torch.float32)
+        )
+        self.register_buffer(
+            "tool_usage_ema_fm8",
+            torch.full((_NUM_FM8_BUCKETS, t_cnt), 1.0 / float(t_cnt), dtype=torch.float32),
         )
 
         # Inverse-variance precision-weighted consensus across the K active routed tools
@@ -641,6 +891,8 @@ class MassiveQuantToolArsenal32(nn.Module):
         """
         self.domain_logit_ema_traces.zero_()
         self.domain_logit_init_traces.zero_()
+        self.domain_logit_ema_traces_fm8.zero_()
+        self.domain_logit_init_traces_fm8.zero_()
 
     @torch.no_grad()
     def commit_domain_inertia(self, state: Mapping[str, Tensor]) -> None:
@@ -661,6 +913,22 @@ class MassiveQuantToolArsenal32(nn.Module):
                     dtype=self.domain_logit_init_traces.dtype,
                 )
             )
+        ema_fm8 = state.get("_inertia_ema_fm8")
+        init_fm8 = state.get("_inertia_init_fm8")
+        if isinstance(ema_fm8, Tensor):
+            self.domain_logit_ema_traces_fm8.copy_(
+                ema_fm8.detach().to(
+                    device=self.domain_logit_ema_traces_fm8.device,
+                    dtype=self.domain_logit_ema_traces_fm8.dtype,
+                )
+            )
+        if isinstance(init_fm8, Tensor):
+            self.domain_logit_init_traces_fm8.copy_(
+                init_fm8.detach().to(
+                    device=self.domain_logit_init_traces_fm8.device,
+                    dtype=self.domain_logit_init_traces_fm8.dtype,
+                )
+            )
 
     @torch.no_grad()
     def reset_grpo_loto_prior(self) -> None:
@@ -668,6 +936,9 @@ class MassiveQuantToolArsenal32(nn.Module):
         self.grpo_loto_updates.zero_()
         self.router_balance_bias.zero_()
         self.tool_usage_ema.fill_(1.0 / float(NUM_ARSENAL_TOOLS))
+        self.grpo_loto_prior_bias_fm8.zero_()
+        self.router_balance_bias_fm8.zero_()
+        self.tool_usage_ema_fm8.fill_(1.0 / float(NUM_ARSENAL_TOOLS))
 
     def agc_excluded_param_ids(self) -> frozenset[int]:
         """Return exact `id(param)` set for `[ROI #4]` `exclude_f4` AGC router protection."""
@@ -679,6 +950,7 @@ class MassiveQuantToolArsenal32(nn.Module):
         last_spec_alphas: Tensor,
         matured_targets_1d: Tensor,
         *,
+        fm8_partition_id: Tensor | None = None,
         ema_decay: float = 0.85,
         step_size: float = 0.15,
         adv_std_floor: float = 0.005,
@@ -689,8 +961,9 @@ class MassiveQuantToolArsenal32(nn.Module):
     ) -> Tensor:
         """Online train-only `O(N * 32)` Dr. GRPO Leave-One-Tool-Out credit assignment (`0` syncs).
 
-        Enforces `[ROI #2]` variance floor `adv_std.clamp_min(adv_std_floor)` (default `0.005`)
-        and strict atomic matured `< t` OOF causality validation before any state check.
+        Enforces `[ROI #2]` variance floor `adv_std.clamp_min(adv_std_floor)` (default `0.005`),
+        strict atomic matured `< t` OOF causality validation, and `0-ULP` FM-8 per-partition
+        isolation in `grpo_loto_prior_bias_fm8` whenever `fm8_partition_id` is supplied.
         """
         from mars_titan.v15.tier_b.intra_family_deep_coupling import (
             validate_v15_dr_grpo_oof_and_maturity,
@@ -705,15 +978,95 @@ class MassiveQuantToolArsenal32(nn.Module):
             ema_decay=ema_decay,
             step_size=step_size,
         )
+        ret_buf = (
+            self.grpo_loto_prior_bias_fm8
+            if fm8_partition_id is not None
+            else self.grpo_loto_prior_bias
+        )
         if not self.training:
-            return self.grpo_loto_prior_bias
+            return ret_buf
         n = int(last_spec_alphas.shape[0])
         if n < 2 or int(matured_targets_1d.shape[0]) != n:
-            return self.grpo_loto_prior_bias
+            return ret_buf
 
         dev = self.grpo_loto_prior_bias.device
         sa = _sanitize(last_spec_alphas.detach().to(device=dev, dtype=torch.float32))  # [N, 32]
         y = _sanitize(matured_targets_1d.detach().to(device=dev, dtype=torch.float32))  # [N]
+
+        if fm8_partition_id is not None:
+            w_ones = torch.ones((n, 1), device=dev, dtype=torch.float32)
+            pm = _build_fm8_part_weights(fm8_partition_id, w_ones, self.signal_bank.fm8_part_ids_buf)
+            if pm is None:
+                return self.grpo_loto_prior_bias_fm8
+            pm_b2 = pm > 0.5  # [N, 9]
+            pm_b3 = pm_b2.unsqueeze(-1)  # [N, 9, 1]
+            cnt_k = pm.sum(dim=0, keepdim=True)  # [1, 9]
+            has_k = (cnt_k.squeeze(0) >= 2.0).unsqueeze(-1)  # [9, 1]
+            z0_2 = torch.zeros_like(pm)
+            z0_3 = torch.zeros((1, 1, 1), device=dev, dtype=torch.float32)
+
+            def _safe_masked_unit(t: Tensor, mask_b: Tensor, cnt: Tensor) -> Tensor:
+                t_m = torch.where(mask_b, t, torch.zeros_like(t))
+                mu = t_m.sum(dim=0, keepdim=True) / cnt.clamp_min(1.0)
+                tc = torch.where(mask_b, t - mu, torch.zeros_like(t))
+                s = tc.abs().amax(dim=0, keepdim=True)
+                s_safe = torch.where(s > 0.0, s, torch.ones_like(s))
+                u = tc / s_safe
+                u_norm = torch.sqrt((u * u).sum(dim=0, keepdim=True))
+                valid = torch.isfinite(u_norm) & torch.where(
+                    s_safe > 1.0,
+                    u_norm > (1e-6 / s_safe),
+                    (u_norm * s_safe) > 1e-6,
+                )
+                return torch.where(valid, u / u_norm.clamp_min(1e-12), torch.zeros_like(u))
+
+            y_k = torch.where(pm_b2, y.unsqueeze(-1), z0_2)  # [N, 9]
+            y_unit_k = _safe_masked_unit(y_k, pm_b2, cnt_k)  # [N, 9]
+
+            act_m = self.active_tool_mask.to(device=dev, dtype=torch.float32)  # [32]
+            sa_k = torch.where(pm_b3, sa.unsqueeze(1), z0_3)  # [N, 9, 32]
+            if self.has_tool_subset:
+                sa_k = sa_k * act_m.reshape(1, 1, NUM_ARSENAL_TOOLS)
+            sa_scale_k = sa_k.abs().amax(dim=(0, 2), keepdim=True).clamp_min(1.0)  # [1, 9, 1]
+            sa_sc_k = sa_k / sa_scale_k
+            m_eff = (
+                float(max(len(self.config.active_tool_indices), 1))
+                if self.config.active_tool_indices is not None
+                else float(NUM_ARSENAL_TOOLS)
+            )
+            sum_all_k = sa_sc_k.sum(dim=-1, keepdim=True)  # [N, 9, 1]
+            full_a_k = sum_all_k.squeeze(-1) / m_eff  # [N, 9]
+            fa_unit_k = _safe_masked_unit(full_a_k, pm_b2, cnt_k)  # [N, 9]
+            ic_full_k = (fa_unit_k * y_unit_k).sum(dim=0, keepdim=True).transpose(0, 1).clamp(-1.0, 1.0)  # [9, 1]
+
+            loto_a_k = (sum_all_k - sa_sc_k) / max(m_eff - 1.0, 1.0)  # [N, 9, 32]
+            loto_unit_k = _safe_masked_unit(loto_a_k, pm_b3, cnt_k.unsqueeze(-1))  # [N, 9, 32]
+            ic_loto_k = (loto_unit_k * y_unit_k.unsqueeze(-1)).sum(dim=0).clamp(-1.0, 1.0)  # [9, 32]
+
+            raw_adv_k = (ic_full_k - ic_loto_k) * act_m.unsqueeze(0)
+            n_act_f = act_m.sum().clamp_min(1.0)
+            adv_mean_k = raw_adv_k.sum(dim=-1, keepdim=True) / n_act_f
+            adv_floor = max(float(adv_std_floor), 1e-6)
+            adv_var_k = (
+                ((raw_adv_k - adv_mean_k) * act_m.unsqueeze(0)).square().sum(dim=-1, keepdim=True)
+                / n_act_f
+            )
+            adv_std_k = (adv_var_k + adv_floor * adv_floor).sqrt()
+            grpo_adv_k = (((raw_adv_k - adv_mean_k) / adv_std_k).clamp(-3.0, 3.0)) * act_m.unsqueeze(0)
+
+            prev_k = torch.where(
+                torch.isfinite(self.grpo_loto_prior_bias_fm8),
+                self.grpo_loto_prior_bias_fm8,
+                torch.zeros_like(self.grpo_loto_prior_bias_fm8),
+            )
+            new_k = (float(ema_decay) * prev_k + float(step_size) * grpo_adv_k).clamp(-2.0, 2.0)
+            upd_k = has_k & torch.isfinite(new_k).all(dim=-1, keepdim=True)
+            self.grpo_loto_prior_bias_fm8.copy_(torch.where(upd_k, new_k, prev_k))
+            any_upd = upd_k.any()
+            self.grpo_loto_updates.copy_(
+                torch.where(any_upd, self.grpo_loto_updates + 1.0, self.grpo_loto_updates)
+            )
+            return self.grpo_loto_prior_bias_fm8
 
         def _safe_centered_unit(t: Tensor, dim: int = 0) -> Tensor:
             t_min = t.amin(dim=dim, keepdim=True)
@@ -766,8 +1119,10 @@ class MassiveQuantToolArsenal32(nn.Module):
         return self.grpo_loto_prior_bias
 
     @torch.no_grad()
-    def _update_balance_bias(self, top_idx: Tensor, w_row: Tensor) -> None:
-        """DeepSeek-V3 aux-loss-free load-balance bias update (`0` syncs, prevents dead tools)."""
+    def _update_balance_bias(
+        self, top_idx: Tensor, w_row: Tensor, pm: Tensor | None = None
+    ) -> None:
+        """DeepSeek-V3 aux-loss-free load-balance bias update (`0` syncs, FM-8 isolated when `pm` set)."""
         n = int(top_idx.shape[0])
         if not self.training or n == 0:
             return
@@ -775,18 +1130,43 @@ class MassiveQuantToolArsenal32(nn.Module):
         one_hot = torch.zeros((n, NUM_ARSENAL_TOOLS), device=dev, dtype=torch.float32)
         src = torch.ones_like(top_idx, dtype=torch.float32)
         one_hot.scatter_(1, top_idx.to(device=dev), src)
-        w_f = w_row.to(device=dev, dtype=torch.float32)
-        load_raw = (one_hot * w_f).sum(dim=0)
-        load_sum = load_raw.sum()
-        has_v = (load_sum > 0.5).to(dtype=torch.float32)
-        load_p = load_raw / load_sum.clamp_min(1.0)
-        target = 1.0 / float(NUM_ARSENAL_TOOLS)
-        step = float(self.config.balance_step) * has_v
-        # F-11: Zero-center router_balance_bias before clamping to eliminate +2.0 ceiling drift.
-        self.router_balance_bias.add_(step * torch.sign(target - load_p))
-        self.router_balance_bias.sub_(self.router_balance_bias.mean()).clamp_(-2.0, 2.0)
-        ema_new = 0.95 * self.tool_usage_ema + 0.05 * load_p
-        self.tool_usage_ema.copy_(has_v * ema_new + (1.0 - has_v) * self.tool_usage_ema)
+        act_m = self.active_tool_mask.to(device=dev, dtype=torch.float32)
+        n_act = act_m.sum().clamp_min(1.0)
+        target = act_m / n_act
+        if pm is None:
+            w_f = w_row.to(device=dev, dtype=torch.float32)
+            load_raw = (one_hot * w_f).sum(dim=0)
+            load_sum = load_raw.sum()
+            has_v = (load_sum > 0.5).to(dtype=torch.float32)
+            load_p = load_raw / load_sum.clamp_min(1.0)
+            step = float(self.config.balance_step) * has_v
+            # F-11: Zero-center router_balance_bias before clamping to eliminate +2.0 ceiling drift.
+            self.router_balance_bias.add_(step * torch.sign(target - load_p) * act_m)
+            mean_act = (self.router_balance_bias * act_m).sum() / n_act
+            self.router_balance_bias.copy_(
+                ((self.router_balance_bias - mean_act) * act_m).clamp(-2.0, 2.0)
+            )
+            ema_new = 0.95 * self.tool_usage_ema + 0.05 * load_p
+            self.tool_usage_ema.copy_(has_v * ema_new + (1.0 - has_v) * self.tool_usage_ema)
+        else:
+            w_f = w_row.to(device=dev, dtype=torch.float32)
+            pm_f = pm.to(device=dev, dtype=torch.float32) * w_f
+            pm_b = (pm_f > 0.5).unsqueeze(-1)  # [N, 9, 1]
+            z0 = torch.zeros((1, 1, 1), device=dev, dtype=torch.float32)
+            load_kt = torch.where(pm_b, one_hot.unsqueeze(1), z0).sum(dim=0)  # [9, 32]
+            load_sum_k = load_kt.sum(dim=-1, keepdim=True)  # [9, 1]
+            has_k = (load_sum_k > 0.5).to(dtype=torch.float32)  # [9, 1]
+            load_pk = load_kt / load_sum_k.clamp_min(1.0)
+            step_k = float(self.config.balance_step) * has_k
+            delta_k = step_k * torch.sign(target.unsqueeze(0) - load_pk) * act_m.unsqueeze(0)
+            cand_k = self.router_balance_bias_fm8 + delta_k
+            mean_k = (cand_k * act_m.unsqueeze(0)).sum(dim=-1, keepdim=True) / n_act
+            upd_k = ((cand_k - mean_k) * act_m.unsqueeze(0)).clamp(-2.0, 2.0)
+            self.router_balance_bias_fm8.copy_(
+                has_k * upd_k + (1.0 - has_k) * self.router_balance_bias_fm8
+            )
+            ema_k = 0.95 * self.tool_usage_ema_fm8 + 0.05 * load_pk
+            self.tool_usage_ema_fm8.copy_(has_k * ema_k + (1.0 - has_k) * self.tool_usage_ema_fm8)
 
     def forward(
         self,
@@ -795,6 +1175,7 @@ class MassiveQuantToolArsenal32(nn.Module):
         batch: Mapping[str, Any] | None = None,
         context: Tensor | None = None,
         prev_alpha: Tensor | None = None,
+        fm8_partition_id: Tensor | None = None,
         update_balance_bias: bool = True,
         update_domain_inertia: bool = True,
         return_inertia_state: bool = False,
@@ -829,6 +1210,7 @@ class MassiveQuantToolArsenal32(nn.Module):
                 domain_churn_reg=z0,
                 domain_inertia_gate_mean=z0,
                 active_tools_eff=z0,
+                all_tools_abstained=torch.zeros(0, device=dev, dtype=torch.bool),
             )
 
         with _no_autocast(dev):
@@ -836,6 +1218,13 @@ class MassiveQuantToolArsenal32(nn.Module):
             fin_row = torch.isfinite(hc_raw).all(dim=-1)
             w_row = fin_row.to(dtype=cd).unsqueeze(-1)  # [N, 1]
             hc = torch.where(torch.isfinite(hc_raw), hc_raw, torch.zeros_like(hc_raw))
+
+            fm8_pid = fm8_partition_id
+            if fm8_pid is None and isinstance(batch, Mapping):
+                cand_pid = batch.get("fm8_partition_id")
+                if isinstance(cand_pid, Tensor) and int(cand_pid.numel()) == n:
+                    fm8_pid = cand_pid
+            pm = _build_fm8_part_weights(fm8_pid, w_row, self.signal_bank.fm8_part_ids_buf)
 
             # Prepare context [N, context_dim]
             ctx_src = context
@@ -854,17 +1243,29 @@ class MassiveQuantToolArsenal32(nn.Module):
             else:
                 ctx_r = torch.zeros((n, self.context_dim), device=dev, dtype=cd)
 
-            # 1. Extract all 32 vectorized causal market-casuistry signals [N, 32]
-            if v15_coupling_enabled:
-                sig_32 = self.signal_bank(
-                    hc,
-                    batch=batch,
-                    prev_alpha=prev_alpha,
-                    valid_row_w=w_row,
-                    v15_coupling_enabled=True,
-                )
+            # 1. Extract all 32 vectorized causal market-casuistry signals [N, 32] (FM-8 isolated!)
+            sig_32 = self.signal_bank(
+                hc,
+                batch=batch,
+                prev_alpha=prev_alpha,
+                valid_row_w=w_row,
+                fm8_partition_id=fm8_pid,
+                v15_coupling_enabled=v15_coupling_enabled,
+            )
+            act_m = self.active_tool_mask.to(device=dev, dtype=cd)
+            if self.has_tool_subset:
+                sig_32 = sig_32 * act_m.unsqueeze(0)
+            has_any_active_tool = act_m.sum() > 0.5
+            if pm is not None:
+                valid_fm8_row = pm.sum(dim=-1) > 0.5
+                abstain_row = (~fin_row) | (~has_any_active_tool) | (~valid_fm8_row)
+                row_keep = w_row * valid_fm8_row.to(dtype=cd).unsqueeze(-1)
             else:
-                sig_32 = self.signal_bank(hc, batch=batch, prev_alpha=prev_alpha, valid_row_w=w_row)
+                abstain_row = (~fin_row) | (~has_any_active_tool)
+                row_keep = w_row
+            w_eff_row = torch.where(abstain_row.unsqueeze(-1), torch.zeros_like(w_row), w_row)
+            pm_eff = pm * w_eff_row if pm is not None else None
+
             # Overflow-safe midpoint-shifted LayerNorm carrying `eps` in original units:
             # preserves exact amplitude ~1.0 on high-offset low-spread rows (`[10001, 10003]`)
             # AND prevents `(1e20)^2` overflow!
@@ -888,7 +1289,7 @@ class MassiveQuantToolArsenal32(nn.Module):
             w_denom = w_row.sum().clamp_min(1.0)
             has_v = (w_row.sum() > 0.5).to(dtype=cd)
 
-            # 2. Stage-1 Domain Router (8 domains) + Causal Inertia -> Stage-2 Tool Router
+            # 2. Stage-1 Domain Router (8 domains) + Causal Inertia (FM-8 isolated when `pm` set)
             w_dom = self.domain_router.weight.to(device=dev, dtype=cd)
             b_dom = self.domain_router.bias.to(device=dev, dtype=cd)
             dom_logits_raw = F.linear(torch.cat((h_n, ctx_r, dom_sig), dim=-1), w_dom, b_dom)
@@ -900,79 +1301,148 @@ class MassiveQuantToolArsenal32(nn.Module):
                     raise RuntimeError(
                         "Invariant violation: self.domain_inertia_gate_logit is not None"
                     )
-                prev_dom_ema_raw = (
-                    self.domain_logit_ema_traces.detach().clone().to(device=dev, dtype=cd)
-                )
-                prev_dom_ema = torch.where(
-                    torch.isfinite(prev_dom_ema_raw),
-                    prev_dom_ema_raw.clamp(-10.0, 10.0),
-                    torch.zeros_like(prev_dom_ema_raw),
-                )
-                dom_inited_raw = (
-                    self.domain_logit_init_traces.detach().clone().to(device=dev, dtype=cd)
-                )
-                dom_inited = torch.where(
-                    torch.isfinite(dom_inited_raw) & torch.isfinite(prev_dom_ema_raw).all(),
-                    dom_inited_raw.clamp(0.0, 1.0),
-                    torch.zeros_like(dom_inited_raw),
-                )
-                # Conservative learnable sigmoid gate in (0, 0.85) preserves live asset sensitivity
                 g_dom = (
                     0.85 * torch.sigmoid(self.domain_inertia_gate_logit.to(device=dev, dtype=cd))
                 ).unsqueeze(0)  # [1, 8]
-                dom_logits = ((1.0 - g_dom) * dom_logits_raw + g_dom * prev_dom_ema).clamp(
-                    -10.0, 10.0
-                )
-
-                # Mild temporal consistency regularizer (8-domain macro prob L2 churn vs < t EMA)
-                dom_macro_eff = (dom_logits * w_row).sum(dim=0, keepdim=True) / w_denom  # [1, 8]
-                p_macro_cur = F.softmax(dom_macro_eff, dim=-1)
-                p_macro_prev = F.softmax(prev_dom_ema, dim=-1)
-                churn_sq = (p_macro_cur - p_macro_prev).square().sum(dim=-1).squeeze()
-                domain_churn_reg = has_v * dom_inited.squeeze() * churn_sq
                 dom_gate_mean = g_dom.mean()
-
-                # Strictly causal post-read detached EMA update for session t+1 (0 host syncs!)
-                dom_macro_raw = (dom_logits_raw.detach() * w_row.detach()).sum(
-                    dim=0, keepdim=True
-                ) / w_denom.detach()
-                ema_cand = torch.where(
-                    dom_inited > 0.5,
-                    self.domain_inertia_decay * prev_dom_ema
-                    + (1.0 - self.domain_inertia_decay) * dom_macro_raw,
-                    dom_macro_raw,
-                ).clamp(-10.0, 10.0)
-                upd_dom = (
-                    (has_v.detach() > 0.5)
-                    & torch.isfinite(dom_macro_raw).all()
-                    & torch.isfinite(ema_cand).all()
-                )
-                next_dom_ema = torch.where(upd_dom, ema_cand, prev_dom_ema)
-                next_dom_init = torch.where(upd_dom, torch.ones_like(dom_inited), dom_inited)
-                # F-11: Skip in-place EMA buffer mutation during checkpoint recomputation
                 _in_ckpt_recompute = (not torch.compiler.is_compiling()) and bool(
                     torch.is_anomaly_enabled()
                     or getattr(torch.utils.checkpoint, "_is_recomputing", False)
                 )
-                if update_domain_inertia and not _in_ckpt_recompute:
-                    with torch.no_grad():
-                        self.domain_logit_ema_traces.copy_(
-                            next_dom_ema.to(
-                                device=self.domain_logit_ema_traces.device,
-                                dtype=self.domain_logit_ema_traces.dtype,
-                            )
-                        )
-                        self.domain_logit_init_traces.copy_(
-                            next_dom_init.to(
-                                device=self.domain_logit_init_traces.device,
-                                dtype=self.domain_logit_init_traces.dtype,
-                            )
-                        )
-                if return_inertia_state:
-                    inertia_state_out = dict(
-                        _inertia_ema=next_dom_ema.detach(),
-                        _inertia_init=next_dom_init.detach(),
+                if pm is None:
+                    prev_dom_ema_raw = (
+                        self.domain_logit_ema_traces.detach().clone().to(device=dev, dtype=cd)
                     )
+                    prev_dom_ema = torch.where(
+                        torch.isfinite(prev_dom_ema_raw),
+                        prev_dom_ema_raw.clamp(-10.0, 10.0),
+                        torch.zeros_like(prev_dom_ema_raw),
+                    )
+                    dom_inited_raw = (
+                        self.domain_logit_init_traces.detach().clone().to(device=dev, dtype=cd)
+                    )
+                    dom_inited = torch.where(
+                        torch.isfinite(dom_inited_raw) & torch.isfinite(prev_dom_ema_raw).all(),
+                        dom_inited_raw.clamp(0.0, 1.0),
+                        torch.zeros_like(dom_inited_raw),
+                    )
+                    dom_logits = ((1.0 - g_dom) * dom_logits_raw + g_dom * prev_dom_ema).clamp(
+                        -10.0, 10.0
+                    )
+                    dom_macro_eff = (dom_logits * w_row).sum(dim=0, keepdim=True) / w_denom
+                    p_macro_cur = F.softmax(dom_macro_eff, dim=-1)
+                    p_macro_prev = F.softmax(prev_dom_ema, dim=-1)
+                    churn_sq = (p_macro_cur - p_macro_prev).square().sum(dim=-1).squeeze()
+                    domain_churn_reg = has_v * dom_inited.squeeze() * churn_sq
+
+                    dom_macro_raw = (dom_logits_raw.detach() * w_row.detach()).sum(
+                        dim=0, keepdim=True
+                    ) / w_denom.detach()
+                    ema_cand = torch.where(
+                        dom_inited > 0.5,
+                        self.domain_inertia_decay * prev_dom_ema
+                        + (1.0 - self.domain_inertia_decay) * dom_macro_raw,
+                        dom_macro_raw,
+                    ).clamp(-10.0, 10.0)
+                    upd_dom = (
+                        (has_v.detach() > 0.5)
+                        & torch.isfinite(dom_macro_raw).all()
+                        & torch.isfinite(ema_cand).all()
+                    )
+                    next_dom_ema = torch.where(upd_dom, ema_cand, prev_dom_ema)
+                    next_dom_init = torch.where(upd_dom, torch.ones_like(dom_inited), dom_inited)
+                    if update_domain_inertia and not _in_ckpt_recompute:
+                        with torch.no_grad():
+                            self.domain_logit_ema_traces.copy_(
+                                next_dom_ema.to(
+                                    device=self.domain_logit_ema_traces.device,
+                                    dtype=self.domain_logit_ema_traces.dtype,
+                                )
+                            )
+                            self.domain_logit_init_traces.copy_(
+                                next_dom_init.to(
+                                    device=self.domain_logit_init_traces.device,
+                                    dtype=self.domain_logit_init_traces.dtype,
+                                )
+                            )
+                    if return_inertia_state:
+                        inertia_state_out = dict(
+                            _inertia_ema=next_dom_ema.detach(),
+                            _inertia_init=next_dom_init.detach(),
+                        )
+                else:
+                    # FM-8 isolated per-partition causal inertia `[9, 8]` (0-ULP cross-market!)
+                    prev_ema_k_raw = (
+                        self.domain_logit_ema_traces_fm8.detach().clone().to(device=dev, dtype=cd)
+                    )
+                    prev_ema_k = torch.where(
+                        torch.isfinite(prev_ema_k_raw),
+                        prev_ema_k_raw.clamp(-10.0, 10.0),
+                        torch.zeros_like(prev_ema_k_raw),
+                    )
+                    init_k_raw = (
+                        self.domain_logit_init_traces_fm8.detach().clone().to(device=dev, dtype=cd)
+                    )
+                    init_k = torch.where(
+                        torch.isfinite(init_k_raw)
+                        & torch.isfinite(prev_ema_k_raw).all(dim=-1, keepdim=True),
+                        init_k_raw.clamp(0.0, 1.0),
+                        torch.zeros_like(init_k_raw),
+                    )  # [9, 1]
+                    pm_use = pm_eff if pm_eff is not None else pm
+                    pm_b3 = (pm_use > 0.5).unsqueeze(-1)  # [N, 9, 1]
+                    z0_3 = torch.zeros((1, 1, 1), device=dev, dtype=cd)
+                    prev_ema_n = torch.where(pm_b3, prev_ema_k.unsqueeze(0), z0_3).sum(dim=1)
+                    dom_logits = ((1.0 - g_dom) * dom_logits_raw + g_dom * prev_ema_n).clamp(
+                        -10.0, 10.0
+                    )
+                    p_cnt_k = pm_use.sum(dim=0, keepdim=True).transpose(0, 1)  # [9, 1]
+                    has_k = (p_cnt_k > 0.5).to(dtype=cd)  # [9, 1]
+                    dom_eff_k = (
+                        torch.where(pm_b3, dom_logits.unsqueeze(1), z0_3).sum(dim=0)
+                        / p_cnt_k.clamp_min(1.0)
+                    )  # [9, 8]
+                    p_cur_k = F.softmax(dom_eff_k, dim=-1)
+                    p_prv_k = F.softmax(prev_ema_k, dim=-1)
+                    churn_k = (p_cur_k - p_prv_k).square().sum(dim=-1, keepdim=True)  # [9, 1]
+                    domain_churn_reg = (has_k * init_k * churn_k).sum() / has_k.sum().clamp_min(1.0)
+
+                    dom_raw_k = (
+                        torch.where(pm_b3, dom_logits_raw.detach().unsqueeze(1), z0_3).sum(dim=0)
+                        / p_cnt_k.detach().clamp_min(1.0)
+                    )  # [9, 8]
+                    ema_cand_k = torch.where(
+                        init_k > 0.5,
+                        self.domain_inertia_decay * prev_ema_k
+                        + (1.0 - self.domain_inertia_decay) * dom_raw_k,
+                        dom_raw_k,
+                    ).clamp(-10.0, 10.0)
+                    upd_k = (
+                        (has_k.detach() > 0.5)
+                        & torch.isfinite(dom_raw_k).all(dim=-1, keepdim=True)
+                        & torch.isfinite(ema_cand_k).all(dim=-1, keepdim=True)
+                    )
+                    next_ema_k = torch.where(upd_k, ema_cand_k, prev_ema_k)
+                    next_init_k = torch.where(upd_k, torch.ones_like(init_k), init_k)
+                    if update_domain_inertia and not _in_ckpt_recompute:
+                        with torch.no_grad():
+                            self.domain_logit_ema_traces_fm8.copy_(
+                                next_ema_k.to(
+                                    device=self.domain_logit_ema_traces_fm8.device,
+                                    dtype=self.domain_logit_ema_traces_fm8.dtype,
+                                )
+                            )
+                            self.domain_logit_init_traces_fm8.copy_(
+                                next_init_k.to(
+                                    device=self.domain_logit_init_traces_fm8.device,
+                                    dtype=self.domain_logit_init_traces_fm8.dtype,
+                                )
+                            )
+                    if return_inertia_state:
+                        inertia_state_out = dict(
+                            _inertia_ema_fm8=next_ema_k.detach(),
+                            _inertia_init_fm8=next_init_k.detach(),
+                        )
             else:
                 dom_logits = dom_logits_raw
                 domain_churn_reg = torch.zeros((), device=dev, dtype=cd)
@@ -983,39 +1453,67 @@ class MassiveQuantToolArsenal32(nn.Module):
 
             w_tr = self.tool_router.weight.to(device=dev, dtype=cd)
             b_tr = self.tool_router.bias.to(device=dev, dtype=cd)
-            loto_p = self.grpo_loto_prior_bias.to(device=dev, dtype=cd).unsqueeze(0)
+            if pm is None:
+                loto_p = self.grpo_loto_prior_bias.to(device=dev, dtype=cd).unsqueeze(0)
+                bal_b = self.router_balance_bias.to(device=dev, dtype=cd).unsqueeze(0)
+            else:
+                pm_b3_t = (pm > 0.5).unsqueeze(-1)
+                z0_t = torch.zeros((1, 1, 1), device=dev, dtype=cd)
+                loto_p = torch.where(
+                    pm_b3_t,
+                    self.grpo_loto_prior_bias_fm8.to(device=dev, dtype=cd).unsqueeze(0),
+                    z0_t,
+                ).sum(dim=1)
+                bal_b = torch.where(
+                    pm_b3_t,
+                    self.router_balance_bias_fm8.to(device=dev, dtype=cd).unsqueeze(0),
+                    z0_t,
+                ).sum(dim=1)
             tool_logits = (
                 F.linear(torch.cat((h_n, ctx_r, sig_32), dim=-1), w_tr, b_tr)
                 + 0.5 * dom_log_prior
                 + loto_p
             ).clamp(-10.0, 10.0)
+            if self.has_tool_subset:
+                tool_logits_eff = torch.where(
+                    act_m.unsqueeze(0) > 0.5,
+                    tool_logits,
+                    torch.full_like(tool_logits, -1.0e4),
+                )
+            else:
+                tool_logits_eff = tool_logits
 
             # Router Z-loss + mild macro-domain temporal consistency regularizer
-            lse = torch.logsumexp(tool_logits, dim=-1)
+            # Compute over `tool_logits_eff` weighted by `w_eff_row` so inactive tools &
+            # abstained/PAD rows receive literal 0.0 gradient!
+            lse = torch.logsumexp(tool_logits_eff, dim=-1)
+            w_eff_sum = w_eff_row.sum()
+            has_eff = (w_eff_sum > 0.5).to(dtype=cd)
             router_z_loss = (
-                has_v
+                has_eff
                 * float(self.config.z_loss_weight)
-                * ((lse * lse * w_row.squeeze(-1)).sum() / w_denom)
+                * ((lse * lse * w_eff_row.squeeze(-1)).sum() / w_eff_sum.clamp_min(1.0))
             )
             if self.use_domain_inertia and self.domain_churn_weight > 0.0:
-                router_z_loss = router_z_loss + self.domain_churn_weight * domain_churn_reg
+                router_z_loss = router_z_loss + has_eff * self.domain_churn_weight * domain_churn_reg
 
             # DeepSeek-V3 aux-loss-free selection bias -> sparse top_k=6..8 active tools
-            bal_b = self.router_balance_bias.to(device=dev, dtype=cd).unsqueeze(0)
-            sel_scores = tool_logits + bal_b
+            sel_scores = tool_logits_eff + bal_b
             _, top_idx = torch.topk(sel_scores, k=self.top_k, dim=-1)  # [N, K]
-            top_logits = torch.gather(tool_logits, 1, top_idx)  # [N, K]
-            w_top = F.softmax(top_logits, dim=-1)  # [N, K]
+            top_logits = torch.gather(tool_logits_eff, 1, top_idx)  # [N, K]
+            w_top = F.softmax(top_logits, dim=-1) * w_eff_row  # [N, K]
 
             _in_ckpt_recompute_b = (not torch.compiler.is_compiling()) and bool(
                 torch.is_anomaly_enabled()
                 or getattr(torch.utils.checkpoint, "_is_recomputing", False)
             )
             if update_balance_bias and self.training and not _in_ckpt_recompute_b:
-                self._update_balance_bias(top_idx.detach(), w_row.detach())
+                self._update_balance_bias(top_idx.detach(), w_eff_row.detach(), pm=pm_eff)
 
             # Dense soft weights [N, 32] (for sparse scatter telemetry & tiny step-0 grad bridge)
-            p_dense = F.softmax(tool_logits, dim=-1)  # [N, 32]
+            p_dense = F.softmax(tool_logits_eff, dim=-1) * (
+                act_m.unsqueeze(0) if self.has_tool_subset else 1.0
+            )
             tool_weights_sparse = torch.zeros((n, NUM_ARSENAL_TOOLS), device=dev, dtype=cd)
             tool_weights_sparse.scatter_(1, top_idx, w_top)
 
@@ -1072,16 +1570,16 @@ class MassiveQuantToolArsenal32(nn.Module):
             h_delta = (h_cons_c + dense_gain_bridge) * ep_damp
 
             g_blend = torch.tanh(self.blend_gamma.to(device=dev, dtype=cd)).unsqueeze(0)
-            h_arsenal = (hc + g_blend * h_delta) * w_row
+            h_arsenal = (hc + g_blend * h_delta * w_eff_row) * row_keep
 
             a_scale = torch.tanh(self.alpha_scale.to(device=dev, dtype=cd))
             probe_blend = (spec_alphas * p_dense).sum(dim=-1, keepdim=True)
             a_w = self.alpha_head.weight.to(device=dev, dtype=cd)
             a_b = self.alpha_head.bias.to(device=dev, dtype=cd)
-            delta_alpha = a_scale * (F.linear(h_delta, a_w, a_b) + 0.05 * probe_blend) * w_row
+            delta_alpha = a_scale * (F.linear(h_delta, a_w, a_b) + 0.05 * probe_blend) * w_eff_row
 
             # Effective active tool count telemetry (exp(entropy of marginal tool usage))
-            p_marg = (tool_weights_sparse * w_row).sum(dim=0) / w_denom
+            p_marg = (tool_weights_sparse * w_eff_row).sum(dim=0) / w_denom
             p_marg = p_marg / p_marg.sum().clamp_min(self.eps)
             h_ent = -(p_marg.clamp_min(self.eps) * torch.log(p_marg.clamp_min(self.eps))).sum()
             active_eff = torch.exp(h_ent) * has_v
@@ -1100,6 +1598,7 @@ class MassiveQuantToolArsenal32(nn.Module):
             domain_churn_reg=domain_churn_reg.to(dtype=orig_dt),
             domain_inertia_gate_mean=dom_gate_mean.to(dtype=orig_dt),
             active_tools_eff=active_eff.to(dtype=orig_dt),
+            all_tools_abstained=abstain_row,
         )
         if inertia_state_out is not None:
             res.update(inertia_state_out)

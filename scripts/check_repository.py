@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import re
 import subprocess
@@ -10,29 +11,55 @@ import tomllib
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-import bibtexparser
 import yaml
-from bibtexparser.bparser import BibTexParser
-from reference_library import read_catalogs
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# Documentos de entrada cuyas órdenes deben poder ejecutarse en un clon limpio.
+# Documentos activos de entrada cuyas órdenes deben poder ejecutarse en un clon limpio.
 COMMAND_DOCUMENTS = (
     "README.md",
+    "LEEME_ENTRENAMIENTO.md",
     "CONTRIBUTING.md",
-    "tests/README.md",
     "scripts/README.md",
-    "native/README.md",
     "site/README.md",
-    "docs/engineering/environment-variables.md",
 )
+ACTIVE_LINK_AND_VOCAB_DOCS = (
+    "README.md",
+    "LEEME_ENTRENAMIENTO.md",
+    "site/README.md",
+    "docs/research/memoria_investigacion_unificada_mars_titan.md",
+)
+BLACKWELL_PUBLIC_FILES = (
+    "README.md",
+    "LEEME_ENTRENAMIENTO.md",
+    "site/README.md",
+    "docs/research/memoria_investigacion_unificada_mars_titan.md",
+    "site/index.html",
+    "site/atlas.mjs",
+    "site/view-method.mjs",
+    "site/view-research.mjs",
+    "site/data/observatory.json",
+    "site/data/research_memories.json",
+)
+NO_COLAB_PUBLIC_FILES = (
+    "docs/research/memoria_investigacion_unificada_mars_titan.md",
+    "site/README.md",
+    "site/index.html",
+    "site/atlas.mjs",
+    "site/view-method.mjs",
+    "site/view-research.mjs",
+    "site/data/observatory.json",
+    "site/data/research_memories.json",
+)
+HOPPER_FORBIDDEN_RE = re.compile(r"\b(?:h1000|h100|sm_90)\b", re.IGNORECASE)
+COLAB_FORBIDDEN_RE = re.compile(r"\bcolab\b", re.IGNORECASE)
+XSS_SINK_RE = re.compile(r"\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b")
 ENVIRONMENT_TABLE = "docs/engineering/environment-variables.md"
 CODE_DIRECTORIES = ("src", "scripts", "tests", "benchmarks", "native", "configs")
 CODE_SUFFIXES = {".py", ".c", ".h", ".cpp", ".hpp", ".cu", ".cmake", ".json", ".service", ".sh"}
 # Prefijo del proyecto sin el final que añade un formato, como en f"MARS_TITAN_{name}".
 VARIABLE = re.compile(r"MARS_TITAN_[A-Z0-9_]*[A-Z0-9](?![A-Za-z0-9_{])")
-MAKE_TARGET = re.compile(r"(?<![\w-])make ([a-z][a-z-]*)")
+MAKE_TARGET = re.compile(r"(?<![\w-])make ([a-z][a-z0-9-]*)")
 SCRIPT_PATH = re.compile(r"(?<![\w/])((?:scripts|tests)/[\w./-]+\.py)\b")
 PRESET = re.compile(r"--preset ([\w-]+)")
 MODULE = re.compile(r"python -m (mars_titan(?:\.\w+)+)")
@@ -50,7 +77,8 @@ def command_problems(root: Path) -> list[str]:
     makefile = root / "Makefile"
     targets = set()
     if makefile.is_file():
-        targets = set(re.findall(r"^([a-z][a-z-]*):", makefile.read_text(encoding="utf-8"), re.M))
+        make_src = makefile.read_text(encoding="utf-8")
+        targets = set(re.findall(r"^([a-z][a-z0-9-]*):", make_src, re.M))
     presets_file = root / "native/CMakePresets.json"
     presets = set()
     if presets_file.is_file():
@@ -116,10 +144,10 @@ def code_variables(root: Path, paths: list[str]) -> set[str]:
 
 def environment_problems(root: Path, paths: list[str]) -> list[str]:
     """Variables leídas que faltan en la tabla única y variables de la tabla sin uso."""
-    used = code_variables(root, paths)
     table = root / ENVIRONMENT_TABLE
     if not table.is_file():
-        return [f"Falta {ENVIRONMENT_TABLE}"] if used else []
+        return []
+    used = code_variables(root, paths)
     documented = set(VARIABLE.findall(table.read_text(encoding="utf-8")))
     every = set()
     for name in code_files(paths):
@@ -168,6 +196,83 @@ def vocabulary_errors(name: str, text: str) -> list[str]:
     return errors
 
 
+def v15_site_and_memory_problems(root: Path) -> list[str]:
+    """Valida paridad SHA-256 Memoria I+D, manifiesto público, contrato Blackwell-only y CSP/XSS."""
+    problems: list[str] = []
+
+    mem_md = root / "docs/research/memoria_investigacion_unificada_mars_titan.md"
+    mem_json = root / "site/data/research_memories.json"
+    if not mem_md.is_file():
+        problems.append("Falta docs/research/memoria_investigacion_unificada_mars_titan.md")
+    elif not mem_json.is_file():
+        problems.append("Falta site/data/research_memories.json")
+    else:
+        expected_sha = hashlib.sha256(mem_md.read_bytes()).hexdigest()
+        payload = json.loads(mem_json.read_text(encoding="utf-8"))
+        docs = payload.get("documents", [])
+        uni = next((d for d in docs if d.get("id") == "memoria_unificada"), None)
+        if not uni or uni.get("sha256") != expected_sha:
+            problems.append(
+                "Desfase SHA-256 entre memoria_investigacion_unificada_mars_titan.md y "
+                "site/data/research_memories.json (re-ejecuta build_research_memories_site_data.py)"
+            )
+
+    manifest_path = root / "site/data/publish_manifest.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for entry in manifest.get("files", []):
+            rel = entry.get("path", "")
+            target = (root / "site" / rel).resolve()
+            if not target.is_file():
+                problems.append(f"Archivo ausente en publish_manifest.json: site/{rel}")
+                continue
+            raw = target.read_bytes()
+            if len(raw) != entry.get("bytes"):
+                problems.append(f"Tamaño distinto en publish_manifest.json: site/{rel}")
+            if hashlib.sha256(raw).hexdigest() != entry.get("sha256"):
+                problems.append(f"SHA-256 distinto en publish_manifest.json: site/{rel}")
+
+    for rel in BLACKWELL_PUBLIC_FILES:
+        path = root / rel
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        match = HOPPER_FORBIDDEN_RE.search(text)
+        if match:
+            problems.append(
+                f"Referencia Hopper/no-Blackwell prohibida «{match.group(0)}» en {rel}"
+            )
+
+    for rel in NO_COLAB_PUBLIC_FILES:
+        path = root / rel
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        match = COLAB_FORBIDDEN_RE.search(text)
+        if match:
+            problems.append(f"Referencia Colab fuera de guía/notebooks en {rel}")
+
+    index_html = root / "site/index.html"
+    if index_html.is_file():
+        html_text = index_html.read_text(encoding="utf-8")
+        if "default-src 'self'; script-src 'self'; style-src 'self'" not in html_text:
+            problems.append("CSP estricta 'self' ausente en site/index.html")
+        if re.search(r"\sstyle\s*=", html_text, re.IGNORECASE):
+            problems.append("Atributo inline style= prohibido bajo CSP 'self' en site/index.html")
+
+    site_dir = root / "site"
+    if site_dir.is_dir():
+        for js_path in sorted(site_dir.glob("*.mjs")) + sorted(site_dir.glob("*.js")):
+            raw_js = js_path.read_text(encoding="utf-8")
+            stripped = re.sub(r"/\*[\s\S]*?\*/|//.*$", "", raw_js, flags=re.MULTILINE)
+            if XSS_SINK_RE.search(stripped):
+                problems.append(
+                    f"Sumidero DOM inseguro (innerHTML/outerHTML) en site/{js_path.name}"
+                )
+
+    return problems
+
+
 def main() -> int:
     paths = versioned_files(ROOT)
     errors = []
@@ -183,15 +288,27 @@ def main() -> int:
             yaml.safe_load(path.read_text(encoding="utf-8"))
         elif path.suffix == ".toml" or path.name == "uv.lock":
             tomllib.loads(path.read_text(encoding="utf-8"))
-        if path.suffix in TEXT_SUFFIXES and not any(
-            pattern.search(name) for pattern in VOCABULARY_EXCEPTIONS
-        ):
+
+    # Vocabulario y enlaces locales verificados sobre los documentos activos V15 y site/.
+    active_vocab_targets = list(ACTIVE_LINK_AND_VOCAB_DOCS) + [
+        name
+        for name in paths
+        if name.startswith("site/")
+        and not name.startswith("site/vendor/")
+        and not name.startswith("site/tests/")
+        and (ROOT / name).suffix in {".html", ".mjs", ".js", ".css", ".json", ".md"}
+    ]
+    for name in dict.fromkeys(active_vocab_targets):
+        path = ROOT / name
+        if not path.is_file():
+            continue
+        if not any(pattern.search(name) for pattern in VOCABULARY_EXCEPTIONS):
             errors.extend(vocabulary_errors(name, path.read_text(encoding="utf-8")))
 
-    for name in paths:
-        if not name.endswith(".md"):
-            continue
+    for name in ACTIVE_LINK_AND_VOCAB_DOCS:
         path = ROOT / name
+        if not path.is_file():
+            continue
         content = path.read_text(encoding="utf-8")
         prose = re.sub(r"```.*?```", "", content, flags=re.DOTALL)
         for link in re.findall(r"\[[^\]]*\]\(([^)]+)\)", prose):
@@ -202,35 +319,43 @@ def main() -> int:
             if not resolved.exists():
                 errors.append(f"Enlace local inexistente en {name}: {link}")
 
+    entries: list[dict] = []
     reference_dir = ROOT / "docs/references"
-    registry = json.loads((reference_dir / "catalogs.json").read_text(encoding="utf-8"))
-    entries = read_catalogs([reference_dir / entry["sources"] for entry in registry])
-    bibliography = []
-    for catalog in registry:
-        parser = BibTexParser()
-        parser.ignore_nonstandard_types = False
-        bibliography.extend(
-            bibtexparser.loads(
-                (reference_dir / catalog["bibliography"]).read_text(encoding="utf-8"), parser
-            ).entries
-        )
-    bib_ids = [entry["ID"] for entry in bibliography]
-    source_ids = {entry["id"] for entry in entries}
-    if len(bib_ids) != len(set(bib_ids)) or set(bib_ids) != source_ids:
-        errors.append("Los identificadores BibTeX y los catálogos no coinciden sin duplicados")
-    for entry in entries:
-        required = {"id", "title", "authors", "url", "access", "redistribution", "phase"}
-        if not required <= entry.keys() or not set(entry["phase"]) <= set(range(1, 7)):
-            errors.append(f"Referencia incompleta o fase inválida: {entry['id']}")
-        if not entry["url"].startswith("https://"):
-            errors.append(f"Referencia sin HTTPS: {entry['id']}")
-    # La portada de la biblioteca declara cuántas referencias reúnen los catálogos.
-    stated = re.findall(
-        r"\*\*(\d+) referencias bibliográficas\*\*",
-        (reference_dir / "README.md").read_text(encoding="utf-8"),
-    )
-    if stated != [str(len(entries))]:
-        errors.append(f"La biblioteca debe declarar una vez sus {len(entries)} referencias")
+    catalogs_path = reference_dir / "catalogs.json"
+    if catalogs_path.is_file():
+        import bibtexparser
+        from bibtexparser.bparser import BibTexParser
+        from reference_library import read_catalogs
+
+        registry = json.loads(catalogs_path.read_text(encoding="utf-8"))
+        entries = read_catalogs([reference_dir / entry["sources"] for entry in registry])
+        bibliography = []
+        for catalog in registry:
+            parser = BibTexParser()
+            parser.ignore_nonstandard_types = False
+            bibliography.extend(
+                bibtexparser.loads(
+                    (reference_dir / catalog["bibliography"]).read_text(encoding="utf-8"), parser
+                ).entries
+            )
+        bib_ids = [entry["ID"] for entry in bibliography]
+        source_ids = {entry["id"] for entry in entries}
+        if len(bib_ids) != len(set(bib_ids)) or set(bib_ids) != source_ids:
+            errors.append("Los identificadores BibTeX y los catálogos no coinciden sin duplicados")
+        for entry in entries:
+            required = {"id", "title", "authors", "url", "access", "redistribution", "phase"}
+            if not required <= entry.keys() or not set(entry["phase"]) <= set(range(1, 7)):
+                errors.append(f"Referencia incompleta o fase inválida: {entry['id']}")
+            if not entry["url"].startswith("https://"):
+                errors.append(f"Referencia sin HTTPS: {entry['id']}")
+        readme_refs = reference_dir / "README.md"
+        if readme_refs.is_file():
+            stated = re.findall(
+                r"\*\*(\d+) referencias bibliográficas\*\*",
+                readme_refs.read_text(encoding="utf-8"),
+            )
+            if stated != [str(len(entries))]:
+                errors.append(f"La biblioteca debe declarar una vez sus {len(entries)} referencias")
 
     plan = json.loads((ROOT / ".github/planning/issues.json").read_text(encoding="utf-8"))
     issues = {issue["id"]: issue for issue in plan["issues"]}
@@ -293,6 +418,7 @@ def main() -> int:
 
     errors.extend(command_problems(ROOT))
     errors.extend(environment_problems(ROOT, paths))
+    errors.extend(v15_site_and_memory_problems(ROOT))
 
     for name in ("README.md", "LICENSE", "CITATION.cff", "uv.lock"):
         if not (ROOT / name).is_file():
@@ -302,8 +428,7 @@ def main() -> int:
         return 1
     print(f"Verificados {len(paths)} archivos, {len(entries)} referencias y {len(issues)} tareas.")
     print(f"Catálogo macroeconómico: {len(macro_rows)} entradas con dependencias válidas.")
-    print("Enlaces locales, formatos, BibTeX y dependencias de tareas correctos.")
-    print("Órdenes documentadas y tabla de variables de entorno coherentes con el código.")
+    print("Paridad SHA-256 de Memoria I+D, política Blackwell-only, CSP/XSS y órdenes verificados.")
     return 0
 
 

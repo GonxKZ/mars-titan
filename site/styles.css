@@ -32,6 +32,7 @@
 :root {
   --scheme: light;
   color-scheme: light;
+  scrollbar-gutter: stable;
   --bg: #f4f3ef;
   --surface: #fbfaf7;
   --raised: #ffffff;
@@ -512,6 +513,31 @@ td.missing { color: var(--ink-3); font-style: italic; }
 .atlas-w4-split { margin-top: 16px; gap: 22px; }
 .atlas-unresolved-list { margin-top: 10px; }
 
+/* Insignias de estado verificado / pendiente / sellado / contaminado y panel Fase 0 / SOTA. */
+.evidence-panel { border: 1px solid var(--rule); background: var(--surface); padding: 16px 18px; }
+.evidence-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 14px; }
+.status-pill { display: inline-block; padding: 2px 8px; border-radius: 2px; font-size: 11.5px; font-weight: 700; border: 1px solid var(--rule); background: var(--raised); color: var(--ink-2); white-space: normal; }
+.status-pill.is-verified { border-color: var(--series-3); color: var(--series-3); background: color-mix(in srgb, var(--series-3) 10%, var(--raised)); }
+.status-pill.is-pending { border-color: var(--state-warn); color: var(--state-warn); background: color-mix(in srgb, var(--state-warn) 10%, var(--raised)); }
+.status-pill.is-sealed { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.status-pill.is-contaminated { border-color: var(--state-fail); color: var(--state-fail); background: color-mix(in srgb, var(--state-fail) 10%, var(--raised)); }
+
+/* Diagramas Mermaid compilados a SVG puro (CSP 'self', 0 innerHTML). */
+.research-diagram { margin: 0; border: 1px solid var(--grid); background: var(--raised); overflow: hidden; max-width: 100%; }
+.research-diagram-scroll { overflow-x: auto; padding: 12px; background: var(--surface); }
+.research-diagram-svg { display: block; width: 100%; min-width: 540px; height: auto; }
+.research-diagram-svg .rd-group rect { fill: var(--bg); stroke: var(--rule); stroke-dasharray: 4 3; stroke-width: 1.25; }
+.research-diagram-svg .rd-group-label { font: 700 11.5px var(--mono); fill: var(--accent); }
+.research-diagram-svg .rd-node rect { fill: var(--raised); stroke: var(--rule); stroke-width: 1.3; }
+.research-diagram-svg .rd-node-title { font: 650 12px var(--sans); fill: var(--ink); }
+.research-diagram-svg .rd-node-sub { font: 11px var(--mono); fill: var(--ink-2); }
+.research-diagram-svg .rd-edge { fill: none; stroke: var(--ink-3); stroke-width: 1.45; }
+.research-diagram-svg .rd-edge.is-dashed { stroke-dasharray: 4 3; stroke: var(--brand); }
+.research-diagram-svg .rd-arrow-head { fill: var(--ink-3); }
+.research-diagram-source { border-top: 1px solid var(--grid); background: var(--bg); }
+.research-diagram-source summary { cursor: pointer; padding: 6px 12px; font: 600 12px var(--mono); color: var(--ink-3); }
+.research-diagram-source pre { margin: 0; padding: 8px 12px 12px; overflow-x: auto; border-top: 1px solid var(--grid); }
+
 /* Vista Memorias I+D: scrubber magnético, sub-navegación fluida y lector editorial. */
 .research-skeleton { display: grid; gap: 12px; max-width: 72ch; padding-block: 12px; min-height: 68vh; align-content: start; }
 .skeleton-bar { height: 22px; background: var(--grid); border-radius: 2px; }
@@ -670,9 +696,10 @@ td.missing { color: var(--ink-3); font-style: italic; }
   .scrubber-panel { padding: 12px 14px 16px; }
   .scrubber-track { margin-inline: 28px; height: 54px; }
   .scrubber-tick .scrubber-tick-label { display: none; }
-  .scrubber-tick[data-milestone-index="0"] .scrubber-tick-label,
-  .scrubber-tick[data-milestone-index="4"] .scrubber-tick-label,
-  .scrubber-tick[data-milestone-index="8"] .scrubber-tick-label { display: block; max-width: 68px; font-size: 10px; }
+  .scrubber-tick:first-of-type .scrubber-tick-label,
+  .scrubber-tick.is-midpoint .scrubber-tick-label,
+  .scrubber-tick:last-of-type .scrubber-tick-label,
+  .scrubber-tick.is-active .scrubber-tick-label { display: block; max-width: 72px; font-size: 10px; }
   .research-card-toggle { padding: 12px 14px 6px; }
   .research-card-summary { padding: 0 14px 12px 38px; }
   .research-card-body { padding: 8px 14px 16px 14px; font-size: 14.5px; }

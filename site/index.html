@@ -68,7 +68,7 @@
 
   <section class="honesty-strip" aria-label="Estado científico MARS-TITAN V15">
     <div class="honesty-inner">
-      <p class="honesty-copy"><strong>Estado verificado en DGX Spark (NVIDIA GB10 · V15 Ola 5):</strong> aún hay <span class="mono">0</span> entrenamientos definitivos de producción sobre los archivos completos <span class="mono">DS1/DS2</span> y el periodo <span class="mono">2024+</span> sigue 100 % sellado. En pruebas controladas previas a 2024 en la DGX Spark (<span class="mono">&lt;= 117 GiB</span>, precisión exacta 32/64 bits) se verificaron: <span class="mono">55</span> épocas en <span class="mono">F1..F5</span>, núcleo GPU Triton <span class="mono">35-42x</span> más rápido (<span class="mono">0 .ftz</span>), <span class="mono">1B</span> y <span class="mono">4B</span> sin desbordamiento (como prueba de resistencia; en producción el tamaño sale dinámicamente de <span class="mono">DS1/DS2</span>), calibración SFT y simulador C++20 <span class="mono">106,48x</span> (<span class="mono">16/16</span> mundos bit-exactos).</p>
+      <p class="honesty-copy"><strong>Estado verificado V15 Fase 0/1 (Blackwell <span class="mono">sm_120</span> · Google Cloud <span class="mono">RTX PRO 6000</span> + Lab Local <span class="mono">RTX 5050</span>):</strong> aún hay <span class="mono">0</span> entrenamientos definitivos de producción sobre <span class="mono">DS1/DS2</span> completos y el periodo <span class="mono">2024+</span> (<span class="mono">Mode B</span>) sigue 100 % sellado. Línea base <span class="mono">2b3e3102</span> auditada en vivo (<span class="mono">134</span> cubins <span class="mono">sm_120a</span> con <span class="mono">0</span> MMA Tensor-Core, <span class="mono">617+</span> pruebas GPU, dictamen <span class="mono">GPT-6.3 Astra Max</span> <span class="mono">BLOCK -&gt; P0.0..P0.8</span>) junto a los recibos históricos Olas 1–5 en <span class="mono">DGX Spark GB10</span>.</p>
       <div class="honesty-actions">
         <button class="button honesty-cta" id="open-memories" type="button">Memoria I+D</button>
         <button class="button honesty-cta" id="open-atlas" type="button">Atlas V15</button>
@@ -191,8 +191,8 @@
       <div class="provenance-banner" id="trace-fixture" hidden>Datos de prueba. Este paquete se declara como fixture y no procede de ningún entrenamiento.</div>
       <div id="trace-panels"></div>
       <div class="empty" id="trace-empty">
-        <h2 class="h3">Todavía no hay trazas</h2>
-        <p>Las trazas llegarán con la issue <a href="https://github.com/GonxKZ/mars-titan/issues/448">#448</a>, que registra lo que aprende cada modelo sin cambiar el cálculo. Mientras no existan, esta vista no muestra nada en su lugar.</p>
+        <h2 class="h3">Todavía no hay trazas de campaña completa publicadas</h2>
+        <p>Las trazas de entrenamiento completo se generarán mediante <span class="mono">V15ZeroSyncTraceHub</span> (libros mayores <span class="mono">JSONL SHA-256</span> con <span class="mono">0</span> sincronizaciones ATen) una vez superadas las puertas <span class="mono">P0.0..P0.7</span> y lanzadas las campañas <span class="mono">DS1/DS2</span> en Google Cloud <span class="mono">RTX PRO 6000</span>. Mientras no existan, esta vista no inventa ni rellena datos en su lugar.</p>
         <ul class="plain-list">
           <li><strong>Memoria de Titans:</strong> puertas α, η y θ por capa y paso, pérdida asociativa y normas de los pesos rápidos.</li>
           <li><strong>Banco episódico:</strong> admisiones, expulsiones, consolidaciones, aciertos y antigüedad de lo recuperado.</li>
@@ -211,7 +211,7 @@
       </header>
       <div class="facets facets-3" id="rl-facets"></div>
       <details class="table-twin"><summary>Ver como tabla</summary><div class="table-scroll" tabindex="0" role="region" aria-label="Tabla financiera"><table id="rl-table"></table></div></details>
-      <p class="caption">Las estadísticas internas de las políticas (entropía, KL, recortes y varianza explicada) se mostrarán en la vista de memoria cuando lleguen las trazas de #448.</p>
+      <p class="caption">Las estadísticas internas de política (entropía, logp latente-z, restricciones de margen/caja y varianza explicada) se publicarán en la vista de memoria cuando concluyan las campañas tras superar la puerta P0.5–P0.7.</p>
     </section>
 
     <section class="view" id="registros" role="tabpanel" aria-labelledby="tab-registros" hidden>
@@ -236,7 +236,7 @@
     <section class="view" id="investigacion" role="tabpanel" aria-labelledby="tab-investigacion" hidden>
       <header class="view-head">
         <h1>Memoria Unificada de Investigación MARS-TITAN (Noviembre – Diciembre 2026)</h1>
-        <p class="lede">Un único relato claro, en español llano y sin jergas oscuras: todo lo investigado, probado y refutado durante casi tres semanas, con protagonismo a los hitos demostrados en directo sobre nuestra estación local NVIDIA DGX Spark (GB10) hasta V15 Ola 5.</p>
+        <p class="lede">Un único relato claro, en español llano y sin jergas oscuras: todo lo investigado, probado, refutado y auditado hasta la Fase 0 sobre commit 2b3e3102, centrado en producción Google Cloud NVIDIA RTX PRO 6000 Blackwell, laboratorio local RTX 5050 y el archivo histórico completo de Olas 1–5 en DGX Spark.</p>
       </header>
 
       <div class="research-skeleton" id="research-loading" role="status" aria-busy="true">
@@ -257,7 +257,7 @@
         <div class="filters research-toolbar" role="search" aria-label="Buscar y filtrar memorias de investigación">
           <label class="field field-wide">
             <span>Buscar en la Memoria Unificada (atajo "/")</span>
-            <input id="research-search" type="search" autocomplete="off" placeholder="DGX Spark, 55 épocas, Triton, BEMA, DS1, RTX PRO 6000, C++20…">
+            <input id="research-search" type="search" autocomplete="off" placeholder="RTX PRO 6000, RTX 5050, Astra Max, SO(2), Triton, BEMA, DS1, C++20…">
           </label>
           <label class="field">
             <span>Ola o tema</span>
@@ -286,12 +286,12 @@
     <section class="view" id="metodo" role="tabpanel" aria-labelledby="tab-metodo" hidden>
       <header class="view-head">
         <h1>Cinco familias de modelos en precisión exacta de 32/64 bits sobre un siglo de datos financieros</h1>
-        <p class="lede">MARS-TITAN V15 unifica cinco familias complementarias (F1 a F5) sobre dos archivos históricos con doble marca temporal (DS1 desde 1926 y DS2 desde 2000), separación total entre 9 mercados (cero mezcla entre EE. UU., China y cripto), núcleos propios de GPU verificados sin truncado (.ftz=0) y un simulador en C++20 idéntico bit a bit entre servidores x86 y nuestra DGX Spark ARM64.</p>
+        <p class="lede">MARS-TITAN V15 unifica cinco familias complementarias (F1 a F5) sobre dos archivos históricos con doble marca temporal (DS1 desde 1926 y DS2 desde 2000), separación total entre 9 mercados (cero mezcla entre EE. UU., China y cripto), arquitectura estrictamente NVIDIA Blackwell (Google Cloud RTX PRO 6000 sm_120 + laboratorio local RTX 5050 sm_120 + contingencia A4 B200 sm_100 + histórico DGX GB10) y motor C++20 idéntico bit a bit entre x86-64 y ARM64.</p>
       </header>
 
       <div class="atlas-honesty-callout" role="note" aria-label="Declaración de honestidad científica y alcance actual">
         <h2 class="h3">Estado empírico actual: 0 campañas definitivas sobre DS1/DS2 completos (periodo 2024+ 100 % sellado)</h2>
-        <p>Los mercados financieros reales tienen mucho ruido de fondo (la predictibilidad diaria teórica ronda el 0,1 %–0,5 % de varianza explicada), por lo que multiplicar por cientos de veces el acierto crudo de retornos es físicamente imposible. Todas las pruebas en vivo en nuestra DGX Spark (35 y 55 épocas previas a 2024, núcleo Triton de suma exacta 35-42x más rápido, 225/225 métricas finitas, +0 B al evaluar promedios, calibración SFT y simulador C++20 a 106,48x con 16/16 mundos idénticos) verifican estabilidad matemática, velocidad real y seguridad de memoria antes de lanzar los entrenamientos completos sobre DS1 y DS2, donde el tamaño óptimo y los hiperparámetros se calculan automáticamente a partir de cada dataset.</p>
+        <p>Los mercados financieros reales tienen mucho ruido de fondo (la predictibilidad diaria teórica ronda el 0,1 %–0,5 % de varianza explicada), por lo que multiplicar por cientos de veces el acierto crudo de retornos es físicamente imposible. Todas las pruebas previas a 2024 —recibos históricos Olas 1–5 en DGX Spark y la línea base forense Fase 0 sobre RTX 5050 (commit 2b3e3102, 134 cubins auditados con cuobjdump y dictamen independiente GPT-6.3 Astra Max)— verifican exactitud numérica, seguridad de memoria y aislamiento antes de cerrar P0.0..P0.7 y lanzar campañas DS1/DS2 con dimensionado automático en Google Cloud RTX PRO 6000.</p>
       </div>
 
       <section class="atlas-block" aria-labelledby="atlas-stack-heading">
@@ -334,12 +334,13 @@
             </div>
           </div>
           <div class="explorer-control-group">
-            <span class="explorer-label">Hardware objetivo</span>
-            <div class="segmented atlas-segmented" role="radiogroup" id="explorer-hw-tabs" aria-label="Hardware en el explorador">
-              <button type="button" role="radio" data-exp-hw="dgx-gb10" aria-checked="false">DGX GB10 · 117G</button>
+            <span class="explorer-label">Hardware objetivo (100 % NVIDIA Blackwell)</span>
+            <div class="segmented atlas-segmented" role="radiogroup" id="explorer-hw-tabs" aria-label="Hardware Blackwell en el explorador">
               <button type="button" role="radio" data-exp-hw="rtx6000-1x" aria-checked="true">1x RTX 6000 · 96G</button>
               <button type="button" role="radio" data-exp-hw="rtx6000-2x" aria-checked="false">2x RTX 6000 · 192G</button>
-              <button type="button" role="radio" data-exp-hw="h100-80g" aria-checked="false">H100 · 80G</button>
+              <button type="button" role="radio" data-exp-hw="rtx5050-8g" aria-checked="false">RTX 5050 · 8G</button>
+              <button type="button" role="radio" data-exp-hw="b200-180g" aria-checked="false">HGX B200 · 180G</button>
+              <button type="button" role="radio" data-exp-hw="dgx-gb10" aria-checked="false">DGX GB10 · Hist.</button>
             </div>
           </div>
           <div class="explorer-control-group">
@@ -463,16 +464,32 @@
       <section class="atlas-block" aria-labelledby="atlas-hw-heading">
         <div class="atlas-block-head">
           <div>
-            <h2 id="atlas-hw-heading">Hardware real verificado: DGX Spark local, RTX PRO 6000 y H100</h2>
-            <p class="caption">Cálculo exacto de 32/64 bits sin atajos de baja precisión y resultados idénticos bit a bit entre procesadores x86-64 y la arquitectura ARM64 Grace de nuestra DGX Spark.</p>
+            <h2 id="atlas-hw-heading">Hardware NVIDIA Blackwell verificado: Google Cloud RTX PRO 6000, RTX 5050 local, HGX B200 y DGX GB10</h2>
+            <p class="caption">Política estrictamente Blackwell en precisión exacta IEEE-754 de 32/64 bits (sin atajos sub-FP32) y paridad 0-ULP entre x86-64 y ARM64.</p>
           </div>
-          <div class="segmented atlas-segmented" role="radiogroup" id="atlas-hw-tabs" aria-label="Plataforma de hardware bare-metal">
-            <button type="button" role="radio" data-hw="g4-epyc-rtx6000" aria-checked="true">G4 · EPYC + RTX PRO 6000</button>
-            <button type="button" role="radio" data-hw="dgx-grace-gb10" aria-checked="false">DGX · Grace + GB10</button>
-            <button type="button" role="radio" data-hw="hopper-h100" aria-checked="false">Hopper · H100</button>
+          <div class="segmented atlas-segmented" role="radiogroup" id="atlas-hw-tabs" aria-label="Plataforma de hardware bare-metal Blackwell">
+            <button type="button" role="radio" data-hw="g4-epyc-rtx6000" aria-checked="true">G4 · RTX PRO 6000</button>
+            <button type="button" role="radio" data-hw="lab-rtx5050-8g" aria-checked="false">Lab · RTX 5050</button>
+            <button type="button" role="radio" data-hw="a4-hgx-b200" aria-checked="false">A4 · HGX B200</button>
+            <button type="button" role="radio" data-hw="dgx-grace-gb10" aria-checked="false">Hist. · DGX GB10</button>
           </div>
         </div>
         <div class="atlas-panel" id="atlas-hw-panel" aria-live="polite"></div>
+      </section>
+
+      <section class="atlas-block" id="atlas-evidence" aria-labelledby="atlas-evidence-heading">
+        <div class="atlas-block-head">
+          <div>
+            <h2 id="atlas-evidence-heading">Explorador Fase 0 (RTX 5050), 45 Métricas + 9 Protocolos y SOTA Internacional</h2>
+            <p class="caption">Cifras verificadas en hardware real y tablas primarias auditadas; todo lo no ejecutado sobre DS1/DS2 completos o posterior a 2023 aparece etiquetado explícitamente como PENDING o SELLADO.</p>
+          </div>
+          <div class="segmented atlas-segmented" role="radiogroup" id="atlas-evidence-tabs" aria-label="Bloque de evidencia verificada">
+            <button type="button" role="radio" data-evidence="phase0" aria-checked="true">Fase 0 · RTX 5050</button>
+            <button type="button" role="radio" data-evidence="metrics45" aria-checked="false">45 Métricas y 9 Protocolos</button>
+            <button type="button" role="radio" data-evidence="sota" aria-checked="false">SOTA vs Mode B</button>
+          </div>
+        </div>
+        <div class="atlas-panel evidence-panel" id="atlas-evidence-panel" aria-live="polite"></div>
       </section>
 
       <section class="atlas-block" aria-labelledby="flow-section-heading">
@@ -607,7 +624,7 @@
       <section class="atlas-docs" aria-labelledby="atlas-docs-heading">
         <h2 class="h3" id="atlas-docs-heading">Memoria unificada y documentos verificados en el repositorio</h2>
         <ul class="plain-list caption">
-          <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/memoria_investigacion_unificada_mars_titan.md">Memoria Unificada de Investigación (Noviembre – Diciembre 2026, sin jergas, con foco protagonista en la DGX Spark)</a></li>
+          <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/memoria_investigacion_unificada_mars_titan.md">Memoria Unificada de Investigación (Noviembre – Diciembre 2026, Capítulos 1–9: Google Cloud RTX PRO 6000, RTX 5050, DGX Spark y Fase 0 Astra Max)</a></li>
           <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/v15_wave4_baremetal_geometry_bughunt_and_tracing_dossier_es.md">Dossier detallado Ola 4 en español (geometría, caza de errores, trazado y pruebas 35 ép / 1B / 4B)</a></li>
           <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/v15_wave3_architectural_innovations_and_invariants_dossier_es.md">Dossier detallado Ola 3 en español (35 innovaciones matemáticas, invariantes demostrados y 13 diagramas)</a></li>
           <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/v15_wave2_innovations_and_architecture_dossier_es.md">Dossier detallado Ola 2 en español (datos bitemporales DS1/DS2, aislamiento de 9 mercados y limpieza causal)</a></li>

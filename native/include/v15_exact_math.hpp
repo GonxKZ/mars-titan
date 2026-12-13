@@ -119,7 +119,22 @@ enum V15ExecReason : uint32_t {
     V15_EXEC_PARTIAL_CAP = 9,
     V15_EXEC_SIDE_FORBIDDEN = 10,
     V15_EXEC_NOT_SHORTABLE = 11,
+    V15_EXEC_INSUFFICIENT_BUYING_POWER = 12,
+    V15_EXEC_BANKRUPT_HALT = 13,
+    V15_EXEC_MARGIN_LIQUIDATION = 14,
 };
+
+// Margin & buying-power enforcement modes (packed into existing 1-byte ABI slots)
+enum V15MarginMode : uint8_t {
+    V15_MARGIN_AUTO = 0,         // Market default: CN=cash(1x), US=Reg-T(2x), Crypto=perp(10x)
+    V15_MARGIN_CASH = 1,         // Cash-only 1x (cash_femto >= 0, no shorting/borrowing)
+    V15_MARGIN_REG_T = 2,        // US Reg-T (50% init, 25% long / 30% short maint)
+    V15_MARGIN_PORTFOLIO = 3,    // US Portfolio Margin (15% net + 10% hedged init & maint, 6x default)
+    V15_MARGIN_CRYPTO_PERP = 4,  // Crypto perp isolated (gross/max_lev init, tiered MMR + 0.5% liq fee)
+};
+
+inline constexpr uint64_t DEFAULT_MARGIN_DEBIT_DAILY_PPB = 150'000ULL;  // 1.5 bps/day (~5.4% ACT/360)
+inline constexpr uint64_t CRYPTO_LIQ_FEE_PPB = 5'000'000ULL;            // 0.5% liquidation fee
 
 // ---------------------------------------------------------------------------
 // Portable 128-bit Wire Struct for C ABI / Python ctypes (Naturally 8-byte aligned)
@@ -1560,6 +1575,7 @@ inline void native_soa9_tile_scalar(std::size_t lo, std::size_t hi, std::size_t 
 
 inline void native_soa9_tile_simd(std::size_t lo, std::size_t hi, std::size_t stride,
                                   const double *q_in, double *q_out, bool fixed_q50) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__AVX512F__) || defined(__AVX2__)
     const double *in0 = q_in + 0U * stride;
     const double *in1 = q_in + 1U * stride;
     const double *in2 = q_in + 2U * stride;
@@ -1579,6 +1595,7 @@ inline void native_soa9_tile_simd(std::size_t lo, std::size_t hi, std::size_t st
     double *out6 = q_out + 6U * stride;
     double *out7 = q_out + 7U * stride;
     double *out8 = q_out + 8U * stride;
+#endif
 
     std::size_t i = lo;
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -2429,7 +2446,8 @@ struct V15BarInputV3 {
     uint8_t has_book_l2;             // 1 = walk corresponding V15FlatBookL2
     uint8_t has_contra_depth_at_limit; // 1 = price touches band with executable contra-side depth
     uint8_t allow_relist;            // 1 = explicit new listing epoch transition
-    uint8_t reserved[5];
+    uint8_t ssr_low_flags;           // 0=unset, 1=intraday low <= 0.9*prev_close, 2=intraday low > 0.9*prev_close
+    uint8_t reserved[4];
 };
 static_assert(sizeof(V15BarInputV3) == 152);
 static_assert(alignof(V15BarInputV3) == 8);
@@ -2455,11 +2473,32 @@ struct V15AccountStateV3 {
     uint64_t cfg_ow_lambda_perm_q32;    // Committed V15WorldConfig OW permanent coeff (P1-1)
     uint32_t cfg_world_seed;            // Committed V15WorldConfig world seed (P1-1)
     uint32_t cfg_env_id;                // Committed V15WorldConfig env_id (P1-1)
-    uint8_t cfg_strict_depl_overflow;   // Committed V15WorldConfig strict_depl_overflow (P1-1)
-    uint8_t has_committed_avail_ts;     // 1 = reject next step with decision_ts_ns < last_committed_avail_ts_ns
-    uint8_t reserved[6];
+    uint8_t cfg_strict_depl_overflow;          // Committed V15WorldConfig strict_depl_overflow (P1-1)
+    uint8_t has_committed_avail_ts;            // 1 = reject next step with decision_ts_ns < last_committed_avail_ts_ns
+    uint8_t cfg_enforce_margin_and_bankruptcy; // 0=legacy golden ABI, 1=strict Phase 1 margin/bankruptcy/SSR/funding
+    uint8_t margin_mode;                       // Committed V15MarginMode (0..4)
+    uint8_t max_leverage_x;                    // Committed max leverage override (0=mode default, 1..125)
+    uint8_t is_bankrupt;                       // 1 = absorbing ruin state (nav=0 forever, orders halted)
+    uint8_t margin_call_active;                // 1 = maintenance margin breach / forced liquidation triggered
+    uint8_t reserved[1];
 };
 static_assert(sizeof(V15AccountStateV3) == 160);
+static_assert(offsetof(V15AccountStateV3, cfg_enforce_margin_and_bankruptcy) == 154);
+static_assert(offsetof(V15AccountStateV3, is_bankrupt) == 157);
+static_assert(offsetof(V15AccountStateV3, margin_call_active) == 158);
+
+// Companion 128-bit accounting breakdown wire struct (naturally 8-byte aligned, preserves 160B V15AccountStateV3)
+struct V15AccountExtV3 {
+    V15I128Wire funding_pnl_femto;             // Signed cumulative perp funding (+paid / -received)
+    V15I128Wire borrow_fees_femto;             // Cumulative short borrow fees (>=0)
+    V15I128Wire margin_interest_femto;         // Cumulative margin debit interest (>=0)
+    V15I128Wire div_cash_femto;                // Cumulative net dividend accrual (long ex-div - short PIL)
+    V15I128Wire realized_ruin_writeoff_femto;  // Cumulative absorbing bankruptcy deficit write-off (>=0)
+};
+static_assert(sizeof(V15AccountExtV3) == 80);
+static_assert(alignof(V15AccountExtV3) == 8);
+static_assert(std::is_standard_layout_v<V15AccountExtV3>);
+static_assert(std::is_trivially_copyable_v<V15AccountExtV3>);
 static_assert(alignof(V15AccountStateV3) == 8);
 static_assert(offsetof(V15AccountStateV3, last_committed_avail_ts_ns) == 96);
 static_assert(offsetof(V15AccountStateV3, next_philox_step_idx) == 104);
@@ -2494,8 +2533,11 @@ struct V15StepConfigV3 {
     uint64_t rho_refill_q32;         // LOB depletion refill rate per sec (Q32.32)
     uint64_t ow_lambda_trans_q32;    // OW transient impact coefficient (Q32.32)
     uint64_t ow_lambda_perm_q32;     // OW permanent impact coefficient (Q32.32)
-    uint8_t strict_depl_overflow;    // 1 = fail-closed on level-33 overflow; 0 = overflow bucket
-    uint8_t reserved[7];
+    uint8_t strict_depl_overflow;          // 1 = fail-closed on level-33 overflow; 0 = overflow bucket
+    uint8_t enforce_margin_and_bankruptcy; // 0 = legacy ABI, 1 = strict margin/bankruptcy/SSR/funding
+    uint8_t margin_mode;                   // V15MarginMode (0..4)
+    uint8_t max_leverage_x;                // 0 = mode default, else 1..125
+    uint8_t reserved[4];
 };
 using V15WorldConfig = V15StepConfigV3;
 static_assert(sizeof(V15StepConfigV3) == 80);
@@ -2714,6 +2756,18 @@ int32_t v15_step_world_v3(const mars_titan::v15::V15StepConfigV3 *cfg,
                           mars_titan::v15::V15AssetStateV3 *next_assets,
                           mars_titan::v15::V15AccountStateV3 *next_account,
                           mars_titan::v15::V15TradeOutputV3 *trades);
+
+int32_t v15_step_world_v3_ex(const mars_titan::v15::V15StepConfigV3 *cfg,
+                             const mars_titan::v15::V15AssetStateV3 *prev_assets,
+                             const mars_titan::v15::V15BarInputV3 *bars,
+                             const int64_t *bar_low_px_i64,
+                             const mars_titan::v15::V15AccountStateV3 *prev_account,
+                             const mars_titan::v15::V15AccountExtV3 *prev_ext,
+                             mars_titan::v15::V15FlatBookL2 *books,
+                             mars_titan::v15::V15AssetStateV3 *next_assets,
+                             mars_titan::v15::V15AccountStateV3 *next_account,
+                             mars_titan::v15::V15AccountExtV3 *next_ext,
+                             mars_titan::v15::V15TradeOutputV3 *trades);
 
 int32_t mt_simulation_step_v3(const mars_titan::v15::V15StepConfigV3 *cfg,
                               const mars_titan::v15::V15AssetStateV3 *prev_assets,

@@ -44,11 +44,13 @@ from torch import nn
 try:
     import triton
     import triton.language as tl
+    from triton.language.extra import libdevice
 
     _HAS_TRITON = True
 except Exception:  # pragma: no cover - entornos CPU sin triton
     triton = None
     tl = None
+    libdevice = None
     _HAS_TRITON = False
 
 MAX_DYNAMIC_SMEM_BYTES_SM12X: int = 98_304  # < 100 KB techo hardware en sm_120 y sm_121
@@ -101,6 +103,21 @@ CARBON_HARDWARE_PROFILES: dict[str, CarbonHardwareSpec] = {
         forbid_expandable_segments=False,
         recommended_alloc_conf="expandable_segments:True,garbage_collection_threshold:0.6",
     ),
+    "RTX_5050_SM120": CarbonHardwareSpec(
+        profile_name="RTX_5050_SM120",
+        arch_tag="sm_120",
+        compute_capability=(12, 0),
+        sm_count=20,
+        max_dynamic_smem_bytes=MAX_DYNAMIC_SMEM_BYTES_SM12X,
+        l2_cache_mb=24.0,
+        memory_gb=8.0,
+        bandwidth_gbs=384.0,
+        fp32_ieee_tflops=13.63,
+        fp32_ridge_flop_per_byte=35.5,
+        unified_memory=False,
+        forbid_expandable_segments=False,
+        recommended_alloc_conf="expandable_segments:True,garbage_collection_threshold:0.6",
+    ),
     "RTX_PRO_6000_SM120": CarbonHardwareSpec(
         profile_name="RTX_PRO_6000_SM120",
         arch_tag="sm_120",
@@ -112,6 +129,21 @@ CARBON_HARDWARE_PROFILES: dict[str, CarbonHardwareSpec] = {
         bandwidth_gbs=1597.0,
         fp32_ieee_tflops=120.0,
         fp32_ridge_flop_per_byte=75.1,
+        unified_memory=False,
+        forbid_expandable_segments=False,
+        recommended_alloc_conf="expandable_segments:True,garbage_collection_threshold:0.6",
+    ),
+    "B200_SM100": CarbonHardwareSpec(
+        profile_name="B200_SM100",
+        arch_tag="sm_100",
+        compute_capability=(10, 0),
+        sm_count=148,
+        max_dynamic_smem_bytes=227 * 1024,
+        l2_cache_mb=96.0,
+        memory_gb=180.0,
+        bandwidth_gbs=7700.0,
+        fp32_ieee_tflops=75.0,
+        fp32_ridge_flop_per_byte=9.7,
         unified_memory=False,
         forbid_expandable_segments=False,
         recommended_alloc_conf="expandable_segments:True,garbage_collection_threshold:0.6",
@@ -202,14 +234,30 @@ def detect_carbon_hardware_profile(
     device: torch.device | str | None = None,
     *,
     override_profile: str | None = None,
+    strict_blackwell: bool = False,
 ) -> str:
-    """Detecta `GB10_SM121`, `RTX_PRO_6000_SM120`, `H100_SM90`, `GENERIC_CUDA` o `CPU_EXACT`."""
+    """Detecta `RTX_5050_SM120`, `RTX_PRO_6000_SM120`, `B200_SM100`, `GB10_SM121` o `CPU_EXACT`.
+
+    Con `strict_blackwell=True`, rechaza Hopper (`sm_90`), Ada (`sm_89`), Ampere (`sm_80`) y
+    tarjetas no verificadas con `UnsupportedHardwareError` (sin respaldo silencioso a CPU).
+    """
     explicit = override_profile or os.environ.get("CARBON_BLACKWELL_PROFILE")
     if explicit is not None:
         if explicit not in CARBON_HARDWARE_PROFILES:
             raise ValueError(
                 f"Perfil hardware desconocido {explicit!r}; válidos: "
                 f"{tuple(CARBON_HARDWARE_PROFILES)}"
+            )
+        if strict_blackwell and explicit not in (
+            "RTX_5050_SM120",
+            "RTX_PRO_6000_SM120",
+            "B200_SM100",
+            "GB10_SM121",
+        ):
+            from mars_titan.ops.blackwell_fp32_profile import UnsupportedHardwareError
+
+            raise UnsupportedHardwareError(
+                f"Non-Blackwell hardware profile {explicit!r} rejected under strict_blackwell=True"
             )
         return explicit
 
@@ -221,20 +269,83 @@ def detect_carbon_hardware_profile(
         dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     if dev.type != "cuda" or not torch.cuda.is_available():
+        if strict_blackwell:
+            from mars_titan.ops.blackwell_fp32_profile import UnsupportedHardwareError
+
+            raise UnsupportedHardwareError(
+                "Blackwell CUDA device required (strict_blackwell=True); "
+                "silent CPU fallback forbidden"
+            )
         return "CPU_EXACT"
 
     idx = dev.index if dev.index is not None else torch.cuda.current_device()
     props = torch.cuda.get_device_properties(idx)
     cc = (int(props.major), int(props.minor))
     dev_name = str(props.name).upper()
-    if cc == (12, 1) or "GB10" in dev_name or "DGX SPARK" in dev_name:
+    total_mem_gb = float(getattr(props, "total_memory", 0)) / float(1 << 30)
+    sm_cnt = int(getattr(props, "multi_processor_count", 0))
+    if strict_blackwell and cc not in ((10, 0), (12, 0), (12, 1)):
+        from mars_titan.ops.blackwell_fp32_profile import UnsupportedHardwareError
+
+        raise UnsupportedHardwareError(
+            f"Unsupported non-Blackwell GPU {props.name!r} (cc={cc}); "
+            "Hopper sm_90/Ada/Ampere forbidden"
+        )
+    if cc == (12, 1) or (not strict_blackwell and ("GB10" in dev_name or "DGX SPARK" in dev_name)):
         return "GB10_SM121"
-    if (
-        cc == (12, 0)
-        or "RTX PRO 6000" in dev_name
-        or (cc[0] == 12 and props.multi_processor_count >= 120)
-    ):
+    if cc == (10, 0) or (not strict_blackwell and "B200" in dev_name):
+        if strict_blackwell and (
+            (total_mem_gb > 0.0 and total_mem_gb < 170.0) or (sm_cnt > 0 and sm_cnt < 132)
+        ):
+            from mars_titan.ops.blackwell_fp32_profile import UnsupportedHardwareError
+
+            raise UnsupportedHardwareError(
+                f"Unverified sm_100 GPU {props.name!r} ({total_mem_gb:.1f} GiB, {sm_cnt} SMs)"
+            )
+        return "B200_SM100"
+    if cc == (12, 0):
+        is_unverified_consumer = any(tok in dev_name for tok in ("5060", "5070", "5080", "5090"))
+        if strict_blackwell and is_unverified_consumer:
+            from mars_titan.ops.blackwell_fp32_profile import UnsupportedHardwareError
+
+            raise UnsupportedHardwareError(
+                f"Unverified sm_120 consumer GPU {props.name!r} "
+                f"({total_mem_gb:.1f} GiB, {sm_cnt} SMs)"
+            )
+        if strict_blackwell:
+            is_5050 = (
+                ("5050" in dev_name or "GB207" in dev_name)
+                and (total_mem_gb == 0.0 or (6.0 <= total_mem_gb <= 10.0))
+                and (sm_cnt == 0 or (16 <= sm_cnt <= 24))
+            )
+            if is_5050:
+                return "RTX_5050_SM120"
+            is_pro6000 = (
+                ("RTX PRO 6000" in dev_name or "PRO 6000" in dev_name or "GB202" in dev_name)
+                and (total_mem_gb == 0.0 or total_mem_gb >= 88.0)
+                and (sm_cnt == 0 or sm_cnt >= 150)
+            )
+            if is_pro6000:
+                return "RTX_PRO_6000_SM120"
+            from mars_titan.ops.blackwell_fp32_profile import UnsupportedHardwareError
+
+            raise UnsupportedHardwareError(
+                f"Unverified sm_120 GPU {props.name!r} ({total_mem_gb:.1f} GiB, {sm_cnt} SMs)"
+            )
+        if not is_unverified_consumer and (
+            "5050" in dev_name or (0.0 < total_mem_gb <= 10.0) or (0 < sm_cnt <= 24)
+        ):
+            return "RTX_5050_SM120"
         return "RTX_PRO_6000_SM120"
+    if not strict_blackwell and ("RTX PRO 6000" in dev_name or (cc[0] == 12 and sm_cnt >= 120)):
+        return "RTX_PRO_6000_SM120"
+    if strict_blackwell:
+        from mars_titan.ops.blackwell_fp32_profile import UnsupportedHardwareError
+
+        raise UnsupportedHardwareError(
+            f"Unsupported non-Blackwell GPU {props.name!r} (cc={cc}); "
+            "Hopper sm_90/Ada/Ampere forbidden"
+        )
     if cc == (9, 0) or "H100" in dev_name:
         return "H100_SM90"
     return "GENERIC_CUDA"
@@ -644,6 +755,69 @@ def get_dual_blackwell_dispatcher(
 # ======================================================================================
 
 if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
+
+    @triton.jit
+    def _bk2_strict_rsqrt_f32(x):
+        """Strict IEEE-754 FP32 1/sqrt(x): sqrt_rn+div_rn+2-FMA (<=0.5 ULP, 0 .ftz)."""
+        s = libdevice.sqrt_rn(x)
+        y = libdevice.div_rn(1.0, s)
+        d = libdevice.fma_rn(-s, s, x)
+        r = libdevice.fma_rn(-y, s, 1.0)
+        corr = libdevice.fma_rn(-0.5 * libdevice.mul_rn(d, y), y, r)
+        y_pol = libdevice.fma_rn(y, corr, y)
+        return tl.where((x > 0.0) & (x < float("inf")), y_pol, y)
+
+    @triton.jit
+    def _bk2_f64_sqrt_rn(x):
+        return tl.inline_asm_elementwise(
+            "sqrt.rn.f64 $0, $1;", "=d,d", [x], dtype=tl.float64, is_pure=True, pack=1
+        )
+
+    @triton.jit
+    def _bk2_sqrt_rn(x, IS_FP64: tl.constexpr):
+        if IS_FP64:
+            return _bk2_f64_sqrt_rn(x)
+        return libdevice.sqrt_rn(x)
+
+    @triton.jit
+    def _bk2_rsqrt_rn(x, IS_FP64: tl.constexpr):
+        if IS_FP64:
+            return 1.0 / _bk2_f64_sqrt_rn(x)
+        return _bk2_strict_rsqrt_f32(x)
+
+    @triton.jit
+    def _bk2_exp_rn_f32(x):
+        """Strict IEEE-754 FP32 exp(x) (0 PTX .ftz, 0 PTX .approx, preserves subnormals)."""
+        x_f32 = x.to(tl.float32)
+        u = libdevice.mul_rn(x_f32, 1.4426950408889634)
+        u_c = tl.minimum(tl.maximum(u, -150.0), 128.0)
+        kf = libdevice.rint(u_c)
+        # Cody-Waite f = x - k * ln(2) split into hi+lo for sub-ULP accuracy
+        f = libdevice.fma_rn(kf, -0.693145751953125, x_f32)
+        f = libdevice.fma_rn(kf, -1.428606765330187e-06, f)
+        f = tl.where((u < -150.0) | (u > 128.0), 0.0, f)
+        p = libdevice.fma_rn(1.984126984126984e-04, f, 1.388888888888889e-03)
+        p = libdevice.fma_rn(p, f, 8.333333333333333e-03)
+        p = libdevice.fma_rn(p, f, 4.1666666666666664e-02)
+        p = libdevice.fma_rn(p, f, 1.6666666666666666e-01)
+        p = libdevice.fma_rn(p, f, 0.5)
+        p = libdevice.fma_rn(p, f, 1.0)
+        p = libdevice.fma_rn(p, f, 1.0)
+        ki = kf.to(tl.int32)
+        k1 = ki >> 1
+        k2 = ki - k1
+        s1 = ((k1 + 127) << 23).to(tl.float32, bitcast=True)
+        s2 = ((k2 + 127) << 23).to(tl.float32, bitcast=True)
+        res = libdevice.mul_rn(libdevice.mul_rn(p, s1), s2)
+        res = tl.where(u <= -150.0, 0.0, res)
+        res = tl.where(u >= 128.0, float("inf"), res)
+        return tl.where(x_f32 == x_f32, res, x_f32)
+
+    @triton.jit
+    def _bk2_exp_rn(x, IS_FP64: tl.constexpr):
+        if IS_FP64:
+            return libdevice.exp(x)
+        return _bk2_exp_rn_f32(x)
 
     @triton.jit
     def _associative_delta_scan_fwd_kernel(
@@ -1740,6 +1914,7 @@ def _launch_associative_delta_scan_fwd(
             CHUNK_T=SCAN_CHUNK_STEPS,
             BLOCK_K=block_k,
             BLOCK_V=block_v,
+            enable_reflect_ftz=False,
         )
     else:
         _associative_delta_scan_fwd_kernel[grid](
@@ -1770,6 +1945,7 @@ def _launch_associative_delta_scan_fwd(
             BLOCK_V=block_v,
             num_warps=cfg.num_warps,
             num_stages=cfg.num_stages,
+            enable_reflect_ftz=False,
         )
     return out, s_final, v_hat, s_chk, s_chk_err
 
@@ -1882,6 +2058,7 @@ def _launch_associative_delta_scan_bwd(
             CHUNK_T=SCAN_CHUNK_STEPS,
             BLOCK_K=block_k,
             BLOCK_V=block_v,
+            enable_reflect_ftz=False,
         )
     else:
         _associative_delta_scan_bwd_kernel[grid](
@@ -1918,6 +2095,7 @@ def _launch_associative_delta_scan_bwd(
             BLOCK_V=block_v,
             num_warps=cfg.num_warps,
             num_stages=cfg.num_stages,
+            enable_reflect_ftz=False,
         )
     if n_v_tiles == 1:
         dq = dq_part.squeeze(0).to(q.dtype)
@@ -2459,7 +2637,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
         l_max = tl.max(l_masked, axis=0)
         any_valid = tl.sum(m_act.to(tl.int32), axis=0) > 0
         shift = tl.where(any_valid, l_max, zero)
-        exp_l = tl.where(m_act, tl.exp(l_raw - shift), zero)
+        exp_l = tl.where(m_act, _bk2_exp_rn(l_raw - shift, IS_FP64), zero)
         denom = tl.sum(exp_l, axis=0)
         safe_denom = tl.where(any_valid & (denom > zero), denom, one)
         w_vec = tl.where(m_act & any_valid, exp_l / safe_denom, zero)
@@ -2520,7 +2698,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
             norm_sq = r0 * r0 + r1 * r1
             has_rot = norm_sq > rot_guard
-            inv_r = one / tl.sqrt(tl.where(has_rot, norm_sq, one))
+            inv_r = _bk2_rsqrt_rn(tl.where(has_rot, norm_sq, one), IS_FP64)
             c = tl.where(has_rot, r0 * inv_r, one)
             s_raw = tl.where(has_rot, r1 * inv_r, zero)
             s = -s_raw if CONJUGATE else s_raw
@@ -2536,7 +2714,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
             tl.where(p_mask, b_even * b_even + b_odd * b_odd, zero),
             axis=0,
         )
-        rstd = one / tl.sqrt((sum_sq / dim_f) + eps_t)
+        rstd = _bk2_rsqrt_rn((sum_sq / dim_f) + eps_t, IS_FP64)
         rstd_clean = tl.where(any_valid, rstd, zero)
 
         bh_even = b_even * rstd_clean
@@ -2641,7 +2819,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
             norm_sq = r0 * r0 + r1 * r1
             has_rot = valid_m & p_mask & (norm_sq > rot_guard)
-            inv_r = one / tl.sqrt(tl.where(has_rot, norm_sq, one))
+            inv_r = _bk2_rsqrt_rn(tl.where(has_rot, norm_sq, one), IS_FP64)
             c = tl.where(has_rot, r0 * inv_r, one)
             s_raw = tl.where(has_rot, r1 * inv_r, zero)
             s = -s_raw if CONJUGATE else s_raw
@@ -3048,6 +3226,7 @@ def _launch_unitary_rotor_fwd(
             IS_FP64=False,
             BLOCK_P=cfg.block_primary,
             BLOCK_M=cfg.block_secondary,
+            enable_reflect_ftz=False,
         )
     else:
         _unitary_rotor_gate_readout_fwd_kernel[grid](
@@ -3074,6 +3253,7 @@ def _launch_unitary_rotor_fwd(
             BLOCK_M=cfg.block_secondary,
             num_warps=cfg.num_warps,
             num_stages=cfg.num_stages,
+            enable_reflect_ftz=False,
         )
     return y, b_hat, rstd, weights
 
@@ -3213,6 +3393,7 @@ def _launch_unitary_rotor_bwd(
             IS_FP64=False,
             BLOCK_P=cfg.block_primary,
             BLOCK_M=cfg.block_secondary,
+            enable_reflect_ftz=False,
         )
     else:
         _unitary_rotor_gate_readout_bwd_kernel[grid](
@@ -3239,6 +3420,7 @@ def _launch_unitary_rotor_bwd(
             BLOCK_M=cfg.block_secondary,
             num_warps=cfg.num_warps,
             num_stages=cfg.num_stages,
+            enable_reflect_ftz=False,
         )
     # Accumulate dim=0 reductions over N=5,600+ rows in FP64 (< 1e-5 abs & rel error!)
     dgamma = (dy_c.to(torch.float64) * b_hat.to(torch.float64)).sum(dim=0).to(gamma.dtype)
@@ -3815,7 +3997,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
             err = ph - yh
             q = err / delta_t
-            r = tl.sqrt(one + q * q)
+            r = _bk2_sqrt_rn(one + q * q, IS_FP64)
             h_val = delta_sq * (q * q) / (r + one)
             tau = one + half * asym_diff * (one + q / r)
             tile_hub = tl.sum(wn * tau * h_val, axis=0)
@@ -3828,7 +4010,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
             hub_sum = t_hb
 
             d_tail = err - delta_t
-            rad_tail = tl.sqrt(d_tail * d_tail + eta_sq)
+            rad_tail = _bk2_sqrt_rn(d_tail * d_tail + eta_sq, IS_FP64)
             xi = tl.where(
                 d_tail >= zero,
                 half * (d_tail + rad_tail),
@@ -3846,8 +4028,8 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
         var_p = vp_sum + vp_err
         var_y = vy_sum + vy_err
-        rstd_p = tl.where(has_valid, one / tl.sqrt(var_p + eps_t), zero)
-        rstd_y = tl.where(has_valid, one / tl.sqrt(var_y + eps_t), zero)
+        rstd_p = tl.where(has_valid, _bk2_rsqrt_rn(var_p + eps_t, IS_FP64), zero)
+        rstd_y = tl.where(has_valid, _bk2_rsqrt_rn(var_y + eps_t, IS_FP64), zero)
 
         # Pasada 3: escribe z_out Winsorizado suave y acumula covarianza IC
         czy_sum = zero
@@ -3880,7 +4062,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
             yh = tl.where(valid, (y_raw - y_ref) - bar_dy, zero)
 
             u = ph * rstd_p
-            z = tl.where(valid, (c_t * u) / tl.sqrt(c_sq + u * u), zero)
+            z = tl.where(valid, (c_t * u) / _bk2_sqrt_rn(c_sq + u * u, IS_FP64), zero)
             tl.store(z_out_ptr + row_base + offs, z, mask=in_b)
 
             yt = yh * rstd_y
@@ -3904,7 +4086,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
         czy = czy_sum + czy_err
         zz = zz_sum + zz_err
-        sigma_z = tl.sqrt(zz + eps_t)
+        sigma_z = _bk2_sqrt_rn(zz + eps_t, IS_FP64)
         loss_ic = tl.where(has_valid, one - (czy / sigma_z), zero)
         loss_tot = tl.where(
             has_valid,
@@ -4023,7 +4205,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
             u = ph * rstd_p
             yt = yh * rstd_y
 
-            inv_cu = one / tl.sqrt(c_sq + u * u)
+            inv_cu = _bk2_rsqrt_rn(c_sq + u * u, IS_FP64)
             z = tl.where(valid, c_t * u * inv_cu, zero)
             dz_du = (c_t * inv_cu) * (c_t * inv_cu) * (c_t * inv_cu)
 
@@ -4067,7 +4249,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
             u = ph * rstd_p
             yt = yh * rstd_y
 
-            inv_cu = one / tl.sqrt(c_sq + u * u)
+            inv_cu = _bk2_rsqrt_rn(c_sq + u * u, IS_FP64)
             z = tl.where(valid, c_t * u * inv_cu, zero)
             dz_du = (c_t * inv_cu) * (c_t * inv_cu) * (c_t * inv_cu)
             dl_ic_dz = -wn * inv_sig_z * (yt - czy_over_sig2 * z)
@@ -4077,7 +4259,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
             err = ph - yh
             q = err / delta_t
-            r = tl.sqrt(one + q * q)
+            r = _bk2_sqrt_rn(one + q * q, IS_FP64)
             h_val = delta_sq * (q * q) / (r + one)
             dh_de = delta_t * (q / r)
             tau = one + half * asym_diff * (one + q / r)
@@ -4085,7 +4267,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
             ge_hub = wn * (dtau_de * h_val + tau * dh_de)
 
             d_tail = err - delta_t
-            rad_tail = tl.sqrt(d_tail * d_tail + eta_sq)
+            rad_tail = _bk2_sqrt_rn(d_tail * d_tail + eta_sq, IS_FP64)
             xi = tl.where(
                 d_tail >= zero,
                 half * (d_tail + rad_tail),
@@ -4132,7 +4314,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
             u = ph * rstd_p
             yt = yh * rstd_y
 
-            inv_cu = one / tl.sqrt(c_sq + u * u)
+            inv_cu = _bk2_rsqrt_rn(c_sq + u * u, IS_FP64)
             z = tl.where(valid, c_t * u * inv_cu, zero)
             dz_du = (c_t * inv_cu) * (c_t * inv_cu) * (c_t * inv_cu)
             dl_ic_dz = -wn * inv_sig_z * (yt - czy_over_sig2 * z)
@@ -4142,7 +4324,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
             err = ph - yh
             q = err / delta_t
-            r = tl.sqrt(one + q * q)
+            r = _bk2_sqrt_rn(one + q * q, IS_FP64)
             h_val = delta_sq * (q * q) / (r + one)
             dh_de = delta_t * (q / r)
             tau = one + half * asym_diff * (one + q / r)
@@ -4150,7 +4332,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
             ge_hub = wn * (dtau_de * h_val + tau * dh_de)
 
             d_tail = err - delta_t
-            rad_tail = tl.sqrt(d_tail * d_tail + eta_sq)
+            rad_tail = _bk2_sqrt_rn(d_tail * d_tail + eta_sq, IS_FP64)
             xi = tl.where(
                 d_tail >= zero,
                 half * (d_tail + rad_tail),
@@ -4448,7 +4630,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
             err = ph - yh
             q = err / delta_t
-            r = tl.sqrt(one + q * q)
+            r = _bk2_sqrt_rn(one + q * q, IS_FP64)
             h_val = delta_sq * (q * q) / (r + one)
             tau = one + half * asym_diff * (one + q / r)
             tile_hub = tl.sum(wn * tau * h_val, axis=0)
@@ -4461,7 +4643,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
             hub_sum = t_hb
 
             d_tail = err - delta_t
-            rad_tail = tl.sqrt(d_tail * d_tail + eta_sq)
+            rad_tail = _bk2_sqrt_rn(d_tail * d_tail + eta_sq, IS_FP64)
             xi = tl.where(
                 d_tail >= zero,
                 half * (d_tail + rad_tail),
@@ -4565,7 +4747,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
             ph = tl.where(valid, (p_raw - p_ref) - bar_dp, zero)
             yh = tl.where(valid, (y_raw - y_ref) - bar_dy, zero)
             u = ph * rstd_p
-            z = tl.where(valid, (c_t * u) / tl.sqrt(c_sq + u * u), zero)
+            z = tl.where(valid, (c_t * u) / _bk2_sqrt_rn(c_sq + u * u, IS_FP64), zero)
             tl.store(z_out_ptr + row_base + offs, z, mask=in_b, eviction_policy="evict_first")
 
             yt = yh * rstd_y
@@ -4683,7 +4865,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
             yh = tl.where(valid, (y_raw - y_ref) - bar_dy, zero)
             u = ph * rstd_p
             yt = yh * rstd_y
-            inv_cu = one / tl.sqrt(c_sq + u * u)
+            inv_cu = _bk2_rsqrt_rn(c_sq + u * u, IS_FP64)
             z = tl.where(valid, c_t * u * inv_cu, zero)
             dz_du = (c_t * inv_cu) * (c_t * inv_cu) * (c_t * inv_cu)
             dl_ic_dz = -wn * inv_sig_z * (yt - czy_over_sig2 * z)
@@ -4808,7 +4990,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
             yh = tl.where(valid, (y_raw - y_ref) - bar_dy, zero)
             u = ph * rstd_p
             yt = yh * rstd_y
-            inv_cu = one / tl.sqrt(c_sq + u * u)
+            inv_cu = _bk2_rsqrt_rn(c_sq + u * u, IS_FP64)
             z = tl.where(valid, c_t * u * inv_cu, zero)
             dz_du = (c_t * inv_cu) * (c_t * inv_cu) * (c_t * inv_cu)
             dl_ic_dz = -wn * inv_sig_z * (yt - czy_over_sig2 * z)
@@ -4818,7 +5000,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
             err = ph - yh
             q = err / delta_t
-            r = tl.sqrt(one + q * q)
+            r = _bk2_sqrt_rn(one + q * q, IS_FP64)
             h_val = delta_sq * (q * q) / (r + one)
             dh_de = delta_t * (q / r)
             tau = one + half * asym_diff * (one + q / r)
@@ -4826,7 +5008,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
             ge_hub = wn * (dtau_de * h_val + tau * dh_de)
 
             d_tail = err - delta_t
-            rad_tail = tl.sqrt(d_tail * d_tail + eta_sq)
+            rad_tail = _bk2_sqrt_rn(d_tail * d_tail + eta_sq, IS_FP64)
             xi = tl.where(
                 d_tail >= zero,
                 half * (d_tail + rad_tail),
@@ -4959,7 +5141,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
             yh = tl.where(valid, (y_raw - y_ref) - bar_dy, zero)
             u = ph * rstd_p
             yt = yh * rstd_y
-            inv_cu = one / tl.sqrt(c_sq + u * u)
+            inv_cu = _bk2_rsqrt_rn(c_sq + u * u, IS_FP64)
             z = tl.where(valid, c_t * u * inv_cu, zero)
             dz_du = (c_t * inv_cu) * (c_t * inv_cu) * (c_t * inv_cu)
             dl_ic_dz = -wn * inv_sig_z * (yt - czy_over_sig2 * z)
@@ -4969,7 +5151,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
             err = ph - yh
             q = err / delta_t
-            r = tl.sqrt(one + q * q)
+            r = _bk2_sqrt_rn(one + q * q, IS_FP64)
             h_val = delta_sq * (q * q) / (r + one)
             dh_de = delta_t * (q / r)
             tau = one + half * asym_diff * (one + q / r)
@@ -4977,7 +5159,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
             ge_hub = wn * (dtau_de * h_val + tau * dh_de)
 
             d_tail = err - delta_t
-            rad_tail = tl.sqrt(d_tail * d_tail + eta_sq)
+            rad_tail = _bk2_sqrt_rn(d_tail * d_tail + eta_sq, IS_FP64)
             xi = tl.where(
                 d_tail >= zero,
                 half * (d_tail + rad_tail),
@@ -5752,6 +5934,7 @@ def _launch_xsec_robust_loss_fwd(
                 HAS_MASK=has_mask,
                 HAS_WEIGHT=has_weight,
                 IS_FP64=False,
+                enable_reflect_ftz=False,
             )
         else:
             _xsec_robust_split_p1a_kernel[grid_2d](
@@ -5770,6 +5953,7 @@ def _launch_xsec_robust_loss_fwd(
                 BLOCK_N=split_block_n,
                 num_warps=4,
                 num_stages=2,
+                enable_reflect_ftz=False,
             )
         w_tot = part_p1a[:, :, 0].sum(dim=1)
         has_valid = w_tot > 0.0
@@ -5797,6 +5981,7 @@ def _launch_xsec_robust_loss_fwd(
                 HAS_MASK=has_mask,
                 HAS_WEIGHT=has_weight,
                 IS_FP64=False,
+                enable_reflect_ftz=False,
             )
         else:
             _xsec_robust_split_p1b_kernel[grid_2d](
@@ -5816,6 +6001,7 @@ def _launch_xsec_robust_loss_fwd(
                 BLOCK_N=split_block_n,
                 num_warps=4,
                 num_stages=2,
+                enable_reflect_ftz=False,
             )
         bar_dp = part_p1b[:, :, 0].sum(dim=1)
         bar_dy = part_p1b[:, :, 1].sum(dim=1)
@@ -5839,6 +6025,7 @@ def _launch_xsec_robust_loss_fwd(
                 HAS_MASK=has_mask,
                 HAS_WEIGHT=has_weight,
                 IS_FP64=False,
+                enable_reflect_ftz=False,
             )
         else:
             _xsec_robust_split_p2_kernel[grid_2d](
@@ -5860,6 +6047,7 @@ def _launch_xsec_robust_loss_fwd(
                 BLOCK_N=split_block_n,
                 num_warps=4,
                 num_stages=2,
+                enable_reflect_ftz=False,
             )
         var_p = part_p2[:, :, 0].sum(dim=1)
         var_y = part_p2[:, :, 1].sum(dim=1)
@@ -5889,6 +6077,7 @@ def _launch_xsec_robust_loss_fwd(
                 HAS_MASK=has_mask,
                 HAS_WEIGHT=has_weight,
                 IS_FP64=False,
+                enable_reflect_ftz=False,
             )
         else:
             _xsec_robust_split_p3_kernel[grid_2d](
@@ -5910,6 +6099,7 @@ def _launch_xsec_robust_loss_fwd(
                 BLOCK_N=split_block_n,
                 num_warps=4,
                 num_stages=2,
+                enable_reflect_ftz=False,
             )
         czy = part_p3[:, :, 0].sum(dim=1)
         zz = part_p3[:, :, 1].sum(dim=1)
@@ -5951,6 +6141,7 @@ def _launch_xsec_robust_loss_fwd(
             HAS_MASK=has_mask,
             HAS_WEIGHT=has_weight,
             IS_FP64=False,
+            enable_reflect_ftz=False,
         )
     else:
         _masked_robust_zscore_loss_fwd_kernel[grid](
@@ -5976,6 +6167,7 @@ def _launch_xsec_robust_loss_fwd(
             BLOCK_N=cfg.block_primary,
             num_warps=cfg.num_warps,
             num_stages=cfg.num_stages,
+            enable_reflect_ftz=False,
         )
     return loss_slice, z_out, stats
 
@@ -6065,6 +6257,7 @@ def _launch_xsec_robust_loss_bwd(
                 HAS_WEIGHT=has_weight,
                 NEED_DTARGET=need_dtarget,
                 IS_FP64=False,
+                enable_reflect_ftz=False,
             )
         else:
             _xsec_robust_bwd_split_p1_kernel[grid_2d](
@@ -6089,6 +6282,7 @@ def _launch_xsec_robust_loss_bwd(
                 BLOCK_N=split_block_n,
                 num_warps=4,
                 num_stages=2,
+                enable_reflect_ftz=False,
             )
         b1_red = part_b1.sum(dim=1).contiguous()
 
@@ -6118,6 +6312,7 @@ def _launch_xsec_robust_loss_bwd(
                 HAS_WEIGHT=has_weight,
                 NEED_DTARGET=need_dtarget,
                 IS_FP64=False,
+                enable_reflect_ftz=False,
             )
         else:
             _xsec_robust_bwd_split_p2_kernel[grid_2d](
@@ -6147,6 +6342,7 @@ def _launch_xsec_robust_loss_bwd(
                 BLOCK_N=split_block_n,
                 num_warps=4,
                 num_stages=2,
+                enable_reflect_ftz=False,
             )
         b2_red = part_b2.sum(dim=1).contiguous()
 
@@ -6177,6 +6373,7 @@ def _launch_xsec_robust_loss_bwd(
                 HAS_WEIGHT=has_weight,
                 NEED_DTARGET=need_dtarget,
                 IS_FP64=False,
+                enable_reflect_ftz=False,
             )
         else:
             _xsec_robust_bwd_split_p3_kernel[grid_2d](
@@ -6208,6 +6405,7 @@ def _launch_xsec_robust_loss_bwd(
                 BLOCK_N=split_block_n,
                 num_warps=4,
                 num_stages=2,
+                enable_reflect_ftz=False,
             )
         return dpred, (dtarget if need_dtarget else None)
 
@@ -6235,6 +6433,7 @@ def _launch_xsec_robust_loss_bwd(
             HAS_WEIGHT=has_weight,
             NEED_DTARGET=need_dtarget,
             IS_FP64=False,
+            enable_reflect_ftz=False,
         )
     else:
         _masked_robust_zscore_loss_bwd_kernel[grid](
@@ -6262,6 +6461,7 @@ def _launch_xsec_robust_loss_bwd(
             BLOCK_N=cfg.block_primary,
             num_warps=cfg.num_warps,
             num_stages=cfg.num_stages,
+            enable_reflect_ftz=False,
         )
     return dpred, (dtarget if need_dtarget else None)
 
@@ -6725,12 +6925,15 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
         # Overflow-free stable sigmoid across [-1e38, +1e38] for both FP32 and FP64
         g_pos = g >= zero
         exp_arg = tl.where(g_pos, -g, g)
-        e_val = tl.exp(exp_arg)
+        e_val = _bk2_exp_rn(exp_arg, IS_FP64)
         sig = tl.where(g_pos, one / (one + e_val), e_val / (one + e_val))
         h = tl.where(d_mask, (g * sig) * u, zero)
 
         mean_sq = tl.sum(h * h, axis=0) / dim_f
-        rstd = one / tl.sqrt(mean_sq + eps_t)
+        if IS_FP64:
+            rstd = one / _bk2_f64_sqrt_rn(mean_sq + eps_t)
+        else:
+            rstd = _bk2_strict_rsqrt_f32(mean_sq + eps_t)
         h_hat = h * rstd
 
         if HAS_GAMMA:
@@ -6831,7 +7034,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
         g_pos = g >= zero
         exp_arg = tl.where(g_pos, -g, g)
-        e_val = tl.exp(exp_arg)
+        e_val = _bk2_exp_rn(exp_arg, IS_FP64)
         sig = tl.where(g_pos, one / (one + e_val), e_val / (one + e_val))
         silu_g = g * sig
         dsilu_g = sig * (one + g * (one - sig))
@@ -6899,15 +7102,15 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
         g_pos = g >= zero
         exp_arg = tl.where(g_pos, -g, g)
-        e_val = tl.exp(exp_arg)
+        e_val = _bk2_exp_rn(exp_arg, IS_FP64)
         sig = tl.where(g_pos, one / (one + e_val), e_val / (one + e_val))
         h = tl.where(mask, (g * sig) * u, zero)
 
         mean_sq = tl.sum(h * h, axis=1) / dim_f
         if IS_FP64:
-            rstd = one / tl.sqrt(mean_sq + eps_t)
+            rstd = one / _bk2_f64_sqrt_rn(mean_sq + eps_t)
         else:
-            rstd = tl.rsqrt(mean_sq + eps_t)
+            rstd = _bk2_strict_rsqrt_f32(mean_sq + eps_t)
         h_hat = h * rstd[:, None]
 
         if HAS_GAMMA:
@@ -6998,7 +7201,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
             g_pos = g >= zero
             exp_arg = tl.where(g_pos, -g, g)
-            e_val = tl.exp(exp_arg)
+            e_val = _bk2_exp_rn(exp_arg, IS_FP64)
             sig = tl.where(g_pos, one / (one + e_val), e_val / (one + e_val))
             silu_g = g * sig
             hh = tl.where(mask, (silu_g * u) * rstd[:, None], zero)
@@ -7064,7 +7267,7 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
 
                 g_pos = g >= zero
                 exp_arg = tl.where(g_pos, -g, g)
-                e_val = tl.exp(exp_arg)
+                e_val = _bk2_exp_rn(exp_arg, IS_FP64)
                 sig = tl.where(g_pos, one / (one + e_val), e_val / (one + e_val))
                 silu_g = g * sig
                 hh = tl.where(mask, (silu_g * u) * rstd[:, None], zero)
@@ -7478,6 +7681,7 @@ def _launch_rmsnorm_silu_gate_fwd(
             SAVE_BWD=save_bwd,
             IS_FP64=False,
             BLOCK_D=cfg.block_primary,
+            enable_reflect_ftz=False,
         )
     else:
         block_m = 4 if (dim <= 256 and gate_2d.dtype != torch.float64 and n_rows >= 256) else 1
@@ -7499,6 +7703,7 @@ def _launch_rmsnorm_silu_gate_fwd(
             BLOCK_D=cfg.block_primary,
             num_warps=cfg.num_warps,
             num_stages=cfg.num_stages,
+            enable_reflect_ftz=False,
         )
     return y, h_hat, rstd
 
@@ -7606,6 +7811,7 @@ def _launch_rmsnorm_silu_gate_bwd(
             NEED_DGAMMA=want_dgamma,
             IS_FP64=False,
             BLOCK_D=cfg.block_primary,
+            enable_reflect_ftz=False,
         )
     else:
         block_m = 4 if (dim <= 256 and gate_2d.dtype != torch.float64 and n_rows >= 256) else 1
@@ -7632,6 +7838,7 @@ def _launch_rmsnorm_silu_gate_bwd(
             BLOCK_D=cfg.block_primary,
             num_warps=cfg.num_warps,
             num_stages=cfg.num_stages,
+            enable_reflect_ftz=False,
         )
 
     dgamma_out: torch.Tensor | None = None
@@ -7918,7 +8125,10 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
                 eviction_policy="evict_first",
             ).to(ACC_DTYPE)
             msq_j = tl.sum(tl.where(d_mask, xj * xj, zero), axis=0) / dim_f
-            rstd_j = one / tl.sqrt(msq_j + eps_t)
+            if IS_FP64:
+                rstd_j = one / _bk2_f64_sqrt_rn(msq_j + eps_t)
+            else:
+                rstd_j = _bk2_strict_rsqrt_f32(msq_j + eps_t)
             if SAVE_BWD:
                 tl.store(stream_rstd_ptr + pid * n_streams + j, rstd_j)
             m_acc = m_acc + alpha_j * (xj * rstd_j)
@@ -7935,7 +8145,10 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
             h_depth = tl.where(d_mask, m_acc, zero)
 
         msq_out = tl.sum(h_depth * h_depth, axis=0) / dim_f
-        out_rstd = one / tl.sqrt(msq_out + eps_t)
+        if IS_FP64:
+            out_rstd = one / _bk2_f64_sqrt_rn(msq_out + eps_t)
+        else:
+            out_rstd = _bk2_strict_rsqrt_f32(msq_out + eps_t)
         h_hat = h_depth * out_rstd
 
         if HAS_OUT_GAMMA:
@@ -8485,6 +8698,7 @@ def _launch_birkhoff_attnres_mix_fwd(
             IS_FP64=False,
             BLOCK_D=cfg.block_primary,
             BLOCK_S=cfg.block_secondary,
+            enable_reflect_ftz=False,
         )
     else:
         _birkhoff_attnres_mix_fwd_kernel[grid](
@@ -8514,6 +8728,7 @@ def _launch_birkhoff_attnres_mix_fwd(
             BLOCK_S=cfg.block_secondary,
             num_warps=cfg.num_warps,
             num_stages=cfg.num_stages,
+            enable_reflect_ftz=False,
         )
     return y, h_hat, out_rstd, stream_rstd
 
@@ -8659,6 +8874,7 @@ def _launch_birkhoff_attnres_mix_bwd(
                 IS_FP64=False,
                 BLOCK_D=cfg.block_primary,
                 BLOCK_S=cfg.block_secondary,
+                enable_reflect_ftz=False,
             )
         else:
             _birkhoff_attnres_mix_bwd_kernel[grid](
@@ -8688,6 +8904,7 @@ def _launch_birkhoff_attnres_mix_bwd(
                 BLOCK_S=cfg.block_secondary,
                 num_warps=cfg.num_warps,
                 num_stages=cfg.num_stages,
+                enable_reflect_ftz=False,
             )
         dstreams = dstreams_buf if need_ds else None
         dstream_gamma = (
@@ -9118,9 +9335,9 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
         eps_s = (eps_t / row_scale) / row_scale
         mean_sq = tl.sum(xs * xs, axis=0) * inv_dim
         if IS_FP64:
-            rstd_s = one / tl.sqrt(mean_sq + eps_s)
+            rstd_s = one / _bk2_f64_sqrt_rn(mean_sq + eps_s)
         else:
-            rstd_s = tl.rsqrt(mean_sq + eps_s)
+            rstd_s = _bk2_strict_rsqrt_f32(mean_sq + eps_s)
         h_hat = xs * rstd_s
 
         if HAS_GAMMA:
@@ -9182,9 +9399,9 @@ if _HAS_TRITON:  # pragma: no cover - compilado en GPU CUDA con Triton
         mean_sq = sum_sq * inv_dim
         eps_s = (eps_t / row_scale) / row_scale
         if IS_FP64:
-            rstd_s = one / tl.sqrt(mean_sq + eps_s)
+            rstd_s = one / _bk2_f64_sqrt_rn(mean_sq + eps_s)
         else:
-            rstd_s = tl.rsqrt(mean_sq + eps_s)
+            rstd_s = _bk2_strict_rsqrt_f32(mean_sq + eps_s)
 
         if SAVE_BWD:
             tl.store(scale_ptr + row, row_scale)
@@ -9513,6 +9730,7 @@ def _launch_rmsnorm_fp32_fwd(
             BLOCK_D=cfg.block_primary,
             num_warps=cfg.num_warps,
             num_stages=cfg.num_stages,
+            enable_reflect_ftz=False,
         )
     else:
         block_d = 512 if is_fp64 else 1024
@@ -9533,6 +9751,7 @@ def _launch_rmsnorm_fp32_fwd(
             BLOCK_D=block_d,
             num_warps=num_warps,
             num_stages=num_stages,
+            enable_reflect_ftz=False,
         )
     return y, row_scale, rstd_s
 
@@ -9615,6 +9834,7 @@ def _launch_rmsnorm_fp32_bwd(
             BLOCK_D=cfg.block_primary,
             num_warps=cfg.num_warps,
             num_stages=cfg.num_stages,
+            enable_reflect_ftz=False,
         )
     else:
         block_d = 512 if is_fp64 else 1024
@@ -9654,6 +9874,7 @@ def _launch_rmsnorm_fp32_bwd(
             BLOCK_D=block_d,
             num_warps=num_warps,
             num_stages=num_stages,
+            enable_reflect_ftz=False,
         )
 
     dgamma_out: torch.Tensor | None = None
@@ -9904,7 +10125,7 @@ if _HAS_TRITON:
         hs = h * inv_scale
         mean_sq = tl.sum(hs * hs, axis=0) / dim
         eps_s = eps * inv_scale * inv_scale
-        rstd_s = tl.rsqrt(mean_sq + eps_s)
+        rstd_s = _bk2_strict_rsqrt_f32(mean_sq + eps_s)
         y = hs * rstd_s
         if HAS_GAMMA:
             g_raw = tl.load(gamma_ptr + offs, mask=mask, other=1.0).to(tl.float32)
@@ -10083,6 +10304,7 @@ def _launch_residual_add_rmsnorm_fp32_fwd(
             BLOCK_D=block_d,
             num_warps=num_warps,
             num_stages=num_stages,
+            enable_reflect_ftz=False,
         )
         return y, h, rstd, scale
     return _residual_add_rmsnorm_fp32_differentiable_ref(x_2d, res_2d, gamma, alpha=alpha, eps=eps)
@@ -10158,6 +10380,7 @@ def _launch_residual_add_rmsnorm_fp32_bwd(
                 BLOCK_D=block_d,
                 num_warps=num_warps,
                 num_stages=num_stages,
+                enable_reflect_ftz=False,
             )
             dx = dx_buf if need_dx else None
             dres = dres_buf if need_dres else None
@@ -10489,7 +10712,7 @@ if _HAS_TRITON:
 
         m_cand = beta1 * m + (1.0 - beta1) * g
         v_cand = beta2 * v + (1.0 - beta2) * (g * g)
-        u_eff = (m_cand * bc1_inv) / (tl.sqrt(v_cand) * bc2_inv_sqrt + eps)
+        u_eff = (m_cand * bc1_inv) / (libdevice.sqrt_rn(v_cand) * bc2_inv_sqrt + eps)
 
         if USE_CAUTIOUS:
             phi = tl.where((u_eff * g > 0.0) & mask, 1.0, 0.0)
@@ -10544,7 +10767,7 @@ if _HAS_TRITON:
 
         m_cand = beta1 * m + (1.0 - beta1) * g
         v_cand = beta2 * v + (1.0 - beta2) * (g * g)
-        u_eff = (m_cand * bc1_inv) / (tl.sqrt(v_cand) * bc2_inv_sqrt + eps)
+        u_eff = (m_cand * bc1_inv) / (libdevice.sqrt_rn(v_cand) * bc2_inv_sqrt + eps)
 
         phi_i = tl.where((u_eff * g > 0.0) & mask, 1, 0).to(tl.int32)
         blk_sum = tl.sum(phi_i, axis=0)
@@ -10590,7 +10813,7 @@ if _HAS_TRITON:
 
         m_cand = beta1 * m + (1.0 - beta1) * g
         v_cand = beta2 * v + (1.0 - beta2) * (g * g)
-        u_eff = (m_cand * bc1_inv) / (tl.sqrt(v_cand) * bc2_inv_sqrt + eps)
+        u_eff = (m_cand * bc1_inv) / (libdevice.sqrt_rn(v_cand) * bc2_inv_sqrt + eps)
 
         if USE_CAUTIOUS:
             phi_total = tl.maximum(tl.load(phi_count_ptr).to(tl.float32), 1.0)
@@ -10724,6 +10947,7 @@ def fused_cautious_adamw_step(
                 HAS_WD=has_wd,
                 BLOCK_N=block_n,
                 num_warps=num_warps,
+                enable_reflect_ftz=False,
             )
             return
 
@@ -10748,6 +10972,7 @@ def fused_cautious_adamw_step(
                 float(eps),
                 BLOCK_N=block_n,
                 num_warps=4,
+                enable_reflect_ftz=False,
             )
             phi_ptr_t = phi_buf
         else:
@@ -10774,6 +10999,7 @@ def fused_cautious_adamw_step(
             HAS_WD=has_wd,
             BLOCK_N=block_n,
             num_warps=4,
+            enable_reflect_ftz=False,
         )
         return
 

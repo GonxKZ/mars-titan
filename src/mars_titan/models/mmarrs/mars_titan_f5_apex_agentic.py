@@ -3092,7 +3092,7 @@ class MarsTitanF5ApexAgentic(nn.Module):
                 context=ctx_t,
                 prev_alpha=pa_prev if isinstance(pa_prev, Tensor) else None,
                 update_balance_bias=bool(self.training and update_persistent_buffers),
-                update_domain_inertia=bool(self.training and update_persistent_buffers),
+                update_domain_inertia=bool(update_persistent_buffers),
                 **ars_kw,
             )
             last_l = dict(loop_outs[-1])

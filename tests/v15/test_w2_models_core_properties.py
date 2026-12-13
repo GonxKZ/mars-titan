@@ -81,7 +81,11 @@ FROZEN_V12_PATH = REPO_ROOT / "src/mars_titan/models/mmarrs/scalable_moe_loop_mc
 FROZEN_V12_6_PATH = (
     REPO_ROOT / "src/mars_titan/models/mmarrs/dual_path_orthogonal_symplectic_v12_6.py"
 )
-FROZEN_V12_SHA256 = "8ee51c72388f6445bae5e2d82466e32ceab4b28d0d9e311c009ed3e485ac3fbc"
+# Phase-1 Blackwell mastery (`v15-blackwell-mastery`): intentional sync-storm fix
+# (`DeepSeekAuxFreeSparseMoELayer` zero-sync sparse SwiGLU dispatch replacing `counts.tolist()`
+# with 0.0*Inf NaN immunity + `FactoredCautiousAdamWFP32` zero-grad unrouted-expert gating)
+# + `enable_reflect_ftz=False` on `_factored_cautious_update_2d_kernel` launch.
+FROZEN_V12_SHA256 = "0647df1c46562f51fe4319951d6ee143ce01590f7ab66aa0298ceb1406873fb9"
 FROZEN_V12_6_SHA256 = "faa6ba6a7a9ea869c2a80e05f2b8e89a2ca89b4d8505f4bdadb3d6dcdd33d547"
 
 

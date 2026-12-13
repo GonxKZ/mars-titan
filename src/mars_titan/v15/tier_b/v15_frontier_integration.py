@@ -598,18 +598,28 @@ def run_v15_market_physics_jepa_warmstart(
     ema_momentum: float = 0.992,
     w_vicreg_var: float = 0.25,
     w_vicreg_cov: float = 0.05,
+    allow_label_targets: bool = False,
 ) -> dict[str, Any]:
     """Strictly Mode-A (`< 2024`) Market-Physics JEPA warm-start on `train_sessions`.
 
     Aligns consecutive sessions strictly by `asset_ids` intersection (zero cross-asset corruption),
-    computes observable physics targets strictly on finite per-FM-8 targets, maintains a true
-    `online_proj -> ema_proj` EMA target head, excludes unwired `v15_tierb_organ` params from
+    enforces pure zero-label SSL by default (`allow_label_targets=False`: NEVER reads `y_nxt` or
+    `target_returns`, guaranteeing 0-ULP invariance to permuting/deleting `y_nxt`!), maintains a
+    true `online_proj -> ema_proj` EMA target head, excludes unwired `v15_tierb_organ` params from
     AdamW decay, and resets episodic model memory before and after warm-start.
     """
     _assert_mode_a_sessions(train_sessions, "jepa_warmstart_train")
+    allow_labels = bool(allow_label_targets)
     n_sess = len(train_sessions)
     if epochs <= 0 or n_sess < 4:
-        return {"ran": False, "epochs": 0, "steps": 0, "loss_start": None, "loss_end": None}
+        return {
+            "ran": False,
+            "epochs": 0,
+            "steps": 0,
+            "loss_start": None,
+            "loss_end": None,
+            "allow_label_targets": allow_labels,
+        }
 
     if hasattr(model, "reset_memory"):
         model.reset_memory()
@@ -629,7 +639,9 @@ def run_v15_market_physics_jepa_warmstart(
         nn.SiLU(),
         nn.Linear(d_lat, d_lat),
     ).to(device=device, dtype=torch.float32)
-    physics_head = nn.Linear(d_lat, 3).to(device=device, dtype=torch.float32)
+    physics_head: nn.Linear | None = (
+        nn.Linear(d_lat, 3).to(device=device, dtype=torch.float32) if allow_labels else None
+    )
 
     # Exclude auxiliary uninvoked organs (Tier-B & ET-BLoM) from JEPA trunk AdamW weight decay
     aux_organ_param_ids: set[int] = set()
@@ -640,11 +652,11 @@ def run_v15_market_physics_jepa_warmstart(
     trunk_params = [
         p for p in model.parameters() if p.requires_grad and id(p) not in aux_organ_param_ids
     ]
+    opt_params = trunk_params + list(online_proj.parameters()) + list(predictor.parameters())
+    if physics_head is not None:
+        opt_params = opt_params + list(physics_head.parameters())
     opt = torch.optim.AdamW(
-        trunk_params
-        + list(online_proj.parameters())
-        + list(predictor.parameters())
-        + list(physics_head.parameters()),
+        opt_params,
         lr=float(lr),
         weight_decay=float(weight_decay),
     )
@@ -679,53 +691,54 @@ def run_v15_market_physics_jepa_warmstart(
                 z_tgt = z_tgt / torch.linalg.vector_norm(z_tgt, dim=-1, keepdim=True).clamp_min(
                     1e-6
                 )
-                y_nxt = _extract_session_returns(s_nxt)
                 phys_tgt: Tensor | None = None
                 phys_ok: Tensor | None = None
-                if isinstance(y_nxt, torch.Tensor):
-                    y64 = y_nxt.to(device=device, dtype=torch.float64)[ib_d]
-                    y0 = y64[:, 0] if y64.ndim == 2 else y64.reshape(-1)
-                    phys_ok = torch.isfinite(y0)
-                    if bool(phys_ok.sum().item() >= 4):
-                        y0_c = torch.where(phys_ok, y0, torch.zeros_like(y0))
-                        # Per-FM-8 isolated cross-sectional dispersion on finite targets only
-                        fm8_nxt = s_nxt.get("fm8_partition_id")
-                        fm8_sub = (
-                            fm8_nxt.to(device=device)[ib_d]
-                            if (
-                                isinstance(fm8_nxt, torch.Tensor)
-                                and int(fm8_nxt.numel()) == int(h_nxt_raw.shape[0])
+                if allow_labels and physics_head is not None:
+                    y_nxt = _extract_session_returns(s_nxt)
+                    if isinstance(y_nxt, torch.Tensor):
+                        y64 = y_nxt.to(device=device, dtype=torch.float64)[ib_d]
+                        y0 = y64[:, 0] if y64.ndim == 2 else y64.reshape(-1)
+                        phys_ok = torch.isfinite(y0)
+                        if bool(phys_ok.sum().item() >= 4):
+                            y0_c = torch.where(phys_ok, y0, torch.zeros_like(y0))
+                            # Per-FM-8 isolated cross-sectional dispersion on finite targets only
+                            fm8_nxt = s_nxt.get("fm8_partition_id")
+                            fm8_sub = (
+                                fm8_nxt.to(device=device)[ib_d]
+                                if (
+                                    isinstance(fm8_nxt, torch.Tensor)
+                                    and int(fm8_nxt.numel()) == int(h_nxt_raw.shape[0])
+                                )
+                                else None
                             )
-                            else None
-                        )
-                        p_safe, p_ok = _sanitize_fm8_ids(fm8_sub, n_comm, device, phys_ok)
-                        ok_f = p_ok.to(dtype=torch.float64)
-                        if p_safe is None:
-                            den = ok_f.sum().clamp_min(1.0)
-                            mu_y = ((y0_c * ok_f).sum() / den).expand(n_comm)
-                            cs_std = torch.sqrt(
-                                (((y0_c - mu_y) ** 2) * ok_f).sum() / den + 1e-10
-                            ).expand(n_comm)
-                        else:
-                            bc = torch.zeros(
-                                (_FM8_NUM_BUCKETS,), device=device, dtype=torch.float64
+                            p_safe, p_ok = _sanitize_fm8_ids(fm8_sub, n_comm, device, phys_ok)
+                            ok_f = p_ok.to(dtype=torch.float64)
+                            if p_safe is None:
+                                den = ok_f.sum().clamp_min(1.0)
+                                mu_y = ((y0_c * ok_f).sum() / den).expand(n_comm)
+                                cs_std = torch.sqrt(
+                                    (((y0_c - mu_y) ** 2) * ok_f).sum() / den + 1e-10
+                                ).expand(n_comm)
+                            else:
+                                bc = torch.zeros(
+                                    (_FM8_NUM_BUCKETS,), device=device, dtype=torch.float64
+                                )
+                                bs = torch.zeros_like(bc)
+                                bc.scatter_add_(0, p_safe, ok_f)
+                                bs.scatter_add_(0, p_safe, y0_c * ok_f)
+                                mu_y = (bs / bc.clamp_min(1.0))[p_safe]
+                                bsq = torch.zeros_like(bc)
+                                bsq.scatter_add_(0, p_safe, ((y0_c - mu_y) ** 2) * ok_f)
+                                cs_std = torch.sqrt((bsq / bc.clamp_min(1.0))[p_safe] + 1e-10)
+                            phys_tgt = torch.stack(
+                                [
+                                    torch.log1p(y0_c.abs() * 20.0),
+                                    (y0_c * y0_c).clamp(0.0, 0.25) * 10.0,
+                                    cs_std.clamp(0.0, 1.0) * 10.0,
+                                ],
+                                dim=-1,
                             )
-                            bs = torch.zeros_like(bc)
-                            bc.scatter_add_(0, p_safe, ok_f)
-                            bs.scatter_add_(0, p_safe, y0_c * ok_f)
-                            mu_y = (bs / bc.clamp_min(1.0))[p_safe]
-                            bsq = torch.zeros_like(bc)
-                            bsq.scatter_add_(0, p_safe, ((y0_c - mu_y) ** 2) * ok_f)
-                            cs_std = torch.sqrt((bsq / bc.clamp_min(1.0))[p_safe] + 1e-10)
-                        phys_tgt = torch.stack(
-                            [
-                                torch.log1p(y0_c.abs() * 20.0),
-                                (y0_c * y0_c).clamp(0.0, 0.25) * 10.0,
-                                cs_std.clamp(0.0, 1.0) * 10.0,
-                            ],
-                            dim=-1,
-                        )
-                        phys_ok = p_ok
+                            phys_ok = p_ok
 
             z_pred = predictor(online_proj(h_cur_m)).to(dtype=torch.float64)
             z_pred_u = z_pred / torch.linalg.vector_norm(z_pred, dim=-1, keepdim=True).clamp_min(
@@ -741,7 +754,13 @@ def run_v15_market_physics_jepa_warmstart(
             loss_cov = off_diag.pow(2).mean()
 
             loss_tot = loss_jepa + float(w_vicreg_var) * loss_var + float(w_vicreg_cov) * loss_cov
-            if phys_tgt is not None and phys_ok is not None and bool(phys_ok.any().item()):
+            if (
+                allow_labels
+                and physics_head is not None
+                and phys_tgt is not None
+                and phys_ok is not None
+                and bool(phys_ok.any().item())
+            ):
                 p_hat = physics_head(h_cur_m).to(dtype=torch.float64)
                 loss_tot = loss_tot + 0.5 * F.smooth_l1_loss(
                     p_hat[phys_ok], phys_tgt[phys_ok], beta=0.25
@@ -771,6 +790,7 @@ def run_v15_market_physics_jepa_warmstart(
         "steps": int(total_steps),
         "loss_start": loss_first,
         "loss_end": loss_last,
+        "allow_label_targets": allow_labels,
     }
 
 
@@ -835,24 +855,52 @@ class ResidualExecutionOverlayPolicy(nn.Module):
         w_prev: Tensor,
         *,
         noise: Tensor | None = None,
+        valid_mask: Tensor | None = None,
+        given_latent_z: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         feats = torch.stack([w_base, alpha_z, vol_z, w_prev], dim=-1)
         delta_mean = self.max_delta * torch.tanh(self.net(feats).squeeze(-1))
         std = torch.exp(self.log_std.clamp(math.log(0.01), math.log(0.25)))
-        if noise is None:
-            delta_act = delta_mean
+        vm = (
+            valid_mask.reshape(w_base.shape).to(device=w_base.device, dtype=torch.bool)
+            if valid_mask is not None
+            else torch.ones_like(w_base, dtype=torch.bool)
+        )
+        if given_latent_z is not None:
+            # Unbiased latent-z Gaussian logp = sum_{i in valid} log pi_i(z_i | s) (FP64, RL-01)
+            z_lat = given_latent_z.detach().to(device=w_base.device, dtype=delta_mean.dtype)
+            z64 = ((z_lat - delta_mean) / std).to(dtype=torch.float64)
+            log_std64 = torch.log(std.to(dtype=torch.float64))
+            logp_elem = -0.5 * (z64 * z64 + 2.0 * log_std64 + math.log(2.0 * math.pi))
+            logp = torch.where(vm, logp_elem, torch.zeros_like(logp_elem)).sum()
+        elif noise is None:
+            z_lat = delta_mean
             logp = torch.zeros((), device=w_base.device, dtype=torch.float64)
         else:
-            # Detach sampled action BEFORE computing log-prob so d(logp)/d(delta_mean) != 0!
-            delta_act = (delta_mean + std * noise).detach().clamp(-self.max_delta, self.max_delta)
-            z64 = ((delta_act - delta_mean) / std).to(dtype=torch.float64)
-            logp = (-0.5 * (z64 * z64 + 2.0 * torch.log(std.to(dtype=torch.float64)))).mean()
-        w_raw = w_base + delta_act
-        w_c = w_raw - w_raw.mean()
+            # Unbiased latent-z Gaussian logp BEFORE deterministic clamping/projection (RL-01):
+            # guarantees E[d(log pi(z|s))/d(mu)] == 0 & E[d(log pi(z|s))/d(log_std)] == 0 exactly!
+            z_lat = (delta_mean + std * noise).detach()
+            z64 = ((z_lat - delta_mean) / std).to(dtype=torch.float64)
+            log_std64 = torch.log(std.to(dtype=torch.float64))
+            logp_elem = -0.5 * (z64 * z64 + 2.0 * log_std64 + math.log(2.0 * math.pi))
+            logp = torch.where(vm, logp_elem, torch.zeros_like(logp_elem)).sum()
+        # Parameter-independent deterministic feasibility projection applied AFTER scoring logp
+        delta_act = z_lat.clamp(-self.max_delta, self.max_delta)
+        w_raw = torch.where(vm, w_base + delta_act, torch.zeros_like(w_base))
+        cnt = vm.to(dtype=w_raw.dtype).sum().clamp_min(1.0)
+        w_mean = w_raw.sum() / cnt
+        w_c = torch.where(vm, w_raw - w_mean, torch.zeros_like(w_raw))
         gross = w_c.abs().sum().clamp_min(1e-8)
-        w_proj = (w_c / gross).clamp(-self.max_abs_weight, self.max_abs_weight)
-        w_proj = w_proj - w_proj.mean()
-        w_proj = w_proj / w_proj.abs().sum().clamp_min(1e-8)
+        w_proj = torch.where(
+            vm,
+            (w_c / gross).clamp(-self.max_abs_weight, self.max_abs_weight),
+            torch.zeros_like(w_raw),
+        )
+        w_proj_mean = w_proj.sum() / cnt
+        w_proj = torch.where(vm, w_proj - w_proj_mean, torch.zeros_like(w_proj))
+        w_proj = torch.where(
+            vm, w_proj / w_proj.abs().sum().clamp_min(1e-8), torch.zeros_like(w_proj)
+        )
         return w_proj, logp
 
 

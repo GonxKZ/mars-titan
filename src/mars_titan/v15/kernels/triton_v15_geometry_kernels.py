@@ -67,6 +67,7 @@ _SO2_MAX_NORM_F32: Any = _C_GEO(2.0**120)
 _GEO_F32_1E_36: Any = _C_GEO(float(struct.unpack("<f", struct.pack("<f", 1e-36))[0]))
 _GEO_F32_1E_4: Any = _C_GEO(float(struct.unpack("<f", struct.pack("<f", 1e-4))[0]))
 _GEO_F32_1E_2: Any = _C_GEO(float(struct.unpack("<f", struct.pack("<f", 1e-2))[0]))
+_GEO_F32_2M40: Any = _C_GEO(float(struct.unpack("<f", struct.pack("<f", 2.0**-40))[0]))
 
 
 def _select_adaptive_deltanet_chunk(
@@ -149,6 +150,30 @@ if _HAS_TRITON:
         return tl.inline_asm_elementwise(
             "mul.rn.f64 $0, $1, $2;", "=d,d,d", [a, b], dtype=tl.float64, is_pure=True, pack=1
         )
+
+    @triton.jit
+    def _geo_f64_sqrt_rn(a):
+        return tl.inline_asm_elementwise(
+            "sqrt.rn.f64 $0, $1;", "=d,d", [a], dtype=tl.float64, is_pure=True, pack=1
+        )
+
+    @triton.jit
+    def _geo_f64_hypot_rn(a, b):
+        """Strict IEEE-754 binary64 hypot via scaled sqrt.rn.f64 (zero rsqrt.approx.ftz.f64!)."""
+        pos_inf64 = tl.full([], float("inf"), dtype=tl.float64)
+        aa = tl.abs(a)
+        bb = tl.abs(b)
+        is_inf = (aa == pos_inf64) | (bb == pos_inf64)
+        is_nan = (a != a) | (b != b)
+        mx = tl.maximum(aa, bb)
+        has = (mx > 0.0) & (~is_inf) & (~is_nan)
+        smx = tl.where(has, mx, 1.0)
+        ra = tl.where(has, aa / smx, 0.0)
+        rb = tl.where(has, bb / smx, 0.0)
+        rad = _geo_f64_sqrt_rn(ra * ra + rb * rb)
+        res = tl.where(has, mx * rad, 0.0)
+        res = tl.where(is_nan, a + b, res)
+        return tl.where(is_inf, pos_inf64, res)
 
     _SO2_FLT_MIN_F64 = tl.constexpr(float.fromhex("0x1.0p-126"))
     _SO2_FLT_MAX_F64 = tl.constexpr(float.fromhex("0x1.fffffep+127"))
@@ -300,7 +325,7 @@ if _HAS_TRITON:
 
                 if NORMALIZE_K:
                     k64 = k_t.to(tl.float64)
-                    norm_k = libdevice.sqrt(tl.sum(k64 * k64, axis=0) + k_eps_f64)
+                    norm_k = _geo_f64_sqrt_rn(tl.sum(k64 * k64, axis=0) + k_eps_f64)
                     k_hat = tl.where(dk_mask, (k64 / norm_k).to(tl.float32), 0.0)
                 else:
                     k_hat = k_t
@@ -314,8 +339,8 @@ if _HAS_TRITON:
                     else:
                         d_t = delta_const_f64
                     e64 = e_t.to(tl.float64)
-                    r_e = libdevice.sqrt(tl.sum(e64 * e64, axis=0))
-                    hyp = libdevice.hypot(r_e, d_t)
+                    r_e = _geo_f64_sqrt_rn(tl.sum(e64 * e64, axis=0))
+                    hyp = _geo_f64_hypot_rn(r_e, d_t)
                     has_hyp = (hyp > 0.0) & (d_t > 0.0)
                     safe_hyp = tl.where(has_hyp, hyp, 1.0)
                     scale_y = tl.where(has_hyp, d_t / safe_hyp, 0.0)
@@ -487,7 +512,7 @@ if _HAS_TRITON:
                 sc_base = sscal_ptr + bh * stride_sc_bh + s * stride_sc_s
                 if NORMALIZE_K:
                     k64 = k_t.to(tl.float64)
-                    norm_k = libdevice.sqrt(tl.sum(k64 * k64, axis=0) + k_eps_f64)
+                    norm_k = _geo_f64_sqrt_rn(tl.sum(k64 * k64, axis=0) + k_eps_f64)
                     k_hat = tl.where(dk_mask, (k64 / norm_k).to(tl.float32), 0.0)
                     tl.store(sc_base + 0, norm_k, eviction_policy="evict_last")
                 else:
@@ -513,8 +538,8 @@ if _HAS_TRITON:
                     else:
                         d_t = delta_const_f64
                     e64 = e_t.to(tl.float64)
-                    r_e = libdevice.sqrt(tl.sum(e64 * e64, axis=0))
-                    hyp = libdevice.hypot(r_e, d_t)
+                    r_e = _geo_f64_sqrt_rn(tl.sum(e64 * e64, axis=0))
+                    hyp = _geo_f64_hypot_rn(r_e, d_t)
                     has_hyp = (hyp > 0.0) & (d_t > 0.0)
                     safe_hyp = tl.where(has_hyp, hyp, 1.0)
                     cos_t = tl.where(has_hyp, d_t / safe_hyp, 0.0)
@@ -1114,7 +1139,7 @@ if _HAS_TRITON:
             nan_f32 = tl.full([], 0x7FC00000, dtype=tl.int32).to(tl.float32, bitcast=True)
             hr64 = h_r.to(tl.float64)
             hi64 = h_i.to(tl.float64)
-            rh64 = libdevice.hypot(hr64, hi64)
+            rh64 = _geo_f64_hypot_rn(hr64, hi64)
             hh64 = h_fin & (rh64 > 0.0)
             srh64 = tl.where(hh64, rh64, 1.0)
             hur64 = tl.where(hh64, hr64 / srh64, 0.0)
@@ -1127,7 +1152,7 @@ if _HAS_TRITON:
                 # Guarded uncontracted .rn.f64 prevents ptxas fma.rn.f64 collinear +/-90 deg flips.
                 det64 = _geo_f64_sub_rn(_geo_f64_mul_rn(di64, hr64), _geo_f64_mul_rn(dr64, hi64))
                 tp64 = tl.where(hh64 & (~pair_bad), det64 / srh64, 0.0)
-                rc64 = libdevice.hypot(rh64, tp64)
+                rc64 = _geo_f64_hypot_rn(rh64, tp64)
                 src64 = tl.where(rc64 > 0.0, rc64, 1.0)
                 rt_h64 = tl.where(hh64, rh64 / src64, 0.0)
                 rt_t64 = tl.where(hh64, tp64 / src64, 0.0)
@@ -1229,45 +1254,45 @@ if _HAS_TRITON:
             rh_c = rs_h * _pow2_f32(e_h - e_c)
             tp_c = tl.where(has_d, tp_s * _pow2_f32(e_d - e_c), 0.0)
             qd_c = tl.where(has_d, qd_s * _pow2_f32(e_d - e_c), 0.0)
-            rc_c = tl.sqrt_rn(_geo_fma_rn(rh_c, rh_c, _geo_mul_rn(tp_c, tp_c)))
+            rc2_c = _geo_fma_rn(rh_c, rh_c, _geo_mul_rn(tp_c, tp_c))
+            rc_c = tl.sqrt_rn(rc2_c)
             safe_rcc = tl.where(has_h & (rc_c > 0.0), rc_c, 1.0)
+            safe_rc2_c = tl.where(has_h & (rc2_c > 0.0), rc2_c, 1.0)
             inv_rcc = tl.div_rn(1.0, safe_rcc)
+            inv_rc2_c = tl.div_rn(1.0, safe_rc2_c)
             ratio_h = tl.where(has_h, rh_c * inv_rcc, 0.0)
             ratio_t = tl.where(has_h, tp_c * inv_rcc, 0.0)
-            q_over_rc = tl.where(has_h, qd_c * inv_rcc, 0.0)
 
             y_ur = _kahan_det2_f32(ratio_h, h_ur, ratio_t, h_ui)
             y_ui = _kahan_det2_f32(ratio_h, h_ui, -ratio_t, h_ur)
-            t_ur = -ratio_t * h_ui
-            t_ui = ratio_t * h_ur
 
-            # Tangent projections on exact dyadically-scaled gs (zero overflow/underflow!)
-            g_dot_y = _kahan_det2_f32(gs_r, y_ur, -gs_i, y_ui)
-            u_r = _geo_fma_rn(-g_dot_y, y_ur, gs_r)
-            u_i = _geo_fma_rn(-g_dot_y, y_ui, gs_i)
-            u_dot_h = _kahan_det2_f32(u_r, h_ur, -u_i, h_ui)
-            pu_r = _geo_fma_rn(-u_dot_h, h_ur, u_r)
-            pu_i = _geo_fma_rn(-u_dot_h, h_ui, u_i)
+            # SO2-01 Exact 2D Polar/Tangential VJP (zero subtractive `pu = u - (u.h)h` cancellation)
+            # + Kahan 2-FMA `g_tang` (nearly-radial `g || y` guard).
+            g_tang_s = _kahan_det2_f32(gs_i, y_ur, gs_r, y_ui)
+            g_rad_s = _kahan_det2_f32(gs_r, y_ur, -gs_i, y_ui)
+            num_c = _geo_fma_rn(-rh_c, qd_c, rc2_c)
+            scalar_cancel = (
+                has_h
+                & has_d
+                & (tl.abs(num_c) < _GEO_F32_1E_2 * (rc2_c + tl.abs(_geo_mul_rn(rh_c, qd_c))))
+            )
 
             if PRESERVE_RADIUS:
                 sg = _pow2_f32(e_g)
-                gh_s_r = g_dot_y * h_ur + ratio_h * u_r - u_dot_h * t_ur - q_over_rc * pu_r
-                gh_s_i = g_dot_y * h_ui + ratio_h * u_i - u_dot_h * t_ui - q_over_rc * pu_i
-                gh_nz_r = gh_s_r * sg
-                gh_nz_i = gh_s_i * sg
-                gd_r = tl.where(has_h & has_g, (ratio_h * pu_r) * sg, 0.0)
-                gd_i = tl.where(has_h & has_g, (ratio_h * pu_i) * sg, 0.0)
+                c_d = (g_tang_s * _geo_mul_rn(ratio_h, ratio_h)) * sg
+                c_u = _geo_fma_rn(-g_tang_s, _geo_mul_rn(ratio_h, ratio_t), g_rad_s) * sg
+                c_t = (g_tang_s * (num_c * inv_rc2_c)) * sg
             else:
                 s_g_over_c = _pow2_f32(e_g - e_c)
                 s_g_over_h = _pow2_f32(e_g - e_h)
-                gh_nz_r = (u_r * inv_rcc) * s_g_over_c - (
-                    (u_dot_h * inv_rsh) * t_ur + (q_over_rc * inv_rsh) * pu_r
-                ) * s_g_over_h
-                gh_nz_i = (u_i * inv_rcc) * s_g_over_c - (
-                    (u_dot_h * inv_rsh) * t_ui + (q_over_rc * inv_rsh) * pu_i
-                ) * s_g_over_h
-                gd_r = tl.where(has_h & has_g, (pu_r * inv_rcc) * s_g_over_c, 0.0)
-                gd_i = tl.where(has_h & has_g, (pu_i * inv_rcc) * s_g_over_c, 0.0)
+                c_d = (g_tang_s * (ratio_h * inv_rcc)) * s_g_over_c
+                c_u = (-g_tang_s * (ratio_t * inv_rcc)) * s_g_over_c
+                c_t = (g_tang_s * ((num_c * inv_rc2_c) * inv_rsh)) * s_g_over_h
+
+            gh_nz_r = _kahan_det2_f32(c_u, h_ur, c_t, h_ui)
+            gh_nz_i = _kahan_det2_f32(c_u, h_ui, -c_t, h_ur)
+            gd_r = tl.where(has_h & has_g, -c_d * h_ui, 0.0)
+            gd_i = tl.where(has_h & has_g, c_d * h_ur, 0.0)
 
             gh_r = tl.where(has_h, tl.where(has_g, gh_nz_r, 0.0), tl.where(has_d, 0.0, g_r))
             gh_i = tl.where(has_h, tl.where(has_g, gh_nz_i, 0.0), tl.where(has_d, 0.0, g_i))
@@ -1279,8 +1304,8 @@ if _HAS_TRITON:
                     | (has_d & ((mx_d < _SO2_MIN_NORM_F32) | (mx_d > _SO2_MAX_NORM_F32)))
                     | (has_h & has_d & (tl.abs(e_d - e_h) > 90))
                     | ((not PRESERVE_RADIUS) & has_h & has_g & (tl.abs(e_g - e_c) > 90))
-                    | (has_h & has_d & (mx_d > 16.0 * mx_h) & (tl.abs(tp_s) < _GEO_F32_1E_2))
-                    | (has_h & has_d & (mx_d > 64.0 * mx_h))
+                    | (has_h & has_d & (rc_c < _GEO_F32_2M40))
+                    | scalar_cancel
                 )
             )
         else:
@@ -1292,12 +1317,11 @@ if _HAS_TRITON:
                 gh_r = g_r
                 gh_i = g_i
             else:
-                g_dot_y = _kahan_det2_f32(gs_r, h_ur, -gs_i, h_ui)
-                u_r = _geo_fma_rn(-g_dot_y, h_ur, gs_r)
-                u_i = _geo_fma_rn(-g_dot_y, h_ui, gs_i)
+                g_tang_s = _kahan_det2_f32(gs_i, h_ur, gs_r, h_ui)
                 s_g_over_h = _pow2_f32(e_g - e_h)
-                gh_r = tl.where(has_h, tl.where(has_g, (u_r * inv_rsh) * s_g_over_h, 0.0), g_r)
-                gh_i = tl.where(has_h, tl.where(has_g, (u_i * inv_rsh) * s_g_over_h, 0.0), g_i)
+                c_t = (g_tang_s * inv_rsh) * s_g_over_h
+                gh_r = tl.where(has_h, tl.where(has_g, -c_t * h_ui, 0.0), g_r)
+                gh_i = tl.where(has_h, tl.where(has_g, c_t * h_ur, 0.0), g_i)
 
         if tl.sum(need_f64.to(tl.int32), axis=0) > 0:
             nan_f32 = tl.full([], 0x7FC00000, dtype=tl.int32).to(tl.float32, bitcast=True)
@@ -1307,7 +1331,7 @@ if _HAS_TRITON:
             hi64 = h_i.to(tl.float64)
             gr64 = g_r.to(tl.float64)
             gi64 = g_i.to(tl.float64)
-            rh64 = libdevice.hypot(hr64, hi64)
+            rh64 = _geo_f64_hypot_rn(hr64, hi64)
             hh64 = hg_fin & (rh64 > 0.0)
             sub_h = hh64 & (rh64 < flt_min64)
             srh64 = tl.where(hh64, rh64, 1.0)
@@ -1324,43 +1348,34 @@ if _HAS_TRITON:
                 dot64 = _geo_f64_add_rn(_geo_f64_mul_rn(dr64, hr64), _geo_f64_mul_rn(di64, hi64))
                 tp64 = tl.where(hh64 & (~pair_bad), det64 / srh64, 0.0)
                 qd64 = tl.where(hh64 & (~pair_bad), dot64 / srh64, 0.0)
-                rc64 = libdevice.hypot(rh64, tp64)
+                rc64 = _geo_f64_hypot_rn(rh64, tp64)
                 src64 = tl.where(rc64 > 0.0, rc64, 1.0)
                 src64_bwd = tl.where(rc64 > 0.0, tl.maximum(rc64, flt_min64), 1.0)
                 rt_h64 = tl.where(hh64, rh64 / src64, 0.0)
                 rt_t64 = tl.where(hh64, tp64 / src64, 0.0)
                 yur64 = rt_h64 * hur64 - rt_t64 * hui64
                 yui64 = rt_h64 * hui64 + rt_t64 * hur64
-                tur64 = -rt_t64 * hui64
-                tui64 = rt_t64 * hur64
-                gdy64 = gr64 * yur64 + gi64 * yui64
-                is_col = tp64 == 0.0
-                g_det64 = _geo_f64_sub_rn(_geo_f64_mul_rn(gi64, hr64), _geo_f64_mul_rn(gr64, hi64))
-                g_cross_h = tl.where(hh64 & (~pair_bad), g_det64 / srh64, 0.0)
-                ur64 = tl.where(is_col, -g_cross_h * hui64, gr64 - gdy64 * yur64)
-                ui64 = tl.where(is_col, g_cross_h * hur64, gi64 - gdy64 * yui64)
-                udh64 = tl.where(is_col, 0.0, ur64 * hur64 + ui64 * hui64)
-                pur64 = tl.where(is_col, ur64, ur64 - udh64 * hur64)
-                pui64 = tl.where(is_col, ui64, ui64 - udh64 * hui64)
-                qorc64 = tl.where(hh64, qd64 / src64, 0.0)
+                gtang64 = _geo_f64_sub_rn(
+                    _geo_f64_mul_rn(gi64, yur64), _geo_f64_mul_rn(gr64, yui64)
+                )
+                grad64 = _geo_f64_add_rn(
+                    _geo_f64_mul_rn(gr64, yur64), _geo_f64_mul_rn(gi64, yui64)
+                )
+                rc2_64 = _geo_f64_add_rn(_geo_f64_mul_rn(rh64, rh64), _geo_f64_mul_rn(tp64, tp64))
+                num64 = _geo_f64_sub_rn(rc2_64, _geo_f64_mul_rn(rh64, qd64))
+                src2_64 = tl.where(rc2_64 > 0.0, rc2_64, 1.0)
                 if PRESERVE_RADIUS:
-                    ghnz_r = gdy64 * hur64 + rt_h64 * ur64 - udh64 * tur64 - qorc64 * pur64
-                    ghnz_i = gdy64 * hui64 + rt_h64 * ui64 - udh64 * tui64 - qorc64 * pui64
-                    gdr64 = tl.where(hh64, rt_h64 * pur64, 0.0)
-                    gdi64 = tl.where(hh64, rt_h64 * pui64, 0.0)
+                    cd64 = gtang64 * (rt_h64 * rt_h64)
+                    cu64 = grad64 - gtang64 * (rt_h64 * rt_t64)
+                    ct64 = gtang64 * (num64 / src2_64)
                 else:
-                    ghnz_r = (
-                        ur64 / src64_bwd
-                        - (udh64 / srh64_bwd) * tur64
-                        - (qorc64 / srh64_bwd) * pur64
-                    )
-                    ghnz_i = (
-                        ui64 / src64_bwd
-                        - (udh64 / srh64_bwd) * tui64
-                        - (qorc64 / srh64_bwd) * pui64
-                    )
-                    gdr64 = tl.where(hh64, pur64 / src64_bwd, 0.0)
-                    gdi64 = tl.where(hh64, pui64 / src64_bwd, 0.0)
+                    cd64 = gtang64 * (rt_h64 / src64_bwd)
+                    cu64 = -gtang64 * (rt_t64 / src64_bwd)
+                    ct64 = gtang64 * ((num64 / src2_64) / srh64_bwd)
+                ghnz_r = cu64 * hur64 - ct64 * hui64
+                ghnz_i = cu64 * hui64 + ct64 * hur64
+                gdr64 = tl.where(hh64, -cd64 * hui64, 0.0)
+                gdi64 = tl.where(hh64, cd64 * hur64, 0.0)
                 ghnz_r = tl.where(
                     sub_h, tl.minimum(tl.maximum(ghnz_r, -flt_max64), flt_max64), ghnz_r
                 )

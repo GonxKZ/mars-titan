@@ -1,1 +1,23 @@
-{"generated_at": "2026-09-18T21:13:27.747001Z", "models": [{"id": "B0", "kind": "baseline", "name": "Residual cero y media histórica"}, {"id": "B1", "kind": "baseline", "name": "Ridge con variables históricas"}, {"id": "B2", "kind": "baseline", "name": "Boosting tabular compacto"}, {"id": "B3", "kind": "baseline", "name": "GRU compacta"}, {"id": "B6", "kind": "baseline", "name": "Memoria asociativa con regla delta"}, {"id": "M0", "kind": "ablation", "name": "Codificador sin memoria"}, {"id": "M1", "kind": "ablation", "name": "Memoria global y escritura uniforme"}, {"id": "M2", "kind": "ablation", "name": "Escritura por error maduro"}, {"id": "M3", "kind": "candidate", "name": "Sorpresa, régimen e incertidumbre"}], "notes": [], "poll_interval_seconds": 60, "project": "MARS-TITAN", "runs": [], "schema_version": 1, "source_status": "no_runs_registered", "stale_after_seconds": 180}
+{
+  "generated_at": "2026-12-13T07:30:00Z",
+  "models": [
+    {"id": "F1", "kind": "candidate", "name": "F1 · Titans MAC y Memoria 3-Niveles"},
+    {"id": "F2", "kind": "candidate", "name": "F2 · Holonic SO(2) Real e Hipergrafo FHRR"},
+    {"id": "F3", "kind": "candidate", "name": "F3 · Looped Transformer, DCA y CKS-MoE"},
+    {"id": "F4", "kind": "candidate", "name": "F4 · Núcleo Cognitivo y Arsenal de Herramientas"},
+    {"id": "F5", "kind": "candidate", "name": "F5 · Tabular CAT-TabM y Ejecución Agentic"},
+    {"id": "B0", "kind": "baseline", "name": "B0 · Residual cero / Cash"},
+    {"id": "B1", "kind": "baseline", "name": "B1 · Ridge lineal PIT (FP32 estricto)"},
+    {"id": "B2", "kind": "baseline", "name": "B2 · GBDT compacto PIT (FP32 estricto)"}
+  ],
+  "notes": [
+    "Estado V15 Fase 0/1 (2b3e3102): 0 campañas definitivas sobre DS1/DS2 completos ejecutadas aún.",
+    "Periodo Mode B (>= 2024-01-01T00:00:00Z) permanece 100 % sellado."
+  ],
+  "poll_interval_seconds": 60,
+  "project": "MARS-TITAN V15",
+  "runs": [],
+  "schema_version": 1,
+  "source_status": "no_runs_registered",
+  "stale_after_seconds": 180
+}

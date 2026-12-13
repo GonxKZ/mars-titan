@@ -147,6 +147,7 @@ FAMILY_REGISTRY: dict[str, FamilySpec] = {
             "titans_original",
             "titans",
             "titans_lmm",
+            "mars_titan_3mem",
             "3mem_m8",
             "3mem_m8_apex_synthesis",
         ),
@@ -278,6 +279,11 @@ for _fid, _spec in FAMILY_REGISTRY.items():
     _FAMILY_ALIAS_INDEX[_fid.lower()] = _fid
     for _alias in _spec.aliases:
         _FAMILY_ALIAS_INDEX[_alias.lower()] = _fid
+# Canonical 5-family meta-ensemble aliases (resolved to F5 trunk; F6 remains strictly rejected).
+_FAMILY_ALIAS_INDEX["apex_agentic"] = "F5"
+_FAMILY_ALIAS_INDEX["omni_5fam"] = "F5"
+_FAMILY_ALIAS_INDEX["omni_5fam_apex"] = "F5"
+_FAMILY_ALIAS_INDEX["mars_titan_omni_5fam_apex"] = "F5"
 
 
 def resolve_family_id(family: str) -> str:

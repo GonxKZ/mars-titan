@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,12 +17,17 @@ import {
   BITEMPORAL_DATASETS,
   HARDWARE_MATRIX,
   WAVE4_BENCHMARKS,
+  PHASE0_RTX5050_BASELINE,
+  CANONICAL_45_METRICS_GROUPS,
+  ROBUSTNESS_9_PROTOCOLS,
+  EXTERNAL_SOTA_BASELINES,
   evaluateMemoryConfiguration,
   getFamily,
   getDataset,
   getHardware,
   getStackNode,
 } from "../atlas.mjs";
+import { wrapSvgLines } from "../view-method.mjs";
 
 const SITE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -38,9 +44,12 @@ test("estado científico V15 declara honestamente 0 campañas completas DS1/DS2 
   assert.equal(SCIENTIFIC_STATUS.closedCounterexamplesCount, 7);
   assert.equal(SCIENTIFIC_STATUS.trackedLegacySeamCounterexamplesCount, 3);
   assert.equal(SCIENTIFIC_STATUS.auditedCounterexamplesTotal, 10);
-  assert.equal(SCIENTIFIC_STATUS.v15TestSuitesCount, 64);
+  assert.equal(SCIENTIFIC_STATUS.v15TestSuitesCount, 65);
   assert.equal(SCIENTIFIC_STATUS.v15TestsCount, 2890);
   assert.equal(SCIENTIFIC_STATUS.v15HypothesisPropertiesCount, 1005);
+  assert.equal(SCIENTIFIC_STATUS.phase0Commit, "2b3e3102");
+  assert.equal(SCIENTIFIC_STATUS.canonicalMetricsCount, 45);
+  assert.equal(SCIENTIFIC_STATUS.robustnessProtocolsCount, 9);
 });
 
 test("registro canónico del atlas contiene exactamente F1..F5 y reserva RL Etapa 4 a F5", () => {
@@ -84,10 +93,11 @@ test("pila interactiva V15 Wave-1..4 tiene 9 nodos clicables con pruebas ANTES/D
   assert.equal(getStackNode("inexistente").id, "ds-pit");
 });
 
-test("explorador Blackwell 500M/1B/4B bloquea fail-closed offload en DGX GB10 y desbloquea 4B en 1x RTX 6000", () => {
+test("explorador Blackwell 500M/1B/4B bloquea fail-closed offload en DGX GB10, marca OOM en RTX 5050 y valida G4/B200", () => {
   assert.equal(BLACKWELL_SCALES.length, 3);
   assert.equal(BLACKWELL_MODES.length, 3);
-  assert.equal(BLACKWELL_HARDWARE.length, 4);
+  assert.equal(BLACKWELL_HARDWARE.length, 5);
+  assert.equal(BLACKWELL_HARDWARE.some(h => /h100|sm_90/i.test(`${h.id} ${h.arch} ${h.label}`)), false);
 
   // DGX GB10 unificada + Discrete BEMA Offload -> FORBIDDEN fail-closed!
   const gb10Offload = evaluateMemoryConfiguration({
@@ -130,15 +140,26 @@ test("explorador Blackwell 500M/1B/4B bloquea fail-closed offload en DGX GB10 y 
   assert.equal(rtx2x.status, "GO");
   assert.equal(rtx2x.isSharded2x, true);
 
-  // H100 80G + 4B Discrete BEMA Offload -> TIGHT_GO (GO con mom=0 <= 72 GiB)
-  const h100 = evaluateMemoryConfiguration({
+  // RTX 5050 Laptop 8 GiB + 500M/1B/4B -> OOM (laboratorio local D=128..512)
+  for (const scale of ["500M", "1B", "4B"]) {
+    const lab5050 = evaluateMemoryConfiguration({
+      scale,
+      family: "F1",
+      hardware: "rtx5050-8g",
+      mode: "discrete_offload_20b",
+    });
+    assert.equal(lab5050.status, "OOM", `RTX 5050 8 GiB debe reportar OOM para ${scale}`);
+  }
+
+  // HGX B200 180 GiB (sm_100) + 4B On-GPU 28 B/p -> GO sin offload
+  const b200 = evaluateMemoryConfiguration({
     scale: "4B",
     family: "F1",
-    hardware: "h100-80g",
-    mode: "discrete_offload_20b",
+    hardware: "b200-180g",
+    mode: "on_gpu_bema_28b",
   });
-  assert.equal(h100.status, "TIGHT_GO");
-  assert.ok(h100.gpuPeakMom0Gib <= 72.0);
+  assert.equal(b200.status, "GO");
+  assert.ok(b200.gpuPeakGib <= 165.0);
 });
 
 test("tablas de mediciones reales en DGX cubren 5 familias, 500M/1B/4B, SFT y RL", () => {
@@ -149,11 +170,76 @@ test("tablas de mediciones reales en DGX cubren 5 familias, 500M/1B/4B, SFT y RL
   assert.equal(WAVE4_BENCHMARKS.unresolvedNotes.length, 4);
 });
 
-test("matriz bare-metal cubre G4 EPYC sm_120, DGX Grace sm_121 y Hopper H100 sm_90", () => {
-  assert.equal(HARDWARE_MATRIX.length, 3);
+test("matriz bare-metal cubre exclusivamente perfiles NVIDIA Blackwell (RTX PRO 6000, RTX 5050, B200, DGX GB10)", () => {
+  assert.equal(HARDWARE_MATRIX.length, 4);
   assert.ok(getHardware("g4-epyc-rtx6000").gpuArch.includes("sm_120"));
+  assert.ok(getHardware("lab-rtx5050-8g").gpuArch.includes("sm_120"));
+  assert.ok(getHardware("a4-hgx-b200").gpuArch.includes("sm_100"));
   assert.ok(getHardware("dgx-grace-gb10").gpuArch.includes("sm_121"));
-  assert.ok(getHardware("hopper-h100").gpuArch.includes("sm_90"));
+  assert.equal(HARDWARE_MATRIX.some(h => /h100|sm_90/i.test(`${h.id} ${h.gpuArch} ${h.title}`)), false);
+});
+
+test("Fase 0 RTX 5050, reconciliación 45 métricas (31+8+6), 9 protocolos y SOTA Mode B están completos", () => {
+  assert.equal(PHASE0_RTX5050_BASELINE.commit, "2b3e3102");
+  assert.equal(PHASE0_RTX5050_BASELINE.sequentialFamilies.length, 5);
+  assert.equal(PHASE0_RTX5050_BASELINE.microBenchmarks.length, 5);
+
+  const totalMetrics = CANONICAL_45_METRICS_GROUPS.reduce((acc, g) => acc + g.count, 0);
+  assert.equal(totalMetrics, 45);
+  assert.deepEqual(CANONICAL_45_METRICS_GROUPS.map(g => g.count), [31, 8, 6]);
+  assert.equal(ROBUSTNESS_9_PROTOCOLS.length, 9);
+
+  const kronos = EXTERNAL_SOTA_BASELINES.find(row => row.paper === "Kronos");
+  assert.ok(kronos);
+  assert.equal(kronos.tone, "contaminated");
+  assert.match(kronos.comparability, /CONTAMINADO/i);
+  assert.ok(EXTERNAL_SOTA_BASELINES.some(row => row.paper === "FinTSB" && row.tone === "verified"));
+});
+
+test("wrapSvgLines envuelve texto por frontera de palabra sin truncar a mitad de término", () => {
+  const lines = wrapSvgLines("Contracción exacta de Lyapunov 0,950000", 22, 2);
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0], "Contracción exacta de");
+  assert.ok(lines[1].length <= 22);
+});
+
+test("publish_manifest.json valida SHA-256 y tamaño de los activos públicos en site/", () => {
+  const manifestPath = path.join(SITE_DIR, "data", "publish_manifest.json");
+  assert.ok(fs.existsSync(manifestPath), "site/data/publish_manifest.json debe existir");
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  assert.ok(Array.isArray(manifest.files) && manifest.files.length >= 10);
+  for (const entry of manifest.files) {
+    const filePath = path.join(SITE_DIR, entry.path);
+    assert.ok(fs.existsSync(filePath), `falta archivo publicado ${entry.path}`);
+    const raw = fs.readFileSync(filePath);
+    assert.equal(raw.byteLength, entry.bytes, `tamaño distinto en ${entry.path}`);
+    const sha = createHash("sha256").update(raw).digest("hex");
+    assert.equal(sha, entry.sha256, `SHA-256 distinto en ${entry.path}`);
+  }
+});
+
+test("site/ mantiene política Blackwell-only (0 H100/H1000/sm_90), 0 Colab, 0 #448 y 0 innerHTML", () => {
+  const checkedFiles = [
+    "index.html",
+    "atlas.mjs",
+    "view-method.mjs",
+    "view-research.mjs",
+    "README.md",
+    path.join("data", "observatory.json"),
+    path.join("data", "research_memories.json"),
+  ];
+  for (const rel of checkedFiles) {
+    const txt = fs.readFileSync(path.join(SITE_DIR, rel), "utf8");
+    assert.equal(/\b(?:h1000|h100|sm_90)\b/i.test(txt), false, `${rel} no debe referenciar Hopper H100/H1000/sm_90`);
+    assert.equal(/\bcolab\b/i.test(txt), false, `${rel} no debe incluir flujo operativo Colab`);
+    assert.equal(/issues\/448|\b#448\b/.test(txt), false, `${rel} no debe mantener referencias heredadas a #448`);
+  }
+  for (const fname of fs.readdirSync(SITE_DIR)) {
+    if (!fname.endsWith(".mjs") && !fname.endsWith(".js")) continue;
+    const raw = fs.readFileSync(path.join(SITE_DIR, fname), "utf8");
+    const stripped = raw.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+    assert.equal(/\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/.test(stripped), false, `${fname} no debe usar innerHTML`);
+  }
 });
 
 test("index.html mantiene CSP estricta 'self', cero estilos inline y las 8 pestañas en orden", () => {
@@ -180,6 +266,8 @@ test("index.html mantiene CSP estricta 'self', cero estilos inline y las 8 pesta
   assert.ok(html.includes('id="atlas-family-tabs"'));
   assert.ok(html.includes('id="atlas-dataset-tabs"'));
   assert.ok(html.includes('id="atlas-hw-tabs"'));
+  assert.ok(html.includes('id="atlas-evidence-tabs"'));
+  assert.ok(html.includes('id="atlas-evidence-panel"'));
   assert.ok(html.includes('id="flow-diagram"'));
   assert.ok(html.includes('id="flow-token"'));
   assert.ok(html.includes('id="flow-play"'));

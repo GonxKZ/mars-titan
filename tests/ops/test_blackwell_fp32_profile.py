@@ -230,11 +230,18 @@ def test_apply_strict_fp32_profile_and_context_restoration(
         assert os.environ["MKL_NUM_THREADS"] == "2"
         assert os.environ["MMARRS_VRAM_FRACTION"] == "0.450"
 
-        # Scoped tf32 context must temporarily flip flags and restore fp32_strict on exit
-        with blackwell_precision_context("tf32", device="cpu"):
-            assert torch.get_float32_matmul_precision() == "high"
+        # Phase 1 G05: live reduced-precision doors (tf32/bf16) MUST fail closed;
+        # fp32_strict context preserves strict IEEE-754 knobs and restores prior flags on exit.
+        with pytest.raises(ValueError, match="Strict IEEE-754 FP32"):
+            with blackwell_precision_context("tf32", device="cpu"):
+                pass
+        with pytest.raises(ValueError, match="Strict IEEE-754 FP32"):
+            with blackwell_precision_context("bf16", device="cpu"):
+                pass
+        with blackwell_precision_context("fp32_strict", device="cpu"):
+            assert torch.get_float32_matmul_precision() == "highest"
             if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
-                assert torch.backends.cuda.matmul.allow_tf32 is True
+                assert torch.backends.cuda.matmul.allow_tf32 is False
         assert torch.get_float32_matmul_precision() == "highest"
         if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
             assert torch.backends.cuda.matmul.allow_tf32 is False
@@ -316,7 +323,7 @@ def test_precision_comparison_and_module_fwd_bwd_parity_zero_sync() -> None:
             lin,
             x,
             device="cpu",
-            precisions=("fp32_strict", "tf32", "bf16"),
+            precisions=("fp32_strict",),
             max_abs_tol=1e-5,
             rel_l2_tol=1e-4,
         )
@@ -325,9 +332,10 @@ def test_precision_comparison_and_module_fwd_bwd_parity_zero_sync() -> None:
 
     assert bool(comp["fp32_strict"]["passed"].item()) is True
     assert float(comp["fp32_strict"]["max_abs_err"].item()) == 0.0
-    assert int(comp["bf16"]["nan_count"].item()) == 0
-    # BF16 downcast on linear MLP shows genuine quantization drift vs strict FP32
-    assert float(comp["bf16"]["max_abs_err"].item()) > 1e-4
+    # Phase 1 G05: live tf32 / bf16 execution doors must reject fail-closed
+    for forbidden_mode in ("tf32", "bf16"):
+        with pytest.raises(ValueError, match="Strict IEEE-754 FP32"):
+            run_precision_comparison(lin, x, device="cpu", precisions=(forbidden_mode,))
 
     assert bool(fb_rep["passed"].item()) is True
     assert float(fb_rep["fwd_max_abs_err"].item()) == 0.0

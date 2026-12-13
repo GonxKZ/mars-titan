@@ -1,0 +1,183 @@
+{
+  "schema_version": 1,
+  "project": "MARS-TITAN V15",
+  "generator": "scripts/build_research_memories_site_data.py",
+  "files_count": 35,
+  "files": [
+    {
+      "path": "app.js",
+      "bytes": 30401,
+      "sha256": "b95d21016066e010b2f76a024f26abf1d66557008ed014ecd957af2530697d4a"
+    },
+    {
+      "path": "atlas.mjs",
+      "bytes": 60798,
+      "sha256": "0296de33b1c4694c5923b903b1c52b2da694287ca6a4e89309a3547a9bd727d2"
+    },
+    {
+      "path": "charts.mjs",
+      "bytes": 37166,
+      "sha256": "909979f3c21483ef7332cc88a7c2c98b8d5cb2028acf335338a1cb4d3f610306"
+    },
+    {
+      "path": "data/observatory.json",
+      "bytes": 1144,
+      "sha256": "4a07a4b81b93a759b7dec0b1bb80173ea8b9fe85f5db19c41a7f9f50eedab60a"
+    },
+    {
+      "path": "data/research_memories.json",
+      "bytes": 175404,
+      "sha256": "7565920d01b712ad7b7850a817bbc8121670d5af1c61c52e3ae036c2534c9ad2"
+    },
+    {
+      "path": "decimate.mjs",
+      "bytes": 3848,
+      "sha256": "00c903683dea25eace4c3ffc73645133dcdf162ce6a9ea6e9c8dbad0886a46e2"
+    },
+    {
+      "path": "drawer.mjs",
+      "bytes": 12016,
+      "sha256": "e5e729cb6cf28af1a305bd2c874f48731dd11a3cb44a790b24a0e0167c3ecb8f"
+    },
+    {
+      "path": "fonts/atkinson-hyperlegible-mono-latin-wght-normal.woff2",
+      "bytes": 17752,
+      "sha256": "2706b1ee4f452e744ea91f7e4908cbde9c5d35521bf5ffffc71a382a2de89613"
+    },
+    {
+      "path": "fonts/atkinson-hyperlegible-next-latin-wght-normal.woff2",
+      "bytes": 33996,
+      "sha256": "18b2a1a39a2fa298b0ba5390aca68462669826c90925656f1c1f6796e0e1bbaf"
+    },
+    {
+      "path": "fonts/newsreader-latin-opsz-normal.woff2",
+      "bytes": 132000,
+      "sha256": "6e4f2958c3a7c4a80acde4e5a679abe7e01bc1e30b92be3c7a8b696ef401d101"
+    },
+    {
+      "path": "fonts/ofl-atkinson-hyperlegible-mono.txt",
+      "bytes": 4609,
+      "sha256": "05327050630a640eb824c8fcb7de8b2e605600d8863e4f531ca7c348239916c6"
+    },
+    {
+      "path": "fonts/ofl-atkinson-hyperlegible-next.txt",
+      "bytes": 4599,
+      "sha256": "474a034e99845062f661855caaa505880d0e9009deddc2727a92795eab374955"
+    },
+    {
+      "path": "fonts/ofl-newsreader.txt",
+      "bytes": 4520,
+      "sha256": "26028ec4e13b650065fa525a09532176f8a668b76ff849ea01c564a7480f91e7"
+    },
+    {
+      "path": "format.mjs",
+      "bytes": 3452,
+      "sha256": "ada138cde21d9fffef5311fbdfa305b8616eb9140aaed0bc51343ec387610ca1"
+    },
+    {
+      "path": "index.html",
+      "bytes": 47717,
+      "sha256": "4cb0db082a19e26c204134701ab7a1c51043aa77dae8473d4ba500edbbf17141"
+    },
+    {
+      "path": "model.mjs",
+      "bytes": 16784,
+      "sha256": "afda86552f13e9ffc4e0935ade6d69e263cc2db89274089ca1a1bcf72b969f03"
+    },
+    {
+      "path": "physics.mjs",
+      "bytes": 18748,
+      "sha256": "4eeaf0c520eee82fe4f9d1705e120dec9288b74d99b6399106be0356a6097f3e"
+    },
+    {
+      "path": "scheduler.mjs",
+      "bytes": 1901,
+      "sha256": "97318cda8638fb590e077de9182cf91319c6b9e245a308bd25e258c313fa6aaa"
+    },
+    {
+      "path": "sources.mjs",
+      "bytes": 7045,
+      "sha256": "5dade033a58e4d42e333a6f12accdd4044dcb466ebb1bd3274536007caabd186"
+    },
+    {
+      "path": "state.mjs",
+      "bytes": 25509,
+      "sha256": "3e4e672b2ac18632af7c9f7bc4e3017af63329d15f8c4cee9b3b142cbd8bf6d7"
+    },
+    {
+      "path": "styles.css",
+      "bytes": 53882,
+      "sha256": "fa01400696ced98c54508e634da2b11a4ae4a9de398eeb526580f8e563eb2121"
+    },
+    {
+      "path": "traces.mjs",
+      "bytes": 7141,
+      "sha256": "d5fa78ea1ce0c95ed52bb55a7da651df3768d69e75a6b73e0df961b601a91a7f"
+    },
+    {
+      "path": "ui.mjs",
+      "bytes": 3777,
+      "sha256": "7dc32542b903a7b701d1b4de2412993c32f140583f0041a6677f2ad2a7cb3150"
+    },
+    {
+      "path": "urlstate.mjs",
+      "bytes": 3475,
+      "sha256": "39b807fddf5447935fd38353ba9e070af35e91173a3f4a9fcdc029c642e7c8d5"
+    },
+    {
+      "path": "vendor/uplot/LICENSE",
+      "bytes": 1078,
+      "sha256": "8f989229699b4fe2f1a0432d0e9edc338a8a911e250e2d1b01ecd770a5f5b1bd"
+    },
+    {
+      "path": "vendor/uplot/uPlot.iife.min.js",
+      "bytes": 51081,
+      "sha256": "19c8d4c6ad88929a79f4ae49d6f7161566dfd0ba3d15cc495e974f787eb78f1f"
+    },
+    {
+      "path": "vendor/uplot/uPlot.min.css",
+      "bytes": 1857,
+      "sha256": "df630c6a8d6f8eeaff264b50f73ce5b114f646ffd9a0bb74f049b0a00135fa04"
+    },
+    {
+      "path": "view-campaign.mjs",
+      "bytes": 23320,
+      "sha256": "e569a517456fa7b2070f84696d30d4120cbe47843dcc132d2db104868e88663d"
+    },
+    {
+      "path": "view-curves.mjs",
+      "bytes": 7715,
+      "sha256": "e226692e8a0b997713ed032b21fc89bd7f8fbd4dc744acc5713d0fcaf46b517f"
+    },
+    {
+      "path": "view-method.mjs",
+      "bytes": 42544,
+      "sha256": "d1f8b7cdfcac046bf28f93bb1630816972a44ffff5e84ff70d7a115c05e3a1c9"
+    },
+    {
+      "path": "view-policies.mjs",
+      "bytes": 4485,
+      "sha256": "553fdd65647c860e6f46100a8e4d025b3242bbf436afa363631b995f22c1de76"
+    },
+    {
+      "path": "view-records.mjs",
+      "bytes": 8079,
+      "sha256": "5bd49b5ca08a0183987e65f8623b08ec626e792fed57cfcb54250bc957658e2e"
+    },
+    {
+      "path": "view-research.mjs",
+      "bytes": 40834,
+      "sha256": "a9d15d9f32e3c829a493c29f7561adc57ec49f9c20cc4f3243d19f37063a768e"
+    },
+    {
+      "path": "view-resources.mjs",
+      "bytes": 10553,
+      "sha256": "5d777e7b2a09cef9a242fee0c044e3c73f09f0cafe0412f9a4d2351b2d16413c"
+    },
+    {
+      "path": "view-traces.mjs",
+      "bytes": 10175,
+      "sha256": "57fcdd5c0de74d248db1a0fa2d22217208a54171ca4df3ed9d5fd38c9334e601"
+    }
+  ]
+}

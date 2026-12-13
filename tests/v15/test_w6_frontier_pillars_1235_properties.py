@@ -927,17 +927,19 @@ def test_etblom_dynamic_autosized_intermediate_layer_counts_hypothesis() -> None
     enforce_strict_ieee_fp32_knobs(enforce_deterministic=True, fill_uninitialized_memory=False)
     dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
 
+    # ETBLOM-02 contract fix (Phase 1): exact intermediate-half depth `L // 2` (`L <= 1 -> 0`
+    # clean identity bypass without invalid indexing; `L = 2, 3 -> 1`; `L >= 4 -> L // 2`).
     @settings(max_examples=16, deadline=None)
     @given(backbone_layers=st.integers(min_value=-5, max_value=128))
     def _check_depth(backbone_layers: int) -> None:
         m_layers = resolve_etblom_intermediate_layers(backbone_layers)
-        expected = 2 if backbone_layers < 4 else backbone_layers // 2
-        assert m_layers == expected and m_layers >= 2
+        expected = 0 if backbone_layers <= 1 else backbone_layers // 2
+        assert m_layers == expected and m_layers >= 0
 
     _check_depth()
 
-    # Exercise tiny/odd/autosized/deep depths (0, 1, 5, 10, 16 -> 2, 2, 2, 5, 8 intermediate half)
-    for bl in (0, 1, 5, 10, 16):
+    # Exercise tiny/odd/autosized/deep depths (0, 1, 2, 3, 5, 10, 16 -> 0, 0, 1, 1, 2, 5, 8)
+    for bl in (0, 1, 2, 3, 5, 10, 16):
         m_layers = resolve_etblom_intermediate_layers(bl)
         for n_p in (2, 3):
             org = ExpertTiedBlockLoopOrgan(
@@ -945,19 +947,26 @@ def test_etblom_dynamic_autosized_intermediate_layer_counts_hypothesis() -> None
                     hidden_dim=16, block_layers=m_layers, n_passes=n_p, n_routed_experts=4
                 )
             ).to(dev)
-            assert id(org.synthesis_out.weight) in org.single_zero_param_ids()
             h = torch.randn(6, 16, device=dev, dtype=torch.float32, requires_grad=True)
             p = torch.tensor([17, 17, 17, 23, 23, 23], device=dev, dtype=torch.int64)
             y, aux = org(h, fm8_partition_id=p)
-            assert (y - h).abs().max().item() == 0.0  # Exact Single-Zero Step-0 identity
+            assert (y - h).abs().max().item() == 0.0  # Exact Step-0 / L<=1 identity
             assert all(torch.isfinite(v).all().item() for v in aux.values())
             (y.square().sum() + sum(aux.values())).backward()
             assert h.grad is not None and torch.isfinite(h.grad).all().item()
-            assert org.parameter_efficiency_summary()["vram_weight_savings_pct"] > 35.0
+            if m_layers == 0:
+                assert y is h and aux == {}
+                assert org.parameter_efficiency_summary()["total_params"] == 0
+                assert org.single_zero_param_ids() == set()
+            else:
+                assert id(org.synthesis_out.weight) in org.single_zero_param_ids()
+                assert org.parameter_efficiency_summary()["vram_weight_savings_pct"] > 35.0
 
-    # Complete edge-case coverage (100% statement coverage of v15_expert_tied_block_loop.py):
-    with pytest.raises(ValueError, match="block_layers and n_passes"):
-        ExpertTiedBlockLoopOrgan(ExpertTiedBlockLoopConfig(block_layers=0, n_passes=2))
+    # Complete edge-case coverage: negative block_layers or n_passes < 1 fail closed
+    with pytest.raises(ValueError, match="block_layers.*n_passes"):
+        ExpertTiedBlockLoopOrgan(ExpertTiedBlockLoopConfig(block_layers=-1, n_passes=2))
+    with pytest.raises(ValueError, match="block_layers.*n_passes"):
+        ExpertTiedBlockLoopOrgan(ExpertTiedBlockLoopConfig(block_layers=1, n_passes=0))
     # Non-divisible hidden_dim=14, n_heads=4 -> decrements to 2; test n_passes=1, n_a=1, empty batch
     org_edge = ExpertTiedBlockLoopOrgan(
         ExpertTiedBlockLoopConfig(

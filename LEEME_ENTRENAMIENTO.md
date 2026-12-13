@@ -2,10 +2,11 @@
 
 Guía práctica, paso a paso y **sin jergas oscuras**, para lanzar entrenamientos de máxima calidad y cero errores de las **5 familias de modelos (`F1`, `F2`, `F3`, `F4`, `F5`)** de **MARS-TITAN V15** en precisión exacta **`IEEE-754 FP32/FP64`** (cero `BF16`/`FP16`/`FP8`/`TF32`, cero `.ftz`, cero atajos y sello estricto `Mode A < 2024-01-01` manteniendo `2024+` `100 %` sellado).
 
-Soporta de forma nativa:
-- **Estación local NVIDIA DGX Spark (`GB10`, arquitectura Blackwell `sm_121`, memoria unificada `<= 117,0 GiB`)**
-- **Google Cloud con GPU NVIDIA RTX PRO 6000 (arquitectura Blackwell `sm_120`, `1× 96 GiB` o `2× 192 GiB` GDDR7)**
-- **Nodos y notebooks en nube / Google Colab con GPU NVIDIA H100 (`sm_90`, `80 GiB`) o NVIDIA RTX PRO 6000 (`sm_120`, `96 GiB`)**
+Soporta de forma nativa **exclusivamente arquitectura NVIDIA Blackwell** en flujo de dos etapas (los objetivos anteriores de generación Hopper quedan retirados del repositorio):
+- **Etapa 1 — Laboratorio Local: NVIDIA GeForce RTX 5050 Laptop (`sm_120`, `8 GiB` GDDR7 / `6,37 GiB` útiles reales en WSL2)** para depuración, pruebas de regresión GPU, auditoría PTX/SASS y Experimentos A y B.
+- **Etapa 2 — Producción: Google Cloud G4 y Google Colab G4 con GPU NVIDIA RTX PRO 6000 Blackwell (`sm_120`, `1× 96 GiB` o `2× 192 GiB` GDDR7 ECC, `120 TFLOPS`)** para entrenamientos completos `DS1`/`DS2`, multi-semilla y HPO.
+- **Contingencia opcional de gran escala: Google Cloud A4 con NVIDIA HGX B200 (`sm_100`, `180 GiB` HBM3e)** si `DS1` completo exige máxima VRAM sin *sharding* agresivo.
+- **Referencia histórica Olas 1–5: Estación local NVIDIA DGX Spark (`GB10`, `sm_121`, memoria unificada `<= 117,0 GiB`)**.
 
 ---
 
@@ -50,7 +51,7 @@ Todas las mejoras de frontera tienen valor por defecto `False` / `off` (garantiz
   - `--v15-posttrain-mode {off,sft,rl,sft_rl}` — Permite elegir solo `SFT` (`DifferentiableKKT + CAGrad`), solo `RL` multi-semana en `WorldStepperV3` (`DrGRPO` leyendo el NAV real de `WorldStepReceipt`), o ambos (`sft_rl`) con compuerta independiente *fail-closed* sobre cola de entrenamiento (si no mejora, revierte automáticamente). Por política canónica de Etapa 4, cuando se lanza sobre `--champions ALL` en modo `sft_rl`, el entrenador aplica automáticamente `SFT` a `F1..F4` y `SFT + RL` completo exclusivamente a `F5`.
   - `--v15-posttrain-rl-episodes 8` — Número de episodios multi-semana de refuerzo.
 - **Pilar 3 (Ruta Rápida Blackwell `IEEE FP32/FP64`):**
-  - `--v15-blackwell-fastpath` / `--no-v15-blackwell-fastpath` — Activa precarga asíncrona en doble búfer (`AsyncDoubleBufferedSessionPrefetcher`, con *pinning* automático en `sm_120`/`sm_90` y desactivado en memoria unificada `sm_121`), `StrictIEEEFP32CUDAGraphRunner` en evaluación estática y núcleos Triton `FP64` (`CS-ZScore+Kurtosis 2,04×`, `Schulz 62,93×`, `KM-RMSNorm 4,61×`, todos con `PTX .ftz.f32=0`).
+  - `--v15-blackwell-fastpath` / `--no-v15-blackwell-fastpath` — Activa precarga asíncrona en doble búfer (`AsyncDoubleBufferedSessionPrefetcher`, con *pinning* automático en GPUs discretas Blackwell `sm_120`/`sm_100` y desactivado en memoria unificada `sm_121`), `StrictIEEEFP32CUDAGraphRunner` en evaluación estática y núcleos Triton `FP64` (`CS-ZScore+Kurtosis 2,04×`, `Schulz 62,93×`, `KM-RMSNorm 4,61×`, todos con `PTX .ftz.f32=0`).
 - **Pilar 5 (Auto-dimensionado por Dataset `DS1`/`DS2` + HPO):**
   - `--v15-auto-hpo-sizing` / `--no-v15-auto-hpo-sizing` — Calcula automáticamente capacidad óptima, `base_lr`, `weight_decay`, `readout_lr_floor`, `readout_weight_decay` y candidatos `HEBO` antes de construir el modelo.
   - `--v15-dataset-world {ds1,ds2,dual}` — Selecciona si el dimensionado se ajusta a `DS1` (`1926+`), `DS2` (`2000+`) o `dual` (`DS1+DS2`).
@@ -66,20 +67,82 @@ Todas las mejoras de frontera tienen valor por defecto `False` / `off` (garantiz
 
 ---
 
-## 4. Comandos Listos para Copiar y Ejecutar por Entorno GPU
+## 4. Comandos Listos para Copiar y Ejecutar por Entorno GPU (100 % NVIDIA Blackwell)
 
-### Entorno 1 — Estación Local NVIDIA DGX Spark (`GB10`, Blackwell `sm_121`, Memoria Unificada `<= 117 GiB`)
+> **Puerta de seguridad Fase 1 (`GPT-6.3 Astra Max Review #1`):** Ejecuta siempre primero las pruebas de regresión y los Experimentos A y B en el **Entorno 1 (`RTX 5050` local)** antes de lanzar campañas largas `DS1`/`DS2` en el **Entorno 2 (`Google Cloud / Colab G4 RTX PRO 6000`)**. En todos los entornos, configura `REPO_DIR` hacia la raíz del clon y usa el entorno bloqueado `uv` (`.venv/bin/python`, nunca rutas fijas de usuario).
+
+### Entorno 1 — Laboratorio Local WSL2 con NVIDIA GeForce RTX 5050 Laptop (`sm_120`, `8 GiB` / `6,37 GiB` útiles)
 ```bash
-cd /home/gpic/TITANS-IA/MARS-TITAN-postentrenamiento-opt
+cd "${REPO_DIR:-$PWD}"
 export CUBLAS_WORKSPACE_CONFIG=:4096:8
 export PYTHONPATH=src
-PY=/home/gpic/.local/share/mars-titan/dgx-us-py312/bin/python
+PY="${MARS_TITAN_PYTHON:-.venv/bin/python}"
 
-# A) Lanzador maestro dinámico oficial (calcula tamaño óptimo para DS1 o DS2):
+# 1. Puerta rápida CPU + C++20 + Web antes de tocar GPU:
+CUDA_VISIBLE_DEVICES="" make test-native
+CUDA_VISIBLE_DEVICES="" make docs
+CUDA_VISIBLE_DEVICES="" "$PY" scripts/check_repository.py
+
+# 2. Pruebas GPU Blackwell FP32 estricto (1 único trabajo GPU a la vez, <= 5 GiB VRAM):
+"$PY" -m pytest -q -W error \
+  tests/models/test_blackwell_fp32_kernels_v2.py \
+  tests/v15/test_w5_baremetal_learning_and_invariants_properties.py
+
+# 3. Validación controlada Mode A en local (D=128..256; 500M/1B/4B exceden 8 GiB y van a Cloud G4):
+"$PY" scripts/train_and_certify_5families_fp32.py \
+  --hardware-target sm_120 --precision fp32_strict \
+  --champions F1_super_champ,F3_super_champ --seeds 42 --stop-mode fixed --epochs 5 \
+  --v15-native-mode --v15-denoise-v2 --v15-wave3-arch --v15-trace-observability \
+  --optimizer-mode muon_fp32_cwd --use-wsd-bema-tail --enable-completedp \
+  --loss-balancer-mode famo --dfl-pcgrad-kappa 0.5 \
+  --no-v15-posttrain-sft-rl \
+  --artifact-dir ./artifacts/local_rtx5050_smoke
+```
+
+---
+
+### Entorno 2 — Producción: Google Cloud G4 y Google Colab G4 con NVIDIA RTX PRO 6000 Blackwell (`sm_120`, `1× 96 GiB` o `2× 192 GiB` GDDR7) y Contingencia A4 (`HGX B200`, `sm_100`, `180 GiB`)
+```bash
+# 1. Clonar o sincronizar el repositorio y los datasets sellados (máquina GCP G4 o terminal de Colab G4):
+rclone copy gdrive2:mars-titan-v15/full_local_repo ./mars-titan --transfers 8 --checkers 16
+cd mars-titan
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+export PYTHONPATH=src
+export HW_TARGET="sm_120"   # Usa "sm_100" únicamente en nodos de contingencia Google Cloud A4 (HGX B200 180 GiB)
+
+# 2. Verificar integridad y puertas Blackwell IEEE FP32 antes de arrancar:
+python3 -m pytest -q -W error \
+  tests/v15/test_w6_frontier_pillars_1235_properties.py \
+  tests/v15/test_w5_baremetal_learning_and_invariants_properties.py
+
+# 3. Lanzador dinámico oficial (calcula anchura/profundidad óptimas desde DS1 o DS2; sin tamaños manuales):
 bash scripts/launch_v15_blackwell_gcp_dgx_autosize.sh --dataset ds1 --dry-run
 bash scripts/launch_v15_blackwell_gcp_dgx_autosize.sh --dataset ds2 --dry-run
 
-# B) Entrenamiento completo de las 5 familias (>50 épocas, Pilares 1+3+5 + ET-BLoM en F3/F5, Pilar 2 RL activable):
+# 4. Entrenamiento 5 familias en Google Cloud / Colab G4 RTX PRO 6000 (pinning PCIe automático):
+python3 scripts/train_and_certify_5families_fp32.py \
+  --hardware-target "$HW_TARGET" --precision fp32_strict --gpu-preload-sessions \
+  --champions ALL --seeds 42,43,44 \
+  --stop-mode adaptive_learning --min-epochs 35 --max-epochs 65 --patience 6 --warmdown-epochs 5 \
+  --v15-native-mode --v15-denoise-v2 --v15-wave3-arch --v15-trace-observability \
+  --optimizer-mode muon_fp32_cwd --use-wsd-bema-tail --enable-completedp \
+  --loss-balancer-mode famo --dfl-pcgrad-kappa 0.5 \
+  --v15-frontier-all --v15-dataset-world ds1 \
+  --no-v15-posttrain-sft-rl \
+  --artifact-dir ./artifacts/gcp_rtx_pro_6000_ds1
+```
+*(En nodos `2× RTX PRO 6000` usar `scripts/launch_v15_blackwell_gcp_dgx_autosize.sh --dataset ds1`, que selecciona automáticamente `ZeRO-2` / `FSDP` según familia manteniendo `FP32` puro. Para campañas de post-entrenamiento RL en Fase 2+, activar solo tras superar `P0.5–P0.7` y los Experimentos A y B. Los notebooks de Colab G4 dedicados viven en `notebooks/`.)*
+
+---
+
+### Entorno 3 — Referencia Histórica Olas 1–5: Estación NVIDIA DGX Spark (`GB10`, Blackwell `sm_121`, Memoria Unificada `<= 117 GiB`)
+```bash
+cd "${REPO_DIR:-$PWD}"
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+export PYTHONPATH=src
+PY="${MARS_TITAN_PYTHON:-.venv/bin/python}"
+
+# En memoria unificada GB10 el offload a CPU está bloqueado fail-closed y el techo duro es <= 117,0 GiB:
 "$PY" scripts/train_and_certify_5families_fp32.py \
   --hardware-target sm_121 --precision fp32_strict --max-unified-mem-gib 117.0 \
   --champions F1_super_champ,F2_super_champ,F3_super_champ,F4_super_champ,F5_super_champ \
@@ -88,62 +151,7 @@ bash scripts/launch_v15_blackwell_gcp_dgx_autosize.sh --dataset ds2 --dry-run
   --optimizer-mode muon_fp32_cwd --use-wsd-bema-tail --enable-completedp \
   --loss-balancer-mode famo --dfl-pcgrad-kappa 0.5 \
   --v15-frontier-all --v15-dataset-world ds2 \
-  --v15-expert-tied-loop \
-  --v15-posttrain-sft-rl --v15-posttrain-mode sft_rl --v15-posttrain-rl-episodes 8
-```
-*(Para entrenar **sin** el Pilar 2 de SFT+RL, cambia la última línea por `--no-v15-posttrain-sft-rl --v15-posttrain-mode off`.)*
-
----
-
-### Entorno 2 — Google Cloud con NVIDIA RTX PRO 6000 Blackwell (`sm_120`, `1× 96 GiB` o `2× 192 GiB` GDDR7)
-```bash
-# 1. Descargar repositorio y datasets desde Google Drive (si es máquina nueva):
-rclone copy gdrive2:mars-titan-v15/full_local_repo ./MARS-TITAN-postentrenamiento-opt --transfers 8 --checkers 16
-cd MARS-TITAN-postentrenamiento-opt
-export CUBLAS_WORKSPACE_CONFIG=:4096:8
-export PYTHONPATH=src
-
-# 2. Entrenamiento 5 familias en RTX PRO 6000 (pinning PCIe automático + carga asíncrona + CUDA Graphs):
-python3 scripts/train_and_certify_5families_fp32.py \
-  --hardware-target sm_120 --precision fp32_strict --gpu-preload-sessions \
-  --champions ALL --seeds 42,43,44 \
-  --stop-mode adaptive_learning --min-epochs 35 --max-epochs 65 --patience 6 --warmdown-epochs 5 \
-  --v15-native-mode --v15-denoise-v2 --v15-wave3-arch --v15-trace-observability \
-  --optimizer-mode muon_fp32_cwd --use-wsd-bema-tail --enable-completedp \
-  --loss-balancer-mode famo --dfl-pcgrad-kappa 0.5 \
-  --v15-frontier-all --v15-dataset-world ds1 \
-  --v15-expert-tied-loop \
-  --v15-posttrain-sft-rl --v15-posttrain-mode sft_rl --v15-posttrain-rl-episodes 12 \
-  --artifact-dir ./artifacts/gcp_rtx_pro_6000_ds1
-```
-*(En nodos `2× RTX PRO 6000` usar el lanzador `scripts/launch_v15_blackwell_gcp_dgx_autosize.sh --dataset ds1`, que selecciona automáticamente `ZeRO-2` / `FSDP` según familia manteniendo `FP32` puro.)*
-
----
-
-### Entorno 3 — Entornos en Nube / Google Colab con NVIDIA H100 (`sm_90`, `80 GiB`) o RTX PRO 6000 (`sm_120`, `96 GiB`)
-```bash
-# En una celda de terminal / notebook con GPU H100 (sm_90) o RTX PRO 6000 (sm_120):
-# 1. Montar Drive o sincronizar desde gdrive2:mars-titan-v15/full_local_repo
-export CUBLAS_WORKSPACE_CONFIG=:4096:8
-export PYTHONPATH=src
-export HW_TARGET="sm_90"   # Cambia a "sm_120" si la GPU asignada es RTX PRO 6000 Blackwell
-
-# 2. Verificar que la GPU cumple IEEE FP32 estricto y pasan las pruebas clave antes de entrenar:
-python3 -m pytest -q -W error \
-  tests/v15/test_w6_frontier_pillars_1235_properties.py \
-  tests/v15/test_w5_baremetal_learning_and_invariants_properties.py
-
-# 3. Lanzar entrenamiento (ejemplo F3 con ET-BLoM activado y Pilar 2 opcional):
-python3 scripts/train_and_certify_5families_fp32.py \
-  --hardware-target "$HW_TARGET" --precision fp32_strict \
-  --champions F3_super_champ --seeds 42,43,44 --stop-mode fixed --epochs 50 \
-  --v15-native-mode --v15-denoise-v2 --v15-wave3-arch --v15-trace-observability \
-  --optimizer-mode muon_fp32_cwd --use-wsd-bema-tail --enable-completedp \
-  --loss-balancer-mode famo --dfl-pcgrad-kappa 0.5 \
-  --v15-frontier-all --v15-dataset-world ds2 \
-  --v15-expert-tied-loop \
-  --no-v15-posttrain-sft-rl \
-  --artifact-dir ./artifacts/cloud_h100_f3_etblom
+  --no-v15-posttrain-sft-rl
 ```
 
 ---
@@ -170,10 +178,10 @@ Si las **`91/91`** pruebas pasan con `0` avisos (`-W error`), están certificado
 
 | Ruta en Google Drive (`gdrive2:mars-titan-v15/...`) | Contenido exacto | Cómo usarlo desde tu portátil / nube |
 |---|---|---|
-| `full_local_repo/` | **Repositorio maestro V15 limpio y actualizado** (`MARS-TITAN-postentrenamiento-opt`, `~3,8 GiB`, `4.628+` archivos, todas las familias `F1..F5`, núcleos Triton `FP64`, `tests/v15/`, web `site/`, documentación y `LEEME_ENTRENAMIENTO.md`) | **Carpeta principal recomendada para Google Cloud (`RTX PRO 6000`) o Google Colab (`H100`/`RTX PRO 6000`)**: `rclone copy gdrive2:mars-titan-v15/full_local_repo ./MARS-TITAN-V15 --transfers 8` |
-| `TITANS-IA_complete/` | **Copia íntegra completa de toda tu carpeta local `/home/gpic/TITANS-IA/`** (`~20 GiB`: incluye el repositorio V15 + `MARS-TITAN-DGX-US-CN` con artefactos/datos DGX + ramas/campañas históricas) | Respaldo total de seguridad para descargar en disco local o portátil |
+| `full_local_repo/` | **Repositorio maestro V15 limpio y actualizado** (todas las familias `F1..F5`, núcleos Triton `FP64`, `tests/v15/`, web `site/`, documentación y `LEEME_ENTRENAMIENTO.md`) | **Carpeta principal recomendada para Google Cloud G4 (`RTX PRO 6000`), Google Colab G4 (`RTX PRO 6000`) o contingencia A4 (`HGX B200`)**: `rclone copy gdrive2:mars-titan-v15/full_local_repo ./mars-titan --transfers 8` |
+| `TITANS-IA_complete/` | **Respaldo completo histórico de la estación de Olas 1–5** (incluye artefactos, ramas y campañas previas archivadas) | Respaldo histórico de seguridad en solo lectura |
 | `LEEME_ENTRENAMIENTO.md` | Copia directa en raíz de esta misma guía maestra | Acceso rápido de consulta sin descargar el repositorio entero |
-| `git_bundle/mars-titan-v15.bundle` | *Bundle* Git completo con todo el historial de commits y las `6/6` ramas sincronizadas (`main`, `develop`, `v15-tier-a-foundations`) | Permite clonar sin conexión: `git clone mars-titan-v15.bundle mars-titan-v15` |
-| `datasets/` | Datasets canónicos `DS1` (`1926–2023`) y `DS2` (`2000–2023`) con manifiestos y comprobación `SHA-256` | Descargar a `./data/` antes de ejecutar el lanzador `--dataset ds1` o `--dataset ds2` |
-| `blackwell_gcp_dgx/` y `colab_and_gcp/` | Lanzadores de producción y scripts de aprovisionamiento para Google Cloud `RTX PRO 6000` Blackwell, `DGX Spark GB10` y notebooks `H100`/`RTX PRO 6000` | Ejecutar `bash scripts/launch_v15_blackwell_gcp_dgx_autosize.sh --dataset ds1 --dry-run` |
+| `git_bundle/mars-titan-v15.bundle` | *Bundle* Git completo con todo el historial de commits y ramas sincronizadas | Permite clonar sin conexión: `git clone mars-titan-v15.bundle mars-titan-v15` |
+| `datasets/` | Datasets canónicos `DS1` (`1926–2023`) y `DS2` (`2000–2023`) con manifiestos y comprobación `SHA-256` (`Mode B 2024+` sellado) | Descargar a `$MARS_TITAN_STATE_DIR/dataset_v15_purified_sealed` antes de ejecutar el lanzador `--dataset ds1` o `--dataset ds2` |
+| `blackwell_gcp_dgx/` y `colab_and_gcp/` | Lanzadores de producción y scripts de aprovisionamiento para Google Cloud G4 (`RTX PRO 6000` Blackwell `sm_120`), Google Colab G4, contingencia A4 (`B200`) y referencia `DGX Spark GB10` | Ejecutar `bash scripts/launch_v15_blackwell_gcp_dgx_autosize.sh --dataset ds1 --dry-run` |
 | `audit_reports/` | Informes completos de auditoría, trazas de perfilado y verificación científica | Referencia de resultados y trazabilidad completa |

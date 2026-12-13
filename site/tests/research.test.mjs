@@ -8,6 +8,7 @@ import {
   RESEARCH_DOC_IDS,
   flattenRuns,
   extractBlockText,
+  computeDiagramLayout,
   normalizeQuery,
   splitQueryTerms,
   indexResearchPayload,
@@ -19,7 +20,7 @@ import {
 const SITE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DATA_PATH = path.join(SITE_DIR, "data", "research_memories.json");
 
-test("research_memories.json existe, valida la Memoria Unificada y sus 9 hitos cronológicos", () => {
+test("research_memories.json existe, valida la Memoria Unificada, Capítulo 9 y sus 10 hitos cronológicos", () => {
   assert.ok(fs.existsSync(DATA_PATH), "site/data/research_memories.json debe estar generado");
   const payload = JSON.parse(fs.readFileSync(DATA_PATH, "utf8"));
   assert.equal(payload.schema_version, 1);
@@ -28,9 +29,9 @@ test("research_memories.json existe, valida la Memoria Unificada y sus 9 hitos c
     payload.documents.map(d => d.id),
     RESEARCH_DOC_IDS
   );
-  assert.ok(payload.summary.total_lines >= 150, "debe contener la Memoria Unificada completa");
-  assert.ok(payload.summary.total_sections >= 8, "debe extraer los capítulos de la Memoria Unificada");
-  assert.equal(payload.milestones.length, 9, "cronología magnética de 9 hitos (Glosario..Transparencia)");
+  assert.ok(payload.summary.total_lines >= 400, "debe contener la Memoria Unificada completa incluyendo Capítulo 9");
+  assert.equal(payload.summary.total_sections, 10, "debe extraer Glosario + Capítulos 1..9");
+  assert.equal(payload.milestones.length, 10, "cronología magnética de 10 hitos (Glosario..Fase 0 RTX 5050)");
 
   const byId = new Map(payload.documents.map(d => [d.id, d]));
   for (const milestone of payload.milestones) {
@@ -40,6 +41,23 @@ test("research_memories.json existe, valida la Memoria Unificada y sus 9 hitos c
       doc.sections.some(s => s.id === milestone.section_id),
       `hito ${milestone.id} apunta a una sección existente (${milestone.section_id})`
     );
+  }
+  assert.equal(payload.milestones.at(-1).id, "fase-0-rtx5050");
+});
+
+test("diagramas Mermaid se compilan a bloques AST 'diagram' y computan layout SVG determinista sin CDN", () => {
+  const payload = JSON.parse(fs.readFileSync(DATA_PATH, "utf8"));
+  const diagrams = payload.documents
+    .flatMap(d => d.sections)
+    .flatMap(s => s.blocks)
+    .filter(b => b.t === "diagram");
+  assert.ok(diagrams.length >= 2, "Capítulos 1 y 9 deben aportar diagramas compilados");
+  for (const diag of diagrams) {
+    const layout = computeDiagramLayout(diag);
+    assert.ok(layout.width >= 360 && layout.height >= 140);
+    assert.equal(layout.nodes.length, diag.nodes.length);
+    assert.equal(layout.edges.length, diag.edges.length);
+    assert.ok(extractBlockText(diag).length > 20, "el texto de los diagramas debe ser buscable");
   }
 });
 

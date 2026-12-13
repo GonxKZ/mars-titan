@@ -15,6 +15,10 @@ import {
   HARDWARE_MATRIX,
   evaluateMemoryConfiguration,
   WAVE4_BENCHMARKS,
+  PHASE0_RTX5050_BASELINE,
+  CANONICAL_45_METRICS_GROUPS,
+  ROBUSTNESS_9_PROTOCOLS,
+  EXTERNAL_SOTA_BASELINES,
   getFamily,
   getDataset,
   getHardware,
@@ -42,6 +46,7 @@ const atlasSelection = {
   dataset: "DS1",
   hardware: "g4-epyc-rtx6000",
   stackNode: "triton-opt",
+  evidenceTab: "phase0",
   explorer: {
     scale: "4B",
     family: "F1",
@@ -50,6 +55,31 @@ const atlasSelection = {
   },
   bound: false,
 };
+
+export function wrapSvgLines(text, maxChars = 30, maxLines = 2) {
+  const words = String(text ?? "").trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return [];
+  const lines = [];
+  let current = "";
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i];
+    const candidate = current ? `${current} ${word}` : word;
+    if (candidate.length <= maxChars || !current) {
+      current = candidate;
+    } else if (lines.length + 1 < maxLines) {
+      lines.push(current);
+      current = word;
+    } else {
+      const remaining = `${current} ${word}`;
+      current = remaining.length > maxChars ? `${remaining.slice(0, Math.max(1, maxChars - 1))}…` : remaining;
+      break;
+    }
+  }
+  if (current) {
+    lines.push(current.length > maxChars ? `${current.slice(0, Math.max(1, maxChars - 1))}…` : current);
+  }
+  return lines.slice(0, maxLines);
+}
 
 let meters = null;
 
@@ -295,7 +325,7 @@ function renderV15StackDetail() {
         el("p", { text: node.before }),
       ]),
       el("div", { className: "stack-compare-col is-after" }, [
-        el("h4", { className: "stack-col-label", text: "DESPUÉS (verificado en directo en DGX Spark)" }),
+        el("h4", { className: "stack-col-label", text: "DESPUÉS (verificado en hardware Blackwell)" }),
         el("p", { text: node.after }),
       ]),
     ]),
@@ -387,11 +417,13 @@ function renderBlackwellExplorer({ immediate = false } = {}) {
   const cards = document.getElementById("exp-cards");
   if (cards) {
     const bp = result.blueprint;
-    const stepText = result.stepWallSec
-      ? `${result.stepWallSec.toFixed(2).replace(".", ",")} s/paso (extrapolación 4B FP32)`
-      : result.scale === "1B"
-        ? "5,98 - 6,20 s/paso medidos en GB10"
-        : "2,85 - 2,93 s/paso medidos en GB10";
+    const stepText = result.hardware.id === "rtx5050-8g"
+      ? "Laboratorio local D=128..512 (500M/1B/4B requieren Google Cloud G4)"
+      : result.stepWallSec
+        ? `${result.stepWallSec.toFixed(2).replace(".", ",")} s/paso (extrapolación 4B FP32)`
+        : result.scale === "1B"
+          ? "4,93 - 5,60 s/paso medidos en histórico GB10"
+          : "2,92 - 3,01 s/paso medidos en histórico GB10";
     cards.replaceChildren(
       el("div", { className: "atlas-metric" }, [
         el("dt", { text: "Geometría y parámetros" }),
@@ -418,10 +450,18 @@ function renderBlackwellExplorer({ immediate = false } = {}) {
 
   const receiptEl = document.getElementById("exp-live-receipt");
   if (receiptEl) {
-    if (result.blueprint.liveReceipt) {
+    if (result.hardware.id === "rtx5050-8g") {
       receiptEl.hidden = false;
       receiptEl.replaceChildren(
-        el("strong", { text: "Medición real en DGX Spark: " }),
+        el("strong", { text: "Línea base local RTX 5050 (2b3e3102): " }),
+        document.createTextNode(
+          "6,37 GiB útiles reales tras escritorio y margen 512 MiB. Los 5 núcleos reales F1..F5 corren en 68–504 MiB (D=128..512), mientras 500M/1B/4B en FP32 estricto se ejecutan en Google Cloud RTX PRO 6000 (96/192 GiB) o contingencia B200 (180 GiB)."
+        )
+      );
+    } else if (result.blueprint.liveReceipt) {
+      receiptEl.hidden = false;
+      receiptEl.replaceChildren(
+        el("strong", { text: "Recibo verificado en hardware Blackwell: " }),
         document.createTextNode(result.blueprint.liveReceipt)
       );
     } else {
@@ -487,15 +527,15 @@ function renderFamilySvg(family) {
     const row = Math.floor(index / 2);
     const ox = 268 + col * 202;
     const oy = 56 + row * 94;
+    const detailLines = wrapSvgLines(organ.detail, 28, 2);
     coreGroup.appendChild(
       svgEl("g", { class: "atlas-organ" }, [
+        svgEl("title", {}, [`${organ.code} (${organ.role}): ${organ.detail}`]),
         svgEl("rect", { x: ox, y: oy, width: 190, height: 82, rx: 2 }),
-        svgEl("text", { x: ox + 10, y: oy + 21, class: "atlas-organ-code" }, [organ.code]),
-        svgEl("text", { x: ox + 10, y: oy + 40, class: "atlas-node-title" }, [organ.role]),
-        svgEl("text", { x: ox + 10, y: oy + 60, class: "atlas-node-sub" }, [organ.detail.slice(0, 34)]),
-        organ.detail.length > 34
-          ? svgEl("text", { x: ox + 10, y: oy + 74, class: "atlas-node-sub" }, [organ.detail.slice(34, 70)])
-          : null,
+        svgEl("text", { x: ox + 10, y: oy + 20, class: "atlas-organ-code" }, [organ.code]),
+        svgEl("text", { x: ox + 10, y: oy + 38, class: "atlas-node-title" }, [wrapSvgLines(organ.role, 24, 1)[0] ?? organ.role]),
+        detailLines[0] ? svgEl("text", { x: ox + 10, y: oy + 58, class: "atlas-node-sub" }, [detailLines[0]]) : null,
+        detailLines[1] ? svgEl("text", { x: ox + 10, y: oy + 72, class: "atlas-node-sub" }, [detailLines[1]]) : null,
       ])
     );
   });
@@ -529,9 +569,9 @@ function renderFamilySvg(family) {
       y: 184,
       h: 66,
       cls: family.stage4RlEligible ? "atlas-node atlas-node-rl-open" : "atlas-node atlas-node-rl-gated",
-      title: family.stage4RlEligible ? "Etapa 4 RL: HABILITADA (F5)" : "Etapa 4 RL: Cerrada (INV-P05)",
-      sub1: family.stage4RlEligible ? "TC-LOO-GRPO + CI-KNE-League" : "Entrena Etapas 1-3 + Conformal",
-      sub2: family.stage4RlEligible ? "C++20 WorldStepper 56,42x" : "Solo F5 entra en auto-juego RL",
+      title: family.stage4RlEligible ? "Etapa 4 RL (F5 · Gate Fase 1)" : "Etapa 4 RL: Cerrada (INV-P05)",
+      sub1: family.stage4RlEligible ? "BLOCK hasta P0.5..P0.7 (DFL->IQL)" : "Entrena Etapas 1-3 + Conformal",
+      sub2: family.stage4RlEligible ? "C++20 WorldStepper 106,48x" : "Solo F5 en registro (IQL post-P0.7)",
     },
   ];
 
@@ -598,11 +638,15 @@ function renderDatasetSvg(dataset) {
   );
 
   for (const seg of dataset.segments) {
+    const maxChars = Math.max(16, Math.floor((seg.w - 16) / 6.6));
+    const noteLine = wrapSvgLines(seg.note, maxChars, 1)[0] ?? "";
+    const labelLine = wrapSvgLines(seg.label, Math.max(14, Math.floor((seg.w - 16) / 7.2)), 1)[0] ?? seg.label;
     svg.appendChild(
       svgEl("g", { class: `atlas-era ${seg.tone}` }, [
+        svgEl("title", {}, [`${seg.label} — ${seg.note}`]),
         svgEl("rect", { x: seg.x, y: 20, width: seg.w, height: 54, rx: 2 }),
-        svgEl("text", { x: seg.x + 8, y: 42, class: "atlas-node-title" }, [seg.label]),
-        svgEl("text", { x: seg.x + 8, y: 60, class: "atlas-node-sub" }, [seg.note.slice(0, Math.max(18, Math.floor(seg.w / 6.2)))]),
+        svgEl("text", { x: seg.x + 8, y: 42, class: "atlas-node-title" }, [labelLine]),
+        svgEl("text", { x: seg.x + 8, y: 60, class: "atlas-node-sub" }, [noteLine]),
       ])
     );
   }
@@ -791,6 +835,165 @@ function renderStaticTablesOnce() {
   }
 }
 
+function statusPill(text, tone = "verified") {
+  return el("span", { className: `status-pill is-${tone} mono`, text });
+}
+
+function renderEvidenceExplorer({ animate = false } = {}) {
+  const panel = document.getElementById("atlas-evidence-panel");
+  if (!panel) return;
+  syncRadioGroup("atlas-evidence-tabs", atlasSelection.evidenceTab, "data-evidence");
+  const before = animate ? captureFlipRects([panel]) : null;
+
+  if (atlasSelection.evidenceTab === "metrics45") {
+    const metricsTable = el("div", { className: "table-scroll atlas-table-wrap", tabindex: "0", role: "region", "aria-label": "Desglose de las 45 métricas canónicas" }, [
+      el("table", {}, [
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { text: "Bloque (31 + 8 + 6 = 45)" }),
+            el("th", { className: "num", text: "N" }),
+            el("th", { text: "Alcance y métricas principales" }),
+            el("th", { text: "Estado Mode A" }),
+            el("th", { text: "Campañas DS1/DS2 · Mode B" }),
+          ]),
+        ]),
+        el("tbody", {}, CANONICAL_45_METRICS_GROUPS.map(g =>
+          el("tr", {}, [
+            el("td", { className: "mono", text: g.group }),
+            el("td", { className: "num mono", text: String(g.count) }),
+            el("td", {}, [
+              el("div", { text: g.scope }),
+              el("div", { className: "caption mono", text: g.examples }),
+            ]),
+            el("td", {}, [statusPill(g.modeAStatus, "verified")]),
+            el("td", {}, [statusPill(g.fullCampaignStatus, g.fullCampaignStatus.startsWith("SEALED") ? "sealed" : "pending")]),
+          ])
+        )),
+      ]),
+    ]);
+
+    const protoTable = el("div", { className: "table-scroll atlas-table-wrap", tabindex: "0", role: "region", "aria-label": "Los 9 protocolos de robustez" }, [
+      el("table", {}, [
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { text: "ID" }),
+            el("th", { text: "Protocolo de validación y robustez" }),
+            el("th", { text: "Regla científica verificada" }),
+            el("th", { text: "Estado" }),
+          ]),
+        ]),
+        el("tbody", {}, ROBUSTNESS_9_PROTOCOLS.map(p => {
+          const tone = p.status === "VERIFIED" ? "verified" : p.status === "SELLADO" ? "sealed" : "pending";
+          return el("tr", {}, [
+            el("td", { className: "mono", text: p.id }),
+            el("td", { text: p.name }),
+            el("td", { className: "small", text: p.rule }),
+            el("td", {}, [statusPill(p.status, tone)]),
+          ]);
+        })),
+      ]),
+    ]);
+
+    panel.replaceChildren(
+      el("h3", { className: "atlas-subtitle", text: "Reconciliación exacta 45/45 métricas diagnósticas y 9 protocolos de robustez" }),
+      el("p", { className: "caption", text: "Fuente única: V15Canonical45MetricsEngine (metrics_45_autosize_audit.py). Jamás se usan 45 métricas como 45 intentos para escoger un ganador." }),
+      metricsTable,
+      el("h3", { className: "h3 atlas-subhead", text: "Los 9 protocolos de validación estadística, costes y sello causal" }),
+      protoTable
+    );
+  } else if (atlasSelection.evidenceTab === "sota") {
+    const sotaTable = el("div", { className: "table-scroll atlas-table-wrap", tabindex: "0", role: "region", "aria-label": "Comparativa SOTA internacional y contaminación Mode B" }, [
+      el("table", {}, [
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { text: "Referencia SOTA" }),
+            el("th", { text: "Ventana de datos primaria" }),
+            el("th", { text: "Comparabilidad Mode A/B" }),
+            el("th", { text: "Cifras primarias auditadas y advertencias" }),
+          ]),
+        ]),
+        el("tbody", {}, EXTERNAL_SOTA_BASELINES.map(row =>
+          el("tr", {}, [
+            el("td", {}, [
+              el("strong", { text: row.paper }),
+              el("div", { className: "caption mono", text: row.ref }),
+            ]),
+            el("td", { className: "mono small", text: row.window }),
+            el("td", {}, [statusPill(row.comparability, row.tone)]),
+            el("td", { className: "small", text: row.receipt }),
+          ])
+        )),
+      ]),
+    ]);
+
+    panel.replaceChildren(
+      el("h3", { className: "atlas-subtitle", text: "Registro SOTA internacional verificado (2023–2026) frente a nuestro sello Mode B (2024+)" }),
+      el("p", { className: "caption", text: "Todas las cifras provienen de las tablas primarias de arXiv/actas. Los modelos preentrenados sobre 2024+ (como Kronos) quedan marcados explícitamente como contaminados para Mode B." }),
+      sotaTable
+    );
+  } else {
+    const famTable = el("div", { className: "table-scroll atlas-table-wrap", tabindex: "0", role: "region", "aria-label": "Línea base Fase 0 F1 a F5 en RTX 5050" }, [
+      el("table", {}, [
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { text: "Familia" }),
+            el("th", { className: "num", text: "Parámetros" }),
+            el("th", { className: "num", text: "Pared p50" }),
+            el("th", { className: "num", text: "Caudal" }),
+            el("th", { text: "Alloc / Res" }),
+            el("th", { className: "num", text: "Syncs" }),
+            el("th", { text: "Gradientes memoria/núcleo" }),
+          ]),
+        ]),
+        el("tbody", {}, PHASE0_RTX5050_BASELINE.sequentialFamilies.map(row =>
+          el("tr", {}, [
+            el("td", {}, [el("strong", { className: "mono", text: row.family }), el("div", { className: "caption mono", text: row.model })]),
+            el("td", { className: "num mono", text: row.params }),
+            el("td", { className: "num mono", text: row.p50Ms }),
+            el("td", { className: "num mono", text: row.throughput }),
+            el("td", { className: "mono", text: row.allocResMib }),
+            el("td", { className: "num mono", text: row.syncs }),
+            el("td", { className: "small mono", text: row.liveGrads }),
+          ])
+        )),
+      ]),
+    ]);
+
+    const microTable = el("div", { className: "table-scroll atlas-table-wrap", tabindex: "0", role: "region", "aria-label": "Micro-benchmarks y auditoría PTX/SASS en RTX 5050" }, [
+      el("table", {}, [
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { text: "Componente / Auditoría Fase 0" }),
+            el("th", { text: "Denominador ANTES (2b3e3102)" }),
+            el("th", { text: "Medición observada en silicio sm_120a" }),
+            el("th", { text: "Hallazgo / Acción Fase 1" }),
+          ]),
+        ]),
+        el("tbody", {}, PHASE0_RTX5050_BASELINE.microBenchmarks.map(row =>
+          el("tr", {}, [
+            el("td", { className: "mono", text: row.component }),
+            el("td", { className: "mono small", text: row.baseline }),
+            el("td", { className: "mono small", text: row.fastPath }),
+            el("td", { className: "small", text: row.delta }),
+          ])
+        )),
+      ]),
+    ]);
+
+    panel.replaceChildren(
+      el("div", { className: "evidence-head" }, [
+        el("h3", { className: "atlas-subtitle", text: `Línea base física Fase 0 (${PHASE0_RTX5050_BASELINE.commit} · ${PHASE0_RTX5050_BASELINE.date})` }),
+        statusPill(PHASE0_RTX5050_BASELINE.gateVerdict, "pending"),
+      ]),
+      el("p", { className: "caption", text: `${PHASE0_RTX5050_BASELINE.gpu}. Medición secuencial T=8 step_matured (N=64, D=128, 512 muestras, warmup=5, repeats=20) + auditoría cuobjdump de 134 cubins.` }),
+      famTable,
+      el("h3", { className: "h3 atlas-subhead", text: "Motores, núcleos rápidos y auditoría hardware PTX/SASS (134 cubins sm_120a)" }),
+      microTable
+    );
+  }
+  if (before) playFlipSpring(before, [panel], { preset: SPRING_PRESETS.snappy });
+}
+
 export function bindMethodAtlas() {
   if (atlasSelection.bound) return;
   atlasSelection.bound = true;
@@ -806,6 +1009,10 @@ export function bindMethodAtlas() {
   bindRadioGroup("atlas-hw-tabs", "data-hw", nextId => {
     atlasSelection.hardware = getHardware(nextId).id;
     renderHardwarePanel();
+  });
+  bindRadioGroup("atlas-evidence-tabs", "data-evidence", nextTab => {
+    atlasSelection.evidenceTab = ["phase0", "metrics45", "sota"].includes(nextTab) ? nextTab : "phase0";
+    renderEvidenceExplorer({ animate: true });
   });
 
   // Controles del Explorador Blackwell 500M / 1B / 4B
@@ -833,6 +1040,7 @@ export function bindMethodAtlas() {
   renderFamilyPanel();
   renderDatasetPanel();
   renderHardwarePanel();
+  renderEvidenceExplorer();
 }
 
 export function renderMethod() {
@@ -844,6 +1052,7 @@ export function renderMethod() {
   renderFamilyPanel();
   renderDatasetPanel();
   renderHardwarePanel();
+  renderEvidenceExplorer();
 }
 
 export { SCIENTIFIC_STATUS, CANONICAL_FAMILIES, BITEMPORAL_DATASETS, HARDWARE_MATRIX };

@@ -3179,6 +3179,7 @@ class F5ExecutionOverlayPolicy(nn.Module):
         deterministic: bool = True,
         sample_generator: torch.Generator | None = None,
         given_latent_u: Tensor | None = None,
+        sample_eps: Tensor | None = None,
     ) -> F5ExecutionOverlayOutput:
         """Compute KillSwitch-bounded, FM-8-isolated, CN_A-compliant residual overlay."""
         assert_strict_ieee_fp32_runtime(
@@ -3187,6 +3188,7 @@ class F5ExecutionOverlayPolicy(nn.Module):
             w_prev,
             cn_t1_locked_weights,
             given_latent_u,
+            sample_eps,
             module=self,
             device=w_dfl.device if isinstance(w_dfl, Tensor) else None,
             require_float=True,
@@ -3230,6 +3232,10 @@ class F5ExecutionOverlayPolicy(nn.Module):
             raise ValueError(
                 f"given_latent_u shape {tuple(given_latent_u.shape)} != {tuple(w_dfl.shape)}"
             )
+        if sample_eps is not None and tuple(sample_eps.shape) != tuple(w_dfl.shape):
+            raise ValueError(
+                f"sample_eps shape {tuple(sample_eps.shape)} != {tuple(w_dfl.shape)}"
+            )
         given_u_c = (
             None
             if given_latent_u is None
@@ -3239,12 +3245,22 @@ class F5ExecutionOverlayPolicy(nn.Module):
                 torch.zeros_like(w_dfl, dtype=given_latent_u.dtype),
             )
         )
+        eps_c = (
+            None
+            if sample_eps is None
+            else torch.where(
+                active_mask,
+                sample_eps.to(device=w_dfl.device),
+                torch.zeros_like(w_dfl, dtype=sample_eps.dtype),
+            )
+        )
         assert_strict_ieee_fp32_runtime(
             w_dfl_c,
             ctx_c,
             w_prev_c,
             lock_c,
             given_u_c,
+            eps_c,
             module=self,
             device=w_dfl.device,
             require_float=True,
@@ -3286,11 +3302,15 @@ class F5ExecutionOverlayPolicy(nn.Module):
         elif deterministic:
             latent_u = mu_u
         else:
-            eps = torch.randn(
-                mu_u.shape,
-                generator=sample_generator,
-                device=mu_u.device,
-                dtype=torch.float32,
+            eps = (
+                eps_c.to(device=mu_u.device, dtype=torch.float32)
+                if eps_c is not None
+                else torch.randn(
+                    mu_u.shape,
+                    generator=sample_generator,
+                    device=mu_u.device,
+                    dtype=torch.float32,
+                )
             )
             latent_u = torch.where(
                 active_mask, (mu_u + sigma_u * eps).detach(), torch.zeros_like(mu_u)
@@ -4023,15 +4043,38 @@ def compute_verifiable_episodic_reward_fp64(
             raise ValueError("cn_t1_locked_weights must be non-negative (>= 0.0)")
         lock_t_proj = torch.from_numpy(np.array(lock_b[:, -1, :], dtype=np.float64, copy=True))
 
+    # Absorbing bankruptcy handling (RL-01/RL-03): once NAV <= 0.0, trajectory enters absorbing
+    # ruin (first ruin step receives finite -10.0 log-return, all post-ruin steps receive 0.0 —
+    # eliminating the 1e-12 -> positive NAV `+27.6` phantom log-NAV rebound loophole!).
+    ruined_t = np.maximum.accumulate(nav <= 0.0, axis=1)  # [B, T]
+    has_any_ruin = bool(ruined_t.any())
     nav_safe = np.maximum(nav, 1e-12)
     nav_chain = np.concatenate([nav_init, nav_safe], axis=1)  # [B, T + 1]
-    step_log_ret = np.log(nav_chain[:, 1:] / nav_chain[:, :-1])  # [B, T]
-    step_simp_ret = nav_chain[:, 1:] / nav_chain[:, :-1] - 1.0  # [B, T]
+    if not has_any_ruin:
+        step_log_ret = np.log(nav_chain[:, 1:] / nav_chain[:, :-1])  # [B, T]
+        step_simp_ret = nav_chain[:, 1:] / nav_chain[:, :-1] - 1.0  # [B, T]
+    else:
+        prev_ruined = np.pad(ruined_t[:, :-1], ((0, 0), (1, 0)), constant_values=False)
+        first_ruin = ruined_t & (~prev_ruined)
+        raw_log_ret = np.log(nav_chain[:, 1:] / nav_chain[:, :-1])
+        raw_simp_ret = nav_chain[:, 1:] / nav_chain[:, :-1] - 1.0
+        step_log_ret = np.where(
+            ruined_t,
+            np.where(first_ruin, -10.0, 0.0),
+            raw_log_ret,
+        )
+        step_simp_ret = np.where(
+            ruined_t,
+            np.where(first_ruin, -1.0, 0.0),
+            raw_simp_ret,
+        )
     net_log_utility = step_log_ret.sum(axis=1)  # [B]
 
     # Running peak NAV and step drawdowns -> SmoothCVaR in FP64
     running_peak = np.maximum.accumulate(nav_chain, axis=1)[:, 1:]  # [B, T]
     drawdowns = np.maximum(0.0, 1.0 - nav_safe / np.maximum(running_peak, 1e-12))  # [B, T]
+    if has_any_ruin:
+        drawdowns = np.where(ruined_t, 1.0, drawdowns)
     max_dd = drawdowns.max(axis=1)  # [B]
     dd_t = torch.from_numpy(np.ascontiguousarray(drawdowns, dtype=np.float64))
     smooth_cvar_dd = (
@@ -4046,6 +4089,8 @@ def compute_verifiable_episodic_reward_fp64(
     px_b = np.where(act_3d, px_b, 0.0)
     qty_shares = pos / float(QTY_MICRO_SCALE)
     realized_w = np.where(act_3d, (qty_shares * px_b) / nav_safe[:, :, None], 0.0)  # [B, T, N]
+    if has_any_ruin:
+        realized_w = np.where(ruined_t[:, :, None], 0.0, realized_w)
     if not bool(np.isfinite(realized_w).all()):
         raise ValueError("Non-finite realized portfolio weights detected")
 
@@ -4158,6 +4203,9 @@ def compute_verifiable_episodic_reward_fp64(
         - cfg.lambda_bridge * terminal_bridge
         - cfg.lambda_hack * total_antihack
     )
+    if has_any_ruin:
+        world_ruined = ruined_t.any(axis=1)
+        total_reward = total_reward - np.where(world_ruined, 10.0, 0.0)
 
     ks_compliant = (max_ks_excess <= 0.0) and (not any_cn_short)
     antihack_clean = ks_compliant and (float(total_antihack.max()) <= 0.05)
@@ -4572,6 +4620,7 @@ class CVaRDrGRPOConfig:
     n_ppo_epochs: int = 2
     omp_num_threads: int = 1
     seed: int = 42
+    closed_loop_w_prev: bool = True
     reward_config: VerifiableRewardConfig = VerifiableRewardConfig()
 
     def __post_init__(self) -> None:
@@ -4588,6 +4637,7 @@ class CVaRDrGRPOConfig:
         _require_strict_int(self.n_ppo_epochs, "n_ppo_epochs", min_value=1)
         _require_strict_int(self.omp_num_threads, "omp_num_threads", min_value=0)
         _require_strict_int(self.seed, "seed", min_value=0)
+        _require_strict_bool(self.closed_loop_w_prev, "closed_loop_w_prev")
 
 
 @dataclass(frozen=True)
@@ -4873,29 +4923,72 @@ class CVaRDrGRPOExecutionTrainer:
         ks_t = None if ks_bt is None else torch.from_numpy(ks_bt)
         lock_t = None if lock_btn is None else torch.from_numpy(lock_btn)
 
-        # Build causal w_prev sequence inside each episode window
-        w_prev_t = torch.cat([torch.zeros_like(w_dfl_t[:, :1, :]), w_dfl_t[:, :-1, :]], dim=1)
-
         # Sample G parallel trajectories per start window (deterministic seed;
         # never mutate RNG counter when policy overlay is disabled!).
         gen = torch.Generator().manual_seed(self.config.seed + 1009 * self._rng_step_counter)
         if self.policy.config.enabled:
             self._rng_step_counter += 1
-        with torch.no_grad():
-            sample_out = self.policy(
-                w_dfl_t,
-                ctx_t,
-                fm8_t,
-                w_prev=w_prev_t,
-                killswitch_gross_cap=ks_t,
-                cn_t1_locked_weights=lock_t,
-                deterministic=False,
-                sample_generator=gen,
+        if not self.config.closed_loop_w_prev:
+            # Explicit legacy open-loop mode: w_prev[t] = w_dfl[t-1]
+            w_prev_t = torch.cat([torch.zeros_like(w_dfl_t[:, :1, :]), w_dfl_t[:, :-1, :]], dim=1)
+            with torch.no_grad():
+                sample_out = self.policy(
+                    w_dfl_t,
+                    ctx_t,
+                    fm8_t,
+                    w_prev=w_prev_t,
+                    killswitch_gross_cap=ks_t,
+                    cn_t1_locked_weights=lock_t,
+                    deterministic=False,
+                    sample_generator=gen,
+                )
+                u_old = sample_out.latent_u_fp32.detach()  # [B_total, H_ep, N]
+                logp_old = sample_out.log_prob_fp64.detach()  # [B_total, H_ep]
+                w_exec_np = np.ascontiguousarray(
+                    sample_out.w_exec_fp32.detach().cpu().numpy(), dtype=np.float64
+                )
+        else:
+            # Closed-loop sequential state rollout (RL-01/RL-03): w_prev[t] = w_exec[t-1]!
+            # Draw canonical `[B_total, H_ep, N]` exploration noise ONCE (only when enabled) so
+            # closed-loop rollouts share exact reproducible PRNG layout with zero confounding.
+            eps_all: Tensor | None = (
+                torch.randn(
+                    w_dfl_t.shape,
+                    generator=gen,
+                    device=w_dfl_t.device,
+                    dtype=torch.float32,
+                )
+                if self.policy.config.enabled
+                else None
             )
-            u_old = sample_out.latent_u_fp32.detach()  # [B_total, H_ep, N]
-            logp_old = sample_out.log_prob_fp64.detach()  # [B_total, H_ep]
+            w_prev_steps: list[Tensor] = []
+            w_exec_steps: list[Tensor] = []
+            u_steps: list[Tensor] = []
+            logp_steps: list[Tensor] = []
+            w_prev_cur = torch.zeros_like(w_dfl_t[:, 0, :])
+            with torch.no_grad():
+                for t_idx in range(h_ep):
+                    w_prev_steps.append(w_prev_cur)
+                    step_out = self.policy(
+                        w_dfl_t[:, t_idx, :],
+                        ctx_t[:, t_idx, :, :],
+                        fm8_t,
+                        w_prev=w_prev_cur,
+                        killswitch_gross_cap=None if ks_t is None else ks_t[:, t_idx],
+                        cn_t1_locked_weights=None if lock_t is None else lock_t[:, t_idx, :],
+                        deterministic=False,
+                        sample_eps=None if eps_all is None else eps_all[:, t_idx, :],
+                    )
+                    w_exec_cur = step_out.w_exec_fp32.detach()
+                    w_exec_steps.append(w_exec_cur)
+                    u_steps.append(step_out.latent_u_fp32.detach())
+                    logp_steps.append(step_out.log_prob_fp64.detach())
+                    w_prev_cur = w_exec_cur
+            w_prev_t = torch.stack(w_prev_steps, dim=1)  # [B_total, H_ep, N]
+            u_old = torch.stack(u_steps, dim=1)  # [B_total, H_ep, N]
+            logp_old = torch.stack(logp_steps, dim=1)  # [B_total, H_ep]
             w_exec_np = np.ascontiguousarray(
-                sample_out.w_exec_fp32.detach().cpu().numpy(), dtype=np.float64
+                torch.stack(w_exec_steps, dim=1).detach().cpu().numpy(), dtype=np.float64
             )
 
         # ONE zero-copy C++20 OpenMP WorldStepperV3SoA call for ALL B_starts * G worlds!
@@ -4977,10 +5070,10 @@ class CVaRDrGRPOExecutionTrainer:
 
         # Pure-FP32 Clipped Dr. GRPO Policy Updates (FP64 loss reduction, zero length bias!)
         adv_bt = adv_bg.reshape(b_total, 1).expand(b_total, h_ep).detach()  # [B_total, H_ep]
-        last_policy_loss = 0.0
-        last_anchor_loss = 0.0
-        last_kl_mean = 0.0
-        last_grad_norm = 0.0
+        last_policy_loss_t: Tensor | None = None
+        last_anchor_loss_t: Tensor | None = None
+        last_kl_mean_t: Tensor | None = None
+        last_grad_norm_t: Tensor | None = None
         eps_c = self.config.clip_eps
 
         params = [p for p in self.policy.parameters() if p.requires_grad]
@@ -5005,25 +5098,47 @@ class CVaRDrGRPOExecutionTrainer:
             )
             total_loss.backward()
 
-            sq_sum = 0.0
-            for p in params:
-                if p.grad is not None:
-                    g64 = p.grad.detach().to(dtype=torch.float64)
-                    if not bool(torch.isfinite(g64).all().item()):
-                        raise ValueError("Non-finite gradient in CVaRDrGRPOExecutionTrainer")
-                    sq_sum += float((g64 * g64).sum().item())
-            gnorm = math.sqrt(sq_sum)
-            if gnorm > self.config.grad_clip_norm and gnorm > 0.0:
-                scale = self.config.grad_clip_norm / gnorm
-                for p in params:
-                    if p.grad is not None:
-                        p.grad.mul_(scale)
+            # Vectorized multi-tensor FP64 grad norm & clip (eliminates ~1,600 `.item()` syncs
+            # AND prevents FP32 `_foreach_norm` overflow on finite FP32 grads >= 1e20!)
+            grads = [p.grad for p in params if p.grad is not None]
+            if grads:
+                grads64 = [g.detach().to(dtype=torch.float64) for g in grads]
+                norms64 = torch._foreach_norm(grads64, 2.0)
+                gnorm_t = torch.linalg.vector_norm(torch.stack(norms64))
+                if not bool(torch.isfinite(gnorm_t).item()):
+                    raise ValueError("Non-finite gradient in CVaRDrGRPOExecutionTrainer")
+                clip_coef = (
+                    (float(self.config.grad_clip_norm) / gnorm_t.clamp_min(1e-12))
+                    .clamp_max(1.0)
+                    .to(dtype=grads[0].dtype)
+                )
+                torch._foreach_mul_(grads, clip_coef)
+            else:
+                gnorm_t = torch.zeros((), device=surr_loss.device, dtype=torch.float64)
             self.optimizer.step()
 
-            last_policy_loss = float(surr_loss.detach().item())
-            last_anchor_loss = float(dfl_anchor.detach().item())
-            last_kl_mean = float(kl_mean.detach().item())
-            last_grad_norm = gnorm
+            last_policy_loss_t = surr_loss.detach().to(dtype=torch.float64)
+            last_anchor_loss_t = dfl_anchor.detach().to(dtype=torch.float64)
+            last_kl_mean_t = kl_mean.detach().to(dtype=torch.float64)
+            last_grad_norm_t = gnorm_t.detach().to(dtype=torch.float64)
+
+        if (
+            last_policy_loss_t is not None
+            and last_anchor_loss_t is not None
+            and last_kl_mean_t is not None
+            and last_grad_norm_t is not None
+        ):
+            last_policy_loss, last_anchor_loss, last_kl_mean, last_grad_norm = [
+                float(v)
+                for v in torch.stack(
+                    [last_policy_loss_t, last_anchor_loss_t, last_kl_mean_t, last_grad_norm_t]
+                ).tolist()
+            ]
+        else:
+            last_policy_loss = 0.0
+            last_anchor_loss = 0.0
+            last_kl_mean = 0.0
+            last_grad_norm = 0.0
 
         self._step_index += 1
         return DrGRPOStepReceipt(
@@ -5055,17 +5170,21 @@ class CVaRDrGRPOExecutionTrainer:
         *,
         cutoff_ts_ns: int | None = None,
         cost_multiplier: float = 1.0,
-        closed_loop_w_prev: bool = False,
+        closed_loop_w_prev: bool | None = None,
     ) -> tuple[VerifiableRewardBreakdown, float, str]:
         """Evaluate current deterministic `F5ExecutionOverlayPolicy` live in C++20 SoA.
 
-        - `closed_loop_w_prev=False` (default): feeds open-loop `w_prev[t] = w_dfl[t-1]`,
-          matching `CVaRDrGRPOExecutionTrainer.train_step`.
+        - `closed_loop_w_prev=None` (default): inherits `self.config.closed_loop_w_prev` (`True`),
+          matching `CVaRDrGRPOExecutionTrainer.train_step`!
         - `closed_loop_w_prev=True`: feeds autoregressive `w_prev[t] = w_exec[t-1]`,
           matching `OfflineExecutionDataset` / `OfflineIQLCalQLExecutionTrainer`.
+        - `closed_loop_w_prev=False`: feeds legacy open-loop `w_prev[t] = w_dfl[t-1]`.
         """
         assert_strict_ieee_fp32_runtime(module=self.policy)
-        _require_strict_bool(closed_loop_w_prev, "closed_loop_w_prev")
+        eff_closed_loop = (
+            self.config.closed_loop_w_prev if closed_loop_w_prev is None else closed_loop_w_prev
+        )
+        _require_strict_bool(eff_closed_loop, "closed_loop_w_prev")
         tape.validate(cutoff_ts_ns=cutoff_ts_ns)
         w_dfl_t = torch.from_numpy(np.ascontiguousarray(tape.w_dfl, dtype=np.float32))
         ctx_t = torch.from_numpy(np.ascontiguousarray(tape.context_features, dtype=np.float32))
@@ -5083,7 +5202,7 @@ class CVaRDrGRPOExecutionTrainer:
             else torch.from_numpy(np.ascontiguousarray(tape.cn_t1_locked_weights, dtype=np.float32))
         )
         with torch.no_grad():
-            if not closed_loop_w_prev:
+            if not eff_closed_loop:
                 w_prev_t = torch.cat([torch.zeros_like(w_dfl_t[:1]), w_dfl_t[:-1]], dim=0)
                 out = self.policy(
                     w_dfl_t,

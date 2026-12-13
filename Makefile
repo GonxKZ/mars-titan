@@ -57,8 +57,11 @@ test: ## Suite CPU completa por carpetas canónicas, con los binarios de native-
 	fi
 
 native-build: ## Compila los motores C++20 canónicos V15 y libmars_titan_simulation
-	cmake -S native -B $(BUILD)/v15-release -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+	cmake -S native -B $(BUILD)/v15-release -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DMARS_TITAN_NATIVE_ARCH=ON
 	cmake --build $(BUILD)/v15-release -j $(NATIVE_JOBS)
+	@if [ ! -d "$(BUILD)/native-release" ] || [ -L "$(BUILD)/native-release" ]; then \
+		ln -sfn v15-release "$(BUILD)/native-release"; \
+	fi
 
 test-native: native-build ## Ejecuta las pruebas CTest de los motores C++20 canónicos V15 en CPU
 	$(CPU_ENV) ctest --test-dir $(BUILD)/v15-release --output-on-failure -j 1

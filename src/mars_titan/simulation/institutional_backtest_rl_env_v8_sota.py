@@ -741,10 +741,11 @@ def _box_sum_project_exact(
         mu_mid = 0.5 * (mu_lo + mu_hi)
         w_mid = torch.where(act, torch.clamp(v_det - mu_mid, lo_det, hi_det), zero)
         f_mid = w_mid.sum(dim=-1, keepdim=True)
-        # f(mu) is non-increasing in mu: if f_mid > tgt, need larger mu -> move mu_lo up
+        # f(mu) is non-increasing in mu: if f_mid > tgt, move mu_lo up; lock exact hits
+        exact_hit = f_mid == tgt_det
         go_up = f_mid > tgt_det
-        mu_lo = torch.where(go_up, mu_mid, mu_lo)
-        mu_hi = torch.where(go_up, mu_hi, mu_mid)
+        mu_lo = torch.where(exact_hit | go_up, mu_mid, mu_lo)
+        mu_hi = torch.where(exact_hit | (~go_up), mu_mid, mu_hi)
 
     mu_star = 0.5 * (mu_lo + mu_hi)
 
@@ -1146,6 +1147,12 @@ class InstitutionalSafeProjector(nn.Module):
                 else:
                     raw_pos = torch.clamp(wf_raw_clean, zero, cap).sum(dim=-1, keepdim=True)
                     g_tgt = torch.clamp(raw_pos, g_lo, g_hi)
+                floor_ulp_margin = 4.0 * float(torch.finfo(calc_dt).eps)
+                g_tgt = torch.where(
+                    (g_lo > 0.0) & (g_tgt < g_lo + floor_ulp_margin),
+                    torch.minimum(g_lo + floor_ulp_margin, g_hi),
+                    g_tgt,
+                )
                 # Tiny tie-breaker defeats flat/zero input without altering non-zero ranking
                 tie = self._deterministic_tiebreak(wf_clean, act_f).abs() * 1e-6
                 score = wf_clean + tie
@@ -1226,12 +1233,18 @@ class InstitutionalSafeProjector(nn.Module):
                 g_hi = torch.minimum(torch.full_like(max_feas_ls, g_lim), max_feas_ls)
 
                 # Desired gross target (clipped to [g_lo, g_hi])
+                floor_ulp_margin = 4.0 * float(torch.finfo(calc_dt).eps)
                 if tg is not None:
                     g_tgt = torch.clamp(tg, g_lo, g_hi)
                     need_split_proj = valid_ls
                 else:
                     g_tgt = torch.clamp(g_dn, g_lo, g_hi)
-                    need_split_proj = valid_ls & (g_dn < g_lo - 1e-6)
+                    need_split_proj = valid_ls & (g_lo > 0.0) & (g_dn < g_lo + floor_ulp_margin)
+                g_tgt = torch.where(
+                    (g_lo > 0.0) & (g_tgt < g_lo + floor_ulp_margin),
+                    torch.minimum(g_lo + floor_ulp_margin, g_hi),
+                    g_tgt,
+                )
 
                 # Scale down if g_dn exceeds g_hi (preserves exact neutrality & box bounds!)
                 scale_down = torch.clamp(g_hi / g_dn.clamp_min(1e-8), max=1.0)

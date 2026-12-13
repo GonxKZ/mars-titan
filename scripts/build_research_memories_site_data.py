@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Build structured, zero-XSS JSON data for the MARS-TITAN V15 Memorias I+D view.
+"""Build structured, zero-XSS JSON data for the MARS-TITAN V15 Memoria I+D view.
 
-Parses the four canonical living research documents in ``docs/research/`` into
+Parses the unified research memory document in ``docs/research/`` into
 ``site/data/research_memories.json`` so the GitHub Pages observatory can render
-rich editorial Markdown, chronological timeline milestones, and instant full-text
-search at 60 fps using safe DOM construction (zero ``innerHTML``).
+rich editorial Markdown, CSP-safe SVG diagrams from Mermaid flowcharts,
+chronological timeline milestones, and instant full-text search at 60 fps
+using safe DOM construction (zero ``innerHTML``).
 
 Inline run encoding (compact, zero-XSS, JSON-native):
 - ``str`` -> plain text node
@@ -29,7 +30,6 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUTPUT = REPO_ROOT / "site" / "data" / "research_memories.json"
-WAVE4_AUDIT_FALLBACK = Path("/home/gpic/.cache/v15_audit/w4_exp35_postfix_gpu_verification.md")
 
 DOC_SPECS: tuple[dict[str, str], ...] = (
     {
@@ -40,10 +40,11 @@ DOC_SPECS: tuple[dict[str, str], ...] = (
             "MARS-TITAN (Noviembre – Diciembre 2026)"
         ),
         "subtitle": (
-            "Relato completo en español llano de toda la investigación: estación local "
-            "NVIDIA DGX Spark (GB10 Blackwell) y Google Cloud (RTX PRO 6000 Blackwell), "
-            "investigaciones de los 15 agentes, hipótesis H1-H5, todo lo probado y descartado, "
-            "innovaciones SOTA y propias hasta V15 Ola 5 + Auditoría Integral."
+            "Relato completo en español llano de toda la investigación: producción en "
+            "Google Cloud (NVIDIA RTX PRO 6000 Blackwell sm_120), laboratorio local "
+            "(NVIDIA RTX 5050 sm_120), contingencia A4 (B200 sm_100), recibos históricos "
+            "DGX Spark (GB10 sm_121), Olas 1–5, Fase 0 forense PTX/SASS y dictamen "
+            "hostil independiente GPT-6.3 Astra Max."
         ),
         "rel_path": "docs/research/memoria_investigacion_unificada_mars_titan.md",
         "repo_url": (
@@ -59,6 +60,10 @@ DATE_RE = re.compile(
 )
 
 WAVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "Fase 0 · RTX 5050",
+        re.compile(r"\b(?:fase 0|rtx 5050|2b3e3102|astra max|cuobjdump|p0\.0)\b", re.I),
+    ),
     (
         "DGX Spark (GB10)",
         re.compile(r"\b(?:dgx spark|gb10|sm_121|117,0 gib|memoria unificada)\b", re.I),
@@ -239,6 +244,128 @@ def is_table_separator(line: str) -> bool:
     )
 
 
+_MERMAID_HEADER_RE = re.compile(r"^(?:flowchart|graph)\s+(LR|RL|TD|TB|BT)\s*$", re.I)
+_MERMAID_SUBGRAPH_RE = re.compile(
+    r'^subgraph\s+([A-Za-z0-9_]+)(?:\s*\["([^"]+)"\]|\s+(.+))?$'
+)
+_MERMAID_NODE_RE = re.compile(r'^([A-Za-z0-9_]+)\s*\["([^"]+)"\]$')
+_MERMAID_EDGE_SPLIT_RE = re.compile(
+    r'\s*(?:-\.\s*"([^"]*)"\s*\.->|-->\|([^|]*)\||-\.->|-->)\s*'
+)
+
+
+def _compile_mermaid_flowchart(text: str) -> dict[str, Any] | None:
+    """Compile a Mermaid flowchart block into a deterministic, zero-XSS SVG AST."""
+    raw_lines = [
+        ln.strip()
+        for ln in text.splitlines()
+        if ln.strip() and not ln.strip().startswith("%%")
+    ]
+    if not raw_lines:
+        return None
+    header = _MERMAID_HEADER_RE.match(raw_lines[0])
+    if not header:
+        return None
+    direction = header.group(1).upper()
+    if direction == "TB":
+        direction = "TD"
+
+    subgraphs: list[dict[str, Any]] = []
+    sg_stack: list[dict[str, Any]] = []
+    nodes_by_id: dict[str, dict[str, Any]] = {}
+    nodes: list[dict[str, Any]] = []
+    edges: list[dict[str, Any]] = []
+
+    def ensure_node(node_id: str, label: str | None = None) -> None:
+        cur_sg = sg_stack[-1]["id"] if sg_stack else None
+        if node_id not in nodes_by_id:
+            clean_label = label if label is not None else node_id
+            lines = [
+                part.strip()
+                for part in clean_label.replace("\\n", "\n").splitlines()
+                if part.strip()
+            ]
+            node = {
+                "id": node_id,
+                "lines": lines or [node_id],
+                "subgraph": cur_sg,
+            }
+            nodes_by_id[node_id] = node
+            nodes.append(node)
+        elif label is not None:
+            lines = [
+                part.strip()
+                for part in label.replace("\\n", "\n").splitlines()
+                if part.strip()
+            ]
+            nodes_by_id[node_id]["lines"] = lines or [node_id]
+        if cur_sg and node_id not in sg_stack[-1]["node_ids"]:
+            sg_stack[-1]["node_ids"].append(node_id)
+            if nodes_by_id[node_id]["subgraph"] is None:
+                nodes_by_id[node_id]["subgraph"] = cur_sg
+
+    for raw in raw_lines[1:]:
+        if raw == "end":
+            if sg_stack:
+                sg_stack.pop()
+            continue
+        sg_m = _MERMAID_SUBGRAPH_RE.match(raw)
+        if sg_m:
+            sg_id = sg_m.group(1)
+            sg_label = (sg_m.group(2) or sg_m.group(3) or sg_id).strip().strip('"')
+            sg_obj: dict[str, Any] = {"id": sg_id, "label": sg_label, "node_ids": []}
+            subgraphs.append(sg_obj)
+            sg_stack.append(sg_obj)
+            continue
+        node_m = _MERMAID_NODE_RE.match(raw)
+        if node_m:
+            ensure_node(node_m.group(1), node_m.group(2))
+            continue
+        if "-->" in raw or "-.->" in raw or ".->" in raw:
+            tokens: list[tuple[str, str, bool]] = []
+            pos = 0
+            for m in _MERMAID_EDGE_SPLIT_RE.finditer(raw):
+                left = raw[pos : m.start()].strip()
+                label = (m.group(1) or m.group(2) or "").strip()
+                dashed = "." in m.group(0)
+                tokens.append((left, label, dashed))
+                pos = m.end()
+            tail = raw[pos:].strip()
+            if tokens and tail:
+                chain_nodes = [tok[0] for tok in tokens] + [tail]
+                parsed_ids: list[str] = []
+                for item in chain_nodes:
+                    nm = _MERMAID_NODE_RE.match(item)
+                    if nm:
+                        ensure_node(nm.group(1), nm.group(2))
+                        parsed_ids.append(nm.group(1))
+                    elif re.fullmatch(r"[A-Za-z0-9_]+", item):
+                        ensure_node(item)
+                        parsed_ids.append(item)
+                for idx, (_, label, dashed) in enumerate(tokens):
+                    if idx + 1 < len(parsed_ids):
+                        edges.append(
+                            {
+                                "from": parsed_ids[idx],
+                                "to": parsed_ids[idx + 1],
+                                "label": label,
+                                "dashed": dashed,
+                            }
+                        )
+
+    if not nodes:
+        return None
+    return {
+        "t": "diagram",
+        "kind": "flowchart",
+        "direction": direction,
+        "subgraphs": subgraphs,
+        "nodes": nodes,
+        "edges": edges,
+        "text": text,
+    }
+
+
 def parse_blocks(lines: list[str]) -> list[dict[str, Any]]:
     """Parse Markdown lines into structured AST blocks for safe, fast DOM rendering."""
     blocks: list[dict[str, Any]] = []
@@ -272,7 +399,13 @@ def parse_blocks(lines: list[str]) -> list[dict[str, Any]]:
                     break
                 code_lines.append(lines[i])
                 i += 1
-            blocks.append({"t": "code", "lang": lang or "text", "text": "\n".join(code_lines)})
+            code_text = "\n".join(code_lines)
+            if lang == "mermaid":
+                compiled = _compile_mermaid_flowchart(code_text)
+                if compiled is not None:
+                    blocks.append(compiled)
+                    continue
+            blocks.append({"t": "code", "lang": lang or "text", "text": code_text})
             continue
 
         if stripped.startswith("$$"):
@@ -451,35 +584,31 @@ def parse_document(spec: dict[str, str], repo_root: Path) -> dict[str, Any]:
     resolved_path = source_path
 
     if not source_path.exists():
-        if spec["id"] == "dossier_wave4" and WAVE4_AUDIT_FALLBACK.exists():
-            resolved_path = WAVE4_AUDIT_FALLBACK
-            source_status = "audit_fallback"
-        else:
-            return {
-                "id": spec["id"],
-                "short_label": spec["short_label"],
-                "title": spec["title"],
-                "doc_heading": spec["title"],
-                "subtitle": spec["subtitle"],
-                "rel_path": spec["rel_path"],
-                "repo_url": spec["repo_url"],
-                "source_status": "pending",
-                "sha256": None,
-                "line_count": 0,
-                "word_count": 0,
-                "section_count": 0,
-                "intro_blocks": [
-                    {
-                        "t": "p",
-                        "r": [
-                            "Documento pendiente de sincronización en el repositorio. "
-                            "Ejecuta scripts/build_research_memories_site_data.py "
-                            "cuando esté disponible."
-                        ],
-                    }
-                ],
-                "sections": [],
-            }
+        return {
+            "id": spec["id"],
+            "short_label": spec["short_label"],
+            "title": spec["title"],
+            "doc_heading": spec["title"],
+            "subtitle": spec["subtitle"],
+            "rel_path": spec["rel_path"],
+            "repo_url": spec["repo_url"],
+            "source_status": "pending",
+            "sha256": None,
+            "line_count": 0,
+            "word_count": 0,
+            "section_count": 0,
+            "intro_blocks": [
+                {
+                    "t": "p",
+                    "r": [
+                        "Documento pendiente de sincronización en el repositorio. "
+                        "Ejecuta scripts/build_research_memories_site_data.py "
+                        "cuando esté disponible."
+                    ],
+                }
+            ],
+            "sections": [],
+        }
 
     raw_bytes = resolved_path.read_bytes()
     sha256 = hashlib.sha256(raw_bytes).hexdigest()
@@ -561,7 +690,8 @@ def parse_document(spec: dict[str, str], repo_root: Path) -> dict[str, Any]:
         tags = detect_tags(spec["id"], title_plain, plain_body)
         date_label = extract_date_label(title_plain, plain_body)
         table_count = sum(1 for b in blocks if b["t"] == "table")
-        code_count = sum(1 for b in blocks if b["t"] == "code")
+        code_count = sum(1 for b in blocks if b["t"] in ("code", "diagram"))
+        diagram_count = sum(1 for b in blocks if b["t"] == "diagram")
 
         sections.append(
             {
@@ -576,6 +706,7 @@ def parse_document(spec: dict[str, str], repo_root: Path) -> dict[str, Any]:
                 "word_count": len(plain_body.split()),
                 "table_count": table_count,
                 "code_count": code_count,
+                "diagram_count": diagram_count,
                 "summary": summary,
                 "subheadings": subheadings[:16],
                 "blocks": blocks,
@@ -687,17 +818,25 @@ def build_milestones(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "produccion-ds1-ds2",
             "DS1/DS2 Blackwell",
             "2026-12-10",
-            "Dimensionado dinámico DS1/DS2 para DGX Spark y Google Cloud RTX PRO 6000 Blackwell",
+            "Dimensionado dinámico DS1/DS2 para Google Cloud RTX PRO 6000, RTX 5050 y A4 B200",
             "memoria_unificada",
             r"Capítulo 7",
         ),
         (
             "transparencia",
             "Transparencia",
-            "2026-12-09",
+            "2026-12-10",
             "Qué queda pendiente, periodo 2024+ 100 % sellado y límites conocidos",
             "memoria_unificada",
             r"Capítulo 8",
+        ),
+        (
+            "fase-0-rtx5050",
+            "Fase 0 · RTX 5050",
+            "2026-12-13",
+            "Auditoría 2b3e3102, línea base GPU/PTX/SASS RTX 5050 y dictamen GPT-6.3 Astra Max",
+            "memoria_unificada",
+            r"Capítulo 9",
         ),
     )
     milestones: list[dict[str, Any]] = []
@@ -738,6 +877,44 @@ def build_payload(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     }
 
 
+def build_publish_manifest(site_dir: Path) -> dict[str, Any]:
+    """Build deterministic SHA-256 publish manifest for authorized public files in site/."""
+    files: list[dict[str, Any]] = []
+    candidates: list[Path] = []
+    for pattern in ("*.html", "*.css", "*.js", "*.mjs"):
+        candidates.extend(sorted(site_dir.glob(pattern)))
+    for subdir in ("vendor", "fonts"):
+        sub = site_dir / subdir
+        if sub.is_dir():
+            candidates.extend(sorted(p for p in sub.rglob("*") if p.is_file()))
+    for data_name in ("observatory.json", "research_memories.json"):
+        data_file = site_dir / "data" / data_name
+        if data_file.is_file():
+            candidates.append(data_file)
+
+    seen: set[str] = set()
+    for path in sorted(candidates, key=lambda p: p.relative_to(site_dir).as_posix()):
+        rel = path.relative_to(site_dir).as_posix()
+        if rel in seen:
+            continue
+        seen.add(rel)
+        raw = path.read_bytes()
+        files.append(
+            {
+                "path": rel,
+                "bytes": len(raw),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            }
+        )
+    return {
+        "schema_version": 1,
+        "project": "MARS-TITAN V15",
+        "generator": "scripts/build_research_memories_site_data.py",
+        "files_count": len(files),
+        "files": files,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Build site/data/research_memories.json from docs/research/*.md."
@@ -774,6 +951,13 @@ def main(argv: list[str] | None = None) -> int:
             f"sections={doc['section_count']} lines={doc['line_count']} "
             f"sha={str(doc['sha256'] or 'none')[:12]}"
         )
+    if output_path == DEFAULT_OUTPUT.resolve():
+        manifest = build_publish_manifest(output_path.parent.parent)
+        manifest_path = output_path.parent / "publish_manifest.json"
+        manifest_path.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        print(f"Wrote {manifest_path} ({manifest['files_count']} authorized public files)")
     return 0
 
 
