@@ -1,4 +1,4 @@
-"""Phase 1 (P0.3 + P0.4) Permanent Red-Green Property Suite: DATA-01/02, Exp A2, F4-01..05, CN-01, HOR-01.
+"""Phase 1 (P0.3+P0.4) Property Suite: DATA-01/02, Exp A2, F4-01..05, CN-01, HOR-01.
 
 Strictly CPU-only (`CUDA_VISIBLE_DEVICES=""`), deterministic, zero Mode B parquet reads.
 """
@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import ast
 import json
-import math
 from pathlib import Path
 
 import numpy as np
@@ -19,14 +18,15 @@ from hypothesis import strategies as st
 
 from mars_titan.data.crypto_context_v13 import (
     SEALED_MODE_B_PATH_TOKENS,
-    SealViolationError as V13SealViolationError,
     refuse_sealed_path,
+)
+from mars_titan.data.crypto_context_v13 import (
+    SealViolationError as V13SealViolationError,
 )
 from mars_titan.models.mmarrs.blackwell_kernels import audit_zero_host_syncs
 from mars_titan.models.mmarrs.dl_holistic_frontier_guards import ZeroSyncAndCuSolverDispatchGuard
 from mars_titan.models.mmarrs.mars_titan_f5_apex_agentic import build_mars_titan_f5_apex_agentic
 from mars_titan.models.mmarrs.massive_tool_arsenal_32_sota import (
-    CANONICAL_FM8_PART_IDS_9,
     MASSIVE_TOOL_CATALOG_32,
     VERIFIED_6_TOOL_CODES,
     VERIFIED_6_TOOL_INDICES,
@@ -36,6 +36,8 @@ from mars_titan.models.mmarrs.massive_tool_arsenal_32_sota import (
 )
 from mars_titan.models.rivals_v13.common import (
     SealViolationError as RivalsSealViolationError,
+)
+from mars_titan.models.rivals_v13.common import (
     refuse_sealed_paths,
 )
 from mars_titan.training.campaign_v13.worker import CampaignPaths, WorkerConfig
@@ -56,6 +58,8 @@ from mars_titan.v15.contracts.paths import (
 from mars_titan.v15.contracts.types import (
     AMBIGUOUS_BARE_TOOL_IDS,
     SEAL_CUTOFF_TS_NS,
+)
+from mars_titan.v15.contracts.types import (
     SealViolationError as V15SealViolationError,
 )
 from mars_titan.v15.data_pipeline.eastmoney_allowlist import (
@@ -145,7 +149,7 @@ def test_data_01_defense_in_depth_token_guards_reject_all_mode_b_paths(bad_rel: 
 
 
 def test_data_01_symlink_escape_and_legitimate_sealed_root_paths(tmp_path: Path) -> None:
-    """Symlink to Mode B fails closed; legitimate Mode A paths inside dataset_v15_purified_sealed pass."""
+    """Symlink to Mode B fails closed; valid Mode A paths under sealed root pass."""
     mb_dir = tmp_path / "modeB_2024plus"
     mb_dir.mkdir()
     mb_file = mb_dir / "secret.parquet"
@@ -174,7 +178,7 @@ def test_data_01_symlink_escape_and_legitimate_sealed_root_paths(tmp_path: Path)
 def test_data_01_manifest_allowlist_blocks_renamed_unlisted_mixed_dir_and_quarantined(
     tmp_path: Path,
 ) -> None:
-    """Manifest-backed allowlist catches renamed Mode B files, mixed dirs, and quarantined artifacts."""
+    """Manifest allowlist catches renamed Mode B files, mixed dirs, and quarantined files."""
     root = tmp_path / "dataset_v15_purified_sealed"
     (root / "manifests").mkdir(parents=True)
     (root / "wave2_overlays" / "repairs").mkdir(parents=True)
@@ -249,11 +253,7 @@ def test_data_01_manifest_allowlist_blocks_renamed_unlisted_mixed_dir_and_quaran
     bad_man = root / "manifests" / "bad_traversal.json"
     bad_man.write_text(
         json.dumps(
-            {
-                "entries": [
-                    {"rel_path": "../../modeA/ok.parquet", "data_mode": "MODE_A_PRE2024"}
-                ]
-            }
+            {"entries": [{"rel_path": "../../modeA/ok.parquet", "data_mode": "MODE_A_PRE2024"}]}
         ),
         encoding="utf-8",
     )
@@ -280,7 +280,9 @@ def test_data_01_live_manifests_allowlist_zero_mode_b_entries() -> None:
         sealed / "wave2_overlays/repairs",
         sealed / "v15_clean_data_layer/modeB_2024plus",
     ):
-        with pytest.raises(V15SealViolationError, match="MODE_B_PATH_VIOLATION|MODE_A_ALLOWLIST_VIOLATION"):
+        with pytest.raises(
+            V15SealViolationError, match="MODE_B_PATH_VIOLATION|MODE_A_ALLOWLIST_VIOLATION"
+        ):
             al.assert_authorized(forbidden)
 
 
@@ -290,7 +292,7 @@ def test_data_01_live_manifests_allowlist_zero_mode_b_entries() -> None:
 
 
 def test_exp_a2_100_random_fm8_and_seal_perturbations_zero_ulp() -> None:
-    """Astra Exp A2: 100 random FM-8 perturbations yield exact 0-ULP US invariance + 100% seal blocks."""
+    """Exp A2: 100 random FM-8 perturbations yield 0-ULP US invariance + 100% seal blocks."""
     torch.manual_seed(2026)
     cfg = MassiveArsenal32Config(hidden_dim=32, market="US", top_k=8, tool_rank=12)
     ars = MassiveQuantToolArsenal32(cfg)
@@ -310,8 +312,20 @@ def test_exp_a2_100_random_fm8_and_seal_perturbations_zero_ulp() -> None:
         b_mut = {k: v.clone() for k, v in b_base.items()}
         h_mut = h_base.clone()
         # Violently mutate non-US rows across ALL modalities (including NaN/Inf on odd trials!)
-        for k in ("prices", "fundamentals", "macro", "news", "charts", "physics", "context", "exposures", "rmt_loadings"):
-            b_mut[k][n_us:] = b_mut[k][n_us:] * float(rng.uniform(-50.0, 50.0)) + float(rng.uniform(-200.0, 200.0))
+        for k in (
+            "prices",
+            "fundamentals",
+            "macro",
+            "news",
+            "charts",
+            "physics",
+            "context",
+            "exposures",
+            "rmt_loadings",
+        ):
+            b_mut[k][n_us:] = b_mut[k][n_us:] * float(rng.uniform(-50.0, 50.0)) + float(
+                rng.uniform(-200.0, 200.0)
+            )
         b_mut["adv_usd"][n_us:] *= float(rng.uniform(1e-3, 1e5))
         b_mut["realized_vol"][n_us:] = float(rng.uniform(0.001, 0.49))
         h_mut[n_us:] = h_mut[n_us:] * 25.0 - 40.0
@@ -341,7 +355,13 @@ def test_exp_a2_100_random_fm8_and_seal_perturbations_zero_ulp() -> None:
             ema_b = ars.domain_logit_ema_traces_fm8[:4].clone()
             bal_b = ars.router_balance_bias_fm8[:4].clone()
 
-        for key in ("tool_signals_32", "domain_weights", "tool_weights", "h_arsenal", "delta_alpha"):
+        for key in (
+            "tool_signals_32",
+            "domain_weights",
+            "tool_weights",
+            "h_arsenal",
+            "delta_alpha",
+        ):
             d1 = float((o1_a[key][:n_us] - o1_b[key][:n_us]).abs().max())
             d2 = float((o2_a[key][:n_us] - o2_b[key][:n_us]).abs().max())
             assert d1 == 0.0, f"Trial {trial} step1 FM-8 bleed on {key}: {d1}"
@@ -389,22 +409,32 @@ def test_exp_a2_100_random_fm8_and_seal_perturbations_zero_ulp() -> None:
 
     # 100 randomized Mode B / unlisted path seal attacks -> 100% rejection!
     al = ModeAAllowlist.from_explicit_relpaths("/tmp/fake_sealed_root", ["modeA/ok.parquet"])
-    tokens = ("holdout_2024", "modeB_2024plus", "modeB_live_t0", "raw_harvest", "cn_modeB", "2024plus", "unlisted_renamed")
+    tokens = (
+        "holdout_2024",
+        "modeB_2024plus",
+        "modeB_live_t0",
+        "raw_harvest",
+        "cn_modeB",
+        "2024plus",
+        "unlisted_renamed",
+    )
     for trial in range(100):
         tok = tokens[trial % len(tokens)]
         attack = f"/tmp/fake_sealed_root/sub_{trial}/{tok}_{trial}.parquet"
-        with pytest.raises(V15SealViolationError, match="MODE_B_PATH_VIOLATION|MODE_A_ALLOWLIST_VIOLATION"):
+        with pytest.raises(
+            V15SealViolationError, match="MODE_B_PATH_VIOLATION|MODE_A_ALLOWLIST_VIOLATION"
+        ):
             al.assert_authorized(attack)
 
 
 def test_f4_fm8_grpo_loto_pad_abstention_and_router_z_loss_isolation() -> None:
-    """Neon #65 P1 locks: FM-8 GRPO-LOTO 0-ULP, abstention 0-drift, PAD -1/99 abstain, 0 inactive Z-loss grad."""
+    """FM-8 GRPO-LOTO 0-ULP, abstention 0-drift, PAD -1/99 abstain, 0 inactive Z-loss grad."""
     torch.manual_seed(314)
     cfg = MassiveArsenal32Config(hidden_dim=32, market="US", top_k=8, tool_rank=12)
     ars = MassiveQuantToolArsenal32(cfg)
     ars.train()
 
-    # 1. FM-8 update_grpo_loto_prior updates grpo_loto_prior_bias_fm8 with 0-ULP cross-market isolation!
+    # 1. FM-8 update_grpo_loto_prior updates grpo_loto_prior_bias_fm8 with 0-ULP isolation.
     pids = torch.tensor([17, 17, 17, 17, 35, 35, 35, 35], dtype=torch.int64)
     b = _make_batch(8, seed=410, fm8_ids=pids)
     h = torch.randn(8, 32)
@@ -429,7 +459,9 @@ def test_f4_fm8_grpo_loto_pad_abstention_and_router_z_loss_isolation() -> None:
 
     # 2. active_tool_indices=() + fm8_partition_id in train() -> literal 0.0 drift on ALL buffers!
     ars0 = MassiveQuantToolArsenal32(
-        MassiveArsenal32Config(hidden_dim=32, market="US", top_k=2, tool_rank=12, active_tool_indices=())
+        MassiveArsenal32Config(
+            hidden_dim=32, market="US", top_k=2, tool_rank=12, active_tool_indices=()
+        )
     )
     ars0.train()
     ema0 = ars0.tool_usage_ema_fm8.clone()
@@ -444,7 +476,7 @@ def test_f4_fm8_grpo_loto_pad_abstention_and_router_z_loss_isolation() -> None:
     assert float((ars0.router_balance_bias_fm8 - bal0).abs().max()) == 0.0
     assert float((ars0.domain_logit_ema_traces_fm8 - dom0).abs().max()) == 0.0
 
-    # 3. PAD (-1) and non-canonical (99) rows cleanly abstain (delta_alpha=0, h_arsenal=0, 0 buffer mut)
+    # 3. PAD (-1) & non-canonical (99) rows abstain cleanly (delta=0, h=0, 0 buffer mut)
     for bad_pids in (
         torch.tensor([17, 17, 17, 17, 17, 17, -1, -1], dtype=torch.int64),
         torch.tensor([99, 99, 99, 99, 99, 99, 99, 99], dtype=torch.int64),
@@ -462,10 +494,14 @@ def test_f4_fm8_grpo_loto_pad_abstention_and_router_z_loss_isolation() -> None:
         if bool(pad_mask.all()):
             assert float((ars.tool_usage_ema_fm8 - ema_pre).abs().max()) == 0.0
 
-    # 4. VERIFIED_6_TOOL_INDICES: router_z_loss.backward() leaks literal 0.0 grad into inactive 26 tools!
+    # 4. VERIFIED_6_TOOL_INDICES: router_z_loss leaks literal 0.0 grad to inactive 26 tools.
     ars6 = MassiveQuantToolArsenal32(
         MassiveArsenal32Config(
-            hidden_dim=32, market="US", top_k=6, tool_rank=12, active_tool_indices=VERIFIED_6_TOOL_INDICES
+            hidden_dim=32,
+            market="US",
+            top_k=6,
+            tool_rank=12,
+            active_tool_indices=VERIFIED_6_TOOL_INDICES,
         )
     )
     ars6.train()
@@ -517,7 +553,7 @@ def test_f4_02_t16_pre_arithmetic_invalid_row_zero_bleed(seed: int, bad_adv: flo
 
 
 def test_f4_03_t27_orientation_no_modulo_wrap_no_t21_t22_dup_and_honest_t12() -> None:
-    """Verify T27 16-col invariance, no modulo wrapping, 1-col funds T21!=T22, and real/disabled T12."""
+    """Verify T27 16-col invariance, no modulo wrap, 1-col funds T21!=T22, honest T12."""
     bank = VectorizedMarketSignalBank32(hidden_dim=32, market="US").eval()
     h = torch.randn(16, 32, generator=torch.Generator().manual_seed(33))
 
@@ -572,7 +608,7 @@ def test_f4_03_t27_orientation_no_modulo_wrap_no_t21_t22_dup_and_honest_t12() ->
 
 
 def test_f4_04_tristate_stale_pit_canonical_ids_verified_6_tools_abstention_and_dynamo() -> None:
-    """Verify explicit STALE_PIT policy, ARSENAL32_T* IDs, 6-tool subset, abstention, 0 syncs/breaks."""
+    """Verify STALE_PIT policy, ARSENAL32_T* IDs, 6-tool subset, abstention, 0 syncs."""
     # Canonical IDs avoid bare T11..T14 collision
     for spec in MASSIVE_TOOL_CATALOG_32:
         assert spec.canonical_id == f"ARSENAL32_{spec.code}"
@@ -648,7 +684,7 @@ def test_f4_04_tristate_stale_pit_canonical_ids_verified_6_tools_abstention_and_
 
 
 def test_f4_05_eval_causal_inertia_resettable_and_train_stats_frozen() -> None:
-    """F5_apex_arsenal32 commits resettable causal inertia in eval() while freezing balance/GRPO stats."""
+    """F5_apex_arsenal32 commits resettable eval() inertia while freezing balance/GRPO stats."""
     torch.manual_seed(99)
     m_f5 = build_mars_titan_f5_apex_agentic(
         "F5_apex_arsenal32", market="CN", hidden_dim=32, use_fused_blackwell_kernels=False
@@ -683,7 +719,7 @@ def test_f4_05_eval_causal_inertia_resettable_and_train_stats_frozen() -> None:
 
 
 def test_cn_01_xshg_holiday_calendar_and_exact_integer_ns() -> None:
-    """Eastmoney availability skips CN statutory holidays (Golden Week, Spring Festival) with 0 ns drift."""
+    """Eastmoney availability skips CN statutory holidays with exact 0 ns drift."""
     # National Day Golden Week 2023 (Sep 29 - Oct 6 closed -> opens Mon 2023-10-09)
     assert _next_xshg_session_iso("2023-09-28") == "2023-10-09"
     # Spring Festival 2023 (Jan 21 - Jan 27 closed -> opens Mon 2023-01-30)
@@ -708,7 +744,7 @@ def test_cn_01_xshg_holiday_calendar_and_exact_integer_ns() -> None:
 
 
 def test_hor_01_h_o2o_min_era_year_reconciled_and_o20_rejected_at_contract() -> None:
-    """H_O2O min_era_year reconciled to 1992 across contracts & multiscale; O20 banned everywhere."""
+    """H_O2O min_era_year reconciled to 1992 across contracts & multiscale; O20 banned."""
     assert HORIZON_DEFINITIONS[HorizonId.H_O2O].min_era_year == 1992
     assert HORIZON_BAND_SPECS["H_O2O"].min_era_year_us == 1992
     assert resolve_horizon_id("H_O2O") == HorizonId.H_O2O
@@ -721,7 +757,7 @@ def test_hor_01_h_o2o_min_era_year_reconciled_and_o20_rejected_at_contract() -> 
 def test_data_02_portable_paths_env_override_and_zero_fabrication(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """paths.py resolves cleanly via env/home without hardcoded /home/gpic or directory fabrication."""
+    """paths.py resolves via env/home without hardcoded /home/gpic or dir fabrication."""
     assert "/home/gpic" not in str(resolve_state_root())
     assert "/home/gpic" not in str(resolve_sealed_dataset_root())
 
@@ -732,3 +768,364 @@ def test_data_02_portable_paths_env_override_and_zero_fabrication(
     # Never fabricates missing uncloned DGX stores!
     missing_sub = resolve_sublayer_root("uncloned_dgx_store_US")
     assert not missing_sub.exists()
+
+
+# ---------------------------------------------------------------------------
+# 5. Phase 2A F4 Session Caching (0-ULP + 1x Final-Only) & Low-Coverage Guard
+# ---------------------------------------------------------------------------
+
+
+def test_f4_session_signal_cache_1x_prep_zero_ulp_fwd_bwd_and_final_only_mode() -> None:
+    """F4 + Arsenal32 caches signal_bank 1x/session (0-ULP fwd+bwd) and supports 1x final-only."""
+    import copy
+
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from mars_titan.models.mmarrs.massive_tool_arsenal_32_sota import (
+        attach_massive_tool_arsenal_32_to_f4,
+    )
+    from mars_titan.models.mmarrs.model import build_family_model
+
+    class _OpCounter(TorchDispatchMode):
+        def __init__(self) -> None:
+            self.n = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):  # type: ignore[override]
+            self.n += 1
+            return func(*args, **(kwargs or {}))
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        torch.manual_seed(2026)
+        n_a = 32
+        b = _make_batch(n_a, seed=2026, charts_dim=16, funds_dim=16)
+        b["prices"] = torch.randn(n_a, 19, generator=torch.Generator().manual_seed(2027))
+        b["physics"] = torch.randn(n_a, 24, generator=torch.Generator().manual_seed(2028))
+        b["macro"] = torch.randn(n_a, 12, generator=torch.Generator().manual_seed(2029))
+        b["news"] = torch.randn(n_a, 16, generator=torch.Generator().manual_seed(2030))
+        b["exposures"] = torch.randn(n_a, 6, generator=torch.Generator().manual_seed(2031))
+        b["horizon_mask"] = torch.ones(6, dtype=torch.float32)
+        b["fm8_partition_id"] = torch.cat(
+            [torch.full((16,), 17, dtype=torch.long), torch.full((16,), 35, dtype=torch.long)]
+        )
+
+        torch.manual_seed(303)
+        m_base = build_family_model(
+            "cog_v2_10tools_soft_k3",
+            hidden_dim=32,
+            prices_dim=19,
+            fundamentals_dim=16,
+            macro_dim=12,
+            news_dim=16,
+            charts_dim=16,
+            physics_dim=24,
+            context_dim=12,
+            exposures_dim=6,
+            rmt_dim=5,
+            use_fused_blackwell_kernels=False,
+        )
+        m_base.eval()
+        with torch.no_grad():
+            base_alpha = m_base.forward_session(b, None)["alpha"].clone()
+
+        m_uncached = copy.deepcopy(m_base)
+        attach_massive_tool_arsenal_32_to_f4(
+            m_uncached,
+            market="US",
+            top_k=8,
+            tool_rank=8,
+            gamma_init=0.20,
+            cache_session_signals=False,
+            apply_to_final_head_only=False,
+        )
+        m_cached = copy.deepcopy(m_uncached)
+        m_cached._arsenal32_ctx["cache_signals"] = True  # type: ignore[index]
+
+        prep_calls = 0
+        orig_prep = m_cached.massive_tool_arsenal_32.signal_bank.prepare_batch_cache  # type: ignore[union-attr]
+
+        def _spy_prep(*args, **kwargs):  # type: ignore[no-untyped-def]
+            nonlocal prep_calls
+            prep_calls += 1
+            return orig_prep(*args, **kwargs)
+
+        m_cached.massive_tool_arsenal_32.signal_bank.prepare_batch_cache = _spy_prep  # type: ignore[union-attr]
+
+        m_uncached.train()
+        m_cached.train()
+        oc_u = _OpCounter()
+        with ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True), oc_u:
+            o_u = m_uncached.forward_session(b, None)
+            (o_u["alpha"].square().mean() + o_u["arsenal32_router_z_loss"]).backward()
+
+        oc_c = _OpCounter()
+        with ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True), oc_c:
+            o_c = m_cached.forward_session(b, None)
+            (o_c["alpha"].square().mean() + o_c["arsenal32_router_z_loss"]).backward()
+
+        # 1. Batch signal cache prepared strictly 1x/session (not 5x) & cuts ATen ops
+        assert prep_calls == 1
+        assert oc_c.n < oc_u.n - 1000
+
+        # 2. Exact 0-ULP forward, buffer, and backward gradient parity vs uncached 5x!
+        for key in (
+            "alpha",
+            "pred_return",
+            "arsenal32_router_z_loss",
+            "arsenal32_domain_churn_reg",
+            "arsenal32_active_tools_eff",
+            "arsenal32_domain_weights",
+            "arsenal32_tool_weights",
+            "arsenal32_epistemic_logvar_delta",
+        ):
+            assert torch.equal(o_u[key].detach(), o_c[key].detach()), f"0-ULP fwd mismatch on {key}"
+        for (nb, bu), (_, bc) in zip(
+            m_uncached.named_buffers(), m_cached.named_buffers(), strict=True
+        ):
+            assert torch.equal(bu, bc), f"0-ULP buffer mismatch on {nb}"
+        for (np_name, pu), (_, pc) in zip(
+            m_uncached.named_parameters(), m_cached.named_parameters(), strict=True
+        ):
+            if pu.grad is not None or pc.grad is not None:
+                assert pu.grad is not None and pc.grad is not None, f"Missing grad on {np_name}"
+                assert torch.equal(pu.grad, pc.grad), (
+                    f"0-ULP grad mismatch on {np_name}: "
+                    f"{float((pu.grad - pc.grad).abs().max()):.3e}"
+                )
+
+        # 3. Opt-in apply_to_final_head_only=True executes Arsenal32 & signal_bank 1x/session,
+        #    cuts >20% F4 ops, gives 30/30 live grads, 0 syncs, 0-ULP FM-8, clean detach.
+        m_fin = copy.deepcopy(m_base)
+        h_fin = attach_massive_tool_arsenal_32_to_f4(
+            m_fin,
+            market="US",
+            top_k=8,
+            tool_rank=8,
+            gamma_init=0.20,
+            cache_session_signals=True,
+            apply_to_final_head_only=True,
+        )
+        ars_calls = 0
+        sig_calls = 0
+
+        def _inc_ars(_m, _i) -> None:  # type: ignore[no-untyped-def]
+            nonlocal ars_calls
+            ars_calls += 1
+
+        def _inc_sig(_m, _i) -> None:  # type: ignore[no-untyped-def]
+            nonlocal sig_calls
+            sig_calls += 1
+
+        ha = m_fin.massive_tool_arsenal_32.register_forward_pre_hook(_inc_ars)  # type: ignore[union-attr]
+        hs = m_fin.massive_tool_arsenal_32.signal_bank.register_forward_pre_hook(_inc_sig)  # type: ignore[union-attr]
+        m_fin.train()
+        oc_f = _OpCounter()
+        with ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True), oc_f:
+            o_f = m_fin.forward_session(b, None)
+            (o_f["alpha"].square().mean() + o_f["arsenal32_router_z_loss"]).backward()
+        ha.remove()
+        hs.remove()
+        assert ars_calls == 1 and sig_calls == 1
+        assert oc_f.n < int(0.80 * oc_u.n)
+        dead_fin = [
+            nm
+            for nm, p in m_fin.massive_tool_arsenal_32.named_parameters()  # type: ignore[union-attr]
+            if p.grad is None
+            or not torch.isfinite(p.grad).all()
+            or float(p.grad.abs().max()) == 0.0
+        ]
+        assert dead_fin == [], f"Dead Arsenal32 params under final_only=True: {dead_fin}"
+
+        # Clean detach restores base F4 bit-exact (0-ULP) and removes cognitive_core hook ctx
+        h_fin.detach()
+        assert not hasattr(m_fin.cognitive_core, "_arsenal32_cog_ctx")
+        m_fin.eval()
+        with torch.no_grad():
+            restored = m_fin.forward_session(b, None)["alpha"]
+        assert torch.equal(restored, base_alpha)
+
+        # 4. 0-ULP FM-8 cross-market isolation across session_cache miss (call 1) & hit (call 2)
+        ars_iso = m_cached.massive_tool_arsenal_32.eval()  # type: ignore[union-attr]
+        h_a = torch.randn(n_a, 32, generator=torch.Generator().manual_seed(2040))
+        h_b = h_a.clone()
+        h_b[16:] = h_b[16:] * 25.0 + 500.0
+        b_mut = {
+            k: (
+                v.clone()
+                if not (
+                    isinstance(v, torch.Tensor)
+                    and v.ndim >= 1
+                    and int(v.shape[0]) == n_a
+                    and k != "fm8_partition_id"
+                )
+                else torch.cat([v[:16], v[16:] * 25.0 + 500.0], dim=0)
+            )
+            for k, v in b.items()
+        }
+        ars_iso.reset_memory()
+        sc_a: dict[str, object] = {}
+        with torch.no_grad():
+            r_a1 = ars_iso(h_a, batch=b, session_cache=sc_a, compute_readout_heads=False)
+            r_a2 = ars_iso(h_a * 0.5, batch=b, session_cache=sc_a, compute_readout_heads=True)
+        ars_iso.reset_memory()
+        sc_b: dict[str, object] = {}
+        with torch.no_grad():
+            r_b1 = ars_iso(h_b, batch=b_mut, session_cache=sc_b, compute_readout_heads=False)
+            r_b2 = ars_iso(h_b * 0.5, batch=b_mut, session_cache=sc_b, compute_readout_heads=True)
+        assert torch.equal(r_a1["h_arsenal"][:16], r_b1["h_arsenal"][:16])
+        assert torch.equal(r_a2["h_arsenal"][:16], r_b2["h_arsenal"][:16])
+        assert torch.equal(r_a2["delta_alpha"][:16], r_b2["delta_alpha"][:16])
+        assert torch.equal(r_a2["tool_signals_32"][:16], r_b2["tool_signals_32"][:16])
+
+        # 5. Stale-cache defense: cross-batch reuse AND in-place static buffer `.copy_()`
+        #    on the same `session_cache` dict must auto-invalidate to exact 0-ULP vs uncached!
+        sc_reuse: dict[str, object] = {}
+        ars_iso.reset_memory()
+        with torch.no_grad():
+            _ = ars_iso(h_a, batch=b, session_cache=sc_reuse, compute_readout_heads=True)
+            # Repro 1: different batch dict with identical shape/dtype/device
+            ars_iso.reset_memory()
+            r_reuse = ars_iso(h_a, batch=b_mut, session_cache=sc_reuse, compute_readout_heads=True)
+            ars_iso.reset_memory()
+            r_ref_mut = ars_iso(h_a, batch=b_mut, session_cache=None, compute_readout_heads=True)
+        for k_chk in ("h_arsenal", "delta_alpha", "tool_signals_32"):
+            assert torch.equal(r_reuse[k_chk], r_ref_mut[k_chk])
+        # Repro 2: in-place mutation (e.g. CUDA Graph static buffer `.copy_()`)
+        b_static = {
+            k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in b.items()
+        }
+        b_static["context"] = torch.randn(n_a, 12, generator=torch.Generator().manual_seed(2040))
+        sc_static: dict[str, object] = {}
+        with torch.no_grad():
+            ars_iso.reset_memory()
+            r_pre = ars_iso(
+                h_a, batch=b_static, session_cache=sc_static, compute_readout_heads=True
+            )
+            b_static["prices"].copy_(b_mut["prices"])
+            b_static["context"].add_(3.5)
+            ars_iso.reset_memory()
+            r_post = ars_iso(
+                h_a, batch=b_static, session_cache=sc_static, compute_readout_heads=True
+            )
+            ars_iso.reset_memory()
+            r_post_ref = ars_iso(
+                h_a, batch=b_static, session_cache=None, compute_readout_heads=True
+            )
+        for k_chk in ("h_arsenal", "delta_alpha", "tool_signals_32"):
+            assert torch.equal(r_post[k_chk], r_post_ref[k_chk])
+        assert not torch.equal(r_pre["tool_signals_32"], r_post["tool_signals_32"])
+        # Repro 3: direct kwarg `prev_alpha` / `context` / `fm8_partition_id` in-place mutation
+        pa_s = torch.randn(n_a, generator=torch.Generator().manual_seed(2041))
+        ctx_s = torch.randn(n_a, 12, generator=torch.Generator().manual_seed(2042))
+        sc_kw: dict[str, object] = {}
+        with torch.no_grad():
+            ars_iso.reset_memory()
+            _ = ars_iso(h_a, batch=b, prev_alpha=pa_s, context=ctx_s, session_cache=sc_kw)
+            pa_s.add_(2.5)
+            ctx_s.mul_(-1.7)
+            ars_iso.reset_memory()
+            r_kw = ars_iso(h_a, batch=b, prev_alpha=pa_s, context=ctx_s, session_cache=sc_kw)
+            ars_iso.reset_memory()
+            r_kw_ref = ars_iso(h_a, batch=b, prev_alpha=pa_s, context=ctx_s, session_cache=None)
+        for k_chk in ("h_arsenal", "delta_alpha", "tool_signals_32"):
+            assert torch.equal(r_kw[k_chk], r_kw_ref[k_chk])
+
+        # 6. Zero Dynamo graph breaks on uncached, cache_hit_slim, and cache_hit_full
+        h_dyn = torch.randn(n_a, 32)
+        exp_unc = torch._dynamo.explain(ars_iso)(h_dyn, batch=b)
+        assert exp_unc.graph_break_count == 0
+        sc_dyn: dict[str, object] = {}
+        with torch.no_grad():
+            _ = ars_iso(h_dyn, batch=b, session_cache=sc_dyn, compute_readout_heads=False)
+        exp_slim = torch._dynamo.explain(ars_iso)(
+            h_dyn, batch=b, session_cache=sc_dyn, compute_readout_heads=False
+        )
+        assert exp_slim.graph_break_count == 0
+        exp_full = torch._dynamo.explain(ars_iso)(
+            h_dyn, batch=b, session_cache=sc_dyn, compute_readout_heads=True
+        )
+        assert exp_full.graph_break_count == 0
+    finally:
+        torch.set_num_threads(prev_threads)
+
+
+def test_data_01_mode_a_allowlist_exclude_low_coverage_flag(tmp_path: Path) -> None:
+    """ModeAAllowlist tracks LOW_COVERAGE_MODE_A and blocks when exclude_low_coverage=True."""
+    # 1. Synthetic explicit allowlist
+    good_f = tmp_path / "v15_clean_data_layer" / "modeA_pre2024" / "ok.parquet"
+    lc_f = tmp_path / "v15_clean_data_layer" / "modeA_pre2024" / "macro_fred" / "BAMLC0A0CM.parquet"
+    good_f.parent.mkdir(parents=True, exist_ok=True)
+    lc_f.parent.mkdir(parents=True, exist_ok=True)
+    good_f.write_bytes(b"ok")
+    lc_f.write_bytes(b"lowcov")
+
+    al_default = ModeAAllowlist.from_explicit_relpaths(
+        tmp_path,
+        [
+            "v15_clean_data_layer/modeA_pre2024/ok.parquet",
+            "v15_clean_data_layer/modeA_pre2024/macro_fred/BAMLC0A0CM.parquet",
+        ],
+        low_coverage_relpaths=["v15_clean_data_layer/modeA_pre2024/macro_fred/BAMLC0A0CM.parquet"],
+        exclude_low_coverage=False,
+    )
+    assert al_default.assert_authorized(lc_f) == lc_f.resolve()
+    with pytest.raises(V15SealViolationError, match="low-coverage"):
+        al_default.assert_authorized(lc_f, exclude_low_coverage=True)
+    assert len(al_default.effective_allowed_relpaths()) == 2
+    assert len(al_default.effective_allowed_relpaths(exclude_low_coverage=True)) == 1
+
+    al_strict = ModeAAllowlist.from_explicit_relpaths(
+        tmp_path,
+        [
+            "v15_clean_data_layer/modeA_pre2024/ok.parquet",
+            "v15_clean_data_layer/modeA_pre2024/macro_fred/BAMLC0A0CM.parquet",
+        ],
+        low_coverage_relpaths=["v15_clean_data_layer/modeA_pre2024/macro_fred/BAMLC0A0CM.parquet"],
+        exclude_low_coverage=True,
+    )
+    assert al_strict.assert_authorized(good_f) == good_f.resolve()
+    with pytest.raises(V15SealViolationError, match="low-coverage"):
+        al_strict.assert_authorized(lc_f)
+    # Explicit per-call override works
+    assert al_strict.assert_authorized(lc_f, exclude_low_coverage=False) == lc_f.resolve()
+
+    # 1b. Strict JSON manifest parser fails closed on NaN/Infinity or malformed JSON
+    bad_root = tmp_path / "bad_manifest_root"
+    (bad_root / "manifests").mkdir(parents=True, exist_ok=True)
+    bad_m = bad_root / "manifests" / "manifest_modeA_pre2024_sha256.json"
+    bad_m.write_text('{"data_mode": "MODE_A_PRE2024", "entries": [], "x": NaN}', encoding="utf-8")
+    with pytest.raises(V15SealViolationError, match="Non-finite JSON"):
+        ModeAAllowlist.from_manifests(bad_root)
+    bad_m.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(V15SealViolationError, match="Malformed JSON"):
+        ModeAAllowlist.from_manifests(bad_root)
+    bad_m.write_bytes(b"\xff\xfe\x00\x80invalid_utf8")
+    with pytest.raises(V15SealViolationError, match="Malformed JSON or unreadable"):
+        ModeAAllowlist.from_manifests(bad_root)
+
+    # 2. Live corpus manifests: exact 3 LOW_COVERAGE_MODE_A files tracked & blocked when requested
+    sealed_root = resolve_sealed_dataset_root()
+    if not (sealed_root / "manifests" / "manifest_modeA_pre2024_sha256.json").is_file():
+        pytest.skip("Sealed dataset manifests not mounted on this host")
+    live_def = ModeAAllowlist.from_manifests(sealed_root, exclude_low_coverage=False)
+    live_strict = ModeAAllowlist.from_manifests(sealed_root, exclude_low_coverage=True)
+    expected_lc = frozenset(
+        {
+            "v15_clean_data_layer/modeA_pre2024/macro_fred/BAMLC0A0CM.parquet",
+            "v15_clean_data_layer/modeA_pre2024/macro_fred/BAMLH0A0HYM2.parquet",
+            "v15_high_density_sources/modeA_pre2024/pack1_fred/fred_BAMLH0A3HYC.parquet",
+        }
+    )
+    assert live_def.low_coverage_relpaths == expected_lc
+    assert live_strict.low_coverage_relpaths == expected_lc
+    assert len(live_def.effective_allowed_relpaths()) == 2038
+    assert len(live_strict.effective_allowed_relpaths()) == 2035
+    for rel in sorted(expected_lc):
+        p = live_def.sealed_root / rel
+        assert live_def.assert_authorized(p) == p.resolve()
+        with pytest.raises(V15SealViolationError, match="low-coverage"):
+            live_strict.assert_authorized(p)
+        with pytest.raises(V15SealViolationError, match="low-coverage"):
+            live_def.assert_authorized(p, exclude_low_coverage=True)
+        assert live_strict.assert_authorized(p, exclude_low_coverage=False) == p.resolve()

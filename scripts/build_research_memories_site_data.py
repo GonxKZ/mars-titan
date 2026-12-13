@@ -43,8 +43,9 @@ DOC_SPECS: tuple[dict[str, str], ...] = (
             "Relato completo en español llano de toda la investigación: producción en "
             "Google Cloud (NVIDIA RTX PRO 6000 Blackwell sm_120), laboratorio local "
             "(NVIDIA RTX 5050 sm_120), contingencia A4 (B200 sm_100), recibos históricos "
-            "DGX Spark (GB10 sm_121), Olas 1–5, Fase 0 forense PTX/SASS y dictamen "
-            "hostil independiente GPT-6.3 Astra Max."
+            "DGX Spark (GB10 sm_121), Olas 1–5, Fase 0 forense, dictámenes hostiles "
+            "GPT-6.3 Astra Max #1–#2 y Fase 1 (ceddf98f: Exp A 5/5 PASS, 0 PTX .ftz, "
+            "Exp B FAIL 0/5)."
         ),
         "rel_path": "docs/research/memoria_investigacion_unificada_mars_titan.md",
         "repo_url": (
@@ -60,6 +61,10 @@ DATE_RE = re.compile(
 )
 
 WAVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "Fase 1 · ceddf98f",
+        re.compile(r"\b(?:fase 1|ceddf98f|exp a|41/41|221/221|453,7)\b", re.I),
+    ),
     (
         "Fase 0 · RTX 5050",
         re.compile(r"\b(?:fase 0|rtx 5050|2b3e3102|astra max|cuobjdump|p0\.0)\b", re.I),
@@ -837,6 +842,17 @@ def build_milestones(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "Auditoría 2b3e3102, línea base GPU/PTX/SASS RTX 5050 y dictamen GPT-6.3 Astra Max",
             "memoria_unificada",
             r"Capítulo 9",
+        ),
+        (
+            "fase-1-ceddf98f",
+            "Fase 1 · Exp A/B",
+            "2026-12-13",
+            (
+                "Cierre P0.0..P0.8 (ceddf98f), 41/41 mutantes, Exp A 5/5, "
+                "0 PTX .ftz, Exp B FAIL 0/5 y Astra Review #2"
+            ),
+            "memoria_unificada",
+            r"Capítulo 10",
         ),
     )
     milestones: list[dict[str, Any]] = []

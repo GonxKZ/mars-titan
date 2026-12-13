@@ -5390,65 +5390,61 @@ class _EnvelopeSmoothCVaRFn(torch.autograd.Function):
             lo_u = torch.full_like(anchor, -pad_u)
             hi_u = torch.full_like(anchor, pad_u)
 
-        # P1-B4-8 / P1-2 (Pass 6B): Safeguarded log-space bracket + Newton solve:
+        # P1-B4-8 / P1-2 (Pass 6B) / Phase-2A Zero-Sync rtsafe:
+        # Safeguarded log-space bracket + quadratic Newton iterate (`0` host-device syncs!).
+        # Maintaining `u_cur` directly avoids one-sided bracket stalling and converges to
+        # <= 4.4e-16 residual with ONE `_log_g_of_z` call/iter and ZERO `.item()`/`bool()` syncs:
         # - p <= 0.5: decreasing `log_g(u) == log_p` (exact down to subnormal `p = 2^-1074`)
         # - p >  0.5: increasing `log_h(u) == log_q` (exact up to `p = 1 - 2^-53`)
-        for _ in range(128):
-            mid_u = 0.5 * lo_u + 0.5 * hi_u
-            done_mask = (mid_u == lo_u) | (mid_u == hi_u)
-            if bool(done_mask.all()):
-                break
-            z_mid_iter = ell_u - mid_u
+        u_cur = 0.5 * lo_u + 0.5 * hi_u
+        prev_abs_diff = torch.full_like(lo_u, float("inf"))
+        log_target_scale = 1.0 + abs(log_q if use_complement else log_p)
+        for _ in range(36):
+            z_cur = ell_u - u_cur
             if use_complement:
-                log_h_mid, ls_neg_mid = _log_g_of_z(-z_mid_iter)
-                diff = log_h_mid - log_q
-                eq_p = log_h_mid == log_q
-                # log_h is strictly increasing in u: diff < 0 => root > mid_u; diff > 0 => < mid_u
-                lo_u = torch.where(eq_p, mid_u, torch.where(diff < 0.0, mid_u, lo_u))
-                hi_u = torch.where(eq_p, mid_u, torch.where(diff > 0.0, mid_u, hi_u))
-                w_sm = torch.softmax(ls_neg_mid, dim=-1)
-                sig_pos = torch.sigmoid(z_mid_iter.clamp(min=-700.0, max=700.0))
+                log_h_cur, ls_neg_cur = _log_g_of_z(-z_cur)
+                diff = log_h_cur - log_q
+                eq_p = log_h_cur == log_q
+                # log_h is strictly increasing in u: diff < 0 => root > u_cur; diff > 0 => < u_cur
+                lo_u = torch.where(eq_p, u_cur, torch.where(diff < 0.0, u_cur, lo_u))
+                hi_u = torch.where(eq_p, u_cur, torch.where(diff > 0.0, u_cur, hi_u))
+                w_sm = torch.softmax(ls_neg_cur, dim=-1)
+                sig_pos = torch.sigmoid(z_cur.clamp(min=-700.0, max=700.0))
                 df = (w_sm * sig_pos).sum(dim=-1, keepdim=True)
-                safe_df = torch.where(df > 1e-300, df, torch.ones_like(df))
-                newton_u = torch.where(df > 1e-300, mid_u - diff / safe_df, mid_u)
-                in_bounds = (newton_u > lo_u) & (newton_u < hi_u)
-                if bool(in_bounds.any()):
-                    log_h_n, _ = _log_g_of_z(-(ell_u - newton_u))
-                    diff_n = log_h_n - log_q
-                    eq_n = in_bounds & (log_h_n == log_q)
-                    lo_u = torch.where(
-                        eq_n, newton_u, torch.where(in_bounds & (diff_n < 0.0), newton_u, lo_u)
-                    )
-                    hi_u = torch.where(
-                        eq_n, newton_u, torch.where(in_bounds & (diff_n > 0.0), newton_u, hi_u)
-                    )
+                valid_df = df > 1e-300
+                safe_df = torch.where(valid_df, df, torch.ones_like(df))
             else:
-                log_g_mid, ls_mid = _log_g_of_z(z_mid_iter)
-                diff = log_g_mid - log_p
-                eq_p = log_g_mid == log_p
-                lo_u = torch.where(eq_p, mid_u, torch.where(diff > 0.0, mid_u, lo_u))
-                hi_u = torch.where(eq_p, mid_u, torch.where(diff < 0.0, mid_u, hi_u))
-                w_sm = torch.softmax(ls_mid, dim=-1)
-                sig_neg = torch.sigmoid(-z_mid_iter.clamp(min=-700.0, max=700.0))
+                log_g_cur, ls_cur = _log_g_of_z(z_cur)
+                diff = log_g_cur - log_p
+                eq_p = log_g_cur == log_p
+                lo_u = torch.where(eq_p, u_cur, torch.where(diff > 0.0, u_cur, lo_u))
+                hi_u = torch.where(eq_p, u_cur, torch.where(diff < 0.0, u_cur, hi_u))
+                w_sm = torch.softmax(ls_cur, dim=-1)
+                sig_neg = torch.sigmoid(-z_cur.clamp(min=-700.0, max=700.0))
                 df = -(w_sm * sig_neg).sum(dim=-1, keepdim=True)
-                safe_df = torch.where(df < -1e-300, df, torch.full_like(df, -1.0))
-                newton_u = torch.where(df < -1e-300, mid_u - diff / safe_df, mid_u)
-                in_bounds = (newton_u > lo_u) & (newton_u < hi_u)
-                if bool(in_bounds.any()):
-                    log_g_n, _ = _log_g_of_z(ell_u - newton_u)
-                    diff_n = log_g_n - log_p
-                    eq_n = in_bounds & (log_g_n == log_p)
-                    lo_u = torch.where(
-                        eq_n, newton_u, torch.where(in_bounds & (diff_n > 0.0), newton_u, lo_u)
-                    )
-                    hi_u = torch.where(
-                        eq_n, newton_u, torch.where(in_bounds & (diff_n < 0.0), newton_u, hi_u)
-                    )
-            tol_u = 1e-14 * (1.0 + lo_u.abs() + hi_u.abs())
-            if bool((hi_u - lo_u <= tol_u).all()):
-                break
+                valid_df = df < -1e-300
+                safe_df = torch.where(valid_df, df, torch.full_like(df, -1.0))
 
-        u_star = 0.5 * lo_u + 0.5 * hi_u
+            mid_u = 0.5 * lo_u + 0.5 * hi_u
+            abs_diff = diff.abs()
+            tol_u = 1e-14 * (1.0 + lo_u.abs() + hi_u.abs())
+            converged = (
+                eq_p
+                | (abs_diff <= 1e-14 * log_target_scale)
+                | ((hi_u - lo_u) <= tol_u)
+                | (mid_u == lo_u)
+                | (mid_u == hi_u)
+            )
+            newton_u = torch.where(valid_df, u_cur - diff / safe_df, mid_u)
+            in_bounds = valid_df & (newton_u > lo_u) & (newton_u < hi_u)
+            making_progress = (abs_diff < 0.5 * prev_abs_diff) | converged
+            use_newton = in_bounds & making_progress
+            u_cur = torch.where(use_newton, newton_u, torch.where(converged, u_cur, mid_u))
+            prev_abs_diff = torch.where(
+                use_newton, abs_diff, torch.full_like(abs_diff, float("inf"))
+            )
+
+        u_star = torch.clamp(u_cur, min=lo_u, max=hi_u)
         zeta_c = u_star * tau_f
         z_star = ell_u - u_star
         safe_z_mid = z_star.clamp(min=-40.0, max=40.0)
@@ -5545,7 +5541,7 @@ class _EnvelopeSmoothCVaRFn(torch.autograd.Function):
 
         # On a wide-gap exact-integer plateau (on_plateau), zeta cancels identically and
         # F(zeta*) == mean(tail_atoms) computed in max-scaled coords (ZERO overflow on ±1e308!).
-        if is_exact_int_split and bool(on_plateau.any()):
+        if is_exact_int_split:
             tail_vals = ell_sorted[..., k_hi:]
             t_scale = tail_vals.abs().amax(dim=-1, keepdim=True).clamp(min=1.0)
             plat_cvar = (tail_vals / t_scale).mean(dim=-1) * t_scale.squeeze(-1)
@@ -5554,12 +5550,11 @@ class _EnvelopeSmoothCVaRFn(torch.autograd.Function):
             plat_grad = is_tail_mask / is_tail_mask.sum(dim=-1, keepdim=True).clamp(min=1.0)
             grad_w = torch.where(on_plateau, plat_grad, grad_w)
 
-        # P1-B4-8: Exact closed-form analytical value & uniform gradient on constant rows!
-        if bool(is_const_row.any()):
-            const_cvar = _const_row_cvar(ell_sorted[..., 0])
-            cvar = torch.where(is_const_row.squeeze(-1), const_cvar, cvar)
-            unif_grad = torch.full_like(ell_det, 1.0 / float(t_len))
-            grad_w = torch.where(is_const_row, unif_grad, grad_w)
+        # P1-B4-8: Exact closed-form analytical value & uniform gradient on constant rows (0 syncs)!
+        const_cvar = _const_row_cvar(ell_sorted[..., 0])
+        cvar = torch.where(is_const_row.squeeze(-1), const_cvar, cvar)
+        unif_grad = torch.full_like(ell_det, 1.0 / float(t_len))
+        grad_w = torch.where(is_const_row, unif_grad, grad_w)
 
         ctx.save_for_backward(grad_w)
         return cvar

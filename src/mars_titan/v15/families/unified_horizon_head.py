@@ -762,6 +762,39 @@ class UnifiedHorizonOutput:
         )
 
 
+_INVERT_TAUS_FP64_CACHE: dict[tuple[str, tuple[float, ...]], Tensor] = {}
+
+
+def _get_validated_taus_fp64(
+    quantile_levels: tuple[float, ...],
+    device: torch.device,
+) -> Tensor:
+    """Validate `quantile_levels` purely in Python (0 syncs) and return cached FP64 tensor."""
+    q_tuple = tuple(float(t) for t in quantile_levels)
+    key = (str(device), q_tuple)
+    cached = _INVERT_TAUS_FP64_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if len(q_tuple) < 2:
+        raise ValueError(
+            "quantile_levels must contain at least 2 strictly increasing probabilities"
+        )
+    prev = 0.0
+    for idx, tv in enumerate(q_tuple):
+        if not math.isfinite(tv) or tv <= 0.0 or tv >= 1.0:
+            raise ValueError(
+                "quantile_levels must be finite probabilities strictly inside (0, 1)"
+            )
+        if idx > 0 and tv <= prev:
+            raise ValueError("quantile_levels must be strictly increasing without duplicates")
+        prev = tv
+    taus = torch.tensor(q_tuple, dtype=torch.float64, device=device)
+    if len(_INVERT_TAUS_FP64_CACHE) >= 32:
+        _INVERT_TAUS_FP64_CACHE.clear()
+    _INVERT_TAUS_FP64_CACHE[key] = taus
+    return taus
+
+
 def invert_20atom_unconditional_simple_quantiles_fp64(
     quantiles_log: Tensor,
     p_ruin: Tensor,
@@ -769,6 +802,8 @@ def invert_20atom_unconditional_simple_quantiles_fp64(
     *,
     quantile_levels: tuple[float, ...] = CANONICAL_QUANTILE_LEVELS,
     expm1_log_clamp: float = 10.0,
+    check_finite: bool | None = None,
+    out_err_flag: Tensor | None = None,
 ) -> Tensor:
     """Invert 2-component survivor-log + discrete-ruin mixture to unconditional simple quantiles.
 
@@ -785,6 +820,8 @@ def invert_20atom_unconditional_simple_quantiles_fp64(
     )
 
     _assert_no_autocast_active("invert_20atom_unconditional_simple_quantiles_fp64")
+    if check_finite is not None and type(check_finite) is not bool:
+        raise TypeError(f"check_finite must be bool or None, got {type(check_finite).__name__}")
     q_chk = _assert_float_ieee_tensor(quantiles_log, "quantiles_log")
     p_chk = _assert_float_ieee_tensor(p_ruin, "p_ruin")
     if q_chk.ndim < 1 or int(q_chk.shape[-1]) != len(quantile_levels):
@@ -796,18 +833,6 @@ def invert_20atom_unconditional_simple_quantiles_fp64(
         raise ValueError(
             f"p_ruin shape {tuple(p_chk.shape)} != quantiles_log prefix {tuple(q_chk.shape[:-1])}"
         )
-    q64 = q_chk.to(dtype=torch.float64)
-    p64 = p_chk.to(device=q64.device, dtype=torch.float64)
-    if not bool(torch.isfinite(q64).all().item()):
-        raise ValueError("NON-FINITE quantiles_log in invert_20atom_unconditional_simple_quantiles")
-    if bool((q64[..., 1:] < q64[..., :-1]).any().item()):
-        raise ValueError(
-            "NON-MONOTONIC quantiles_log in invert_20atom_unconditional_simple_quantiles: "
-            "quantiles must be non-decreasing along the last dimension"
-        )
-    if not bool(torch.isfinite(p64).all().item()) or bool(((p64 < 0.0) | (p64 > 1.0)).any().item()):
-        raise ValueError("p_ruin must be finite in [0, 1]")
-
     if isinstance(expm1_log_clamp, bool) or not isinstance(expm1_log_clamp, (int, float)):
         raise TypeError(
             f"expm1_log_clamp must be a finite float in (0, 700], got {expm1_log_clamp!r}"
@@ -819,31 +844,56 @@ def invert_20atom_unconditional_simple_quantiles_fp64(
             f"got {clamp_val!r}"
         )
 
-    if isinstance(ruin_recovery_factor, Tensor):
+    q64 = q_chk.to(dtype=torch.float64)
+    p64 = p_chk.to(device=q64.device, dtype=torch.float64)
+    dev = q64.device
+
+    g_is_tensor = isinstance(ruin_recovery_factor, Tensor)
+    if g_is_tensor:
         g_rec = _assert_float_ieee_tensor(ruin_recovery_factor, "ruin_recovery_factor").to(
-            device=q64.device, dtype=torch.float64
+            device=dev, dtype=torch.float64
         )
         g_rec = torch.broadcast_to(g_rec, p64.shape)
     else:
-        g_rec = torch.full_like(p64, float(ruin_recovery_factor))
-    if not bool(torch.isfinite(g_rec).all().item()) or bool(
-        ((g_rec < 0.0) | (g_rec >= 1.0)).any().item()
-    ):
-        raise ValueError("ruin_recovery_factor must be finite in [0, 1)")
+        g_val = float(ruin_recovery_factor)
+        if not math.isfinite(g_val) or g_val < 0.0 or g_val >= 1.0:
+            raise ValueError("ruin_recovery_factor must be finite in [0, 1)")
+        g_rec = torch.full_like(p64, g_val)
 
-    dev = q64.device
-    taus = torch.tensor(quantile_levels, dtype=torch.float64, device=dev)
+    # Validate quantile_levels purely in Python (0 syncs) and fetch cached FP64 tensor (0 H2D)
+    taus = _get_validated_taus_fp64(quantile_levels, dev)
     num_q = int(taus.shape[0])
-    if num_q < 2:
-        raise ValueError(
-            "quantile_levels must contain at least 2 strictly increasing probabilities"
-        )
-    if not bool(torch.isfinite(taus).all().item()) or bool(
-        ((taus <= 0.0) | (taus >= 1.0)).any().item()
-    ):
-        raise ValueError("quantile_levels must be finite probabilities strictly inside (0, 1)")
-    if bool((taus[1:] <= taus[:-1]).any().item()):
-        raise ValueError("quantile_levels must be strictly increasing without duplicates")
+
+    # Coalesce ALL tensor invariant checks into 1 on-device flag (1 sync standalone, 0 deferred)
+    bad_q_fin = ~torch.isfinite(q64).all()
+    bad_q_mono = (q64[..., 1:] < q64[..., :-1]).any()
+    bad_p = (~torch.isfinite(p64).all()) | ((p64 < 0.0) | (p64 > 1.0)).any()
+    if g_is_tensor:
+        bad_g = (~torch.isfinite(g_rec).all()) | ((g_rec < 0.0) | (g_rec >= 1.0)).any()
+        any_bad = bad_q_fin | bad_q_mono | bad_p | bad_g
+    else:
+        any_bad = bad_q_fin | bad_q_mono | bad_p
+
+    if check_finite is False:
+        if out_err_flag is not None:
+            out_err_flag.bitwise_or_(
+                any_bad.to(device=out_err_flag.device, dtype=out_err_flag.dtype).reshape_as(
+                    out_err_flag
+                )
+            )
+    elif bool(any_bad.item()):
+        if bool(bad_q_fin.item()):
+            raise ValueError(
+                "NON-FINITE quantiles_log in invert_20atom_unconditional_simple_quantiles"
+            )
+        if bool(bad_q_mono.item()):
+            raise ValueError(
+                "NON-MONOTONIC quantiles_log in invert_20atom_unconditional_simple_quantiles: "
+                "quantiles must be non-decreasing along the last dimension"
+            )
+        if bool(bad_p.item()):
+            raise ValueError("p_ruin must be finite in [0, 1]")
+        raise ValueError("ruin_recovery_factor must be finite in [0, 1)")
 
     p_exp = p64.unsqueeze(-1)
     r_ruin = (g_rec - 1.0).unsqueeze(-1)

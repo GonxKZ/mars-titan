@@ -141,7 +141,13 @@ if _TRITON_AVAILABLE:
 
         w_clamped = tl.maximum(w_norm, eps_f64)
         max_norm = w_clamped * clip_factor_f64
-        g_denom = tl.maximum(g_norm, 1e-300)
+        # Build true FP64 1e-300 from exact 1e6 (prevents Triton narrowing 1e-300 -> fp32 0.0!)
+        inv_1e6 = tl.full((), 1.0, dtype=tl.float64) / tl.full((), 1000000.0, dtype=tl.float64)
+        e12 = inv_1e6 * inv_1e6
+        e30 = (e12 * e12) * inv_1e6
+        e60 = e30 * e30
+        e300 = (e60 * e60) * (e60 * e60) * e60
+        g_denom = tl.maximum(g_norm, e300)
         ratio = max_norm / g_denom
 
         ratio_fin = (ratio == ratio) & (tl.abs(ratio) < float("inf"))
@@ -193,10 +199,13 @@ if _TRITON_AVAILABLE:
         s_u = s_c / s_max
         s_sym_u = 0.5 * (s_u + tl.trans(s_u))
 
+        inv_1e6 = tl.full((), 1.0, dtype=tl.float64) / tl.full((), 1000000.0, dtype=tl.float64)
+        e12 = inv_1e6 * inv_1e6
+        e18 = e12 * inv_1e6
         eye_r = tl.where((offs_r[:, None] == offs_r[None, :]) & mask_2d, 1.0, 0.0).to(tl.float64)
         frob_sq = tl.sum(s_sym_u * s_sym_u)
         frob_raw = libdevice.sqrt(frob_sq)
-        has_norm = ((frob_raw == frob_raw) & (frob_raw < float("inf"))) & (frob_raw > 1e-12)
+        has_norm = ((frob_raw == frob_raw) & (frob_raw < float("inf"))) & (frob_raw > e12)
         frob_safe = tl.where(has_norm, frob_raw, 1.0)
         s_unit = s_sym_u / frob_safe
 
@@ -226,8 +235,8 @@ if _TRITON_AVAILABLE:
         s_psd_u = 0.5 * (s_psd_u + tl.trans(s_psd_u))
 
         tr_cap = max_var_per_dim_f64 * tl.cast(r_dim, tl.float64)
-        tr_u = tl.maximum(tl.sum(tl.where(diag_mask, tl.abs(s_psd_u), 0.0)), 1e-18)
-        frob_u = tl.maximum(libdevice.sqrt(tl.sum(s_psd_u * s_psd_u)), 1e-18)
+        tr_u = tl.maximum(tl.sum(tl.where(diag_mask, tl.abs(s_psd_u), 0.0)), e18)
+        frob_u = tl.maximum(libdevice.sqrt(tl.sum(s_psd_u * s_psd_u)), e18)
         eff_scale = tl.minimum(s_max, tl.minimum(tr_cap / tr_u, tr_cap / frob_u))
         s_out_f64 = s_psd_u * eff_scale
 
@@ -276,23 +285,28 @@ if _TRITON_AVAILABLE:
         g_scale = tl.where(g_amax > 1.0, g_amax, 1.0)
         g = g_clean / g_scale
 
+        inv_1e3 = tl.full((), 1.0, dtype=tl.float64) / tl.full((), 1000.0, dtype=tl.float64)
+        inv_1e6 = inv_1e3 * inv_1e3
+        e12 = inv_1e6 * inv_1e6
+        scale_102 = tl.full((), 51.0, dtype=tl.float64) / tl.full((), 50.0, dtype=tl.float64)
+
         idx_f = tl.where(mask, tl.cast(offs + 1, tl.float64), 0.0)
         row_abs_sum = tl.sum(tl.where(mask_2d, tl.abs(g), 0.0), axis=1)
-        v = tl.where(mask, row_abs_sum + (1e-3 / g_scale) * idx_f, 0.0)
+        v = tl.where(mask, row_abs_sum + (inv_1e3 / g_scale) * idx_f, 0.0)
         v_nrm = libdevice.sqrt(tl.sum(v * v))
-        v = tl.where(mask, v / tl.maximum(v_nrm, 1e-12), 0.0)
+        v = tl.where(mask, v / tl.maximum(v_nrm, e12), 0.0)
 
         for _ in range(n_iters):
             gv = tl.sum(g * v[None, :], axis=1)
             gv = tl.where(mask, gv, 0.0)
             nrm = libdevice.sqrt(tl.sum(gv * gv))
-            v = tl.where(mask & (nrm > 1e-12), gv / tl.maximum(nrm, 1e-12), v)
+            v = tl.where(mask & (nrm > e12), gv / tl.maximum(nrm, e12), v)
 
         gv_final = tl.where(mask, tl.sum(g * v[None, :], axis=1), 0.0)
         r_raw = tl.sum(v * gv_final) * g_scale
         nan_f64 = tl.full([], float("nan"), tl.float64)
         is_nan_out = any_bad | (r_raw != r_raw)
-        rayleigh = tl.where(is_nan_out, nan_f64, tl.maximum(r_raw, 0.0) * 1.02)
+        rayleigh = tl.where(is_nan_out, nan_f64, tl.maximum(r_raw, 0.0) * scale_102)
         if out_is_fp32:
             tl.store(out_ptr, rayleigh.to(tl.float32))
         else:
@@ -323,9 +337,16 @@ if _TRITON_AVAILABLE:
         idx_2d = base + offs_r[:, None] * r_dim + offs_r[None, :]
         mat_b = tl.load(mat_ptr + idx_2d, mask=mask_2d, other=0.0).to(tl.float64)
 
-        sc_floor = 1e-30 if is_f32_in else 1e-300
-        eig_floor = 1e-12 if is_f32_in else 1e-30
-        fr_floor = 1e-24 if is_f32_in else 1e-60
+        # Build exact FP64 floors from 1e6 (prevents Triton narrowing 1e-300/1e-60 -> fp32 0.0!)
+        inv_1e6 = tl.full((), 1.0, dtype=tl.float64) / tl.full((), 1000000.0, dtype=tl.float64)
+        e12 = inv_1e6 * inv_1e6
+        e24 = e12 * e12
+        e30 = e24 * inv_1e6
+        e60 = e30 * e30
+        e300 = (e60 * e60) * (e60 * e60) * e60
+        sc_floor = e30 if is_f32_in else e300
+        eig_floor = e12 if is_f32_in else e30
+        fr_floor = e24 if is_f32_in else e60
 
         m_sc = tl.maximum(tl.max(tl.where(mask_2d, tl.abs(mat_b), 0.0)), sc_floor)
         mat_u = tl.where(mask_2d, mat_b / m_sc, 0.0)

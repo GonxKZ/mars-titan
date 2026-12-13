@@ -139,7 +139,13 @@ def _calc_dtype(dtype: torch.dtype) -> torch.dtype:
 
 def _autocast_disabled(device: torch.device) -> contextlib.AbstractContextManager[Any]:
     dev_type = device.type if device.type in ("cuda", "cpu") else "cpu"
+    if not torch.is_autocast_enabled(dev_type):
+        return contextlib.nullcontext()
     return torch.amp.autocast(device_type=dev_type, enabled=False)
+
+
+def _as_calc(t: torch.Tensor, *, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    return t if (t.device == device and t.dtype == dtype) else t.to(device=device, dtype=dtype)
 
 
 def _inv_softplus(value: float) -> float:
@@ -166,10 +172,9 @@ def _smooth_compress_features(
     """
     fin = torch.isfinite(x)
     ok = fin if valid_mask is None else (fin & valid_mask)
-    zeros = torch.zeros_like(x)
-    x_pre = torch.where(ok, x, zeros)
+    x_pre = torch.where(ok, x, 0.0)
     compressed = torch.asinh(x_pre.clamp(-float(hard_cap), float(hard_cap)))
-    return torch.where(ok, compressed, zeros)
+    return torch.where(ok, compressed, 0.0)
 
 
 def _stable_masked_softmax(
@@ -180,13 +185,12 @@ def _stable_masked_softmax(
 ) -> torch.Tensor:
     """Shift-by-max masked softmax in master precision with zero `-inf + inf` NaN leaks."""
     has_any = valid_mask.any(dim=dim, keepdim=True)
-    neg_inf = torch.full_like(logits, float("-inf"))
-    raw_max = torch.where(valid_mask, logits, neg_inf).max(dim=dim, keepdim=True).values
-    safe_max = torch.where(has_any, raw_max, torch.zeros_like(raw_max))
-    shifted = torch.where(valid_mask, logits - safe_max, torch.zeros_like(logits))
-    exp_s = torch.where(valid_mask, torch.exp(shifted), torch.zeros_like(logits))
+    raw_max = torch.where(valid_mask, logits, float("-inf")).max(dim=dim, keepdim=True).values
+    safe_max = torch.where(has_any, raw_max, 0.0)
+    shifted = torch.where(valid_mask, logits - safe_max, 0.0)
+    exp_s = torch.where(valid_mask, torch.exp(shifted), 0.0)
     denom = exp_s.sum(dim=dim, keepdim=True).clamp_min(1e-12)
-    return torch.where(valid_mask & has_any, exp_s / denom, torch.zeros_like(logits))
+    return torch.where(valid_mask & has_any, exp_s / denom, 0.0)
 
 
 def _linear_calc(
@@ -197,8 +201,8 @@ def _linear_calc(
     dtype: torch.dtype,
 ) -> torch.Tensor:
     """Execute `nn.Linear` in explicit master precision (`FP32`/`FP64`)."""
-    w = layer.weight.to(device=device, dtype=dtype)
-    b = layer.bias.to(device=device, dtype=dtype) if layer.bias is not None else None
+    w = _as_calc(layer.weight, device=device, dtype=dtype)
+    b = _as_calc(layer.bias, device=device, dtype=dtype) if layer.bias is not None else None
     return F.linear(x, w, b)
 
 
@@ -1204,32 +1208,33 @@ class EvidentialPrecisionMultimodalFusion(nn.Module):
             )
 
         with _autocast_disabled(device):
-            m_raw = mod_mask.to(device=device, dtype=calc_dt)
-            tok_c = mod_tokens.to(dtype=calc_dt)
+            m_raw = _as_calc(mod_mask, device=device, dtype=calc_dt)
+            tok_c = mod_tokens if orig_dtype == calc_dt else mod_tokens.to(dtype=calc_dt)
             tok_fin = torch.isfinite(tok_c).all(dim=-1)
             mask_bool = torch.isfinite(m_raw) & (m_raw > 0.5) & tok_fin  # [N, M]
             mask_f = mask_bool.to(dtype=calc_dt)
+            mask_bool_3d = mask_bool.unsqueeze(-1)
 
-            core_raw = core_emb.to(device=device, dtype=calc_dt)
-            core_c = torch.where(torch.isfinite(core_raw), core_raw, torch.zeros_like(core_raw))
+            core_raw = _as_calc(core_emb, device=device, dtype=calc_dt)
+            core_c = torch.where(torch.isfinite(core_raw), core_raw, 0.0)
 
-            # Bit-exact pre-isolation BEFORE any linear/norm op
-            zeros_tok = torch.zeros_like(tok_c)
-            clean_tok = torch.where(mask_bool.unsqueeze(-1), tok_c, zeros_tok)
+            # Bit-exact pre-isolation BEFORE any linear/norm op (scalar 0.0 -> 0 temp alloc)
+            clean_tok = torch.where(mask_bool_3d, tok_c, 0.0)
 
             # 1) Continuous staleness kernel
-            zeros_nm = torch.zeros((n_assets, self.n_modalities), device=device, dtype=calc_dt)
             if self.staleness_kernel is not None:
                 k_out = self.staleness_kernel(modality_age, mask_f)
-                decay_basis = k_out["decay_basis"].to(dtype=calc_dt)  # [N, M, K]
-                freshness = k_out["freshness"].to(dtype=calc_dt)  # [N, M]
-                log_freshness = k_out["log_freshness"].to(dtype=calc_dt)  # [N, M]
+                decay_basis = _as_calc(k_out["decay_basis"], device=device, dtype=calc_dt)
+                freshness = _as_calc(k_out["freshness"], device=device, dtype=calc_dt)
+                log_freshness = _as_calc(k_out["log_freshness"], device=device, dtype=calc_dt)
             else:
                 decay_basis = mask_f.unsqueeze(-1).expand(
                     n_assets, self.n_modalities, self.n_timescales
                 )
                 freshness = mask_f
-                log_freshness = zeros_nm
+                log_freshness = torch.zeros(
+                    (n_assets, self.n_modalities), device=device, dtype=calc_dt
+                )
 
             # 2) MNAR availability query (with optional matched placebo control)
             if use_placebo and n_assets > 1:
@@ -1238,8 +1243,8 @@ class EvidentialPrecisionMultimodalFusion(nn.Module):
             else:
                 mnar_mask = mask_bool
             mnar_f = mnar_mask.to(dtype=calc_dt).unsqueeze(-1)
-            u_miss_c = self.u_miss_embed.to(device=device, dtype=calc_dt)
-            u_pres_c = self.u_pres_embed.to(device=device, dtype=calc_dt)
+            u_miss_c = _as_calc(self.u_miss_embed, device=device, dtype=calc_dt)
+            u_pres_c = _as_calc(self.u_pres_embed, device=device, dtype=calc_dt)
             mnar_delta = ((1.0 - mnar_f) * u_miss_c + mnar_f * u_pres_c).sum(dim=1)
             q_i = self.q_norm(core_c + mnar_delta)  # [N, D]
 
@@ -1247,19 +1252,15 @@ class EvidentialPrecisionMultimodalFusion(nn.Module):
             anchor_tok = self.core_kv_norm(core_c).unsqueeze(1)  # [N, 1, D]
             mod_normed = self.kv_norm(clean_tok)
             mod_typed = torch.where(
-                mask_bool.unsqueeze(-1),
-                mod_normed + self.mod_type_embed.to(device=device, dtype=calc_dt),
-                zeros_tok,
+                mask_bool_3d,
+                mod_normed + _as_calc(self.mod_type_embed, device=device, dtype=calc_dt),
+                0.0,
             )
             kv_seq = torch.cat([anchor_tok, mod_typed], dim=1)  # [N, M+1, D]
-            anchor_mask = torch.ones((n_assets, 1), device=device, dtype=torch.bool)
-            kv_mask = torch.cat([anchor_mask, mask_bool], dim=1)  # [N, M+1]
+            kv_mask = F.pad(mask_bool, (1, 0), value=True)  # [N, M+1], 0 extra alloc
             m_plus_1 = self.n_modalities + 1
 
             # 4) Calibrated bounded log-precision `log pi_m(x_m, age_m)` (strictly `-inf` absent)
-            neg_inf = torch.full(
-                (n_assets, self.n_modalities), float("-inf"), device=device, dtype=calc_dt
-            )
             if (
                 self.use_evidential_precision
                 and self.router_log_prec_content is not None
@@ -1271,29 +1272,33 @@ class EvidentialPrecisionMultimodalFusion(nn.Module):
                 lp_content_raw = _linear_calc(
                     mod_normed, self.router_log_prec_content, device=device, dtype=calc_dt
                 ).squeeze(-1)  # [N, M]
-                lp_bias = self.router_mod_prec_bias.to(device=device, dtype=calc_dt)
+                lp_bias = _as_calc(self.router_mod_prec_bias, device=device, dtype=calc_dt)
                 cap = self.max_log_precision
                 lp_content = cap * torch.tanh((lp_content_raw + lp_bias) / cap)
 
                 # Positive weights on decay_basis & log_freshness -> provable monotonicity
                 phi_w = F.softplus(
-                    self.router_phi_pos_raw.to(device=device, dtype=calc_dt)
+                    _as_calc(self.router_phi_pos_raw, device=device, dtype=calc_dt)
                 )  # [M, K]
                 phi_bonus = ((decay_basis - 1.0) * phi_w.unsqueeze(0)).sum(dim=-1)
                 f_scale = (
-                    F.softplus(self.router_freshness_scale_raw.to(device=device, dtype=calc_dt))
+                    F.softplus(
+                        _as_calc(self.router_freshness_scale_raw, device=device, dtype=calc_dt)
+                    )
                     + 0.5
                 )  # strictly > 0.5
                 lp_raw = (lp_content + phi_bonus + f_scale * log_freshness).clamp(-20.0, cap)
-                lp_present = torch.where(mask_bool, lp_raw, zeros_nm)
-                log_prec_masked = torch.where(mask_bool, lp_present, neg_inf)
-                prec_val = torch.where(mask_bool, torch.exp(lp_present), zeros_nm)
+                lp_present = torch.where(mask_bool, lp_raw, 0.0)
+                log_prec_masked = torch.where(mask_bool, lp_present, float("-inf"))
+                prec_val = torch.where(mask_bool, torch.exp(lp_present), 0.0)
                 anchor_lp = cap * torch.tanh(
-                    self.router_anchor_log_prec.to(device=device, dtype=calc_dt) / cap
+                    _as_calc(self.router_anchor_log_prec, device=device, dtype=calc_dt) / cap
                 ).expand(n_assets, 1)
                 kv_log_prec = torch.cat([anchor_lp, lp_present], dim=1)  # [N, M+1]
             else:
-                log_prec_masked = torch.where(mask_bool, zeros_nm, neg_inf)
+                log_prec_masked = torch.where(
+                    mask_bool, torch.zeros_like(mask_f), float("-inf")
+                )
                 prec_val = mask_f
                 kv_log_prec = torch.zeros((n_assets, m_plus_1), device=device, dtype=calc_dt)
 
@@ -1302,10 +1307,10 @@ class EvidentialPrecisionMultimodalFusion(nn.Module):
             k_lin = _linear_calc(kv_seq, self.k_proj, device=device, dtype=calc_dt)
             v_lin = _linear_calc(kv_seq, self.v_proj, device=device, dtype=calc_dt)
 
-            # Defense in depth: zero keys/values on absent modality positions
+            # Defense in depth: zero keys/values on absent modality positions (scalar 0.0)
             kv_col = kv_mask.unsqueeze(-1)
-            k_lin = torch.where(kv_col, k_lin, torch.zeros_like(k_lin))
-            v_lin = torch.where(kv_col, v_lin, torch.zeros_like(v_lin))
+            k_lin = torch.where(kv_col, k_lin, 0.0)
+            v_lin = torch.where(kv_col, v_lin, 0.0)
 
             q_h = self.qk_q_norm(
                 q_lin.view(n_assets, 1, self.n_heads, self.head_dim).transpose(1, 2)
@@ -1329,33 +1334,37 @@ class EvidentialPrecisionMultimodalFusion(nn.Module):
 
             # 6) Optional cross-modal confirmation & contradiction/surprise divergence block
             inter_diag: dict[str, torch.Tensor] = {}
-            mean_pair_contra = torch.zeros((n_assets,), device=device, dtype=calc_dt)
+            mean_pair_contra: torch.Tensor | None = None
             if self.interaction_block is not None:
                 inter_delta, inter_diag = self.interaction_block(clean_tok, mask_f, fused_in=None)
-                fused_c = self.out_norm(fused_c + inter_delta.to(dtype=calc_dt))
-                mean_pair_contra = inter_diag["mean_contradiction"].to(dtype=calc_dt)
+                fused_c = self.out_norm(
+                    fused_c + _as_calc(inter_delta, device=device, dtype=calc_dt)
+                )
+                mean_pair_contra = _as_calc(
+                    inter_diag["mean_contradiction"], device=device, dtype=calc_dt
+                )
 
             # 7) Calibrated Multimodal Epistemic Disagreement & Missingness Confidence Scalar
             v_mods = v_lin[:, 1:, :]  # [N, M, D]
-            v_unit = torch.where(
-                mask_bool.unsqueeze(-1), _safe_l2_normalize(v_mods, eps=self.eps), zeros_tok
-            )
+            v_unit = torch.where(mask_bool_3d, _safe_l2_normalize(v_mods, eps=self.eps), 0.0)
             present_cnt = mask_f.sum(dim=-1)  # [N]
             has_two = present_cnt >= 1.5
             prec_sum = prec_val.sum(dim=-1, keepdim=True).clamp_min(1e-8)
-            prec_w = torch.where(mask_bool, prec_val / prec_sum, zeros_nm)  # [N, M]
+            prec_w = torch.where(mask_bool, prec_val / prec_sum, 0.0)  # [N, M]
             v_bar = _safe_l2_normalize(
                 (v_unit * prec_w.unsqueeze(-1)).sum(dim=1), eps=self.eps
             )  # [N, D]
             cos_to_bar = (v_unit * v_bar.unsqueeze(1)).sum(dim=-1).clamp(-1.0, 1.0)
             ang_disp = (prec_w * (0.5 * (1.0 - cos_to_bar))).sum(dim=-1)
-            ang_disp = torch.where(has_two, ang_disp, torch.zeros_like(ang_disp))
-            if self.interaction_block is not None:
+            ang_disp = torch.where(has_two, ang_disp, 0.0)
+            if mean_pair_contra is not None:
                 epist_dis = (0.5 * ang_disp + 0.5 * mean_pair_contra).clamp(0.0, 1.0)
             else:
                 epist_dis = ang_disp.clamp(0.0, 1.0)
 
-            imp_w = F.softplus(self.router_miss_imp_raw.to(device=device, dtype=calc_dt)) + 0.1
+            imp_w = (
+                F.softplus(_as_calc(self.router_miss_imp_raw, device=device, dtype=calc_dt)) + 0.1
+            )
             imp_tot = imp_w.sum(dim=-1).clamp_min(1e-6)
             eff_cov = ((imp_w * freshness * mask_f).sum(dim=-1) / imp_tot).clamp(0.0, 1.0)
             miss_unc = (1.0 - eff_cov).clamp(0.0, 1.0)
@@ -1363,7 +1372,7 @@ class EvidentialPrecisionMultimodalFusion(nn.Module):
             # Conditional noisy-OR evidential risk: missingness NEVER inflates confidence,
             # while inter-modal contradiction strictly reduces confidence at equal coverage!
             alpha_dis = 0.40 * torch.sigmoid(
-                self.router_conf_mix_logit.to(device=device, dtype=calc_dt)
+                _as_calc(self.router_conf_mix_logit, device=device, dtype=calc_dt)
             )
             confidence = (eff_cov * (1.0 - alpha_dis * epist_dis)).clamp(0.0, 1.0)
             epist_risk = (1.0 - confidence).clamp(0.0, 1.0)
@@ -1377,13 +1386,13 @@ class EvidentialPrecisionMultimodalFusion(nn.Module):
             # 8) Zero-init identity Macro / Regime FiLM conditioning
             if self.use_macro_film and self.macro_film is not None and self.macro_norm is not None:
                 macro_ok = mask_bool[:, MACRO_IDX].unsqueeze(-1)
-                m_clean = torch.where(macro_ok, clean_tok[:, MACRO_IDX], torch.zeros_like(fused_c))
+                m_clean = torch.where(macro_ok, clean_tok[:, MACRO_IDX], 0.0)
                 film_raw = _linear_calc(
                     self.macro_norm(m_clean), self.macro_film, device=device, dtype=calc_dt
                 )
                 dg, db = film_raw.chunk(2, dim=-1)
-                gamma = torch.where(macro_ok, 1.0 + 0.5 * torch.tanh(dg), torch.ones_like(dg))
-                beta = torch.where(macro_ok, 0.5 * torch.tanh(db), torch.zeros_like(db))
+                gamma = torch.where(macro_ok, 1.0 + 0.5 * torch.tanh(dg), 1.0)
+                beta = torch.where(macro_ok, 0.5 * torch.tanh(db), 0.0)
                 fused_c = gamma * fused_c + beta
 
             attn_mean = attn.detach().mean(dim=1).squeeze(1)  # [N, M+1]

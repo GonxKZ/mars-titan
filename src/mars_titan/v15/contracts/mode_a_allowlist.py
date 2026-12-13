@@ -60,6 +60,12 @@ DEFAULT_MODE_A_MANIFEST_RELPATHS: tuple[str, ...] = (
 )
 
 
+def _reject_nonfinite_json_constant(token: str) -> None:
+    raise SealViolationError(
+        f"Non-finite JSON constant {token!r} forbidden in Mode A manifest"
+    )
+
+
 def _norm_rel(rel: str, *, strict_validate: bool = False) -> str:
     s = str(rel).replace("\\", "/")
     if strict_validate:
@@ -105,12 +111,16 @@ class ModeAAllowlist:
     allowed_relpaths: frozenset[str]
     sha256_by_relpath: dict[str, str]
     quarantined_relpaths: frozenset[str] = frozenset()
+    low_coverage_relpaths: frozenset[str] = frozenset()
+    exclude_low_coverage_by_default: bool = False
 
     @classmethod
     def from_manifests(
         cls,
         sealed_root: Path | str | None = None,
         manifest_relpaths: Iterable[str] = DEFAULT_MODE_A_MANIFEST_RELPATHS,
+        *,
+        exclude_low_coverage: bool = False,
     ) -> ModeAAllowlist:
         """Build allowlist strictly from ``MODE_A_PRE2024`` manifest entries (zero Mode B reads)."""
         root = Path(sealed_root) if sealed_root is not None else resolve_sealed_dataset_root()
@@ -118,6 +128,7 @@ class ModeAAllowlist:
         allowed: set[str] = set()
         sha_map: dict[str, str] = {}
         quarantined: set[str] = set()
+        low_coverage: set[str] = set()
         loaded_any = False
 
         for m_rel in manifest_relpaths:
@@ -125,7 +136,19 @@ class ModeAAllowlist:
             if not m_path.is_file():
                 continue
             loaded_any = True
-            doc = json.loads(m_path.read_text(encoding="utf-8"))
+            try:
+                doc = json.loads(
+                    m_path.read_text(encoding="utf-8"),
+                    parse_constant=_reject_nonfinite_json_constant,
+                )
+            except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+                raise SealViolationError(
+                    f"Malformed JSON or unreadable Mode A manifest {m_rel}: {exc}"
+                ) from exc
+            if not isinstance(doc, dict):
+                raise SealViolationError(
+                    f"Expected JSON object in Mode A manifest {m_rel}, got {type(doc).__name__}"
+                )
             doc_mode = str(doc.get("data_mode", "")).strip().upper()
             entries = doc.get("entries")
             if not isinstance(entries, list):
@@ -157,6 +180,8 @@ class ModeAAllowlist:
                 tags = entry.get("tags") or ()
                 if any("QUARANTINE" in str(t).upper() for t in tags):
                     quarantined.add(rel)
+                if any("LOW_COVERAGE" in str(t).upper() for t in tags):
+                    low_coverage.add(rel)
 
         if not loaded_any or not allowed:
             raise SealViolationError(
@@ -167,6 +192,8 @@ class ModeAAllowlist:
             allowed_relpaths=frozenset(allowed),
             sha256_by_relpath=sha_map,
             quarantined_relpaths=frozenset(quarantined),
+            low_coverage_relpaths=frozenset(low_coverage),
+            exclude_low_coverage_by_default=bool(exclude_low_coverage),
         )
 
     @classmethod
@@ -177,6 +204,8 @@ class ModeAAllowlist:
         *,
         sha256_by_relpath: dict[str, str] | None = None,
         quarantined_relpaths: Iterable[str] = (),
+        low_coverage_relpaths: Iterable[str] = (),
+        exclude_low_coverage: bool = False,
     ) -> ModeAAllowlist:
         """Construct an explicit Mode A allowlist (e.g., for isolated unit/property tests)."""
         root_res = Path(sealed_root).resolve(strict=False)
@@ -192,16 +221,38 @@ class ModeAAllowlist:
             allowed_relpaths=frozenset(cleaned),
             sha256_by_relpath=dict(sha256_by_relpath or {}),
             quarantined_relpaths=frozenset(_norm_rel(r) for r in quarantined_relpaths),
+            low_coverage_relpaths=frozenset(_norm_rel(r) for r in low_coverage_relpaths),
+            exclude_low_coverage_by_default=bool(exclude_low_coverage),
         )
+
+    def effective_allowed_relpaths(
+        self,
+        *,
+        allow_quarantined: bool = False,
+        exclude_low_coverage: bool | None = None,
+    ) -> frozenset[str]:
+        """Return authorized Mode A relative paths after quarantine & low-coverage filters."""
+        out = self.allowed_relpaths
+        if not allow_quarantined:
+            out = out - self.quarantined_relpaths
+        eff_excl_lc = (
+            self.exclude_low_coverage_by_default
+            if exclude_low_coverage is None
+            else bool(exclude_low_coverage)
+        )
+        if eff_excl_lc:
+            out = out - self.low_coverage_relpaths
+        return out
 
     def assert_authorized(
         self,
         path: Path | str,
         *,
         allow_quarantined: bool = False,
+        exclude_low_coverage: bool | None = None,
         verify_sha256: bool = False,
     ) -> Path:
-        """Fail closed unless ``path`` is an explicitly allowlisted Mode A file under ``sealed_root``."""
+        """Fail closed unless ``path`` is an allowlisted Mode A file under ``sealed_root``."""
         assert_mode_a_path_tokens_safe(path)
         p_raw = Path(path)
         p_res = p_raw.resolve(strict=False)
@@ -209,7 +260,8 @@ class ModeAAllowlist:
             rel_posix = _norm_rel(p_res.relative_to(self.sealed_root).as_posix())
         except ValueError as exc:
             raise SealViolationError(
-                f"MODE_A_ALLOWLIST_VIOLATION: path {p_res} escapes authorized root {self.sealed_root}"
+                f"MODE_A_ALLOWLIST_VIOLATION: path {p_res} escapes authorized root "
+                f"{self.sealed_root}"
             ) from exc
 
         # Reject mixed/unsplit directories before opening
@@ -237,6 +289,16 @@ class ModeAAllowlist:
         if (not allow_quarantined) and (rel_posix in self.quarantined_relpaths):
             raise SealViolationError(
                 f"MODE_A_ALLOWLIST_VIOLATION: quarantined Mode A artifact refused: {rel_posix!r}"
+            )
+
+        eff_excl_lc = (
+            self.exclude_low_coverage_by_default
+            if exclude_low_coverage is None
+            else bool(exclude_low_coverage)
+        )
+        if eff_excl_lc and (rel_posix in self.low_coverage_relpaths):
+            raise SealViolationError(
+                f"MODE_A_ALLOWLIST_VIOLATION: low-coverage Mode A artifact refused: {rel_posix!r}"
             )
 
         if verify_sha256:

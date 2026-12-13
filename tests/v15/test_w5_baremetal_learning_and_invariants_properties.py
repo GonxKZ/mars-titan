@@ -220,15 +220,31 @@ def test_w5_perf01_triton_twosum_cubin_zero_ftz_and_zero_stack() -> None:
                 tmp.unlink(missing_ok=True)
 
 
-def test_w5_bug02_gb10_live_meminfo_vs_offline_default() -> None:
+def test_w5_bug02_gb10_live_meminfo_vs_offline_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """W5-BUG-02: use_live_meminfo=True reads /proc/meminfo while default stays deterministic."""
+    import mars_titan.ops.blackwell_fp32_profile as bw_prof
+
     hw_offline = get_hardware_profile("dgx_gb10_unified_le117g", use_live_meminfo=False)
     assert hw_offline.baseline_host_used_gb == pytest.approx(10.0, abs=0.05)
 
-    if pathlib.Path("/proc/meminfo").is_file():
-        hw_live = get_hardware_profile("dgx_gb10_unified_le117g", use_live_meminfo=True)
-        assert hw_live.is_unified_memory is True
-        assert hw_live.usable_vram_gb + hw_live.baseline_host_used_gb <= 117.0 + 1e-6
+    # Deterministic 128 GiB DGX Spark GB10 /proc/meminfo fixture (14 GiB host used -> 103 GiB
+    # usable under the <=117 GiB unified ceiling) so WSL/CI hosts with <16 GiB RAM test the
+    # real live-meminfo codepath without weakening any GB10 unified-memory invariant.
+    gib = 1024**3
+    seen_paths: list[str] = []
+
+    def _fake_gb10_meminfo(path: str | pathlib.Path = "/proc/meminfo") -> tuple[int, int]:
+        seen_paths.append(str(path))
+        return (128 * gib, 114 * gib)
+
+    monkeypatch.setattr(bw_prof, "read_linux_proc_meminfo_bytes", _fake_gb10_meminfo)
+    hw_live = get_hardware_profile("dgx_gb10_unified_le117g", use_live_meminfo=True)
+    assert seen_paths == ["/proc/meminfo"]
+    assert hw_live.is_unified_memory is True
+    assert hw_live.baseline_host_used_gb == pytest.approx(14.0, abs=0.05)
+    assert hw_live.usable_vram_gb + hw_live.baseline_host_used_gb <= 117.0 + 1e-6
 
 
 def test_w5_bug03_enforce_strict_ieee_deterministic_option() -> None:

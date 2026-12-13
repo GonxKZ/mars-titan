@@ -26,7 +26,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_SRC="${REPO_ROOT}/src"
 
-DEFAULT_MAT_ROOT="/home/gonzalo/.local/state/mars-titan/history-2000-20261007/materialization"
+DEFAULT_MAT_ROOT="${MARS_TITAN_SEALED_ROOT:-${MARS_TITAN_STATE_DIR:-${HOME}/.local/state/mars-titan}/history-2000-20261007/materialization}"
 
 # Resolve Python binary (prefer repo venv, fallback to python3)
 if [[ -x "${HOME}/.local/share/mars-titan/dgx-us-py312/bin/python" ]]; then
@@ -102,12 +102,13 @@ Usage: launch_colab_rtx_pro_6000_mps.sh [OPTIONS]
 Dual-Blackwell Strict-FP32 Production Launcher (RTX PRO 6000 sm_120 & DGX GB10 sm_121)
 
 Options:
-  --hardware {rtx_pro_6000,dgx_gb10,auto}   Target Blackwell platform (default: auto)
+  --hardware {rtx_pro_6000,rtx_5050,b200_a4,dgx_gb10,auto}
+                                            Target Blackwell platform (default: auto)
   --market {US,CN,ALL}                      FM-8 isolated market scope (default: ALL)
   --families {all,F1,F2,F3,F4,F5|csv}       Official families to run (default: all)
   --manifest PATH                           Champion manifest .json/.json.gz
                                             (default: docs/research/rtx_pro_6000_champions_manifest.json.gz)
-  --precision {fp32_strict,tf32_optin}      Numeric precision (default: fp32_strict)
+  --precision {fp32_strict}                 Numeric precision (STRICT IEEE FP32 ONLY; tf32 forbidden)
   --mps-workers N                           Concurrent GPU workers (0=auto: 5 on sm_120, 1 on sm_121)
   --stage {enrich_d3,full_dataset_autosize,train_5fam,wave6b_rl,certify,all}
                                             Pipeline stage to execute (default: all)
@@ -255,9 +256,11 @@ done
 # 1. Argument Validation
 # ------------------------------------------------------------------------------
 case "${HARDWARE}" in
-  colab_g4|colab_g4_rtx_pro_6000) HARDWARE="rtx_pro_6000" ;;
-  rtx_pro_6000|dgx_gb10|auto) ;;
-  *) echo "[ERROR] Invalid --hardware '${HARDWARE}' (expected rtx_pro_6000|colab_g4|dgx_gb10|auto)" >&2; exit 2 ;;
+  colab_g4|colab_g4_rtx_pro_6000|g4-standard-48|g4_standard_48) HARDWARE="rtx_pro_6000" ;;
+  rtx5050|rtx_5050_8gb|sm_120_rtx5050) HARDWARE="rtx_5050" ;;
+  b200|a4-highgpu|a4_highgpu|b200_180gb|sm_100) HARDWARE="b200_a4" ;;
+  rtx_pro_6000|rtx_5050|b200_a4|dgx_gb10|auto) ;;
+  *) echo "[ERROR] Invalid --hardware '${HARDWARE}' (expected rtx_pro_6000|colab_g4|rtx_5050|b200_a4|dgx_gb10|auto; Hopper/Ada/Ampere forbidden)" >&2; exit 2 ;;
 esac
 
 case "${MARKET}" in
@@ -267,8 +270,7 @@ esac
 
 case "${PRECISION}" in
   fp32_strict) PY_PRECISION="fp32_strict" ;;
-  tf32_optin)  PY_PRECISION="tf32" ;;
-  *) echo "[ERROR] Invalid --precision '${PRECISION}' (expected fp32_strict|tf32_optin)" >&2; exit 2 ;;
+  *) echo "[ERROR] Strict IEEE-754 FP32 violation: --precision '${PRECISION}' forbidden (only fp32_strict allowed)" >&2; exit 2 ;;
 esac
 
 case "${STAGE}" in
@@ -373,38 +375,27 @@ if ! [[ "${SEEDS}" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
 fi
 
 # ------------------------------------------------------------------------------
-# 2. Hardware Auto-Detection (sm_120 RTX PRO 6000 vs sm_121 DGX GB10)
+# 2. Hardware Auto-Detection (Fail-Closed Blackwell-Only: 5050 / PRO 6000 / B200 / GB10)
 # ------------------------------------------------------------------------------
 detect_hardware() {
-  local detected=""
-  if command -v nvidia-smi >/dev/null 2>&1; then
-    local gpu_info
-    gpu_info="$(nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader 2>/dev/null | head -n 1 || true)"
-    if [[ "${gpu_info}" == *"12.0"* || "${gpu_info}" == *"RTX PRO 6000"* ]]; then
-      detected="rtx_pro_6000"
-    elif [[ "${gpu_info}" == *"12.1"* || "${gpu_info}" == *"GB10"* || "${gpu_info}" == *"Spark"* ]]; then
-      detected="dgx_gb10"
-    fi
-  fi
-  if [[ -z "${detected}" ]]; then
-    detected="$("${PYTHON_BIN}" - <<'PY' 2>/dev/null || true
-import torch
-if torch.cuda.is_available():
-    maj, mn = torch.cuda.get_device_capability(0)
-    if (maj, mn) == (12, 0):
-        print("rtx_pro_6000")
-    elif (maj, mn) == (12, 1):
-        print("dgx_gb10")
-    else:
-        name = torch.cuda.get_device_name(0)
-        if "RTX PRO 6000" in name:
-            print("rtx_pro_6000")
-        elif "GB10" in name or "Spark" in name:
-            print("dgx_gb10")
+  PYTHONPATH="${REPO_SRC}${PYTHONPATH:+:${PYTHONPATH}}" "${PYTHON_BIN}" - <<'PY' 2>/dev/null || true
+from mars_titan.ops.blackwell_fp32_profile import (
+    UnsupportedHardwareError,
+    assert_blackwell_hardware_only,
+)
+
+try:
+    target, _ = assert_blackwell_hardware_only(check_all_visible=True)
+except UnsupportedHardwareError:
+    raise SystemExit(1)
+mapping = {
+    "sm_120_rtx5050": "rtx_5050",
+    "sm_120": "rtx_pro_6000",
+    "sm_100": "b200_a4",
+    "sm_121": "dgx_gb10",
+}
+print(mapping.get(target, ""))
 PY
-)"
-  fi
-  echo "${detected}"
 }
 
 if [[ "${HARDWARE}" == "auto" ]]; then
@@ -429,20 +420,12 @@ export CUDA_MODULE_LOADING="LAZY"
 export PYTHONHASHSEED="42"
 export MARS_TITAN_PRE_2024_DAY_LIMIT="19723"
 
-if [[ "${PRECISION}" == "fp32_strict" ]]; then
-  export NVIDIA_TF32_OVERRIDE="0"
-  export TORCH_ALLOW_TF32_CUBLAS_OVERRIDE="0"
-  export MARS_TITAN_PRECISION="fp32_strict"
-  export MARS_TITAN_AUTOCAST="0"
-  export MARS_TITAN_ALLOW_TF32="0"
-  export CUBLAS_WORKSPACE_CONFIG=":4096:8"
-else
-  export NVIDIA_TF32_OVERRIDE="1"
-  export TORCH_ALLOW_TF32_CUBLAS_OVERRIDE="1"
-  export MARS_TITAN_PRECISION="tf32"
-  export MARS_TITAN_AUTOCAST="0"
-  export MARS_TITAN_ALLOW_TF32="1"
-fi
+export NVIDIA_TF32_OVERRIDE="0"
+export TORCH_ALLOW_TF32_CUBLAS_OVERRIDE="0"
+export MARS_TITAN_PRECISION="fp32_strict"
+export MARS_TITAN_AUTOCAST="0"
+export MARS_TITAN_ALLOW_TF32="0"
+export CUBLAS_WORKSPACE_CONFIG=":4096:8"
 
 USE_MPS=0
 export OMP_WAIT_POLICY="PASSIVE"
@@ -469,6 +452,34 @@ if [[ "${HARDWARE}" == "rtx_pro_6000" ]]; then
   if [[ "${MPS_WORKERS}" -gt 1 ]]; then
     USE_MPS=1
   fi
+elif [[ "${HARDWARE}" == "rtx_5050" ]]; then
+  HW_TARGET="sm_120_rtx5050"
+  USABLE_VRAM_GB=6
+  CCU_PER_HOUR="0.00"
+  MPS_WORKERS=1
+  export TORCH_CUDA_ARCH_LIST="12.0"
+  export CMAKE_CUDA_ARCHITECTURES="120"
+  export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True,garbage_collection_threshold:0.6"
+  export OMP_NUM_THREADS=2
+  export MKL_NUM_THREADS=2
+  export OPENBLAS_NUM_THREADS=2
+  GPU_PRELOAD_SESSIONS=0
+  USE_MPS=0
+elif [[ "${HARDWARE}" == "b200_a4" ]]; then
+  HW_TARGET="sm_100"
+  USABLE_VRAM_GB=160
+  CCU_PER_HOUR="0.00"
+  if [[ "${MPS_WORKERS}" -eq 0 ]]; then
+    MPS_WORKERS=1
+  fi
+  export TORCH_CUDA_ARCH_LIST="10.0"
+  export CMAKE_CUDA_ARCHITECTURES="100"
+  export CUDA_DEVICE_MAX_CONNECTIONS="8"
+  export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True,garbage_collection_threshold:0.6"
+  export OMP_NUM_THREADS=4
+  export MKL_NUM_THREADS=4
+  export OPENBLAS_NUM_THREADS=4
+  USE_MPS=0
 else
   HW_TARGET="sm_121"
   USABLE_VRAM_GB=54

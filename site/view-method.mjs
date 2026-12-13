@@ -15,6 +15,7 @@ import {
   HARDWARE_MATRIX,
   evaluateMemoryConfiguration,
   WAVE4_BENCHMARKS,
+  PHASE1_CLOSURE_RECEIPTS,
   PHASE0_RTX5050_BASELINE,
   CANONICAL_45_METRICS_GROUPS,
   ROBUSTNESS_9_PROTOCOLS,
@@ -46,7 +47,7 @@ const atlasSelection = {
   dataset: "DS1",
   hardware: "g4-epyc-rtx6000",
   stackNode: "triton-opt",
-  evidenceTab: "phase0",
+  evidenceTab: "phase1",
   explorer: {
     scale: "4B",
     family: "F1",
@@ -845,7 +846,120 @@ function renderEvidenceExplorer({ animate = false } = {}) {
   syncRadioGroup("atlas-evidence-tabs", atlasSelection.evidenceTab, "data-evidence");
   const before = animate ? captureFlipRects([panel]) : null;
 
-  if (atlasSelection.evidenceTab === "metrics45") {
+  if (atlasSelection.evidenceTab === "phase1") {
+    const expATable = el("div", { className: "table-scroll atlas-table-wrap", tabindex: "0", role: "region", "aria-label": "Puerta GPU Experimento A en RTX 5050" }, [
+      el("table", {}, [
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { text: "Puerta Exp A" }),
+            el("th", { text: "Requisito de falsación" }),
+            el("th", { text: "Recibo medido en RTX 5050 (ceddf98f)" }),
+            el("th", { text: "Estado" }),
+          ]),
+        ]),
+        el("tbody", {}, PHASE1_CLOSURE_RECEIPTS.expAGates.map(row =>
+          el("tr", {}, [
+            el("td", { className: "mono", text: row.gate }),
+            el("td", { className: "small", text: row.requirement }),
+            el("td", { className: "mono small", text: row.measurement }),
+            el("td", {}, [statusPill(row.status, row.tone)]),
+          ])
+        )),
+      ]),
+    ]);
+
+    const baTable = el("div", { className: "table-scroll atlas-table-wrap", tabindex: "0", role: "region", "aria-label": "Comparativa ANTES frente a DESPUÉS Fase 1" }, [
+      el("table", {}, [
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { text: "Componente / Puerta" }),
+            el("th", { text: "ANTES (Fase 0 · 2b3e3102)" }),
+            el("th", { text: "DESPUÉS (Fase 1 · ceddf98f)" }),
+            el("th", { text: "Mejora / Estado" }),
+          ]),
+        ]),
+        el("tbody", {}, PHASE1_CLOSURE_RECEIPTS.beforeAfterBenchmarks.map(row =>
+          el("tr", {}, [
+            el("td", { className: "mono", text: row.component }),
+            el("td", { className: "mono small", text: row.before }),
+            el("td", { className: "mono small", text: row.after }),
+            el("td", {}, [statusPill(row.delta, row.tone)]),
+          ])
+        )),
+      ]),
+    ]);
+
+    const expB = PHASE1_CLOSURE_RECEIPTS.expBResults;
+    const expBTable = el("div", { className: "table-scroll atlas-table-wrap", tabindex: "0", role: "region", "aria-label": "Tabla completa Experimento B US Mode A 2010-2017" }, [
+      el("table", {}, [
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { text: "Estrategia (US 2015–2017 · 755 ses.)" }),
+            el("th", { className: "num", text: "Neto 1x" }),
+            el("th", { className: "num", text: "Neto 2x" }),
+            el("th", { className: "num", text: "Sharpe 1x" }),
+            el("th", { className: "num", text: "MaxDD 1x" }),
+            el("th", { className: "num", text: "RankIC" }),
+            el("th", { className: "num", text: "Rotación" }),
+            el("th", { text: "Diagnóstico" }),
+          ]),
+        ]),
+        el("tbody", {}, expB.strategies.map(row =>
+          el("tr", {}, [
+            el("td", { className: "mono", text: row.strategy }),
+            el("td", { className: "num mono", text: row.net1x }),
+            el("td", { className: "num mono", text: row.net2x }),
+            el("td", { className: "num mono", text: row.sharpe1x }),
+            el("td", { className: "num mono", text: row.maxDd1x }),
+            el("td", { className: "num mono", text: row.rankIc }),
+            el("td", { className: "num mono", text: row.turnover }),
+            el("td", {}, [statusPill(row.note, row.tone)]),
+          ])
+        )),
+      ]),
+    ]);
+
+    const astra2 = PHASE1_CLOSURE_RECEIPTS.astraReview2;
+    const astraTable = el("div", { className: "table-scroll atlas-table-wrap", tabindex: "0", role: "region", "aria-label": "Veredictos GPT-6.3 Astra Max Review #2" }, [
+      el("table", {}, [
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { text: "Decisión de puerta (ASTRA-REVIEW-02)" }),
+            el("th", { text: "Veredicto independiente" }),
+          ]),
+        ]),
+        el("tbody", {}, astra2.verdicts.map(v =>
+          el("tr", {}, [
+            el("td", { text: v.scope }),
+            el("td", {}, [statusPill(v.verdict, v.tone)]),
+          ])
+        )),
+      ]),
+    ]);
+
+    panel.replaceChildren(
+      el("div", { className: "evidence-head" }, [
+        el("h3", { className: "atlas-subtitle", text: `Fase 1 (${PHASE1_CLOSURE_RECEIPTS.commit} · ${PHASE1_CLOSURE_RECEIPTS.date}): 6 pistas, ${PHASE1_CLOSURE_RECEIPTS.subtleBugsClosed} bugs cerrados, ${PHASE1_CLOSURE_RECEIPTS.mutationKills}/${PHASE1_CLOSURE_RECEIPTS.mutationTotal} mutantes` }),
+        statusPill(PHASE1_CLOSURE_RECEIPTS.verdictBadge, "pending"),
+      ]),
+      el("p", { className: "caption", text: `${PHASE1_CLOSURE_RECEIPTS.gpu}. Exp A 5/5 PASS (154,39 s, pico 0,382 GiB), make test-cuda 221/221, native 4/4, so2_check 0 violaciones y 131 cubins sm_120a con 0 PTX .ftz.` }),
+      expATable,
+      el("h3", { className: "h3 atlas-subhead", text: "Comparativa ANTES (Fase 0 · 2b3e3102) -> DESPUÉS (Fase 1 · ceddf98f)" }),
+      baTable,
+      el("div", { className: "evidence-head atlas-subhead" }, [
+        el("h3", { className: "h3", text: "Experimento B Canónico (C7 · US Mode A 2010–2017 · H_O2O · 64 PIT)" }),
+        statusPill(expB.verdict, "contaminated"),
+      ]),
+      el("p", { className: "caption", text: `${expB.runtime}. ${expB.diagnosis}` }),
+      expBTable,
+      el("div", { className: "evidence-head atlas-subhead" }, [
+        el("h3", { className: "h3", text: `GPT-6.3 Astra Max Review #2 (thread ${astra2.threadId.slice(0, 13)}… · ${astra2.reasoningTokens.toLocaleString("es-ES")} tokens razonamiento)` }),
+        statusPill(astra2.duration, "pending"),
+      ]),
+      astraTable,
+      el("ul", { className: "plain-list caption atlas-unresolved-list" }, astra2.keyObjections.map(item => el("li", { text: item })))
+    );
+  } else if (atlasSelection.evidenceTab === "metrics45") {
     const metricsTable = el("div", { className: "table-scroll atlas-table-wrap", tabindex: "0", role: "region", "aria-label": "Desglose de las 45 métricas canónicas" }, [
       el("table", {}, [
         el("thead", {}, [
@@ -1011,7 +1125,7 @@ export function bindMethodAtlas() {
     renderHardwarePanel();
   });
   bindRadioGroup("atlas-evidence-tabs", "data-evidence", nextTab => {
-    atlasSelection.evidenceTab = ["phase0", "metrics45", "sota"].includes(nextTab) ? nextTab : "phase0";
+    atlasSelection.evidenceTab = ["phase1", "phase0", "metrics45", "sota"].includes(nextTab) ? nextTab : "phase1";
     renderEvidenceExplorer({ animate: true });
   });
 

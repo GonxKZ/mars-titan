@@ -69,7 +69,7 @@ Todas las mejoras de frontera tienen valor por defecto `False` / `off` (garantiz
 
 ## 4. Comandos Listos para Copiar y Ejecutar por Entorno GPU (100 % NVIDIA Blackwell)
 
-> **Puerta de seguridad Fase 1 (`GPT-6.3 Astra Max Review #1`):** Ejecuta siempre primero las pruebas de regresión y los Experimentos A y B en el **Entorno 1 (`RTX 5050` local)** antes de lanzar campañas largas `DS1`/`DS2` en el **Entorno 2 (`Google Cloud / Colab G4 RTX PRO 6000`)**. En todos los entornos, configura `REPO_DIR` hacia la raíz del clon y usa el entorno bloqueado `uv` (`.venv/bin/python`, nunca rutas fijas de usuario).
+> **Estado verificado (`ceddf98f` + Exp B + Astra Review #2):** `Exp A 5/5 PASS`, `make test-cuda 221/221`, `make test-native 4/4`, `41/41` mutantes y `131/131` cubins `sm_120a` con `0` PTX `.ftz` / `0` `.approx` / `0` MMA en **Entorno 1 (`RTX 5050` local)**. El **Experimento B** (`US 2010–2017`) dio **`FAIL 0/5`** por exceso de rotación diaria (`1,004/d`) y **`Astra Review #2`** emitió **`Perf Fase 2A = GO`**, **`Campaña reducida 6h GPU (F1/F3) = CONDITIONAL-GO`** y **`Producción en nube = BLOCK`** pendiente de cerrar `C1–C8` y demostrar alfa neto tras costes en local antes de escalar al **Entorno 2 (`Google Cloud / Colab G4 RTX PRO 6000`)**. En todos los entornos, configura `REPO_DIR` hacia la raíz del clon y usa el entorno bloqueado `uv` (`.venv/bin/python`, nunca rutas fijas de usuario).
 
 ### Entorno 1 — Laboratorio Local WSL2 con NVIDIA GeForce RTX 5050 Laptop (`sm_120`, `8 GiB` / `6,37 GiB` útiles)
 ```bash
@@ -165,12 +165,12 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 PYTHONPATH=src python3 -m pytest -q -W error \
   tests/v15/test_w5_baremetal_learning_and_invariants_properties.py \
   tests/v15/test_v15_observability_traces.py
 ```
-Si las **`91/91`** pruebas pasan con `0` avisos (`-W error`), están certificados:
-- `IEEE FP32/FP64` exacto (`PTX .ftz.f32=0`, `0` `BF16`/`FP16`/`FP8`/`TF32` verificado en las 5 familias `F1..F5`),
-- `0-ULP` aislamiento entre mercados `FM-8` (incluso ante `NaN`/`Inf` en filas `-1` PAD o en otro mercado, `0` sincronizaciones host en `CUDAGraph`),
-- Sello *fail-closed* `Mode A < 2024-01-01` (rechazo automático ante datos `2024+` o sin fecha),
-- `ET-BLoM` (`--v15-etblom-passes 2` defecto canónico / `3` extendido) sobre la mitad de autocodificación `max(2, L//2)` con `0` parámetros muertos (`DDP`-seguro), `-48,3 %` / `-65,1 %` pesos VRAM y cobertura `100,0 %` (`300/300`),
-- Paridad exacta `0.000e+00` cuando el Pilar 2 (`SFT+RL`) o `ET-BLoM` están desactivados.
+Si las suites pasan con `0` avisos (`-W error`) —junto a `make test-cuda` (`221/221`), `make test-native` (`4/4`) y `make docs` (`82/82`) certificados en `ceddf98f`—, están garantizados:
+- `IEEE FP32/FP64` exacto (`5.365 → 0` PTX `.ftz`, `0` `.approx`, `0` SASS `.FTZ` aritmético, `0` Tensor-Core MMA en `131` cubins `sm_120a` y `5/5` sondas subnormales vivas),
+- `0-ULP` aislamiento entre mercados `FM-8` (`100` perturbaciones en `F4` y `16` particiones en `ET-BLoM V2`, `0` sincronizaciones host en `CUDAGraph`),
+- Sello *fail-closed* `ModeAAllowlist` (`< 2024-01-01Z`, rechazo automático ante datos `2024+`, rutas sin listar o enlaces simbólicos),
+- Contabilidad C++20 `WorldStepperV3SoA` (`0-bit` paridad Py/C++, `DoubleEntryAccountingVerifier` `0`-femto, `453,7×` vs Python Fase 0),
+- `ET-BLoM` (`L//2`, QKV compartido real en `F3`, `1,30–1,62×` más rápido y `-25,0 %` VRAM) y paridad exacta `0.000e+00` cuando los módulos opcionales están desactivados.
 
 ---
 

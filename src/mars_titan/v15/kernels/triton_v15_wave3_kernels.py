@@ -748,7 +748,7 @@ if _HAS_TRITON:
 
     @triton.jit
     def _w3_exp_rn_f32(x):
-        """Strict IEEE-754 FP32 exp(x) via Cody-Waite (<0.8 ULP, 0 .ftz/.approx, 0 spills)."""
+        """Strict IEEE-754 FP32 exp(x): Cody-Waite (<=2.74 ULP exhaustive 2^32 max, 0 .ftz)."""
         x_f32 = x.to(tl.float32)
         xc = tl.where(x_f32 == x_f32, tl.minimum(tl.maximum(x_f32, -104.0), 89.0), x_f32)
         kf = libdevice.rint(libdevice.mul_rn(xc, 1.4426950216293335))

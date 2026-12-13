@@ -506,8 +506,8 @@ if _HAS_TRITON:
         xc = tl.minimum(tl.maximum(x, -149.0), 128.0)
         kf = libdevice.rint(xc)
         r = libdevice.mul_rn(libdevice.add_rn(xc, -kf), 0.6931471824645996)
-        p = 1.3888949086377719e-03
-        p = libdevice.fma_rn(p, r, 8.3333679843421961e-03)
+        p = 0.001388894859701395
+        p = libdevice.fma_rn(p, r, 0.008333368226885796)
         p = libdevice.fma_rn(p, r, 4.1666664183139801e-02)
         p = libdevice.fma_rn(p, r, 1.6666667163372040e-01)
         p = libdevice.fma_rn(p, r, 5.0000000000000000e-01)
@@ -527,13 +527,13 @@ if _HAS_TRITON:
     def _ssa_tanh_rn_f32(x):
         """Strict IEEE-754 FP32 tanh(x) via _ssa_exp2_rn_f32 + div.rn.f32 (zero .ftz/.approx)."""
         ax = tl.abs(x)
-        e = _ssa_exp2_rn_f32(libdevice.mul_rn(tl.minimum(ax, 10.0), -2.8853900817779268))
+        e = _ssa_exp2_rn_f32(libdevice.mul_rn(tl.minimum(ax, 10.0), -2.885390043258667))
         t = libdevice.div_rn(libdevice.add_rn(1.0, -e), libdevice.add_rn(1.0, e))
         t = tl.where(ax >= 9.010913848876953, 1.0, t)
         t_sm = libdevice.fma_rn(
             libdevice.mul_rn(ax, libdevice.mul_rn(ax, ax)), -0.3333333432674408, ax
         )
-        t = tl.where(ax < 1e-3, t_sm, t)
+        t = tl.where(ax < 0.0009765625, t_sm, t)
         res = tl.where(x < 0.0, -t, t)
         return tl.where(x == x, res, x)
 

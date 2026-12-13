@@ -17,6 +17,7 @@ import {
   BITEMPORAL_DATASETS,
   HARDWARE_MATRIX,
   WAVE4_BENCHMARKS,
+  PHASE1_CLOSURE_RECEIPTS,
   PHASE0_RTX5050_BASELINE,
   CANONICAL_45_METRICS_GROUPS,
   ROBUSTNESS_9_PROTOCOLS,
@@ -48,6 +49,9 @@ test("estado científico V15 declara honestamente 0 campañas completas DS1/DS2 
   assert.equal(SCIENTIFIC_STATUS.v15TestsCount, 2890);
   assert.equal(SCIENTIFIC_STATUS.v15HypothesisPropertiesCount, 1005);
   assert.equal(SCIENTIFIC_STATUS.phase0Commit, "2b3e3102");
+  assert.equal(SCIENTIFIC_STATUS.phase1Commit, "ceddf98f");
+  assert.equal(SCIENTIFIC_STATUS.phase1MutationKills, 41);
+  assert.equal(SCIENTIFIC_STATUS.phase1CubinsZeroFtz, 131);
   assert.equal(SCIENTIFIC_STATUS.canonicalMetricsCount, 45);
   assert.equal(SCIENTIFIC_STATUS.robustnessProtocolsCount, 9);
 });
@@ -167,7 +171,7 @@ test("tablas de mediciones reales en DGX cubren 5 familias, 500M/1B/4B, SFT y RL
   assert.equal(WAVE4_BENCHMARKS.liveScale.length, 4);
   assert.equal(WAVE4_BENCHMARKS.sftCalibration.length, 5);
   assert.equal(WAVE4_BENCHMARKS.rlStack.length, 4);
-  assert.equal(WAVE4_BENCHMARKS.unresolvedNotes.length, 4);
+  assert.equal(WAVE4_BENCHMARKS.unresolvedNotes.length, 5);
 });
 
 test("matriz bare-metal cubre exclusivamente perfiles NVIDIA Blackwell (RTX PRO 6000, RTX 5050, B200, DGX GB10)", () => {
@@ -179,6 +183,34 @@ test("matriz bare-metal cubre exclusivamente perfiles NVIDIA Blackwell (RTX PRO 
   assert.equal(HARDWARE_MATRIX.some(h => /h100|sm_90/i.test(`${h.id} ${h.gpuArch} ${h.title}`)), false);
 });
 
+test("cierre Fase 1 (ceddf98f) registra 6 pistas, 24 bugs, 41/41 mutantes y Exp A 5/5 PASS", () => {
+  assert.equal(PHASE1_CLOSURE_RECEIPTS.commit, "ceddf98f");
+  assert.equal(PHASE1_CLOSURE_RECEIPTS.tracksSignedOff, 6);
+  assert.equal(PHASE1_CLOSURE_RECEIPTS.subtleBugsClosed, 24);
+  assert.equal(PHASE1_CLOSURE_RECEIPTS.mutationKills, 41);
+  assert.equal(PHASE1_CLOSURE_RECEIPTS.mutationTotal, 41);
+  assert.equal(PHASE1_CLOSURE_RECEIPTS.expAGates.length, 5);
+  assert.ok(PHASE1_CLOSURE_RECEIPTS.expAGates.every(g => g.status === "VERIFIED"));
+  assert.equal(PHASE1_CLOSURE_RECEIPTS.beforeAfterBenchmarks.some(r => /PENDING Exp B|PENDING Astra Review #2/.test(r.delta)), false);
+});
+
+test("Experimento B (FAIL 0/5 honesto) y GPT-6.3 Astra Max Review #2 están íntegros y trazables", () => {
+  const expB = PHASE1_CLOSURE_RECEIPTS.expBResults;
+  assert.match(expB.verdict, /NO_INCREMENTAL_INFO_OVER_PERMUTATION/);
+  assert.equal(expB.strategies.length, 6);
+  assert.equal(expB.strategies[0].strategy, "B1_momentum");
+  assert.equal(expB.strategies.at(-1).strategy, "CANDIDATE_f4_6tool_ridge");
+  assert.equal(expB.strategies.at(-1).tone, "contaminated");
+
+  const astra2 = PHASE1_CLOSURE_RECEIPTS.astraReview2;
+  assert.equal(astra2.threadId, "01a26ea7-dff7-7693-8169-03576f0064ea");
+  assert.equal(astra2.reasoningTokens, 11219);
+  assert.equal(astra2.verdicts.length, 6);
+  assert.equal(astra2.keyObjections.length, 4);
+  assert.ok(astra2.verdicts.some(v => v.scope.includes("Rendimiento local") && v.verdict === "GO"));
+  assert.ok(astra2.verdicts.some(v => v.scope.includes("Cierre formal") && v.verdict === "BLOCK"));
+});
+
 test("Fase 0 RTX 5050, reconciliación 45 métricas (31+8+6), 9 protocolos y SOTA Mode B están completos", () => {
   assert.equal(PHASE0_RTX5050_BASELINE.commit, "2b3e3102");
   assert.equal(PHASE0_RTX5050_BASELINE.sequentialFamilies.length, 5);
@@ -188,6 +220,9 @@ test("Fase 0 RTX 5050, reconciliación 45 métricas (31+8+6), 9 protocolos y SOT
   assert.equal(totalMetrics, 45);
   assert.deepEqual(CANONICAL_45_METRICS_GROUPS.map(g => g.count), [31, 8, 6]);
   assert.equal(ROBUSTNESS_9_PROTOCOLS.length, 9);
+  const p5 = ROBUSTNESS_9_PROTOCOLS.find(p => p.id === "P5");
+  assert.ok(p5);
+  assert.equal(p5.status, "VERIFIED");
 
   const kronos = EXTERNAL_SOTA_BASELINES.find(row => row.paper === "Kronos");
   assert.ok(kronos);

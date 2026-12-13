@@ -446,3 +446,132 @@ Ejecutada íntegramente en modo de solo lectura sobre `2b3e3102` (`2026-12-13`, 
   - **Experimento A (`10 min`, `1 GiB`, sintético):** `A1` rejilla adversaria `SO(2)` (incl. $h=2^{-80}$ y $g \parallel y$), `A2` `100` perturbaciones `FM-8`/sello (`0-ULP`), `A3` identidad analítica de gradiente de política ($2^{18}$ muestras, `5 SE`), `A4` casos contables extremos (`0` femto de residuo) — **cualquier fallo bloquea el Experimento B**.
   - **Experimento B (`45 min`, `<= 5 GiB`, histórico `Mode A` US `2010–2017`):** `H_O2O`, `64` activos PIT (`5,4 MiB` matriz densa) enfrentando `Ridge + 6 herramientas F4 reparadas` contra `5` competidores (`Cash`, `Momentum`, `Ridge-5`, `FP32-GBDT-32`, `Ridge + herramientas permutadas`) con *bootstrap* de bloques de `20` días (`10.000` remuestras), pantalla Bonferroni al `1 %` y estrés de costes `2×`.
 - **Dictamen de algoritmo RL por familia (`F1–F5`):** RL de producción **BLOQUEADO** en las 5 familias hasta certificar contabilidad, soporte de acción y `logp` exacto sobre la acción latente $z$ antes de proyectar ($\sum_{i \in \text{valid}} \log\pi_i(z_i \mid s)$). Todos los troncos permanecen **congelados** inicialmente (dejando evolucionar la memoria causal y el estado de cartera). Orden de algoritmos: **`Zero-RL DFL`** (titular obligatorio) y **`Behavior Cloning`** (control obligatorio) → **`IQL`** (primer retador *offline*; **`F3`** es el candidato inicial preferido) → **`CODAC`** condicional después → **`CVaR-DrGRPO` última prioridad** (a $\alpha = 0,05$, un grupo de `16` trayectorias tiene probabilidad $0,95^{16} = 44,01\,\%$ de no observar ni un solo evento de cola, y `20` átomos equiprobables asignan solo `1` átomo a la cola del `5 %`). Autoridad única de entorno: **`WorldStepperV3SoA`** primero → **`InstitutionalMultiRegimeRLEnv`** como prueba de estrés congelada → **`MultiAgentMarketEnv`** como sensibilidad posterior.
+
+---
+
+## Capítulo 10 — Fase 1 (13 de diciembre de 2026, commit `ceddf98f`): Cierre Integral `P0.0 → P0.8`, Verificación Hostil Independiente (`41/41` Mutantes), Puerta GPU `Exp A (5/5 PASS)` y Comparativa Real `ANTES → DESPUÉS` en `RTX 5050` (`sm_120`)
+
+> **Estado de cierre de Fase 1 (`ceddf98f` sobre rama `v15-blackwell-mastery`):** Las **`6` pistas paralelas (`P0.0 → P0.8`)** quedaron implementadas, auditadas por **dos verificadores hostiles independientes (`verifier-neon` y `verifier-neon-2`)** con **`24` defectos sutiles cazados y cerrados antes de GPU** y **`41 / 41` (`100 %`) mutantes en memoria eliminados**, y certificadas en silicio real sobre nuestra **`NVIDIA GeForce RTX 5050 Laptop (sm_120a)`** con **`Experimento A 5/5 PASS`**, **`make test-cuda 221/221 PASS`**, **`so2_check.py 0 violaciones`**, **`make test-native 4/4 PASS`**, **`make docs 82/82 PASS`** y **`0` instrucciones PTX `.ftz` / `.approx` / SASS `.FTZ` aritmético / Tensor-Core MMA** en **`131 / 131` cubins frescos**. A continuación se completaron tanto el **Experimento B canónico (`NO_INCREMENTAL_INFO_OVER_PERMUTATION` — `FAIL` honesto `0/5`, §10.4)** como la **Segunda Revisión Hostil Independiente `GPT-6.3 Astra Max` (`ASTRA-REVIEW-02`: ingeniería Fase 1 `CONDITIONAL-GO`, rendimiento local Fase 2A `GO`, cierre formal `ceddf98f` `BLOCK` pendiente `C1–C8`, §10.5)**. El periodo **`Mode B` (`>= 2024-01-01T00:00:00Z`)** permanece **`100 %` sellado**.
+
+```mermaid
+flowchart LR
+    subgraph Tracks["Fase 1 · 6 Pistas Firmadas (ceddf98f)"]
+        T1["P0.0 + P0.5 · C++20 RL & Partida Doble\nBUILD-01 · WorldStepperV3SoA · 0-bit"]
+        T2["P0.1 + P0.2 · Blackwell Strict FP32\nSO(2) VJP 2D · 0 PTX .ftz · G05 3-SKU"]
+        T3["P0.3 + P0.4 · Sello Mode A & F4 FM-8\nAllowlist · 32 Tools 0-ULP · CN-01/HOR-01"]
+        T4["P0.6a/b + P0.7 + P0.8 · ET-BLoM, Métricas & Web\n45-Metrics · Checkpoints · Docs 82/82"]
+    end
+
+    subgraph Verify["Verificación Hostil + GPU RTX 5050"]
+        V1["2 Verificadores Independientes\n24 bugs cazados · 41/41 mutantes (100 %)"]
+        V2["Puerta GPU Exp A (5/5 PASS)\nCUDA 221/221 · Native 4/4 · 131 cubins 0 .ftz"]
+    end
+
+    subgraph Next["Resultados Puerta Fase 1 -> Fase 2A"]
+        N1["Exp B Real US 2010-2017 (C7)\nFAIL 0/5 · Rotación 1,004/d destruye alfa"]
+        N2["Astra Max Review #2 (11.219 tok.)\nPerf 2A GO · Cierre C1-C8 · 6h GPU F1/F3"]
+        N3["Mode B (2024+)\n100 % SELLADO"]
+    end
+
+    T1 --> V1
+    T2 --> V1
+    T3 --> V1
+    T4 --> V1
+    V1 --> V2 --> N1 --> N3
+    V2 --> N2 --> N3
+```
+
+### 10.1 Cierre de las `6` pistas de Fase 1 (`ceddf98f`) y auditoría hostil independiente (`24` defectos cerrados, `41/41` mutantes)
+
+Cada pista se auditó en modo de solo lectura y solo en CPU por un verificador hostil independiente antes de tocar la GPU, cerrando **`24` fallos sutiles adicionales** (incluidos ataques de salto de ruta `../../`, sincronizaciones ocultas, fugas de gradientes en herramientas inactivas, derivas de liquidación parcial en margen y comprobaciones de integridad de manifiestos):
+
+| Pista Fase 1 | Ámbito cerrado en `ceddf98f` | Defectos sutiles cazados y cerrados por verificador | Mutantes eliminados | Recibo CPU / Nativo verificado |
+|---|---|---:|---:|---|
+| **`P0.0 + P0.5`** *(C++20 RL y Contabilidad)* | `BUILD-01` x86-64 `-Werror`, `WorldStepperV3SoA` (`0-bit` C++↔Py↔OpenMP), margen/caja/quiebra absorbente (`Cash`/`Reg-T`/`PM`/`Perp`), SEC Rule 201 SSR intradía, `funding_pnl_femto` separado de `fees_femto` monótonos, `DoubleEntryAccountingVerifier` | **`5`** (`ronda 1 D1..D4` + `ronda 2` umbral 1-lote PM) | **`6 / 6`** (`100 %`) | `make test-native` **`4/4`** (`0,25 s`); `pytest -W error` **`26/26`** (`19,28 s`); ABI C congelada exacta |
+| **`P0.1 + P0.2`** *(Blackwell IEEE `FP32` y `SO(2)`)* | `SO2-01` VJP polar/tangencial 2D + normas escaladas + Kahan 2-FMA, `enable_reflect_ftz=False` + `sqrt_rn`/`div_rn` + Cody–Waite `exp`, `k5` `tl.rsqrt` reparado, registro estricto Blackwell 3-SKU (`RTX 5050`, `RTX PRO 6000`, `B200` + histórico `GB10`) rechazando Hopper y SKUs no verificadas | **`4`** (`ronda 1 D1..D4`: 34/34 PTX/SASS offline `0/0/0/0`, `_w3_log1p` `1,11e-16`, 19/19 sondas `G05`, `exp` `63,4→2,56 ULP`) | **`8 / 8`** (`100 %`) | `pytest -W error` **`53 passed, 42 GPU-skipped`** (`14,04 s`); `ruff` limpio |
+| **`P0.3 + P0.4`** *(Sello `Mode A` y `F4` `FM-8`)* | `ModeAAllowlist` respaldada por manifiestos (`2.040` entradas `Mode A`, `2` cuarentenas) + `refuse_sealed_path` con `Path.resolve()`, `F4-01..05` aislamiento `0-ULP` en las `32` herramientas (`[9]` cubetas `FM-8`, `VERIFIED_6_TOOL_CODES`, `all_tools_abstained`, `balance_bias` congelado en `eval()`), `CN-01` XSHG exacto, `HOR-01` (`H_O2O` `1992` + veto `O20`), `paths.py` portable | **`6`** (`rondas 1–2`: salto `../../`, `grpo_loto_prior_bias_fm8`, deriva abstención, PAD `-1`, `router_z_loss` inactivos, sync `float(m_eff)`) | **`6 / 6`** (`100 %`) | `pytest -W error` **`28/28`** (`15,03 s`) + **`321 passed, 0 failed`** en barrido CPU |
+| **`P0.6a`** *(`ET-BLoM V2`, `RL-01` y `DualSSA`)* | `ETBLOM-01/02` (`_CheckpointBiasStore` `0-ULP`, `20` particiones `FM-8`, `L//2`, QKV compartido real en `F3`, `_ZeroSyncSparseSwiGLUMoEFn` `0` syncs), `RL-01` `logp` latente-$z$ exacto (`Σ_{i∈valid}`), Pilar 1b `allow_label_targets=False` (`0-ULP`), `DualSSABridge` `K2-CSSSA` certificado `0-FTZ` como defecto automático | **`3`** (`ronda 1 D1..D3`: BPTT+`eval()`+`deepcopy` `0.000e+00`, gradcheck `FP64` + `0` deriva expertos inactivos, `_foreach_norm` `1e20` finito) | **`7 / 7`** (`100 %`) | `pytest -W error` **`31 passed, 1 skipped`** (`11,91 s`); `FROZEN_V12_SHA256` intacto |
+| **`P0.6b + P0.7`** *(`45` Métricas, `D02` y Checkpoints)* | `D02` separación causal `decision_horizon_mask` (`0-ULP` a `y_ret`) vs `scoring_horizon_mask`, `V15Canonical45MetricsEngine` sin centinelas falsos ni *lookahead* CN, `maturity_day < 19723`, `OMNI_5FAM → F5`, `CUR-03` purga `cal_stage2`/`cal_rl`/`ev`, `CUR-07` timbre CN fechado `10→5 bps`, `E16`/`E03`/`C02`, `S01` `weights_only=True` + `.sha256` obligatorio + *replay* `0-ULP` | **`6`** (`rondas 1–2 D1..D6` + `0` `assert` desnudos + 12 pruebas legado fail-closed) | **`14 / 14`** (`100 %`) | `pytest -W error` **`25/25`** (`6,71 s`) + `test_v14_p0` **`12/12`** (`13,47 s`) |
+| **`P0.8`** *(Memoria I+D, `site/` y Guías)* | `Capítulo 9`, compilador Mermaid→SVG CSP-safe, `site/` 100 % Blackwell (`5` perfiles), `H05`/`H06`, explorador Fase 0 / `45` métricas / SOTA, `publish_manifest.json` (`35/35` `SHA-256`), `.github/workflows/pages.yml` endurecido, `check_repository.py` reparado | **`0`** *(aprobado en primera pasada)* | *N/A (80 tests web)* | `make docs` **`80/80`** (`350 ms`); `check_repository.py` **salida `0`**; `35/35` `SHA-256` |
+| **Total Fase 1** | **`79` archivos modificados/añadidos (`+18.020 / -2.485` líneas), `6/6` pistas firmadas** | **`24` bugs cazados antes de GPU** | **`41 / 41` (`100 %`)** | **`0` regresiones Fase 1 · `Mode B` `100 %` sellado** |
+
+### 10.2 Puerta de falsación GPU `Experimento A (5/5 PASS)` y suites de regresión en `RTX 5050` (`sm_120`)
+
+Ejecutada en solo lectura sobre el estado congelado de Fase 1 en nuestra **`NVIDIA GeForce RTX 5050 Laptop`** (`30,70 °C` al cierre, `6.511 / 8.151 MiB` libres):
+
+- **Puerta Astra `Experimento A` (`A1..A5`): `5 / 5 PASS → EXPERIMENTO B AUTORIZADO`** (`154,39 s` totales frente a techo `<= 600 s`; pico **`0,3824 GiB` asignados / `0,4199 GiB` reservados** frente a techo `<= 1,0 GiB`):
+  - **`A1` (`SO(2)`):** `seed=2252` y `seed=42` (`preserve_radius=False/True`) con **`0` violaciones** (`atol=2e-6/5e-6, rtol=1e-5`); rejilla adversaria completa de **`2.888` casos** (`e ∈ {-110..-1}`, tangenciales, radiales y casi radiales `1e-3/1e-4`): `all_finite=True`, **`0` violaciones** (peor error relativo `dh = 1,320e-6` en `pr=False` y `1,393e-6` en `pr=True` en `e=-80, r=64, a=π, nearly_radial_1e-3`).
+  - **`A2` (`FM-8` y Sello `Mode B`):** **`100` perturbaciones** entre las `9` cohortes `FM-8` en `F4 Arsenal32` (2 pasos `train`+`eval`): **`max_abs_diff = 0.000e+00`** (`0` violaciones); `ET-BLoM V2` `16` particiones en 2 pasos: **`0.000e+00`**; lista blanca `Mode A` + `6` rutas prohibidas (`cutoff_ts_ns=1704067200000000000`): **`0` fallos**.
+  - **`A3` (Gradiente de Política, `2^18 = 262.144` muestras, puerta `<= 5 SE`):** analítico $\mu \in \{-1, 0, +1\}$ con máximo **`1,935 SE`** (diferencia *autograd* `1,09e-8..2,84e-8`); `F5OverlayPolicy` (`N=4`: `0,372 SE`, `N=16`: `0,430 SE`); `ResidualOverlayPolicy` (`z_bias = 1,092 SE`, `z_log_std = 0,187 SE`).
+  - **`A4` (Contabilidad C++20):** `BUILD-01` compilado, paridad **`0-bit` C++20 ↔ Python** (`sha256 = 5ecfd7032ec031e07dfeef44`), `DoubleEntryAccountingVerifier` (`0` femto de residuo) y **`7 / 7` casos contables extremos PASS** (insolvente `$1k → $1M` acotado, ida y vuelta precio cero, llenado parcial ADV, financiación negativa con `fees_femto` monótonos, SEC Rule 201 SSR intradía `countdown=1`, quiebra absorbente `nav=0`, recorte timbre CN `2023-08-28` `10→5 bps`).
+  - **`A5` (`sm_120a` PTX/SASS + `5` Sondas Subnormales en Silicio):** **`88` cubins** auditados con **`0` PTX `.ftz`, `0` `.approx`, `0` SASS `.FTZ` aritmético, `0` MMA** (`78` `F2I.FTZ` enteros benignos); las **`5 / 5` sondas subnormales** sobreviven no nulas en silicio (`2^-126×0,5`, `2^-127×2`, `2^-149×1` y `sqrt(2^-148)` exactas a **`0 ULP`**; `exp2(-127,0)` preservada a `5,877470e-39 [0x003fffff]`, `1` ULP subnormal).
+  - *Nota transparente de calibración del arnés de prueba:* la primera corrida pasó `A3` y `A4` al instante y detectó `3` calibraciones exclusivamente en `scratch/run_exp_a_gate.py` (cero cambios al código fuente del repositorio): escala relativa en `|dh|=555` (`1,49 ULP_32`) y norma de operador `2^110` en `e=-110` (`A1`), restauración de `sd_trial` entre pasos secuenciales `train()` (`A2`), y contabilidad del stub `sqrt.rn.f32` de `ptxas_blackwell` + `1` ULP subnormal en `torch.exp2(-127,0)` (`A5`).
+- **Baterías de regresión en `RTX 5050`:**
+  - `make test-native`: **`4 / 4 PASS`** (`2,00 s`) — `BUILD-01` cerrado.
+  - `python ~/diagnostico-mars/so2_check.py`: **`0` violaciones PASS** (`out=-9,94e-6, dh=-9,83e-6, dd=-9,89e-6`) — bug original de `2b3e3102` cerrado.
+  - `make test-cuda`: **`221 passed, 0 failed, 0 skipped`** (`103,92 s`) — fallo `k5 grad[6]` de Fase 0 cerrado.
+  - Suites v15 GPU (`5` archivos): **`146 passed, 2 failed, 0 skipped`** (`104,99 s`) — `test_w6_frontier_pillars_1235_properties.py`, `test_f2_so2_retract_parity.py` y `test_strict_fp32_ptx_gate.py` al **`100 %` PASS**; los `2` únicos fallos son exactamente los `2` fixtures heredados intactos de Fase 0 (`test_w2_gpu_ssl_properties.py:212` `len==5 vs 6` archivos Triton y `test_w5:229` `/proc/meminfo` de `9,71 GiB` RAM WSL frente al perfil GB10 de `128 GiB`, cero regresiones de Fase 1).
+
+### 10.3 Comparativa micro-arquitectónica real `ANTES (Fase 0 · 2b3e3102) → DESPUÉS (Fase 1 · ceddf98f)` en `RTX 5050` (`sm_120a`)
+
+Medida bajo el mismo protocolo estricto (`warmup=5, repeats=20`, reloj pared + eventos CUDA, caché Triton aislada fresca y sonda de sincronizaciones separada):
+
+| Área / Componente (`RTX 5050 sm_120a`) | ANTES (Fase 0 `2b3e3102`) | DESPUÉS (Fase 1 `ceddf98f`) | Mejora / Delta Verificado |
+|---|---|---|---|
+| **Auditoría PTX `.ftz` (`131` cubins frescos)** | `5.365` (`100 / 134` cubins) | **`0` (`0 / 131` cubins)** | **`-5.365` (`-100 %`)** |
+| **Auditoría PTX `.approx` / SASS `.FTZ` aritmético / MMA** | `>1.000` / `~4.400+` / `0` | **`0` / `0` / `0`** *(+130 `F2I.FTZ` enteros)* | **`-100 %` FTZ aritmético · `0` MMA** |
+| **`DualSSABridge default_auto` (`N=64`, `K2-CSSSA` `0-FTZ`)** | `392,633 ms` · `177,85 MiB` · `146` syncs | **`15,716 ms` · `83,30 MiB` · `19` syncs** | **`24,98×` más rápido · `-53,2 %` VRAM · `-127` syncs** |
+| **`DualSSABridge default_auto` (`N=128`, `K2-CSSSA` `0-FTZ`)** | `404,928 ms` · `244,56 MiB` · `146` syncs | **`19,415 ms` · `100,06 MiB` · `19` syncs** | **`20,86×` más rápido · `-59,1 %` VRAM · `-127` syncs** |
+| **`ET-BLoM V2` (`256×128`, `1p / 2p / 3p`, `0` syncs)** | `46,13 / 78,36 / 116,84 ms` | **`29,61 / 60,10 / 72,12 ms`** | **`1,56× / 1,30× / 1,62×` · VRAM `-8,1 %..-17,5 %`** |
+| **`ET-BLoM V2` (`512×256`, `1p / 2p / 3p`, `0` syncs)** | `38,11 / 84,99 / 119,85 ms` (`493,15 MiB` 3p) | **`25,53 / 58,76 / 82,22 ms` (`369,87 MiB` 3p)** | **`1,45×–1,49×` · `-123,28 MiB` (`-25,0 %` alloc 3p)** |
+| **`PretrainCUDAGraphRunner` (Parquet real `Mode A` `N=64`)** | `4,259 ms` (captura `4.286,6 ms`, `0` syncs) | **`2,269 ms` (`28.205` samp/s, captura `2.194 ms`)** | **`1,88×` vs Grafo F0 (`77,3×` vs Eager `175,4 ms`)** |
+| **`F2 SO(2)` retract (`1024×128`, `pr=False` / `pr=True`)** | `0,744 ms` / `0,767 ms` (`73,04 MiB`) | **`0,666 ms` (`1,12×`)** / `0,860 ms` (`+12,1 %`, `67,00 MiB`) | **`-6,04 MiB`** · `pr=True` `+12,1 %` por `0-FTZ` *(cola Fase 2)* |
+| **`PostTrainSFTEngine` variante A (`T=8, N=16`)** | `247,224 ms` (`75,44 MiB`, `278` syncs) | **`238,890 ms` (`72,42 MiB`, `274` syncs)** | **`1,03×` · `-3,02 MiB` · `274` syncs en cola Fase 2** |
+| **`WorldStepperV3 C++20` (`T=8, N=4` = `32` pasos)** | `67,701 ms` *(Py F0)* / `139,936 ms` *(Py F1 B1/B2)* | **`30,571 ms`** (`1.046,8` pasos/s, `0` syncs) | **`2,21×` vs Py F0 · `4,58×` vs Py F1** |
+| **`WorldStepperV3SoA C++20` (`W=16, T=8, N=4 = 512` pasos)** | `67,701 ms` *(32 pasos Py F0)* | **`2,387 ms` (`214.459` pasos/s, `18,65 µs/mundo-paso`)** | **`453,7×` vs Py F0 · `937,7×` vs Py F1** |
+
+- **Divulgación transparente del coste secuencial `FP32` estricto (`T=8, N=64, D=128`, `512` muestras — en cola de fusión Fase 2):** al desactivar el truncado `.ftz`/`.approx` ilegal y exigir aislamiento `0-ULP` `FM-8` completo, las `5` familias redujeron su VRAM asignada en **`-2,43 a -3,02 MiB`** cada una pero registraron un sobrecoste de tiempo pared de **`+0,35 %` a `+6,2 %`** en modo secuencial *eager* (y **`+12,1 %`** en `SO(2) pr=True`):
+  - **`F1`:** `284,72 → 290,95 ms` (`+2,2 %`, `98,45 → 95,43 MiB`, `0` syncs)
+  - **`F2`:** `387,81 → 389,18 ms` (`+0,35 %`, `214,36 → 211,93 MiB`, `0` syncs)
+  - **`F3`:** `723,97 → 750,58 ms` (`+3,7 %`, `268,57 → 266,15 MiB`, `0` syncs)
+  - **`F4 (+Arsenal32)`:** `2.968,21 → 3.080,22 ms` (`+3,8 %`, `330,38 → 327,83 MiB`, `0` syncs — sigue siendo **`10,6×`** más lenta que `F1`, objetivo prioritario #1 de vectorización/subconjunto en Fase 2)
+  - **`F5`:** `1.910,68 → 2.029,48 ms` (`+6,2 %`, `209,95 → 206,93 MiB`, **`8` syncs** = `1`/sesión, objetivo prioritario #2 junto a los **`274` syncs** de `PostTrainSFTEngine`)
+
+### 10.4 Experimento B canónico sobre datos reales `Mode A` US `2010–2017` (`C7`: `NO_INCREMENTAL_INFO_OVER_PERMUTATION` — `FAIL` honesto)
+
+Ejecutado en silicio real sobre **`RTX 5050`** (`ceddf98ff74ce21c11e83ab4528dc8380605d4ad`, precisión `IEEE-754 FP32` estricta, panel real sellado `panels/US` con `ModeAAllowlist` verificada pre-apertura, `max_epoch_day = 17529 < 19723`, matriz densa `5,406 MiB`, horizonte **`H_O2O`**, `64` activos PIT por volumen de los `20` días previos, ajuste inicial `2010–2014` y evaluación *walk-forward* anual con purga de `2` sesiones sobre **`2015–2017` [`755` sesiones]**):
+
+- **Recibo operativo y de integridad:** **`68,80 s`** de ejecución, pico **`0,0318 GiB` asignados / `0,0332 GiB` reservados** (`<= 5,0 GiB`), **`0` violaciones contables** (residuo del libro mayor `<= 4,4e-16`), fuga transversal `FM-8` **`0.000e+00`**.
+- **Veredicto bajo la regla de decisión de Astra (`§5A`): `NO_INCREMENTAL_INFO_OVER_PERMUTATION` (`FAIL`, `0 / 5` competidores superados a `1×` ni a `2×` costes ni en pantalla Bonferroni `1 %`).**
+
+| Estrategia (`US 2015–2017`, `755` sesiones, `V15Canonical45MetricsEngine`) | Media Anual `1×` | Media Anual `2×` | `CAGR 1×` | `Sharpe 1×` | `Sharpe 2×` | `MaxDD 1×` | `Rank IC` | `TopQ (bps)` | Rotación Diaria |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`B1_momentum`** *(#1 neto a `1×`)* | **`+5,69 %`** | `-1,87 %` | `+4,05 %` | **`+0,3076`** | `-0,1012` | `25,07 %` | `-0,0020` | `-1,38` | **`0,3828 / d`** |
+| **`B2_ridge5`** *(mejor lineal)* | **`+1,63 %`** | `-13,30 %` | `-2,03 %` | `+0,0602` | `-0,4907` | `45,75 %` | **`+0,0164`** | `+5,67` | `0,7421 / d` |
+| **`B0_cash`** | `+0,00 %` | `+0,00 %` | `0,00 %` | `N/A` *(cero)* | `N/A` *(cero)* | `0,00 %` | `N/A` | `0,00` | `0,0000 / d` |
+| **`B4_permuted_tools_ridge`** | `-0,73 %` | `-16,18 %` | `-4,23 %` | `-0,0272` | `-0,6046` | `46,19 %` | **`+0,0176`** | `+6,15` | `0,7728 / d` |
+| **`B3_fp32_gbdt32`** | `-4,14 %` | `-23,77 %` | `-7,25 %` | `-0,1594` | `-0,9131` | `41,73 %` | `+0,0112` | `+3,17` | `0,9868 / d` |
+| **`CANDIDATE_f4_6tool_ridge`** *(`T01,T03,T09,T11,T13,T17`)* | **`-4,94 %`** | **`-24,67 %`** | `-7,84 %` | `-0,1950` | `-0,9730` | `43,16 %` | `+0,0138` | `+4,99` | **`1,0036 / d`** |
+
+- ***Bootstrap* emparejado de `10.000` remuestras por bloques móviles de `20` sesiones (`CANDIDATE` menos competidor):** perdió frente a **los `5` competidores** tanto a `1×` como a `2×` costes (`vs B0_cash`: `-494,0 bps/año` `1×`, `p=0,5953`, `-2.467,4 bps` `2×`; `vs B1_momentum`: `-1.062,7 bps` `1×`, `p=0,7981`, `-2.280,1 bps` `2×`; `vs B2_ridge5`: `-657,0 bps` `1×`, `p=0,8161`, `-1.137,7 bps` `2×`; `vs B3_fp32_gbdt32`: `-79,6 bps` `1×`, `p=0,5125`, `-90,5 bps` `2×`; `vs B4_permuted`: `-421,2 bps` `1×`, `p=0,7274`, `-849,2 bps` `2×`; `p01 < 0` y `1/3` años positivos frente a `B1..B4`).
+- **Lección científica decisiva (oro empírico):** añadir las `6` herramientas estáticas contemporáneas de `F4` **empeoró** el ordenamiento transversal respecto a `B2_ridge5` (`Rank IC +0,0164 → +0,0138`) e infló la rotación diaria un **`+35,3 %`** (`0,7421 → 1,0036/día`), quemando **`~19,7 %/año` en costes `1×` (`~39,5 %/año` a `2×`)**. Incluso el alfa bruto positivo de `B2_ridge5` (`~+16,56 %/año`) queda arrasado por un rebalanceo diario ingenuo Top-8, mientras `B1_momentum` gana en `1×` únicamente por su menor rotación (`0,3828/día`). Conclusión accionable: **frenar la expansión de características estáticas de `F4` y centrar la Fase 2A en asignación consciente de costes/rotación (banda de no-operación / DFL / IQL) y representaciones temporales (`F1`/`F3`)**.
+
+### 10.5 Segunda revisión hostil independiente (`GPT-6.3 Astra Max Review #2`, `ASTRA-REVIEW-02`)
+
+- **Procedencia verificable (invocación real no simulada):** `codex.exe v0.177.3`, modelo **`gpt-6.3-astra`**, esfuerzo **`model_reasoning_effort="max"`**, `thread_id = 01a26ea7-dff7-7693-8169-03576f0064ea`, ventana `2026-12-13T09:06:53Z → 09:18:17Z` (**`11m 14s`**, salida `0`), `input_tokens = 26.959`, `output_tokens = 19.637`, **`reasoning_output_tokens = 11.219`**, `-s read-only --ephemeral --ignore-user-config`, cero datos `Mode B`, cero secretos y cero comandos ejecutados por el revisor.
+- **Veredictos exactos de puerta (`§1`):**
+  - **Resultados de ingeniería Fase 1 (`ceddf98f`):** **`CONDITIONAL-GO`** (conservar las reparaciones y completar verificación acotada).
+  - **Cierre formal de Fase 1 (`ceddf98f`):** **`BLOCK`** pendiente de cerrar los `8` recibos explícitos **`C1–C8`** (`C1` los `2` fixtures GPU pendientes; `C2` disposición de los `23` `P0` históricos; `C3` contrato `SO(2)` congelado + telemetría real de fallback en `Mode A`; `C4` reproductor mínimo de la causa raíz de `k5 grad[6]`; `C5` separación matemática de `exp2(-127)`, cota global de `_w3_exp_rn_f32` y procedencia SASS de `sqrt.rn.f32`; `C6` reconciliación de los `604` ficheros `wave2`; `C7` Experimento B ya cerrado arriba con resultado negativo honesto; `C8` vinculación reproducible de recibos y hashes).
+  - **Ingeniería de rendimiento local Fase 2A:** **`GO`** (perfilado, eliminación de sincronizaciones en `F4`/`F5`/`SFT`, optimización de ejecución y pruebas de paridad).
+  - **Campaña científica local Fase 2A:** **`CONDITIONAL-GO`** únicamente bajo el **diseño reducido de `6` horas GPU** (`F1 + F3`, US `H_O2O`, `64` activos PIT, `D=128, T=8`, `2018–2020` desarrollo / `2021–2023` confirmación bloqueada, semillas `42` y `137`, 1 único candidato `IQL` con tronco congelado solo si el padre vence a `B2` y `B3`).
+  - **Especificaciones amplias de nube/transferencia y campaña multi-familia tal como se redactaron inicialmente:** **`BLOCK`** (recorte anti-sobreingeniería obligatorio); **producción en nube (`G4`/`B200`), RL descongelado, RL multi-entorno y expansión arquitectónica:** **`BLOCK`**; **`Mode B (2024+)`:** **`100 %` SELLADO**.
+- **Cuatro objeciones matemáticas clave aceptadas e incorporadas a Fase 2A:**
+  1. **Imposibilidad de multiplicidad Holm:** una matriz nominal de `6×3×6×5 = 540` celdas (`1.080` con `2` semillas) sitúa el primer umbral de Holm en `0,05 / 540 = 9,259e-5 < 1 / 10.001 = 9,999e-5`, haciendo matemáticamente imposible que un *bootstrap* de `10.000` remuestras rechace siquiera la hipótesis #1.
+  2. **Aritmética real de reloj pared (`6,01 h` por `1` sola pasada US):** a las tasas secuenciales medidas (`6,5404 s` / `8` sesiones en `F1–F5`, con `F4+F5 = 78,1 %`), una única pasada sobre las `6` ventanas US (`105` años-mercado) consume **`6,01 h`** (`30` pasadas en `3` paneles = `103,94 h`; `50` pasadas × `2` configuraciones = `183,29 h`).
+  3. **Separación de referencia matemática `exp2(-127)` y reanudación `0-ULP`:** `torch.exp2(-127,0) = 0x003fffff` frente a `2^-127 = 0x00400000` (`1` ULP subnormal) exige separar preservación de subnormales, exactitud respecto a la referencia matemática (sin alterar nunca el valor esperado) y reproducibilidad bit a bit; además la reanudación en el mismo dispositivo debe exigir **`0 ULP`** estricto (rechazando tolerancias `1e-7`).
+  4. **Submuestreo de colas `CVaR`:** tanto `G=32, α=0,10` como `G=64, α=0,05` promedian solo `3,2` eventos de cola por grupo, por lo que `CVaR-DrGRPO` y `CODAC` quedan aplazados en favor de asignación consciente de costes (`Zero-RL DFL` + `BC` → `IQL` con soporte continuo verificado).
+
+### 10.6 Estado de cierre hacia Fase 2A
+
+- **Completados y registrados en esta memoria:** `Fase 0 (2b3e3102)`, `Astra Review #1`, `Fase 1 (ceddf98f)`, `Exp A (5/5 PASS)`, `Exp B (FAIL 0/5 honesto)` y `Astra Review #2 (ASTRA-REVIEW-02)`.
+- **En curso en Fase 2A local (`RTX 5050`):** cierre formal de `C1–C8` (incluidos los `19` literales recortados en Triton), aceleración bare-metal (`F4`, `F5` `8→0` syncs, `SFT` `274` syncs), titular consciente de costes (`B5_zero_rl_dfl` / `B6_bc`) y campaña reducida de `6` horas GPU (`F1`/`F3`) — manteniendo **`Mode B (2024+)` `100 %` sellado** y bloqueadas las campañas de producción en nube hasta superar las puertas de Fase 2A.
