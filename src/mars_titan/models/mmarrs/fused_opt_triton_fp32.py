@@ -332,9 +332,9 @@ if HAS_FUSED_OPT_TRITON:
 
             ww_safe = tl.maximum(ww, 1e-12)
             alpha64 = tl.where(ortho != 0, gw / ww_safe, 0.0)
-            orig_n = tl.sqrt(tl.maximum(gg, 0.0))
+            orig_n = _tl_libdevice.sqrt(tl.maximum(gg, 0.0))
             orth_sq = tl.maximum(gg - 2.0 * alpha64 * gw + alpha64 * alpha64 * ww, 0.0)
-            orth_n = tl.maximum(tl.sqrt(orth_sq), 1e-12)
+            orth_n = tl.maximum(_tl_libdevice.sqrt(orth_sq), 1e-12)
             renorm64 = tl.where(ortho != 0, tl.minimum(orig_n / orth_n, 2.0), 1.0)
 
             tl.store(sc_alpha_ptr + tids, alpha64.to(tl.float32), mask=m)
@@ -360,10 +360,10 @@ if HAS_FUSED_OPT_TRITON:
             polyak_lr_t = tl.maximum(lr_base, polyak_lr_base) * sched
 
             t64 = t_safe.to(tl.float64)
-            bc_m = tl.maximum(1.0 - tl.exp(t64 * log_beta_m_f64), 1e-8)
-            bc_v = tl.maximum(1.0 - tl.exp(t64 * log_beta2_f64), 1e-8)
+            bc_m = tl.maximum(1.0 - _tl_libdevice.exp(t64 * log_beta_m_f64), 1e-8)
+            bc_v = tl.maximum(1.0 - _tl_libdevice.exp(t64 * log_beta2_f64), 1e-8)
             bc_m_inv = (1.0 / bc_m).to(tl.float32)
-            bc_v_sqrt_inv = (1.0 / tl.sqrt(bc_v)).to(tl.float32)
+            bc_v_sqrt_inv = (1.0 / _tl_libdevice.sqrt(bc_v)).to(tl.float32)
 
             lr_sq = polyak_lr_t * polyak_lr_t
             lrsum_next = lrsum_val + lr_sq
@@ -439,7 +439,7 @@ if HAS_FUSED_OPT_TRITON:
 
         bc_m_inv = tl.load(sc_bcm_inv_ptr + tid)
         bc_v_sqrt_inv = tl.load(sc_bcv_sqrt_inv_ptr + tid)
-        u_raw = (m_new * bc_m_inv) / (tl.sqrt(v_new) * bc_v_sqrt_inv + eps)
+        u_raw = (m_new * bc_m_inv) / (_tl_libdevice.sqrt_rn(v_new) * bc_v_sqrt_inv + eps)
 
         if USE_CAUTIOUS:
             phi = mask & ((u_raw * g_eff) > 0.0)
@@ -527,7 +527,7 @@ if HAS_FUSED_OPT_TRITON:
         v_new = tl.load(v_ptr + offs, mask=mask, other=0.0)
         bc_m_inv = tl.load(sc_bcm_inv_ptr + tid)
         bc_v_sqrt_inv = tl.load(sc_bcv_sqrt_inv_ptr + tid)
-        u_raw = (m_new * bc_m_inv) / (tl.sqrt(v_new) * bc_v_sqrt_inv + eps)
+        u_raw = (m_new * bc_m_inv) / (_tl_libdevice.sqrt_rn(v_new) * bc_v_sqrt_inv + eps)
 
         phi_sum = tl.load(phi_sum_ptr + tid).to(tl.float64)
         scale_phi = tl.minimum(
@@ -675,8 +675,8 @@ if HAS_FUSED_OPT_TRITON:
             tl.store(step_ptrs, step_next, mask=m)
 
             t_safe = tl.maximum(step_next, 1.0).to(tl.float64)
-            bc1 = (1.0 - tl.exp(t_safe * log_b1_f64)).to(tl.float32)
-            bc2 = (1.0 - tl.exp(t_safe * log_b2_f64)).to(tl.float32)
+            bc1 = (1.0 - _tl_libdevice.exp(t_safe * log_b1_f64)).to(tl.float32)
+            bc2 = (1.0 - _tl_libdevice.exp(t_safe * log_b2_f64)).to(tl.float32)
 
             gid = tl.load(group_ids_ptr + tids, mask=m, other=0)
             lr = tl.load(hp_lr_ptr + gid, mask=m, other=0.0)
@@ -739,7 +739,11 @@ if HAS_FUSED_OPT_TRITON:
             rs = r0 + tl.arange(0, BLOCK_V)
             rm = rs < nrows
             vr_new = tl.load(vr_ptr + rs, mask=rm, other=0.0)
-            tl.store(vr_s_ptr + vr_base + rs, tl.sqrt(vr_new * inv_denom_r), mask=rm)
+            tl.store(
+                vr_s_ptr + vr_base + rs,
+                _tl_libdevice.sqrt_rn(vr_new * inv_denom_r),
+                mask=rm,
+            )
 
         # 2. Update v_col in-place and store sqrt(v_col)
         for c0 in range(0, ncols, BLOCK_V):
@@ -749,7 +753,7 @@ if HAS_FUSED_OPT_TRITON:
             g2_c = tl.load(g2_col_acc_ptr + vc_base + cs, mask=cm, other=0.0) * inv_rows
             vc_new = vc + one_minus_b2 * (g2_c - vc)
             tl.store(vc_ptr + cs, vc_new, mask=cm)
-            tl.store(vc_s_ptr + vc_base + cs, tl.sqrt(vc_new), mask=cm)
+            tl.store(vc_s_ptr + vc_base + cs, _tl_libdevice.sqrt_rn(vc_new), mask=cm)
 
     @triton.jit
     def _fcaw_pass2_moments_pos_kernel(
@@ -840,7 +844,7 @@ if HAS_FUSED_OPT_TRITON:
             v_ptr = tl.cast(tl.load(v_ptrs_ptr + tid), tl.pointer_type(tl.float32))
             v = tl.load(v_ptr + offs, mask=mask, other=0.0)
             bc2 = tl.load(sc_bc2_ptr + tid)
-            denom = (tl.sqrt(v / bc2) + eps) * c_scale
+            denom = (_tl_libdevice.sqrt_rn(v / bc2) + eps) * c_scale
         else:
             ncols = tl.load(ncols_ptr + tid).to(tl.int64)
             vr_base = tl.load(vr_off_ptr + tid).to(tl.int64)
@@ -1083,6 +1087,7 @@ def fused_cautious_orthograd_step_triton(
         topo.global_bad,
         BLOCK=_COG_BLOCK,
         num_warps=8,
+        enable_reflect_ftz=False,
     )
 
     # Optional 0-sync device-side WSD warmdown LR/WD multipliers (keep polyak_lr unscaled!)
@@ -1136,6 +1141,7 @@ def fused_cautious_orthograd_step_triton(
         HAS_EXT_OK=(ext_global_ok is not None),
         BLOCK_P=1024,
         num_warps=4,
+        enable_reflect_ftz=False,
     )
 
     # Pass 2: Moments (m, v) + phi_sum (or full Polyak update if use_cautious=False)
@@ -1168,6 +1174,7 @@ def fused_cautious_orthograd_step_triton(
         CAUTIOUS_WD=bool(cautious_wd),
         BLOCK=_COG_BLOCK,
         num_warps=8,
+        enable_reflect_ftz=False,
     )
 
     # Pass 3 (only if use_cautious=True): Cautious scale + Cautious WD + Polyak (x, y, z)
@@ -1199,6 +1206,7 @@ def fused_cautious_orthograd_step_triton(
             CAUTIOUS_WD=bool(cautious_wd),
             BLOCK=_COG_BLOCK,
             num_warps=8,
+            enable_reflect_ftz=False,
         )
 
 
@@ -1471,6 +1479,7 @@ def fused_factored_cautious_adamw_step_triton(
             topo.gg_f64,
             BLOCK=_FCAW_BLOCK,
             num_warps=8,
+            enable_reflect_ftz=False,
         )
     if topo.n_tiles_f2d > 0:
         _fcaw_pass1_fact2d_g2_kernel[(topo.n_tiles_f2d,)](
@@ -1489,6 +1498,7 @@ def fused_factored_cautious_adamw_step_triton(
             BM=_FCAW_2D_BM,
             BK=_FCAW_2D_BK,
             num_warps=4,
+            enable_reflect_ftz=False,
         )
 
     # Pass 2a: Per-tensor p_ok + step increment + bias corrections + lr/wd factors
@@ -1515,6 +1525,7 @@ def fused_factored_cautious_adamw_step_triton(
         HAS_FOUND_INF=(found_inf is not None),
         BLOCK_P=1024,
         num_warps=4,
+        enable_reflect_ftz=False,
     )
 
     # Pass 2b: Factored v_row / v_col EMA + r_mean + vr_s / vc_s precompute
@@ -1536,6 +1547,7 @@ def fused_factored_cautious_adamw_step_triton(
             float(1.0 - b2),
             BLOCK_V=1024,
             num_warps=4,
+            enable_reflect_ftz=False,
         )
 
     # Pass 3: Moments (m + dense v) + Cautious positive alignment count
@@ -1554,6 +1566,7 @@ def fused_factored_cautious_adamw_step_triton(
             float(1.0 - b2),
             BLOCK=_FCAW_BLOCK,
             num_warps=8,
+            enable_reflect_ftz=False,
         )
 
         # Pass 4: Fused parameter update across ALL dense & factored 2D tensors
@@ -1579,6 +1592,7 @@ def fused_factored_cautious_adamw_step_triton(
             float(eps),
             BLOCK=_FCAW_BLOCK,
             num_warps=8,
+            enable_reflect_ftz=False,
         )
 
 
