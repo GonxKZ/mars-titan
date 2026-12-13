@@ -59,11 +59,13 @@ from torch.nn import functional as F
 try:
     import triton
     import triton.language as tl
+    from triton.language.extra import libdevice as _dca_libdevice
 
     _HAS_TRITON = True
 except Exception:  # pragma: no cover
     triton = None
     tl = None
+    _dca_libdevice = None
     _HAS_TRITON = False
 
 __all__ = [
@@ -153,6 +155,12 @@ def states_to_telescoping_deltas(
 if _HAS_TRITON:  # pragma: no cover
 
     @triton.jit
+    def _dca_sqrt_rn(x, ACC_DTYPE: tl.constexpr):
+        if ACC_DTYPE == tl.float64:
+            return _dca_libdevice.sqrt(x)
+        return tl.sqrt_rn(x)
+
+    @triton.jit
     def _dca_depth_mix_fwd_kernel(
         g_ptr,
         b_ptr,
@@ -190,7 +198,7 @@ if _HAS_TRITON:  # pragma: no cover
         one = tl.full([], 1.0, ACC_DTYPE)
         eps_t = tl.full([], eps, ACC_DTYPE)
         inv_d = one / d_model.to(ACC_DTYPE)
-        inv_sqrt_d = one / tl.sqrt(d_model.to(ACC_DTYPE))
+        inv_sqrt_d = one / _dca_sqrt_rn(d_model.to(ACC_DTYPE), ACC_DTYPE)
         cap_t = tl.full([], max_weight, ACC_DTYPE)
 
         if HAS_DYN:
@@ -226,7 +234,7 @@ if _HAS_TRITON:  # pragma: no cover
 
             if HAS_DYN:
                 mean_sq = tl.sum(g_clean * g_clean, axis=0) * inv_d
-                inv_rms = one / tl.sqrt(mean_sq + eps_t)
+                inv_rms = one / _dca_sqrt_rn(mean_sq + eps_t, ACC_DTYPE)
                 dot_wg = tl.sum(g_clean * w_vec, axis=0)
                 score = dot_wg * (inv_rms * inv_sqrt_d)
                 tl.store(inv_rms_ptr + lvl * stride_sl + pid_n * stride_sn, inv_rms)
@@ -302,7 +310,7 @@ if _HAS_TRITON:  # pragma: no cover
         zero = tl.full([], 0.0, ACC_DTYPE)
         one = tl.full([], 1.0, ACC_DTYPE)
         inv_d = one / d_model.to(ACC_DTYPE)
-        inv_sqrt_d = one / tl.sqrt(d_model.to(ACC_DTYPE))
+        inv_sqrt_d = one / _dca_sqrt_rn(d_model.to(ACC_DTYPE), ACC_DTYPE)
         cap_t = tl.full([], max_weight, ACC_DTYPE)
         g_out_dtype = grad_g_ptr.dtype.element_ty
 
@@ -510,6 +518,7 @@ def _dca_depth_mix_fwd_op(
             ACC_DTYPE=tl_acc,
             num_warps=num_warps,
             num_stages=2,
+            enable_reflect_ftz=False,
         )
         return out, inv_rms_buf, score_buf
 
@@ -685,6 +694,7 @@ def _dca_depth_mix_bwd_op(
             ACC_DTYPE=tl_acc,
             num_warps=num_warps,
             num_stages=2,
+            enable_reflect_ftz=False,
         )
 
         if need_b:

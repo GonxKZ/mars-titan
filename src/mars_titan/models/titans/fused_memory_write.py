@@ -30,6 +30,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 from torch.autograd.function import once_differentiable
+from triton.language.extra import libdevice as _fmw_libdevice
 
 DIMENSION = 64
 _DTYPES = (torch.float32, torch.float64)
@@ -38,13 +39,140 @@ _DTYPES = (torch.float32, torch.float64)
 _FORWARD_WARPS = 4
 _BACKWARD_WARPS = 8
 
+_FMW_BITS_NAN = tl.constexpr(0x7FF8000000000000)
+_FMW_INV_SQRT2 = tl.constexpr(0x3FE6A09E667F3BCC)
+_FMW_INV_SQRT2PI = tl.constexpr(0x3FD9884533D43651)
+_FMW_CODY_SQRPI = tl.constexpr(0x3FE20DD750429B6D)
+_FMW_CODY_THRESH_BIG = tl.constexpr(0x403A8B020C49BA5E)
+_FMW_CODY_A0 = tl.constexpr(0x400949FB3ED443E9)
+_FMW_CODY_A1 = tl.constexpr(0x405C774E4D365DA3)
+_FMW_CODY_A2 = tl.constexpr(0x407797C38897528B)
+_FMW_CODY_A3 = tl.constexpr(0x40A912C1535D121A)
+_FMW_CODY_A4 = tl.constexpr(0x3FC7C7905A31C322)
+_FMW_CODY_B0 = tl.constexpr(0x403799EE342FB2DE)
+_FMW_CODY_B1 = tl.constexpr(0x406E80C9D57E55B8)
+_FMW_CODY_B2 = tl.constexpr(0x40940A77529CADC8)
+_FMW_CODY_B3 = tl.constexpr(0x40A63879423B87AD)
+_FMW_CODY_C0 = tl.constexpr(0x3FE20DD508EB103E)
+_FMW_CODY_C1 = tl.constexpr(0x4021C42C35B8BC02)
+_FMW_CODY_C2 = tl.constexpr(0x405087A0D1C420D0)
+_FMW_CODY_C3 = tl.constexpr(0x4072AA2986ABA462)
+_FMW_CODY_C4 = tl.constexpr(0x408B8F9E262B9FA3)
+_FMW_CODY_C5 = tl.constexpr(0x409AC030C15DC8D7)
+_FMW_CODY_C6 = tl.constexpr(0x40A0062821236F6B)
+_FMW_CODY_C7 = tl.constexpr(0x4093395B7FD2FC8E)
+_FMW_CODY_C8 = tl.constexpr(0x3E571E703C5F5815)
+_FMW_CODY_D0 = tl.constexpr(0x402F7D66F486DED5)
+_FMW_CODY_D1 = tl.constexpr(0x405D6C69B0FFCDE7)
+_FMW_CODY_D2 = tl.constexpr(0x4080C972E588749E)
+_FMW_CODY_D3 = tl.constexpr(0x4099558EECA29D27)
+_FMW_CODY_D4 = tl.constexpr(0x40A9B599356D1202)
+_FMW_CODY_D5 = tl.constexpr(0x40B10A9E7CB10E86)
+_FMW_CODY_D6 = tl.constexpr(0x40AADEBC3FC90DBD)
+_FMW_CODY_D7 = tl.constexpr(0x4093395B7FD35F61)
+_FMW_CODY_P0 = tl.constexpr(0x3FD38A78B9F065F6)
+_FMW_CODY_P1 = tl.constexpr(0x3FD70FE40E2425B8)
+_FMW_CODY_P2 = tl.constexpr(0x3FC0199D980A842F)
+_FMW_CODY_P3 = tl.constexpr(0x3F9078448CD6C5B5)
+_FMW_CODY_P4 = tl.constexpr(0x3F4595FD0D71E33C)
+_FMW_CODY_P5 = tl.constexpr(0x3F90B4FB18B485C7)
+_FMW_CODY_Q0 = tl.constexpr(0x40048C54508800DB)
+_FMW_CODY_Q1 = tl.constexpr(0x3FFDF79D6855F0AD)
+_FMW_CODY_Q2 = tl.constexpr(0x3FE0E4993E122C39)
+_FMW_CODY_Q3 = tl.constexpr(0x3FAEFC42917D7DE7)
+_FMW_CODY_Q4 = tl.constexpr(0x3F632147A014BAD1)
+
+
+@triton.jit
+def _fmw_f64_bits(bits: tl.constexpr):
+    return tl.full([], bits, dtype=tl.int64).to(tl.float64, bitcast=True)
+
+
+@triton.jit
+def _fmw_sqrt_rn(x):
+    if x.dtype == tl.float64:
+        return _fmw_libdevice.sqrt(x)
+    return tl.sqrt_rn(x)
+
+
+@triton.jit
+def _fmw_erf_rn_f64(x):
+    """Pure-IEEE FP64 Cody (1969) rational erf(x) (0 PTX .ftz, 0 .approx)."""
+    nan64 = _fmw_f64_bits(_FMW_BITS_NAN)
+    is_nan = x != x
+    y = tl.where(is_nan, 0.0, tl.abs(x))
+    c_big = _fmw_f64_bits(_FMW_CODY_THRESH_BIG)
+
+    x1 = tl.where(is_nan, 0.0, tl.minimum(tl.maximum(x, -0.46875), 0.46875))
+    ysq1 = x1 * x1
+    n1 = _fmw_f64_bits(_FMW_CODY_A4) * ysq1
+    d1 = ysq1
+    n1 = (n1 + _fmw_f64_bits(_FMW_CODY_A0)) * ysq1
+    d1 = (d1 + _fmw_f64_bits(_FMW_CODY_B0)) * ysq1
+    n1 = (n1 + _fmw_f64_bits(_FMW_CODY_A1)) * ysq1
+    d1 = (d1 + _fmw_f64_bits(_FMW_CODY_B1)) * ysq1
+    n1 = (n1 + _fmw_f64_bits(_FMW_CODY_A2)) * ysq1
+    d1 = (d1 + _fmw_f64_bits(_FMW_CODY_B2)) * ysq1
+    erf1 = x1 * ((n1 + _fmw_f64_bits(_FMW_CODY_A3)) / (d1 + _fmw_f64_bits(_FMW_CODY_B3)))
+
+    y2 = tl.minimum(tl.maximum(y, 0.46875), 4.0)
+    n2 = _fmw_f64_bits(_FMW_CODY_C8) * y2
+    d2 = y2
+    n2 = (n2 + _fmw_f64_bits(_FMW_CODY_C0)) * y2
+    d2 = (d2 + _fmw_f64_bits(_FMW_CODY_D0)) * y2
+    n2 = (n2 + _fmw_f64_bits(_FMW_CODY_C1)) * y2
+    d2 = (d2 + _fmw_f64_bits(_FMW_CODY_D1)) * y2
+    n2 = (n2 + _fmw_f64_bits(_FMW_CODY_C2)) * y2
+    d2 = (d2 + _fmw_f64_bits(_FMW_CODY_D2)) * y2
+    n2 = (n2 + _fmw_f64_bits(_FMW_CODY_C3)) * y2
+    d2 = (d2 + _fmw_f64_bits(_FMW_CODY_D3)) * y2
+    n2 = (n2 + _fmw_f64_bits(_FMW_CODY_C4)) * y2
+    d2 = (d2 + _fmw_f64_bits(_FMW_CODY_D4)) * y2
+    n2 = (n2 + _fmw_f64_bits(_FMW_CODY_C5)) * y2
+    d2 = (d2 + _fmw_f64_bits(_FMW_CODY_D5)) * y2
+    n2 = (n2 + _fmw_f64_bits(_FMW_CODY_C6)) * y2
+    d2 = (d2 + _fmw_f64_bits(_FMW_CODY_D6)) * y2
+    r2 = (n2 + _fmw_f64_bits(_FMW_CODY_C7)) / (d2 + _fmw_f64_bits(_FMW_CODY_D7))
+    ysq2 = tl.floor(y2 * 16.0) * 0.0625
+    del2 = (y2 - ysq2) * (y2 + ysq2)
+    erfc2_pos = _fmw_libdevice.exp(-ysq2 * ysq2) * _fmw_libdevice.exp(-del2) * r2
+
+    y3 = tl.minimum(tl.maximum(y, 4.0), c_big)
+    u3 = 1.0 / (y3 * y3)
+    n3 = _fmw_f64_bits(_FMW_CODY_P5) * u3
+    d3 = u3
+    n3 = (n3 + _fmw_f64_bits(_FMW_CODY_P0)) * u3
+    d3 = (d3 + _fmw_f64_bits(_FMW_CODY_Q0)) * u3
+    n3 = (n3 + _fmw_f64_bits(_FMW_CODY_P1)) * u3
+    d3 = (d3 + _fmw_f64_bits(_FMW_CODY_Q1)) * u3
+    n3 = (n3 + _fmw_f64_bits(_FMW_CODY_P2)) * u3
+    d3 = (d3 + _fmw_f64_bits(_FMW_CODY_Q2)) * u3
+    n3 = (n3 + _fmw_f64_bits(_FMW_CODY_P3)) * u3
+    d3 = (d3 + _fmw_f64_bits(_FMW_CODY_Q3)) * u3
+    r3 = (
+        _fmw_f64_bits(_FMW_CODY_SQRPI)
+        - u3 * ((n3 + _fmw_f64_bits(_FMW_CODY_P4)) / (d3 + _fmw_f64_bits(_FMW_CODY_Q4)))
+    ) / y3
+    ysq3 = tl.floor(y3 * 16.0) * 0.0625
+    del3 = (y3 - ysq3) * (y3 + ysq3)
+    erfc3_pos = _fmw_libdevice.exp(-ysq3 * ysq3) * _fmw_libdevice.exp(-del3) * r3
+
+    erfc_pos = tl.where(y <= 4.0, erfc2_pos, tl.where(y <= c_big, erfc3_pos, 0.0))
+    erf_gt = tl.where(x < 0.0, erfc_pos - 1.0, 1.0 - erfc_pos)
+    return tl.where(is_nan, nan64, tl.where(y <= 0.46875, erf1, erf_gt))
+
 
 @triton.jit
 def _gelu_terms(h):
-    """GELU(h), GELU′(h) y GELU″(h) exactas, con Φ por la función de error."""
-    cdf = 0.5 * (1.0 + tl.erf(h * 0.7071067811865476))
-    pdf = tl.exp(-0.5 * h * h) * 0.3989422804014327
-    return h * cdf, cdf + h * pdf, pdf * (2.0 - h * h)
+    """GELU(h), GELU′(h) y GELU″(h) exactas IEEE-754 (0 PTX .ftz, 0 .approx)."""
+    h64 = h.to(tl.float64)
+    cdf = 0.5 * (1.0 + _fmw_erf_rn_f64(h64 * _fmw_f64_bits(_FMW_INV_SQRT2)))
+    pdf = _fmw_libdevice.exp(-0.5 * h64 * h64) * _fmw_f64_bits(_FMW_INV_SQRT2PI)
+    return (
+        (h64 * cdf).to(h.dtype),
+        (cdf + h64 * pdf).to(h.dtype),
+        (pdf * (2.0 - h64 * h64)).to(h.dtype),
+    )
 
 
 @triton.jit
@@ -85,7 +213,7 @@ def _forward_kernel(
     value = tl.load(v_ptr + vector + rows)
     if LAYER_NORM:
         centered = output - tl.sum(output, axis=0) / D
-        inverse = 1.0 / tl.sqrt(tl.sum(centered * centered, axis=0) / D + EPS)
+        inverse = 1.0 / _fmw_sqrt_rn(tl.sum(centered * centered, axis=0) / D + EPS)
         normalized = centered * inverse
         residual = tl.load(k_ptr + vector + rows) + normalized - value
         gradient = 2.0 * residual
@@ -156,7 +284,7 @@ def _backward_kernel(
     value = tl.load(v_ptr + vector + rows)
     if LAYER_NORM:
         centered = output - tl.sum(output, axis=0) / D
-        inverse = 1.0 / tl.sqrt(tl.sum(centered * centered, axis=0) / D + EPS)
+        inverse = 1.0 / _fmw_sqrt_rn(tl.sum(centered * centered, axis=0) / D + EPS)
         normalized = centered * inverse
         residual = tl.load(k_ptr + vector + rows) + normalized - value
         gradient = 2.0 * residual
@@ -254,6 +382,7 @@ def _launch_forward(tensors, layer_norm, eps):
         D=DIMENSION,
         LAYER_NORM=layer_norm,
         num_warps=_FORWARD_WARPS,
+        enable_reflect_ftz=False,
     )
     return outputs
 
@@ -284,6 +413,7 @@ class _FusedWrite(torch.autograd.Function):
             D=DIMENSION,
             LAYER_NORM=ctx.layer_norm,
             num_warps=_BACKWARD_WARPS,
+            enable_reflect_ftz=False,
         )
         return (*gradients, None, None)
 

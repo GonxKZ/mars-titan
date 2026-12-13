@@ -599,11 +599,144 @@ if _HAS_TRITON:
     def _fe_f64_bits(bits: tl.constexpr):
         return tl.full([], bits, dtype=tl.int64).to(tl.float64, bitcast=True)
 
+    _FE_F64_BITS_INF = tl.constexpr(0x7FF0000000000000)
+    _FE_INV_SQRT2_BITS = tl.constexpr(0x3FE6A09E667F3BCC)
+    _CODY_SQRPI = tl.constexpr(0x3FE20DD750429B6D)
+    _CODY_THRESH_BIG = tl.constexpr(0x403A8B020C49BA5E)
+    _CODY_A0 = tl.constexpr(0x400949FB3ED443E9)
+    _CODY_A1 = tl.constexpr(0x405C774E4D365DA3)
+    _CODY_A2 = tl.constexpr(0x407797C38897528B)
+    _CODY_A3 = tl.constexpr(0x40A912C1535D121A)
+    _CODY_A4 = tl.constexpr(0x3FC7C7905A31C322)
+    _CODY_B0 = tl.constexpr(0x403799EE342FB2DE)
+    _CODY_B1 = tl.constexpr(0x406E80C9D57E55B8)
+    _CODY_B2 = tl.constexpr(0x40940A77529CADC8)
+    _CODY_B3 = tl.constexpr(0x40A63879423B87AD)
+    _CODY_C0 = tl.constexpr(0x3FE20DD508EB103E)
+    _CODY_C1 = tl.constexpr(0x4021C42C35B8BC02)
+    _CODY_C2 = tl.constexpr(0x405087A0D1C420D0)
+    _CODY_C3 = tl.constexpr(0x4072AA2986ABA462)
+    _CODY_C4 = tl.constexpr(0x408B8F9E262B9FA3)
+    _CODY_C5 = tl.constexpr(0x409AC030C15DC8D7)
+    _CODY_C6 = tl.constexpr(0x40A0062821236F6B)
+    _CODY_C7 = tl.constexpr(0x4093395B7FD2FC8E)
+    _CODY_C8 = tl.constexpr(0x3E571E703C5F5815)
+    _CODY_D0 = tl.constexpr(0x402F7D66F486DED5)
+    _CODY_D1 = tl.constexpr(0x405D6C69B0FFCDE7)
+    _CODY_D2 = tl.constexpr(0x4080C972E588749E)
+    _CODY_D3 = tl.constexpr(0x4099558EECA29D27)
+    _CODY_D4 = tl.constexpr(0x40A9B599356D1202)
+    _CODY_D5 = tl.constexpr(0x40B10A9E7CB10E86)
+    _CODY_D6 = tl.constexpr(0x40AADEBC3FC90DBD)
+    _CODY_D7 = tl.constexpr(0x4093395B7FD35F61)
+    _CODY_P0 = tl.constexpr(0x3FD38A78B9F065F6)
+    _CODY_P1 = tl.constexpr(0x3FD70FE40E2425B8)
+    _CODY_P2 = tl.constexpr(0x3FC0199D980A842F)
+    _CODY_P3 = tl.constexpr(0x3F9078448CD6C5B5)
+    _CODY_P4 = tl.constexpr(0x3F4595FD0D71E33C)
+    _CODY_P5 = tl.constexpr(0x3F90B4FB18B485C7)
+    _CODY_Q0 = tl.constexpr(0x40048C54508800DB)
+    _CODY_Q1 = tl.constexpr(0x3FFDF79D6855F0AD)
+    _CODY_Q2 = tl.constexpr(0x3FE0E4993E122C39)
+    _CODY_Q3 = tl.constexpr(0x3FAEFC42917D7DE7)
+    _CODY_Q4 = tl.constexpr(0x3F632147A014BAD1)
+
     @triton.jit
     def _fe_sqrt_rn_f64(x):
         return tl.inline_asm_elementwise(
             "sqrt.rn.f64 $0, $1;", "=d,d", [x], dtype=tl.float64, is_pure=True, pack=1
         )
+
+    @triton.jit
+    def _fe_hypot_rn_f64(a, b):
+        """Overflow- and underflow-safe pure-IEEE FP64 hypot(a, b) (0 PTX .ftz/.approx)."""
+        aa = tl.abs(a)
+        bb = tl.abs(b)
+        hi = tl.maximum(aa, bb)
+        lo = tl.minimum(aa, bb)
+        inf64 = _fe_f64_bits(_FE_F64_BITS_INF)
+        nan64 = _fe_f64_bits(_FE_F64_BITS_NAN)
+        is_inf = (aa == inf64) | (bb == inf64)
+        is_nan = (a != a) | (b != b)
+        hi_safe = tl.where((hi > 0.0) & (~is_inf) & (~is_nan), hi, 1.0)
+        lo_safe = tl.where((hi > 0.0) & (~is_inf) & (~is_nan), lo, 0.0)
+        r = lo_safe / hi_safe
+        out = tl.where(hi > 0.0, hi_safe * _fe_sqrt_rn_f64(1.0 + r * r), 0.0)
+        return tl.where(is_inf, inf64, tl.where(is_nan, nan64, out))
+
+    @triton.jit
+    def _fe_erfc_rn_f64(x):
+        """Pure-IEEE FP64 Cody (1969) rational erfc(x) (0 PTX .ftz, 0 .approx)."""
+        nan64 = _fe_f64_bits(_FE_F64_BITS_NAN)
+        is_nan = x != x
+        y = tl.where(is_nan, 0.0, tl.abs(x))
+        c_big = _fe_f64_bits(_CODY_THRESH_BIG)
+
+        # Region 1: |x| <= 0.46875 (exact dyadic 15/32)
+        x1 = tl.where(is_nan, 0.0, tl.minimum(tl.maximum(x, -0.46875), 0.46875))
+        ysq1 = x1 * x1
+        n1 = _fe_f64_bits(_CODY_A4) * ysq1
+        d1 = ysq1
+        n1 = (n1 + _fe_f64_bits(_CODY_A0)) * ysq1
+        d1 = (d1 + _fe_f64_bits(_CODY_B0)) * ysq1
+        n1 = (n1 + _fe_f64_bits(_CODY_A1)) * ysq1
+        d1 = (d1 + _fe_f64_bits(_CODY_B1)) * ysq1
+        n1 = (n1 + _fe_f64_bits(_CODY_A2)) * ysq1
+        d1 = (d1 + _fe_f64_bits(_CODY_B2)) * ysq1
+        erfc1 = 1.0 - x1 * ((n1 + _fe_f64_bits(_CODY_A3)) / (d1 + _fe_f64_bits(_CODY_B3)))
+
+        # Region 2: 0.46875 < |x| <= 4.0
+        y2 = tl.minimum(tl.maximum(y, 0.46875), 4.0)
+        n2 = _fe_f64_bits(_CODY_C8) * y2
+        d2 = y2
+        n2 = (n2 + _fe_f64_bits(_CODY_C0)) * y2
+        d2 = (d2 + _fe_f64_bits(_CODY_D0)) * y2
+        n2 = (n2 + _fe_f64_bits(_CODY_C1)) * y2
+        d2 = (d2 + _fe_f64_bits(_CODY_D1)) * y2
+        n2 = (n2 + _fe_f64_bits(_CODY_C2)) * y2
+        d2 = (d2 + _fe_f64_bits(_CODY_D2)) * y2
+        n2 = (n2 + _fe_f64_bits(_CODY_C3)) * y2
+        d2 = (d2 + _fe_f64_bits(_CODY_D3)) * y2
+        n2 = (n2 + _fe_f64_bits(_CODY_C4)) * y2
+        d2 = (d2 + _fe_f64_bits(_CODY_D4)) * y2
+        n2 = (n2 + _fe_f64_bits(_CODY_C5)) * y2
+        d2 = (d2 + _fe_f64_bits(_CODY_D5)) * y2
+        n2 = (n2 + _fe_f64_bits(_CODY_C6)) * y2
+        d2 = (d2 + _fe_f64_bits(_CODY_D6)) * y2
+        r2 = (n2 + _fe_f64_bits(_CODY_C7)) / (d2 + _fe_f64_bits(_CODY_D7))
+        ysq2 = tl.floor(y2 * 16.0) * 0.0625
+        del2 = (y2 - ysq2) * (y2 + ysq2)
+        erfc2_pos = libdevice.exp(-ysq2 * ysq2) * libdevice.exp(-del2) * r2
+
+        # Region 3: 4.0 < |x| <= 26.543
+        y3 = tl.minimum(tl.maximum(y, 4.0), c_big)
+        u3 = 1.0 / (y3 * y3)
+        n3 = _fe_f64_bits(_CODY_P5) * u3
+        d3 = u3
+        n3 = (n3 + _fe_f64_bits(_CODY_P0)) * u3
+        d3 = (d3 + _fe_f64_bits(_CODY_Q0)) * u3
+        n3 = (n3 + _fe_f64_bits(_CODY_P1)) * u3
+        d3 = (d3 + _fe_f64_bits(_CODY_Q1)) * u3
+        n3 = (n3 + _fe_f64_bits(_CODY_P2)) * u3
+        d3 = (d3 + _fe_f64_bits(_CODY_Q2)) * u3
+        n3 = (n3 + _fe_f64_bits(_CODY_P3)) * u3
+        d3 = (d3 + _fe_f64_bits(_CODY_Q3)) * u3
+        r3 = (
+            _fe_f64_bits(_CODY_SQRPI)
+            - u3 * ((n3 + _fe_f64_bits(_CODY_P4)) / (d3 + _fe_f64_bits(_CODY_Q4)))
+        ) / y3
+        ysq3 = tl.floor(y3 * 16.0) * 0.0625
+        del3 = (y3 - ysq3) * (y3 + ysq3)
+        erfc3_pos = libdevice.exp(-ysq3 * ysq3) * libdevice.exp(-del3) * r3
+
+        erfc_pos = tl.where(y <= 4.0, erfc2_pos, tl.where(y <= c_big, erfc3_pos, 0.0))
+        erfc_gt = tl.where(x < 0.0, 2.0 - erfc_pos, erfc_pos)
+        return tl.where(is_nan, nan64, tl.where(y <= 0.46875, erfc1, erfc_gt))
+
+    @triton.jit
+    def _fe_normcdf_rn_f64(u):
+        """Pure-IEEE FP64 standard normal CDF Phi(u) = 0.5 * erfc(-u / sqrt(2))."""
+        return 0.5 * _fe_erfc_rn_f64(-u * _fe_f64_bits(_FE_INV_SQRT2_BITS))
 
     @triton.jit
     def _fe_log_rn_f64(x):
@@ -814,7 +947,7 @@ if _HAS_TRITON:
                 else:
                     s_raw = std_w
 
-            scale_f64 = tl.where(win_bad, nan64, libdevice.hypot(s_raw, eps_f64))
+            scale_f64 = tl.where(win_bad, nan64, _fe_hypot_rn_f64(s_raw, eps_f64))
 
             ptr_t = base_m + t
             xt = tl.load(x_ptr + ptr_t, mask=m_mask, other=0.0).to(tl.float64)
@@ -1021,7 +1154,7 @@ if _HAS_TRITON:
                     s_raw = std_w
                     branch = tl.where(use_std, 1, 0).to(tl.int8)
 
-            scale_f64 = tl.where(win_bad, nan64, libdevice.hypot(s_raw, eps_f64))
+            scale_f64 = tl.where(win_bad, nan64, _fe_hypot_rn_f64(s_raw, eps_f64))
             ptr_t = t * m_i64 + offs_m
             xt = tl.load(x_tm_ptr + ptr_t, mask=m_mask, other=0.0).to(tl.float64)
             vt = (tl.load(v_tm_ptr + ptr_t, mask=m_mask, other=0) != 0) & m_mask
@@ -1205,8 +1338,9 @@ if _HAS_TRITON:
                 vk = (qk * inv_std).to(tl.float32)
                 du = tl.where(d32, 0.0, u32 - vk)
                 om32 = tl.load(omega_ptr + k).to(tl.float32)
-                c32 += om32 * libdevice.normcdf(du)
-                p32 += om32 * libdevice.exp(-0.5 * du * du)
+                du64 = du.to(tl.float64)
+                c32 += om32 * _fe_normcdf_rn_f64(du64).to(tl.float32)
+                p32 += om32 * libdevice.exp(-0.5 * du64 * du64).to(tl.float32)
             e32 = c32 - tau_f32
             d32 = (
                 d32
@@ -1247,7 +1381,7 @@ if _HAS_TRITON:
                 if tl.sum(ib.to(tl.int32)) > 0:
                     ct = tl.where(
                         ib,
-                        0.5 * libdevice.erfc(tl.where(ib, -uk * inv_sqrt2, 30.0)),
+                        0.5 * _fe_erfc_rn_f64(tl.where(ib, -uk * inv_sqrt2, 30.0)),
                         tail_v,
                     )
                 else:
@@ -1265,9 +1399,11 @@ if _HAS_TRITON:
                         qk = tl.load(base_q + k, mask=valid_r, other=0.0).to(tl.float64) - q_ref
                         uk = (x - qk) * inv_std
                         ib = (tl.abs(uk) < 8.5) & (~done)
-                        uk32 = tl.where(ib, uk.to(tl.float32), 30.0)
+                        uk64 = tl.where(ib, uk, 30.0)
                         ok32 = tl.load(omega_ptr + k).to(tl.float32)
-                        pdf_s32 += ok32 * tl.where(ib, libdevice.exp(-0.5 * uk32 * uk32), 0.0)
+                        pdf_s32 += ok32 * tl.where(
+                            ib, libdevice.exp(-0.5 * uk64 * uk64).to(tl.float32), 0.0
+                        )
                     pdf = pdf_scale * pdf_s32.to(tl.float64)
                 else:
                     pdf_s = tl.zeros([BLOCK_R], dtype=tl.float64)
