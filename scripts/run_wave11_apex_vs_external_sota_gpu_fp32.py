@@ -882,9 +882,7 @@ def extract_session_eval_series(
     eff_impact_eta = float(prof["impact_eta"] if impact_eta is None else impact_eta)
     use_dated_cn_stamp = mkt == "CN" and cn_stamp_tax_bps is None
     fixed_stamp_rate = (
-        (float(cn_stamp_tax_bps) * 1e-4)
-        if (mkt == "CN" and cn_stamp_tax_bps is not None)
-        else 0.0
+        (float(cn_stamp_tax_bps) * 1e-4) if (mkt == "CN" and cn_stamp_tax_bps is not None) else 0.0
     )
     aum_usd = float(prof["aum_musd"] if aum_musd is None else aum_musd) * 1e6
 
@@ -940,9 +938,7 @@ def extract_session_eval_series(
         buy = np.maximum(wt - w_prev_al, 0.0)
         part = np.clip((dw * aum_usd) / advs, 0.0, 1.0)
         c_lin = float(
-            np.sum(dw) * spread_rate
-            + np.sum(sell) * sell_stamp_rate
-            + np.sum(buy) * buy_stamp_rate
+            np.sum(dw) * spread_rate + np.sum(sell) * sell_stamp_rate + np.sum(buy) * buy_stamp_rate
         )
         c_imp = float(np.sum(dw * eff_impact_eta * vs * np.sqrt(part)))
         for old_id, old_w in prev_w.items():
@@ -954,9 +950,7 @@ def extract_session_eval_series(
                 exit_adv = prev_adv.get(old_id, 1e7)
                 exit_part = min(1.0, max(0.0, (exit_dw * aum_usd) / max(exit_adv, 1e4)))
                 c_lin += (
-                    exit_dw * spread_rate
-                    + exit_sell * sell_stamp_rate
-                    + exit_buy * buy_stamp_rate
+                    exit_dw * spread_rate + exit_sell * sell_stamp_rate + exit_buy * buy_stamp_rate
                 )
                 c_imp += exit_dw * eff_impact_eta * exit_v * math.sqrt(exit_part)
         c_tot = c_lin + c_imp

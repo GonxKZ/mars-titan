@@ -992,9 +992,7 @@ def test_f4_session_signal_cache_1x_prep_zero_ulp_fwd_bwd_and_final_only_mode() 
         for k_chk in ("h_arsenal", "delta_alpha", "tool_signals_32"):
             assert torch.equal(r_reuse[k_chk], r_ref_mut[k_chk])
         # Repro 2: in-place mutation (e.g. CUDA Graph static buffer `.copy_()`)
-        b_static = {
-            k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in b.items()
-        }
+        b_static = {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in b.items()}
         b_static["context"] = torch.randn(n_a, 12, generator=torch.Generator().manual_seed(2040))
         sc_static: dict[str, object] = {}
         with torch.no_grad():

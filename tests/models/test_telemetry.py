@@ -1124,6 +1124,7 @@ def test_p1_6_optimizer_telemetry_zero_h2d_allocs_and_schedule_free_adamw(
         enable_jsonl=False,
     )
     with ResearchTelemetryMonitor(model_adam, cfg_a, optimizer=opt_adam) as mon_a:
+
         def _forbid_tensor(*args, **kwargs):
             raise AssertionError("P1-6: `torch.tensor()` prohibido en optimizer telemetry")
 

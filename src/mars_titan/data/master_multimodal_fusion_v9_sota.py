@@ -714,9 +714,7 @@ def merge_us_pit_fundamentals_v9(
     pre_age = np.full((t_len, n_a), np.inf, dtype=np.float32)
     if prexbrl_npz is not None:
         pm_key = (
-            "real_prexbrl_fund_mask"
-            if "real_prexbrl_fund_mask" in prexbrl_npz
-            else "observed_mask"
+            "real_prexbrl_fund_mask" if "real_prexbrl_fund_mask" in prexbrl_npz else "observed_mask"
         )
         pre_obs = (np.asarray(prexbrl_npz[pm_key], dtype=np.uint8) > 0) & act
         pre_age = np.where(
@@ -795,9 +793,7 @@ def merge_us_pit_fundamentals_v9(
     )
     if existing_fund_summary is not None and "filing_qoq_delta" in existing_fund_summary:
         ex_q = np.asarray(existing_fund_summary["filing_qoq_delta"], dtype=np.float64)
-        fresh_surp = np.where(
-            (source_code == 1) & np.isfinite(ex_q), ex_q, fresh_surp
-        )
+        fresh_surp = np.where((source_code == 1) & np.isfinite(ex_q), ex_q, fresh_surp)
 
     return {
         "equity_to_assets": eq_a,
@@ -911,9 +907,7 @@ def merge_cn_pit_fundamentals_v9(
         em_equity = np.where(
             np.isfinite(em_assets) & np.isfinite(em_eq_a), em_assets * em_eq_a, np.nan
         )
-        em_ni = np.where(
-            np.isfinite(em_equity) & np.isfinite(em_roe), em_equity * em_roe, np.nan
-        )
+        em_ni = np.where(np.isfinite(em_equity) & np.isfinite(em_roe), em_equity * em_roe, np.nan)
 
         eq_a = np.where(em_obs & np.isfinite(em_eq_a), em_eq_a, eq_a)
         prof = np.where(em_obs & np.isfinite(em_prof), em_prof, prof)
@@ -1285,8 +1279,7 @@ def build_news_v9_features(
                 np.log1p(np.maximum(se_f[:, :, 1] + e8k_202, 0.0)), active, 21
             )
             act_cap_21 = _rolling_sum_exact_2d(
-                np.log1p(np.maximum(se_f[:, :, 3], 0.0))
-                - np.log1p(np.maximum(se_f[:, :, 5], 0.0)),
+                np.log1p(np.maximum(se_f[:, :, 3], 0.0)) - np.log1p(np.maximum(se_f[:, :, 5], 0.0)),
                 active,
                 21,
             )
@@ -1631,9 +1624,7 @@ def build_macro_v9_regime_features(
                 _causal_diff_1d(sh_on, 5), window=63, min_obs=10
             )[w_len:]
 
-    reg_full, sh_full, cov_full = build_macro_v8_regime_features(
-        harvested, full_dates, market=mkt
-    )
+    reg_full, sh_full, cov_full = build_macro_v8_regime_features(harvested, full_dates, market=mkt)
     reg_44 = np.asarray(reg_full[w_len:], dtype=np.float64).copy()
     shocks = {k: np.asarray(v[w_len:], dtype=np.float64).copy() for k, v in sh_full.items()}
 
@@ -1833,9 +1824,7 @@ def build_us_daily_v9_candidates(
             ):
                 hu = _causal_diff_1d(
                     np.log(np.maximum(raw_lm[:, sm["fred_houst"]], 1.0)), 63
-                ) + _causal_diff_1d(
-                    np.log(np.maximum(raw_lm[:, sm["fred_umcsent"]], 1.0)), 63
-                )
+                ) + _causal_diff_1d(np.log(np.maximum(raw_lm[:, sm["fred_umcsent"]], 1.0)), 63)
                 reg_cands["us_v9_mac_housing_sent_chg63_z252"] = _clip_f32(
                     _causal_rolling_zscore_1d(hu, window=252, min_obs=20),
                     limit=V9_FEATURE_LIMIT,
@@ -2040,9 +2029,7 @@ def run_master_v9_global_dedup_and_prefit_gate(
     t_eval_len = t_end - w0
 
     # --- 1. Core 80d Non-Finite Audit ---
-    nonfin_counts: dict[str, int] = {
-        "macro_v9_regime": int((~np.isfinite(macro_v9_regime)).sum())
-    }
+    nonfin_counts: dict[str, int] = {"macro_v9_regime": int((~np.isfinite(macro_v9_regime)).sum())}
     total_elems = int(macro_v9_regime.size)
     for tag, arr in (
         ("charts_v9", charts_v9),

@@ -1,4 +1,4 @@
-"""Offline CPU PTX/SASS strict-IEEE-754 FP32 gate & 5 non-folded subnormal probes (`FP32-01..03`).
+r"""Offline CPU PTX/SASS strict-IEEE-754 FP32 gate & 5 non-folded subnormal probes (`FP32-01..03`).
 
 Verifies on BOTH Blackwell `sm_120` (RTX 5050 / RTX PRO 6000) and `sm_100` (B200 A4):
   1. Repo-wide dynamic AST discovery + static audit across all 16/16 `@triton.jit` modules in
@@ -7,7 +7,9 @@ Verifies on BOTH Blackwell `sm_120` (RTX 5050 / RTX PRO 6000) and `sm_100` (B200
      `.ftz`/`.approx`-emitting `libdevice.{hypot,erfc,normcdf,normcdfinv,expm1}` calls.
   2. Offline CPU-only PTX & `cuobjdump --dump-sass` compilation gate asserting:
      - `0` PTX `.ftz` instructions (`fma.rn.ftz`, `mul.ftz`, `add.ftz`, `rsqrt.approx.ftz`,
-       `ex2.approx.ftz`, `rcp.approx.ftz`, `sqrt.approx.ftz`) and `0` PTX `.approx` instructions.
+       `ex2.approx.ftz`, `rcp.approx.ftz`, `sqrt.approx.ftz`), `0` PTX `.approx` instructions,
+       and `0` FP32 atomic/reduction PTX instructions (`(atom|red)\..*\.f32`) or Blackwell
+       hardware-FTZ atomic SASS (`(ATOM[GS]?|RED[GS]?)\..*F32.*FTZ`).
      - `0` Tensor-Core MMA / reduced-precision instructions (`mma.sync`, `wgmma`, `tcgen05`,
        `HMMA`, `QMMA`, `IMMA`, `BMMA`, `TCGEN05`)
      - Cleanly distinguishes benign `ptxas` integer-index division `F2I.FTZ.U32.TRUNC.NTZ`
@@ -70,8 +72,12 @@ _FORBIDDEN_PTX_TC_RE = re.compile(r"\b(mma\.sync|wgmma|tcgen05|HMMA|QMMA|IMMA|BM
 _EXACT_FP64_DMMA_PTX_RE = re.compile(
     r"\bmma\.sync\.aligned\.m8n8k4\.row\.col\.f64\.f64\.f64\.f64\b"
 )
+_FORBIDDEN_PTX_ATOM_F32_RE = re.compile(r"\b(?:atom|red)(?:\.[A-Za-z0-9_]+)*\.f32\b")
 _FORBIDDEN_SASS_FTZ_RE = re.compile(
     r"\b(FFMA\.FTZ|FMNMX\.FTZ|FSEL\.FTZ|F2F\.FTZ|MUFU\.[A-Z0-9]+\.FTZ|D(?:FMA|MUL|ADD)\.FTZ)\b"
+)
+_FORBIDDEN_SASS_ATOM_FTZ_RE = re.compile(
+    r"\b(?:ATOM[GS]?|RED[GS]?)\.[A-Za-z0-9_.]*F32[A-Za-z0-9_.]*FTZ\b"
 )
 _BANNED_TL_OPS: frozenset[str] = frozenset({"rsqrt", "sqrt", "exp", "exp2", "erf"})
 _BANNED_LIBDEVICE_OPS: frozenset[str] = frozenset(
@@ -149,28 +155,62 @@ def test_ast_gate_100pct_reflect_ftz_false_ieee_dot_and_zero_tl_rsqrt() -> None:
         banned_math_hits: list[tuple[int, str]] = []
         banned_libdevice_hits: list[tuple[int, str]] = []
 
+        # AUDIT-33 & AUDIT-34: Collect @triton.jit/@autotune kernel symbols and all module aliases
+        jit_kernels: set[str] = set()
+        tl_names: set[str] = {"tl"}
+        tl_math_names: set[str] = set()
+        libdev_names: set[str] = set()
         for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Subscript)
-                and len(node.args) >= 2
-            ):
-                ftz_kw = next((kw for kw in node.keywords if kw.arg == "enable_reflect_ftz"), None)
-                if ftz_kw is None or not (
-                    isinstance(ftz_kw.value, ast.Constant) and ftz_kw.value.value is False
-                ):
-                    missing_ftz.append((node.lineno, ast.unparse(node.func.value)))
+            if isinstance(node, ast.FunctionDef):
+                for dec in node.decorator_list:
+                    dec_s = ast.unparse(dec)
+                    if "jit" in dec_s or "autotune" in dec_s:
+                        jit_kernels.add(node.name)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    local = alias.asname or alias.name
+                    if alias.name == "triton.language":
+                        tl_names.add(local)
+                    elif alias.name == "triton.language.math":
+                        tl_math_names.add(local)
+                    elif "libdevice" in alias.name:
+                        libdev_names.add(local)
+            elif isinstance(node, ast.ImportFrom):
+                mod_name = node.module or ""
+                for alias in node.names:
+                    local = alias.asname or alias.name
+                    if mod_name == "triton" and alias.name == "language":
+                        tl_names.add(local)
+                    elif mod_name == "triton.language" and alias.name == "math":
+                        tl_math_names.add(local)
+                    elif "libdevice" in mod_name or "libdevice" in alias.name:
+                        libdev_names.add(local)
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript):
+                base_name = node.func.value.id if isinstance(node.func.value, ast.Name) else ""
+                is_known_kernel = base_name in jit_kernels
+                if is_known_kernel or len(node.args) >= 2:
+                    ftz_kw = next(
+                        (kw for kw in node.keywords if kw.arg == "enable_reflect_ftz"), None
+                    )
+                    if ftz_kw is None or not (
+                        isinstance(ftz_kw.value, ast.Constant) and ftz_kw.value.value is False
+                    ):
+                        missing_ftz.append((node.lineno, ast.unparse(node.func.value)))
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                 val = node.func.value
                 attr = node.func.attr
-                is_tl = isinstance(val, ast.Name) and val.id == "tl"
+                is_tl = isinstance(val, ast.Name) and val.id in tl_names
                 is_tl_math = (
                     isinstance(val, ast.Attribute)
                     and val.attr == "math"
                     and isinstance(val.value, ast.Name)
-                    and val.value.id == "tl"
+                    and val.value.id in tl_names
+                ) or (isinstance(val, ast.Name) and val.id in tl_math_names)
+                is_libdev = isinstance(val, ast.Name) and (
+                    val.id in libdev_names or "libdevice" in val.id
                 )
-                is_libdev = isinstance(val, ast.Name) and "libdevice" in val.id
                 if attr == "dot" and is_tl:
                     prec_kw = next(
                         (kw for kw in node.keywords if kw.arg == "input_precision"), None
@@ -180,9 +220,9 @@ def test_ast_gate_100pct_reflect_ftz_false_ieee_dot_and_zero_tl_rsqrt() -> None:
                     ):
                         non_ieee_dots.append(node.lineno)
                 if is_tl and attr in _BANNED_TL_OPS:
-                    banned_tl_hits.append((node.lineno, f"tl.{attr}"))
+                    banned_tl_hits.append((node.lineno, f"{val.id}.{attr}"))
                 if is_tl_math and attr in _BANNED_TL_OPS:
-                    banned_math_hits.append((node.lineno, f"tl.math.{attr}"))
+                    banned_math_hits.append((node.lineno, f"{ast.unparse(val)}.{attr}"))
                 if is_libdev and attr in _BANNED_LIBDEVICE_OPS:
                     banned_libdevice_hits.append((node.lineno, f"{val.id}.{attr}"))
 
@@ -231,9 +271,12 @@ def test_offline_ptx_and_sass_zero_arith_ftz_and_zero_tc_on_blackwell(arch: int)
         _causal_ema_bank_unique_kernel,
     )
     from mars_titan.models.mmarrs.fused_opt_triton_fp32 import (
+        _cog_pass1_stats_kernel,
         _cog_pass3_polyak_kernel,
         _cog_scalars_kernel,
         _fcaw_fact_v_ema_kernel,
+        _fcaw_pass1_dense_check_kernel,
+        _fcaw_pass1_fact2d_g2_kernel,
         _fcaw_pass3_update_kernel,
         _fcaw_scalars_kernel,
     )
@@ -614,6 +657,38 @@ def test_offline_ptx_and_sass_zero_arith_ftz_and_zero_tc_on_blackwell(arch: int)
             {"HAS_CLIP": True, "BLOCK": 256},
         ),
         (
+            "opt_fcaw_pass1_dense_check",
+            _fcaw_pass1_dense_check_kernel,
+            {
+                "tile_tid_ptr": "*i32",
+                "tile_off_ptr": "*i64",
+                "g_ptrs_ptr": "*i64",
+                "numels_ptr": "*i64",
+                "p_bad_ptr": "*i32",
+                "gg_f64_ptr": "*fp64",
+            },
+            {"BLOCK": 2048},
+        ),
+        (
+            "opt_fcaw_pass1_fact2d_g2",
+            _fcaw_pass1_fact2d_g2_kernel,
+            {
+                "f2d_tid_ptr": "*i32",
+                "f2d_r0_ptr": "*i64",
+                "f2d_c0_ptr": "*i64",
+                "g_ptrs_ptr": "*i64",
+                "nrows_ptr": "*i64",
+                "ncols_ptr": "*i64",
+                "vr_off_ptr": "*i64",
+                "vc_off_ptr": "*i64",
+                "p_bad_ptr": "*i32",
+                "gg_f64_ptr": "*fp64",
+                "g2_row_acc_ptr": "*fp64",
+                "g2_col_acc_ptr": "*fp64",
+            },
+            {"BM": 32, "BK": 64},
+        ),
+        (
             "opt_fcaw_scalars",
             _fcaw_scalars_kernel,
             {
@@ -642,12 +717,12 @@ def test_offline_ptx_and_sass_zero_arith_ftz_and_zero_tc_on_blackwell(arch: int)
                 "p_ok_ptr": "*i32",
                 "vr_ptrs_ptr": "*i64",
                 "vc_ptrs_ptr": "*i64",
-                "nrows_ptr": "*i32",
-                "ncols_ptr": "*i32",
+                "nrows_ptr": "*i64",
+                "ncols_ptr": "*i64",
                 "vr_off_ptr": "*i64",
                 "vc_off_ptr": "*i64",
-                "g2_row_acc_ptr": "*fp32",
-                "g2_col_acc_ptr": "*fp32",
+                "g2_row_acc_ptr": "*fp64",
+                "g2_col_acc_ptr": "*fp64",
                 "vr_s_ptr": "*fp32",
                 "vc_s_ptr": "*fp32",
                 "sc_bc2_ptr": "*fp32",
@@ -667,7 +742,7 @@ def test_offline_ptx_and_sass_zero_arith_ftz_and_zero_tc_on_blackwell(arch: int)
                 "v_ptrs_ptr": "*i64",
                 "numels_ptr": "*i64",
                 "is_fact_ptr": "*i32",
-                "ncols_ptr": "*i32",
+                "ncols_ptr": "*i64",
                 "vr_off_ptr": "*i64",
                 "vc_off_ptr": "*i64",
                 "vr_s_ptr": "*fp32",
@@ -678,6 +753,23 @@ def test_offline_ptx_and_sass_zero_arith_ftz_and_zero_tc_on_blackwell(arch: int)
                 "sc_wd_fac_ptr": "*fp32",
                 "sc_neg_lr_bc1_ptr": "*fp32",
                 "eps": "fp32",
+            },
+            {"BLOCK": 2048},
+        ),
+        (
+            "opt_cog_pass1_stats",
+            _cog_pass1_stats_kernel,
+            {
+                "tile_tid_ptr": "*i32",
+                "tile_off_ptr": "*i64",
+                "p_ptrs_ptr": "*i64",
+                "g_ptrs_ptr": "*i64",
+                "numels_ptr": "*i64",
+                "ortho_flags_ptr": "*i32",
+                "red_gw_ptr": "*fp64",
+                "red_ww_ptr": "*fp64",
+                "red_gg_ptr": "*fp64",
+                "global_bad_ptr": "*i32",
             },
             {"BLOCK": 2048},
         ),
@@ -776,6 +868,40 @@ def test_offline_ptx_and_sass_zero_arith_ftz_and_zero_tc_on_blackwell(arch: int)
             },
         ),
         (
+            "dca_fwd_fp64",
+            _dca_depth_mix_fwd_kernel,
+            {
+                "g_ptr": "*fp64",
+                "b_ptr": "*fp64",
+                "w_ptr": "*fp64",
+                "out_ptr": "*fp64",
+                "inv_rms_ptr": "*fp64",
+                "score_ptr": "*fp64",
+                "d_model": "i32",
+                "stride_gl": "i32",
+                "stride_gn": "i32",
+                "stride_gd": "i32",
+                "stride_bl": "i32",
+                "stride_bd": "i32",
+                "stride_on": "i32",
+                "stride_od": "i32",
+                "stride_sl": "i32",
+                "stride_sn": "i32",
+            },
+            {
+                "eps": 1e-6,
+                "max_weight": 4.0,
+                "L_DEPTH": 4,
+                "BLOCK_D": 128,
+                "DIM_DEP_BIAS": True,
+                "HAS_DYN": True,
+                "APPLY_RELU": True,
+                "HAS_CAP": True,
+                "SUBTRACT_ONE": False,
+                "ACC_DTYPE": tl.float64,
+            },
+        ),
+        (
             "dca_bwd_fp32",
             _dca_depth_mix_bwd_kernel,
             {
@@ -819,6 +945,52 @@ def test_offline_ptx_and_sass_zero_arith_ftz_and_zero_tc_on_blackwell(arch: int)
                 "NEED_B_GRAD": True,
                 "NEED_W_GRAD": True,
                 "ACC_DTYPE": tl.float32,
+            },
+        ),
+        (
+            "dca_bwd_fp64",
+            _dca_depth_mix_bwd_kernel,
+            {
+                "g_ptr": "*fp64",
+                "b_ptr": "*fp64",
+                "w_ptr": "*fp64",
+                "inv_rms_ptr": "*fp64",
+                "score_ptr": "*fp64",
+                "go_ptr": "*fp64",
+                "grad_g_ptr": "*fp64",
+                "part_gb_ptr": "*fp64",
+                "part_gw_ptr": "*fp64",
+                "n_assets": "i32",
+                "d_model": "i32",
+                "stride_gl": "i32",
+                "stride_gn": "i32",
+                "stride_gd": "i32",
+                "stride_bl": "i32",
+                "stride_bd": "i32",
+                "stride_gon": "i32",
+                "stride_god": "i32",
+                "stride_sl": "i32",
+                "stride_sn": "i32",
+                "stride_pbc": "i32",
+                "stride_pbl": "i32",
+                "stride_pbd": "i32",
+                "stride_pwc": "i32",
+                "stride_pwl": "i32",
+                "stride_pwd": "i32",
+            },
+            {
+                "max_weight": 4.0,
+                "ROWS_PER_CTA": 16,
+                "BLOCK_D": 128,
+                "DIM_DEP_BIAS": True,
+                "HAS_DYN": True,
+                "APPLY_RELU": True,
+                "HAS_CAP": True,
+                "SUBTRACT_ONE": False,
+                "NEED_G_GRAD": True,
+                "NEED_B_GRAD": True,
+                "NEED_W_GRAD": True,
+                "ACC_DTYPE": tl.float64,
             },
         ),
         (
@@ -1266,6 +1438,27 @@ def test_offline_ptx_and_sass_zero_arith_ftz_and_zero_tc_on_blackwell(arch: int)
             {"EPS": 1e-6, "D": 64, "LAYER_NORM": True},
         ),
         (
+            "titans_fmw_fwd_fp64",
+            _titans_fmw_fwd_kernel,
+            {
+                "w1_ptr": "*fp64",
+                "w2_ptr": "*fp64",
+                "s1_ptr": "*fp64",
+                "s2_ptr": "*fp64",
+                "k_ptr": "*fp64",
+                "v_ptr": "*fp64",
+                "alpha_ptr": "*fp64",
+                "eta_ptr": "*fp64",
+                "theta_ptr": "*fp64",
+                "w1_out": "*fp64",
+                "w2_out": "*fp64",
+                "s1_out": "*fp64",
+                "s2_out": "*fp64",
+                "elements_out": "*fp64",
+            },
+            {"EPS": 1e-6, "D": 64, "LAYER_NORM": True},
+        ),
+        (
             "titans_fmw_bwd_fp32",
             _titans_fmw_bwd_kernel,
             {
@@ -1292,6 +1485,36 @@ def test_offline_ptx_and_sass_zero_arith_ftz_and_zero_tc_on_blackwell(arch: int)
                 "dalpha_ptr": "*fp32",
                 "deta_ptr": "*fp32",
                 "dtheta_ptr": "*fp32",
+            },
+            {"EPS": 1e-6, "D": 64, "LAYER_NORM": True},
+        ),
+        (
+            "titans_fmw_bwd_fp64",
+            _titans_fmw_bwd_kernel,
+            {
+                "w1_ptr": "*fp64",
+                "w2_ptr": "*fp64",
+                "s1_ptr": "*fp64",
+                "s2_ptr": "*fp64",
+                "k_ptr": "*fp64",
+                "v_ptr": "*fp64",
+                "alpha_ptr": "*fp64",
+                "eta_ptr": "*fp64",
+                "theta_ptr": "*fp64",
+                "dw1_next_ptr": "*fp64",
+                "dw2_next_ptr": "*fp64",
+                "ds1_next_ptr": "*fp64",
+                "ds2_next_ptr": "*fp64",
+                "delements_ptr": "*fp64",
+                "dw1_ptr": "*fp64",
+                "dw2_ptr": "*fp64",
+                "ds1_ptr": "*fp64",
+                "ds2_ptr": "*fp64",
+                "dk_ptr": "*fp64",
+                "dv_ptr": "*fp64",
+                "dalpha_ptr": "*fp64",
+                "deta_ptr": "*fp64",
+                "dtheta_ptr": "*fp64",
             },
             {"EPS": 1e-6, "D": 64, "LAYER_NORM": True},
         ),
@@ -1385,9 +1608,16 @@ def test_offline_ptx_and_sass_zero_arith_ftz_and_zero_tc_on_blackwell(arch: int)
         ptx = comp.asm["ptx"]
         ptx_ftz = [ln.strip() for ln in ptx.splitlines() if ".ftz" in ln]
         ptx_approx = [ln.strip() for ln in ptx.splitlines() if ".approx" in ln]
+        ptx_atom_f32 = [
+            ln.strip() for ln in ptx.splitlines() if _FORBIDDEN_PTX_ATOM_F32_RE.search(ln)
+        ]
         ptx_tc = [ln.strip() for ln in ptx.splitlines() if _is_forbidden_ptx_tc(ln, arch)]
         assert ptx_ftz == [], f"{name} sm_{arch} emitted PTX .ftz: {ptx_ftz[:6]}"
         assert ptx_approx == [], f"{name} sm_{arch} emitted PTX .approx: {ptx_approx[:6]}"
+        assert ptx_atom_f32 == [], (
+            f"{name} sm_{arch} emitted forbidden FP32 atomic PTX "
+            f"(lowers to Blackwell ATOMG/REDG F32.FTZ): {ptx_atom_f32[:6]}"
+        )
         assert ptx_tc == [], f"{name} sm_{arch} emitted forbidden Tensor-Core PTX: {ptx_tc[:6]}"
 
         sass = _disassemble_sass_if_available(comp.asm["cubin"])
@@ -1395,12 +1625,13 @@ def test_offline_ptx_and_sass_zero_arith_ftz_and_zero_tc_on_blackwell(arch: int)
             sass_lines = [ln.strip() for ln in sass.splitlines()]
             sass_tc = [ln for ln in sass_lines if _FORBIDDEN_PTX_TC_RE.search(ln)]
             # Genuine FTZ violations emit FFMA.FTZ / MUFU.*.FTZ / FMNMX.FTZ / FSEL.FTZ / F2F.FTZ /
-            # D*.FTZ. NVIDIA ptxas_blackwell emits fixed internal FADD.FTZ/FMUL.FTZ/FSETP.*.FTZ
-            # ONLY inside its IEEE-754 div.rn.f32 and sqrt.rn.f32 helper stubs after scaling
-            # subnormals into [1, 4). Bound those exact stub counts strictly.
+            # D*.FTZ or ATOMG/REDG F32.FTZ. NVIDIA ptxas_blackwell emits fixed internal
+            # FADD.FTZ/FMUL.FTZ/FSETP.*.FTZ ONLY inside its IEEE-754 div.rn.f32 and sqrt.rn.f32
+            # helper stubs after scaling subnormals into [1, 4). Bound those exact stub counts.
             sass_bad_ftz = [
                 ln for ln in sass_lines if _FORBIDDEN_SASS_FTZ_RE.search(ln) and "F2I.FTZ" not in ln
             ]
+            sass_atom_ftz = [ln for ln in sass_lines if _FORBIDDEN_SASS_ATOM_FTZ_RE.search(ln)]
             fadd_ftz = [ln for ln in sass_lines if "FADD.FTZ" in ln]
             fmul_ftz = [ln for ln in sass_lines if "FMUL.FTZ" in ln]
             fsetp_ftz = [ln for ln in sass_lines if "FSETP." in ln and ".FTZ" in ln]
@@ -1410,6 +1641,9 @@ def test_offline_ptx_and_sass_zero_arith_ftz_and_zero_tc_on_blackwell(arch: int)
             assert sass_tc == [], f"{name} sm_{arch} emitted Tensor-Core SASS: {sass_tc[:6]}"
             assert sass_bad_ftz == [], (
                 f"{name} sm_{arch} emitted forbidden arithmetic FTZ SASS: {sass_bad_ftz[:6]}"
+            )
+            assert sass_atom_ftz == [], (
+                f"{name} sm_{arch} emitted forbidden FP32 atomic FTZ SASS: {sass_atom_ftz[:6]}"
             )
             assert len(fadd_ftz) <= max_ptxas_fadd_ftz, (
                 f"{name} sm_{arch} unexpected FADD.FTZ ({len(fadd_ftz)} > {max_ptxas_fadd_ftz}): "
@@ -1776,3 +2010,86 @@ def test_fe_pure_fp64_hypot_overflow_underflow_matches_math() -> None:
             assert got == 0.0
         else:
             assert abs(got - ref) / ref < 1e-15, f"hypot({a}, {b}): got={got}, ref={ref}"
+
+
+@pytest.mark.parametrize("call_expr", ["k[(1,)](x)", "k[(1,)](x=x)"])
+def test_audit33_ast_gate_catches_unary_and_kwonly_launches(
+    monkeypatch: pytest.MonkeyPatch, call_expr: str
+) -> None:
+    """AUDIT-33: Unary and keyword-only Triton kernel launches must not bypass FTZ audit."""
+    import sys
+    from types import SimpleNamespace
+
+    src = f"@triton.jit\ndef k(x): pass\n{call_expr}\n"
+    fake_mod = SimpleNamespace(name="probe_audit33.py", read_text=lambda **_kw: src)
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "OWNED_TRITON_MODULES",
+        (fake_mod,),
+    )
+    with pytest.raises(AssertionError, match="enable_reflect_ftz"):
+        test_ast_gate_100pct_reflect_ftz_false_ieee_dot_and_zero_tl_rsqrt()
+
+
+@pytest.mark.parametrize(
+    ("src", "match_err"),
+    [
+        (
+            "import triton.language as T\n@triton.jit\ndef k(a, b): return T.dot(a, b)\n",
+            "input_precision",
+        ),
+        (
+            "from triton import language as T\n@triton.jit\ndef k(x): return T.sqrt(x)\n",
+            "forbidden approx/FTZ",
+        ),
+        (
+            "from triton.language.extra import libdevice as ld\n"
+            "@triton.jit\ndef k(a, b): return ld.hypot(a, b)\n",
+            "forbidden FTZ/approx libdevice",
+        ),
+    ],
+)
+def test_audit34_ast_gate_resolves_triton_language_and_libdevice_aliases(
+    monkeypatch: pytest.MonkeyPatch, src: str, match_err: str
+) -> None:
+    """AUDIT-34: Non-canonical triton.language / libdevice aliases must not bypass AST gate."""
+    import sys
+    from types import SimpleNamespace
+
+    fake_mod = SimpleNamespace(name="probe_audit34.py", read_text=lambda **_kw: src)
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "OWNED_TRITON_MODULES",
+        (fake_mod,),
+    )
+    with pytest.raises(AssertionError, match=match_err):
+        test_ast_gate_100pct_reflect_ftz_false_ieee_dot_and_zero_tl_rsqrt()
+
+
+def test_ptx_atom_f32_and_sass_atomg_ftz_regex_guards() -> None:
+    """PTX-ATOM-F32-1: Regex guards must catch FP32 atomics/FTZ SASS and permit FP64/INT32."""
+    for bad_ptx in (
+        "atom.global.gpu.acq_rel.add.f32 %f1, [%rd1], %f2;",
+        "red.global.gpu.relaxed.add.f32 [%rd1], %f2;",
+        "atom.add.f32 %f1, [%rd1], %f2;",
+    ):
+        assert _FORBIDDEN_PTX_ATOM_F32_RE.search(bad_ptx) is not None, bad_ptx
+    for ok_ptx in (
+        "atom.global.gpu.acq_rel.add.f64 %fd1, [%rd1], %fd2;",
+        "atom.global.gpu.acq_rel.add.s32 %r1, [%rd1], %r2;",
+        "red.global.add.f64 [%rd1], %fd2;",
+    ):
+        assert _FORBIDDEN_PTX_ATOM_F32_RE.search(ok_ptx) is None, ok_ptx
+
+    for bad_sass in (
+        "ATOMG.E.ADD.F32.FTZ.RN.STRONG.GPU PT, RZ, desc[UR18][R12.64], R29 ;",
+        "REDG.E.ADD.F32.FTZ.RN.STRONG.GPU desc[UR18][R12.64], R29 ;",
+        "ATOM.E.ADD.F32.FTZ.RN R4, [R2], R5 ;",
+        "RED.E.ADD.F32.FTZ.RN [R2], R5 ;",
+    ):
+        assert _FORBIDDEN_SASS_ATOM_FTZ_RE.search(bad_sass) is not None, bad_sass
+    for ok_sass in (
+        "ATOMG.E.ADD.F64.RN.STRONG.GPU PT, RZ, desc[UR18][R12.64], R28 ;",
+        "ATOMG.E.ADD.S32.STRONG.GPU PT, RZ, desc[UR18][R12.64], R29 ;",
+    ):
+        assert _FORBIDDEN_SASS_ATOM_FTZ_RE.search(ok_sass) is None, ok_sass

@@ -215,6 +215,59 @@ def _blend_head_predictions(
     return out
 
 
+def _double_where_finite(x: torch.Tensor) -> torch.Tensor:
+    """Zero-sync `0*NaN`-safe finite mask (exact `0-ULP` identity on finite inputs, 0 NaN VJP)."""
+    fin = torch.isfinite(x)
+    z = torch.zeros_like(x)
+    return torch.where(fin, torch.where(fin, x, z), z)
+
+
+def _fm8_partitioned_cross_attn_pool(
+    logits_nm: torch.Tensor,
+    v_nd: torch.Tensor,
+    *,
+    p_safe: torch.Tensor,
+    vp: torch.Tensor,
+    num_buckets: int,
+) -> torch.Tensor:
+    """Zero-sync 128-bucket per-FM-8-partition softmax cross-attention pool -> `[B, M, D]`."""
+    n_assets = int(v_nd.shape[0])
+    m_slots = int(logits_nm.shape[1])
+    d_dim = int(v_nd.shape[-1])
+    device = v_nd.device
+    if n_assets == 0:
+        return torch.zeros((num_buckets, m_slots, d_dim), device=device, dtype=torch.float64)
+    l64 = logits_nm.to(dtype=torch.float64)
+    vp_col = vp.unsqueeze(-1)
+    neg_inf = torch.full((n_assets, m_slots), -1e30, device=device, dtype=torch.float64)
+    l_fin = torch.isfinite(l64)
+    l_masked = torch.where(vp_col & l_fin, torch.where(l_fin, l64, neg_inf), neg_inf)
+    idx_nm = p_safe.unsqueeze(-1).expand(n_assets, m_slots)
+    max_b = torch.full((num_buckets, m_slots), -1e30, device=device, dtype=torch.float64)
+    max_b = max_b.scatter_reduce(0, idx_nm, l_masked.detach(), reduce="amax")
+    max_safe = torch.where(max_b > -1e29, max_b, torch.zeros_like(max_b))
+    shifted = (l_masked - max_safe[p_safe]).clamp(-80.0, 0.0)
+    w_exp = torch.where(vp_col, torch.exp(shifted), torch.zeros_like(shifted))
+    denom_b = torch.zeros((num_buckets, m_slots), device=device, dtype=torch.float64).scatter_add(
+        0, idx_nm, w_exp
+    )
+    denom_row = denom_b[p_safe]
+    has_w = vp_col & (denom_row > 1e-30)
+    w_norm = torch.where(
+        has_w,
+        w_exp / torch.where(has_w, denom_row, torch.ones_like(denom_row)),
+        torch.zeros_like(w_exp),
+    )
+    v_fin = torch.isfinite(v_nd)
+    z_v = torch.zeros((n_assets, d_dim), device=device, dtype=torch.float64)
+    v64 = torch.where(vp_col & v_fin, torch.where(v_fin, v_nd.to(dtype=torch.float64), z_v), z_v)
+    idx_nmd = p_safe.view(n_assets, 1, 1).expand(n_assets, m_slots, d_dim)
+    contrib = w_norm.unsqueeze(-1) * v64.unsqueeze(1)  # [N, M, D]
+    return torch.zeros(
+        (num_buckets, m_slots, d_dim), device=device, dtype=torch.float64
+    ).scatter_add(0, idx_nmd, contrib)
+
+
 class ContextEngineerGPU(nn.Module):
     """Ingeniería de Contexto causal en GPU: compuertas SNR, poda por frescura y notas compactas."""
 
@@ -321,6 +374,7 @@ class ContextEngineerGPU(nn.Module):
         high_snr_context: torch.Tensor,
         modality_age: torch.Tensor | None = None,
         prev_notes: torch.Tensor | None = None,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Selecciona/poda modalidades causales y actualiza notas externas `[M_notes, D]`."""
         from .frontier_modules_sota import _resolve_modality_mask_bool_zero_sync
@@ -330,13 +384,17 @@ class ContextEngineerGPU(nn.Module):
             modality_mask, device=device, calc_dt=torch.float32, mode="auto"
         )
         mask = mask_bool.to(dtype=dtype)
-        # Aislar modalidades ausentes con torch.where (seguro ante NaN/Inf * 0!)
+        # Aislar modalidades ausentes con doble-where (0*NaN VJP safe!)
+        tok_fin = torch.isfinite(mod_tokens)
+        z_tok = torch.zeros_like(mod_tokens)
         present_tokens = torch.where(
-            mask_bool.unsqueeze(-1), mod_tokens, torch.zeros_like(mod_tokens)
+            mask_bool.unsqueeze(-1) & tok_fin, torch.where(tok_fin, mod_tokens, z_tok), z_tok
         )
 
-        phys = physics_emb.to(device=device, dtype=dtype)
-        ctx = high_snr_context.to(device=device, dtype=dtype)
+        phys_raw = physics_emb.to(device=device, dtype=dtype)
+        ctx_raw = high_snr_context.to(device=device, dtype=dtype)
+        phys = _double_where_finite(phys_raw)
+        ctx = _double_where_finite(ctx_raw)
         from .mor_loom_pc import _safe_layernorm_fp64
 
         ctx_n = _safe_layernorm_fp64(self.ctx_norm, ctx)
@@ -385,11 +443,69 @@ class ContextEngineerGPU(nn.Module):
         ctx_emb = self.ctx_embed(ctx_n)
         base_x = self.fusion_norm(self.fusion_proj(torch.cat([mod_pooled, phys, ctx_emb], dim=-1)))
 
-        # 4) Compresión equivariante en notas externas [M_notes, D]:
+        # 4) Compresión equivariante en notas externas `[M_notes, D]` (o `[128, M_notes, D]` FM-8):
         #    slots 0..n_persistent_notes-1 persisten t-1->t; los restantes se resetean por sesión
         init_n = self.init_notes.to(device=device, dtype=dtype)
+        inv_sqrt_d = 1.0 / math.sqrt(float(self.hidden_dim))
+        decay = torch.sigmoid(self.notes_decay_logit).to(device=device, dtype=dtype)
+        gate = torch.sigmoid(self.note_read_gate).to(device=device, dtype=dtype)
+
+        if fm8_partition_ids is not None:
+            from .granular_heads import _FM8_NUM_BUCKETS, _prepare_fm8_buckets
+
+            n_rows = int(base_x.shape[0])
+            _, vp, p_safe = _prepare_fm8_buckets(fm8_partition_ids, n_rows, device)
+            init_b = init_n.unsqueeze(0).expand(_FM8_NUM_BUCKETS, -1, -1)
+            if prev_notes is not None:
+                prev_t = prev_notes.to(device=device, dtype=dtype)
+                if prev_t.ndim == 3 and int(prev_t.shape[0]) == _FM8_NUM_BUCKETS:
+                    n_p = min(self.n_persistent_notes, self.n_notes, int(prev_t.shape[1]))
+                    prior_b = (
+                        prev_t[:, : self.n_notes, :]
+                        if n_p >= self.n_notes
+                        else torch.cat([prev_t[:, :n_p, :], init_b[:, n_p:, :]], dim=1)
+                    )
+                else:
+                    n_p = min(self.n_persistent_notes, self.n_notes, int(prev_t.shape[0]))
+                    pr_2d = (
+                        prev_t[: self.n_notes]
+                        if n_p >= self.n_notes
+                        else torch.cat([prev_t[:n_p], init_n[n_p:]], dim=0)
+                    )
+                    prior_b = pr_2d.unsqueeze(0).expand(_FM8_NUM_BUCKETS, -1, -1)
+            else:
+                prior_b = init_b
+
+            q_notes_b = self.note_q(
+                self.note_queries.to(device=device, dtype=dtype).unsqueeze(0) + prior_b
+            )  # [128, M, D]
+            k_assets = self.note_k(base_x)  # [N, D]
+            v_assets = self.note_v(base_x)  # [N, D]
+            q_row = q_notes_b[p_safe]  # [N, M, D]
+            logits_nm = (q_row * k_assets.unsqueeze(1)).sum(dim=-1) * inv_sqrt_d  # [N, M]
+            u_b = _fm8_partitioned_cross_attn_pool(
+                logits_nm, v_assets, p_safe=p_safe, vp=vp, num_buckets=_FM8_NUM_BUCKETS
+            )
+            fresh_b = self.note_norm(u_b.to(dtype=dtype))
+            context_notes_b = decay * prior_b + (1.0 - decay) * fresh_b  # [128, M, D]
+
+            cn_row = context_notes_b[p_safe]  # [N, M, D]
+            q_read = self.read_q(base_x)  # [N, D]
+            k_read = self.read_k(cn_row)  # [N, M, D]
+            v_read = self.read_v(cn_row)  # [N, M, D]
+            read_attn = torch.softmax(
+                (q_read.unsqueeze(1) * k_read).sum(dim=-1) * inv_sqrt_d, dim=-1
+            )  # [N, M]
+            note_ctx = self.read_out((read_attn.unsqueeze(-1) * v_read).sum(dim=1))
+            compact_x = torch.where(
+                vp.unsqueeze(-1), base_x + gate * note_ctx, torch.zeros_like(base_x)
+            )
+            return compact_x, salience_weights, pruned_ratio, context_notes_b
+
         if prev_notes is not None:
             prev_t = prev_notes.to(device=device, dtype=dtype)
+            if prev_t.ndim == 3:
+                prev_t = prev_t[0]
             n_p = min(self.n_persistent_notes, self.n_notes, prev_t.shape[0])
             if n_p >= self.n_notes:
                 prior_notes = prev_t[: self.n_notes]
@@ -398,13 +514,11 @@ class ContextEngineerGPU(nn.Module):
         else:
             prior_notes = init_n
 
-        inv_sqrt_d = 1.0 / math.sqrt(float(self.hidden_dim))
         q_notes = self.note_q(self.note_queries.to(device=device, dtype=dtype) + prior_notes)
         k_assets = self.note_k(base_x)
         v_assets = self.note_v(base_x)
         note_attn = torch.softmax((q_notes @ k_assets.T) * inv_sqrt_d, dim=-1)  # [M_notes, N]
         fresh_notes = self.note_norm(note_attn @ v_assets)
-        decay = torch.sigmoid(self.notes_decay_logit).to(device=device, dtype=dtype)
         context_notes = decay * prior_notes + (1.0 - decay) * fresh_notes
 
         # 5) Lectura residual desde notas hacia cada activo
@@ -413,7 +527,6 @@ class ContextEngineerGPU(nn.Module):
         v_read = self.read_v(context_notes)
         read_attn = torch.softmax((q_read @ k_read.T) * inv_sqrt_d, dim=-1)  # [N, M_notes]
         note_ctx = self.read_out(read_attn @ v_read)
-        gate = torch.sigmoid(self.note_read_gate).to(device=device, dtype=dtype)
         compact_x = base_x + gate * note_ctx
         return compact_x, salience_weights, pruned_ratio, context_notes
 
@@ -630,13 +743,29 @@ class DifferentiableQuantToolbox(nn.Module):
         # LayerNorm unit-RMS individual por herramienta (iguala escala entre herramientas)
         self.tool_norms = nn.ModuleList([nn.LayerNorm(hidden_dim) for _ in range(self.n_tools)])
 
-    def estimate_hypothesis(self, h: torch.Tensor) -> dict[str, torch.Tensor]:
+    def estimate_hypothesis(
+        self,
+        h: torch.Tensor,
+        *,
+        fm8_partition_ids: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
         """Construye una hipótesis diferenciable compacta `(ret, alpha, vol, epist)` desde `h`."""
         _stable_calc_dtype(h.dtype)
         n_assets = h.shape[0]
         raw = self.probe_head(self.probe_norm(h)).view(n_assets, self.n_h, 3)
         ret = raw[..., 0]
-        alpha = ret - ret.mean(dim=0, keepdim=True)
+        if fm8_partition_ids is not None and n_assets > 0:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                fm8_partitioned_weighted_mean,
+            )
+
+            ones_w = torch.ones(n_assets, device=h.device, dtype=torch.float64)
+            ret_mean = fm8_partitioned_weighted_mean(
+                ret, ones_w, fm8_partition_ids=fm8_partition_ids
+            )
+            alpha = ret - ret_mean
+        else:
+            alpha = ret - ret.mean(dim=0, keepdim=True)
         log_vol = torch.clamp(raw[..., 1] - 3.9, min=-6.0, max=0.5)
         vol = torch.exp(log_vol)
         epist = F.softplus(raw[..., 2]) * 0.02
@@ -698,6 +827,7 @@ class DifferentiableQuantToolbox(nn.Module):
         exposures: torch.Tensor | None = None,
         rmt_loadings: torch.Tensor | None = None,
         ridge: float = 1e-3,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor | None]:
         """Precalcula normalizaciones, Gram y operadores ridge 1 sola vez por sesión (hoisted)."""
         calc_dtype = _stable_calc_dtype(dtype)
@@ -718,6 +848,24 @@ class DifferentiableQuantToolbox(nn.Module):
 
         has_exp = exposures is not None and exposures.shape[-1] > 0
         has_rmt = rmt_loadings is not None and rmt_loadings.shape[-1] > 0
+
+        # F4-AUD-2: Under FM-8 isolation, NEVER build global unpartitioned cross-market matrices;
+        # hoist ONLY FM-8-isolated 128-bucket counterfactual operators (`0` host syncs, `0-ULP`).
+        if fm8_partition_ids is not None:
+            if self.is_v2 and (has_exp or has_rmt):
+                from .mor_loom_pc import _prepare_cf_factor_cache_fm8
+
+                cf_cache = _prepare_cf_factor_cache_fm8(
+                    exposures=exposures,
+                    rmt_loadings=rmt_loadings,
+                    fm8_partition_ids=fm8_partition_ids,
+                    n_assets=n_assets,
+                    ridge=ridge,
+                    device=device,
+                    dtype=calc_dtype,
+                )
+                cache.update(cf_cache)
+            return cache
 
         exp_c_s: torch.Tensor | None = None
         exp_z: torch.Tensor | None = None
@@ -940,13 +1088,76 @@ class DifferentiableQuantToolbox(nn.Module):
         *,
         rmt_loadings: torch.Tensor | None = None,
         return_peer_disp: bool = False,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Tool 2: propagación transversal `O(N*K)` + radar de dispersión de pares `peer_disp`."""
         _check_optional_fp32(h, rmt_loadings)
         hg = hypergraph if hypergraph is not None else self.hypergraph
         out = h
+        n_assets = int(h.shape[0])
         calc_dtype = _stable_calc_dtype(h.dtype)
         scale = 1.0 / math.sqrt(float(hg.hidden_dim))
+
+        if fm8_partition_ids is not None:
+            from .granular_heads import _FM8_NUM_BUCKETS, _prepare_fm8_buckets
+
+            _, vp, p_safe = _prepare_fm8_buckets(fm8_partition_ids, n_assets, h.device)
+            vp_col = vp.unsqueeze(-1)
+            out = torch.where(vp_col, _double_where_finite(out), torch.zeros_like(out))
+            logits = (hg.node_norm(out) @ hg.edge_queries.to(dtype=h.dtype).T) * scale
+            if rmt_loadings is not None and rmt_loadings.shape[-1] == hg.rmt_dim:
+                rmt_in = _double_where_finite(rmt_loadings.to(device=h.device, dtype=h.dtype))
+                rmt_in = torch.where(vp_col, rmt_in, torch.zeros_like(rmt_in))
+            else:
+                rmt_in = torch.zeros((n_assets, hg.rmt_dim), device=h.device, dtype=h.dtype)
+            logits = logits + hg.rmt_proj(rmt_in)
+            inc = torch.where(vp_col, torch.softmax(logits, dim=-1), torch.zeros_like(logits))
+            k_edges = int(inc.shape[1])
+            d_hid = int(out.shape[1])
+            deg_b = torch.zeros(
+                (_FM8_NUM_BUCKETS, k_edges), device=h.device, dtype=torch.float64
+            ).scatter_add(0, p_safe.unsqueeze(-1).expand(n_assets, k_edges), inc.to(torch.float64))
+            inc_norm64 = torch.where(
+                vp_col,
+                inc.to(torch.float64) / deg_b.clamp_min(1e-6)[p_safe],
+                torch.zeros((n_assets, k_edges), device=h.device, dtype=torch.float64),
+            )
+            idx_3d = p_safe.view(n_assets, 1, 1).expand(n_assets, k_edges, d_hid)
+            out_s = hg.out_scale.to(dtype=out.dtype)
+            for _ in range(hg.n_rounds):
+                v_raw = F.silu(hg.msg_in(hg.node_norm(out)))
+                v = torch.where(vp_col, v_raw, torch.zeros_like(v_raw))
+                contrib = inc_norm64.unsqueeze(-1) * v.to(torch.float64).unsqueeze(1)
+                edge_b = torch.zeros(
+                    (_FM8_NUM_BUCKETS, k_edges, d_hid), device=h.device, dtype=torch.float64
+                ).scatter_add(0, idx_3d, contrib)
+                msg_in = torch.einsum("nk,nkd->nd", inc.to(torch.float64), edge_b[p_safe]).to(
+                    out.dtype
+                )
+                out = torch.where(vp_col, out + out_s * hg.msg_out(msg_in), torch.zeros_like(out))
+            inc_c = inc.to(dtype=calc_dtype)
+            ent_per_asset = torch.where(
+                vp,
+                -(inc_c * torch.log(inc_c.clamp_min(1e-8))).sum(dim=-1),
+                torch.zeros((n_assets,), device=h.device, dtype=calc_dtype),
+            ).to(dtype=h.dtype)
+            if not return_peer_disp:
+                return out, ent_per_asset
+            out64 = out.to(dtype=torch.float64)
+            em_b = torch.zeros(
+                (_FM8_NUM_BUCKETS, k_edges, d_hid), device=h.device, dtype=torch.float64
+            ).scatter_add(0, idx_3d, inc_norm64.unsqueeze(-1) * out64.unsqueeze(1))
+            em2_b = torch.zeros(
+                (_FM8_NUM_BUCKETS, k_edges, d_hid), device=h.device, dtype=torch.float64
+            ).scatter_add(0, idx_3d, inc_norm64.unsqueeze(-1) * out64.square().unsqueeze(1))
+            evar_b = (em2_b - em_b.square()).clamp_min(0.0).mean(dim=-1)  # [128, K]
+            peer_disp = torch.where(
+                vp,
+                (inc.to(torch.float64) * evar_b[p_safe]).sum(dim=-1).clamp_min(0.0),
+                torch.zeros((n_assets,), device=h.device, dtype=torch.float64),
+            ).to(dtype=h.dtype)
+            return out, ent_per_asset, peer_disp
+
         logits = (hg.node_norm(out) @ hg.edge_queries.T) * scale
         if rmt_loadings is not None and rmt_loadings.shape[-1] == hg.rmt_dim:
             rmt_in = rmt_loadings.to(device=h.device, dtype=h.dtype)
@@ -1146,6 +1357,7 @@ class DifferentiableQuantToolbox(nn.Module):
         holding_days: float | None = None,
         liq_pct: torch.Tensor | None = None,
         factor_cache: dict[str, torch.Tensor | None] | None = None,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Tool 4: FISTA `P+` 1.9ms Triton fast path (`aux_req_grad==False` garantizado, P0-5)."""
         _check_optional_fp32(mu, vol, exposures, w_prev, liq_pct)
@@ -1198,6 +1410,98 @@ class DifferentiableQuantToolbox(nn.Module):
             eff_holding = (
                 float(layer.holding_days) if holding_days is None else max(float(holding_days), 1.0)
             )
+            if fm8_partition_ids is not None:
+                # F4-AUD-2: Zero-sync 128-bucket per-FM-8-partition FP64 FISTA (`0-ULP` isolated!)
+                from .granular_heads import _FM8_NUM_BUCKETS, _prepare_fm8_buckets
+
+                _, vp, p_safe = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+                vp_f = vp.to(dtype=torch.float64)
+                cnt_b = torch.zeros(
+                    _FM8_NUM_BUCKETS, device=device, dtype=torch.float64
+                ).scatter_add(0, p_safe, vp_f)
+                has_b = vp & (cnt_b[p_safe] >= 2.0)
+                mu64 = torch.where(has_b, _double_where_finite(mu.to(dtype=torch.float64)), 0.0)
+                var64 = torch.where(
+                    has_b, vol_eff.to(dtype=torch.float64).clamp_min(1e-4).pow(2), 0.0
+                )
+                w0_64 = (
+                    torch.zeros(n_assets, device=device, dtype=torch.float64)
+                    if w_prev_d is None
+                    else torch.where(has_b, w_prev_d.to(dtype=torch.float64), 0.0)
+                )
+                max_var_b = torch.zeros(
+                    _FM8_NUM_BUCKETS, device=device, dtype=torch.float64
+                ).scatter_reduce(0, p_safe, var64.detach(), reduce="amax")
+                lip_row = float(layer.risk_aversion) * max_var_b[p_safe].clamp_min(1e-8)
+
+                b_mat_fm8: torch.Tensor | None = None
+                if exp_d is not None and layer.factor_penalty > 0.0 and int(exp_d.shape[-1]) > 0:
+                    nf_e = int(exp_d.shape[-1])
+                    exp_c = torch.where(
+                        has_b.unsqueeze(-1),
+                        torch.nan_to_num(
+                            exp_d.to(dtype=torch.float64), nan=0.0, posinf=0.0, neginf=0.0
+                        ),
+                        0.0,
+                    )
+                    idx_ef = p_safe.unsqueeze(-1).expand(n_assets, nf_e)
+                    sum_eb = torch.zeros(
+                        (_FM8_NUM_BUCKETS, nf_e), device=device, dtype=torch.float64
+                    ).scatter_add(0, idx_ef, exp_c)
+                    mean_er = (sum_eb / cnt_b.clamp_min(1.0).unsqueeze(-1))[p_safe]
+                    b_cent = torch.where(has_b.unsqueeze(-1), exp_c - mean_er, 0.0)
+                    sq_eb = torch.zeros(
+                        (_FM8_NUM_BUCKETS, nf_e), device=device, dtype=torch.float64
+                    ).scatter_add(0, idx_ef, b_cent * b_cent)
+                    col_n = torch.sqrt(sq_eb[p_safe] + 1e-12)
+                    b_mat_fm8 = torch.where(col_n > 1e-6, b_cent / col_n, torch.zeros_like(b_cent))
+                    # Each partition's B_b has <= F unit-norm columns => spectral norm^2 <= F
+                    lip_row = lip_row + float(layer.factor_penalty) * float(nf_e)
+
+                step_r = 1.0 / lip_row.clamp_min(1e-4)
+                eff_l1 = float(layer.l1_cost) / eff_holding
+                cap = float(layer.pos_cap)
+                gross_lim = float(layer.gross_limit)
+                w = w0_64.clone()
+                y = w.clone()
+                t_f = 1.0
+                for _ in range(int(layer.steps)):
+                    grad = float(layer.risk_aversion) * var64 * y - mu64
+                    if b_mat_fm8 is not None:
+                        nf_e = int(b_mat_fm8.shape[-1])
+                        idx_ef = p_safe.unsqueeze(-1).expand(n_assets, nf_e)
+                        bty_b = torch.zeros(
+                            (_FM8_NUM_BUCKETS, nf_e), device=device, dtype=torch.float64
+                        ).scatter_add(0, idx_ef, b_mat_fm8 * y.unsqueeze(-1))
+                        grad = grad + float(layer.factor_penalty) * (b_mat_fm8 * bty_b[p_safe]).sum(
+                            dim=-1
+                        )
+                    z_step = y - step_r * grad
+                    # Elementwise L1 proximal around w0
+                    diff_w0 = z_step - w0_64
+                    thresh = step_r * eff_l1
+                    w_next = w0_64 + torch.sign(diff_w0) * F.relu(diff_w0.abs() - thresh)
+                    w_next = torch.where(has_b, w_next, 0.0)
+                    # Per-bucket dollar-neutral + box + gross projection (0 syncs)
+                    for _ in range(2):
+                        w_sum_b = torch.zeros(
+                            _FM8_NUM_BUCKETS, device=device, dtype=torch.float64
+                        ).scatter_add(0, p_safe, w_next)
+                        w_next = torch.where(
+                            has_b,
+                            (w_next - (w_sum_b / cnt_b.clamp_min(1.0))[p_safe]).clamp(-cap, cap),
+                            0.0,
+                        )
+                    g_sum_b = torch.zeros(
+                        _FM8_NUM_BUCKETS, device=device, dtype=torch.float64
+                    ).scatter_add(0, p_safe, w_next.abs())
+                    g_scale = gross_lim / g_sum_b[p_safe].clamp_min(gross_lim)
+                    w_next = torch.where(has_b, w_next * g_scale, 0.0)
+                    t_next = 0.5 * (1.0 + math.sqrt(1.0 + 4.0 * t_f * t_f))
+                    y = w_next + ((t_f - 1.0) / t_next) * (w_next - w)
+                    w = w_next
+                    t_f = t_next
+                return w.to(dtype=dtype)
             if (
                 factor_cache is not None
                 and factor_cache.get("port_b_mat") is not None
@@ -1356,6 +1660,8 @@ class DifferentiableQuantToolbox(nn.Module):
         liq_pct: torch.Tensor | None = None,
         factor_cache: dict[str, torch.Tensor | None] | None = None,
         fm8_partition_ids: torch.Tensor | None = None,
+        exposures: torch.Tensor | None = None,
+        rmt_loadings: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Tool 6 (`v2_10tools`): rangos gaussianos promediados + MAD/Huber + terciles liquidez."""
         _check_optional_fp32(alpha0, vol0, liq_pct)
@@ -1456,9 +1762,29 @@ class DifferentiableQuantToolbox(nn.Module):
                 tier_z = (tier_diff / tier_mad_n).clamp(-10.0, 10.0)
                 z_liq_rel = (w_tier * tier_z).sum(dim=-1)
 
-                # 5) Z-score MAD neutralizado por factores (particionado FM-8!)
+                # 5) Z-score MAD neutralizado por factores (particionado FM-8 sin pooling global!)
+                has_raw_fac = (
+                    exposures is not None
+                    and exposures.ndim == 2
+                    and exposures.shape[0] == n_assets
+                    and exposures.shape[-1] > 0
+                ) or (
+                    rmt_loadings is not None
+                    and rmt_loadings.ndim == 2
+                    and rmt_loadings.shape[0] == n_assets
+                    and rmt_loadings.shape[-1] > 0
+                )
                 b_n_c = factor_cache.get("decomp_b_n") if factor_cache is not None else None
-                if b_n_c is not None and b_n_c.shape[0] == n_assets:
+                if has_raw_fac:
+                    _, a_neut_2d = fm8_partitioned_factor_decompose(
+                        a.unsqueeze(-1),
+                        fm8_partition_ids=fm8_partition_ids,
+                        exposures=exposures,
+                        rmt_loadings=rmt_loadings,
+                        ridge=1e-3,
+                    )
+                    a_neut = a_neut_2d.squeeze(-1)
+                elif b_n_c is not None and b_n_c.shape[0] == n_assets:
                     _, a_neut_2d = fm8_partitioned_factor_decompose(
                         a.unsqueeze(-1),
                         fm8_partition_ids=fm8_partition_ids,
@@ -1819,6 +2145,7 @@ class DifferentiableQuantToolbox(nn.Module):
         notes: torch.Tensor,
         *,
         urgency: torch.Tensor | None = None,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Tool 9 (`v2_10tools`): READ por atención cruzada + WRITE/COMPACT con novedad.
 
@@ -1857,11 +2184,108 @@ class DifferentiableQuantToolbox(nn.Module):
 
         device, dtype = h.device, h.dtype
         calc_dtype = _stable_calc_dtype(dtype)
-        n_slots = notes.shape[0]
         inv_sqrt_a = 1.0 / math.sqrt(float(max(self.t9_attn_dim, 1)))
 
+        if fm8_partition_ids is not None:
+            # F4-AUD-2: Zero-sync 128-bucket per-FM-8-partition scratchpad (`0-ULP` isolated!)
+            from .granular_heads import _FM8_NUM_BUCKETS, _prepare_fm8_buckets
+
+            n_assets = int(h.shape[0])
+            _, vp, p_safe = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+            vp_col = vp.unsqueeze(-1)
+            h_clean = torch.where(vp_col, _double_where_finite(h), torch.zeros_like(h))
+            h_n = self.t9_h_norm(h_clean)  # [N, D]
+            notes_raw = notes.to(device=device, dtype=dtype)
+            if notes_raw.ndim == 3 and int(notes_raw.shape[0]) == _FM8_NUM_BUCKETS:
+                notes_b = notes_raw
+            else:
+                n2d = notes_raw[0] if notes_raw.ndim == 3 else notes_raw
+                notes_b = n2d.unsqueeze(0).expand(_FM8_NUM_BUCKETS, -1, -1)
+            n_slots = int(notes_b.shape[1])
+            notes_n_b = self.t9_note_norm(notes_b)  # [128, M, D]
+            slot_q = self.t9_slot_queries[:n_slots].to(device=device, dtype=dtype)
+            q_w_b = self.t9_write_q(notes_n_b + slot_q.unsqueeze(0))  # [128, M, d_a]
+            k_w = self.t9_write_k(h_n)  # [N, d_a]
+            v_w = self.t9_write_v(h_n)  # [N, D]
+            logits_nm = (q_w_b[p_safe] * k_w.unsqueeze(1)).sum(dim=-1).to(
+                dtype=calc_dtype
+            ) * inv_sqrt_a
+            if urgency is not None:
+                urg_c = torch.where(
+                    vp,
+                    torch.log1p(
+                        torch.nan_to_num(
+                            urgency.detach().to(device=device, dtype=calc_dtype),
+                            nan=0.0,
+                            posinf=0.0,
+                            neginf=0.0,
+                        ).clamp_min(0.0)
+                    ),
+                    torch.zeros((n_assets,), device=device, dtype=calc_dtype),
+                )
+                logits_nm = logits_nm + urg_c.unsqueeze(-1)
+            u_b = _fm8_partitioned_cross_attn_pool(
+                logits_nm, v_w, p_safe=p_safe, vp=vp, num_buckets=_FM8_NUM_BUCKETS
+            )
+            u_write_b = self.t9_write_norm(u_b.to(dtype=dtype))  # [128, M, D]
+            cos_sim_b = F.cosine_similarity(
+                u_write_b.to(dtype=calc_dtype), notes_b.to(dtype=calc_dtype), dim=-1, eps=1e-6
+            )  # [128, M]
+            nov_raw_b = (1.0 - cos_sim_b).clamp(0.0, 2.0)
+            gamma = F.softplus(self.t9_nov_gamma.to(device=device, dtype=calc_dtype))
+            g_nov_b = torch.sigmoid(
+                gamma * nov_raw_b + self.t9_nov_bias.to(device=device, dtype=calc_dtype)
+            )  # [128, M]
+            n_p = min(self.n_persistent_notes, n_slots)
+            if n_p < n_slots:
+                slot_rate_b = torch.cat([0.25 * g_nov_b[:, :n_p], g_nov_b[:, n_p:]], dim=1)
+            else:
+                slot_rate_b = 0.25 * g_nov_b
+            rate_b = slot_rate_b.unsqueeze(-1).to(dtype=dtype)
+            next_notes_b = self.t9_out_norm((1.0 - rate_b) * notes_b + rate_b * u_write_b)
+
+            nn_row = next_notes_b[p_safe]  # [N, M, D]
+            q_r = self.t9_read_q(h_n)  # [N, d_a]
+            k_r_prev = self.t9_read_k(notes_n_b[p_safe])  # [N, M, d_a]
+            k_r = self.t9_read_k(self.t9_note_norm(nn_row))  # [N, M, d_a]
+            v_r = self.t9_read_v(nn_row)  # [N, M, D]
+            attn_r = torch.softmax(
+                (q_r.unsqueeze(1) * k_r).sum(dim=-1).to(dtype=calc_dtype) * inv_sqrt_a, dim=-1
+            )  # [N, M]
+            scratch_read = (attn_r.to(dtype=dtype).unsqueeze(-1) * v_r).sum(dim=1)  # [N, D]
+            hit_score = (
+                (
+                    F.normalize(q_r.to(dtype=calc_dtype), dim=-1, eps=1e-6).unsqueeze(1)
+                    * F.normalize(k_r_prev.to(dtype=calc_dtype), dim=-1, eps=1e-6)
+                )
+                .sum(dim=-1)
+                .max(dim=-1)
+                .values
+            )
+            nov_asset = (attn_r * g_nov_b[p_safe]).sum(dim=-1).to(dtype=dtype)
+            t9_raw = self.tool9_proj(
+                torch.cat(
+                    [
+                        scratch_read,
+                        hit_score.to(dtype=dtype).unsqueeze(-1),
+                        nov_asset.unsqueeze(-1),
+                    ],
+                    dim=-1,
+                )
+            )
+            t9_raw = torch.where(vp_col, t9_raw, torch.zeros_like(t9_raw))
+            hit_out = torch.where(vp, hit_score.to(dtype=dtype), torch.zeros_like(nov_asset))
+            nov_mean = torch.where(vp, nov_asset, torch.zeros_like(nov_asset)).sum() / vp.to(
+                dtype=dtype
+            ).sum().clamp_min(1.0)
+            return t9_raw, next_notes_b, hit_out, nov_mean
+
+        n_slots = notes.shape[0]
         h_n = self.t9_h_norm(h)  # [N, D]
         notes_in = notes.to(device=device, dtype=dtype)
+        if notes_in.ndim == 3:
+            notes_in = notes_in[0]
+            n_slots = notes_in.shape[0]
         notes_n = self.t9_note_norm(notes_in)  # [M, D]
 
         # 1) WRITE/COMPACT equivariante ponderado por urgencia + compuerta de novedad
@@ -1947,7 +2371,11 @@ class DifferentiableQuantToolbox(nn.Module):
         """Ejecuta las herramientas en dispositivo y proyecta salidas a `[N, T, D]`."""
         n_assets = h.shape[0]
         device, dtype = h.device, h.dtype
-        hyp = self.estimate_hypothesis(h) if pred_k is None else pred_k
+        hyp = (
+            self.estimate_hypothesis(h, fm8_partition_ids=fm8_partition_ids)
+            if pred_k is None
+            else pred_k
+        )
         f_cache = (
             self.prepare_factor_cache(
                 n_assets=n_assets,
@@ -1955,6 +2383,7 @@ class DifferentiableQuantToolbox(nn.Module):
                 dtype=dtype,
                 exposures=exposures,
                 rmt_loadings=rmt_loadings,
+                fm8_partition_ids=fm8_partition_ids,
             )
             if factor_cache is None
             else factor_cache
@@ -1969,10 +2398,29 @@ class DifferentiableQuantToolbox(nn.Module):
             liq_pct = None
 
         # Tool 0: delta puro de remoción factorial (-h_sys, ±6*MAD pre-OLS, cero bypass crudo de h)
-        h_sys, h_idio = self.decompose_factors(
-            h, exposures=exposures, rmt_loadings=rmt_loadings, factor_cache=f_cache
-        )
-        h_c_energy = (h - h.mean(dim=0, keepdim=True)).pow(2).sum(dim=-1, keepdim=True)
+        if fm8_partition_ids is not None and n_assets > 0:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                fm8_partitioned_factor_decompose,
+                fm8_partitioned_weighted_mean,
+            )
+
+            h_sys, h_idio = fm8_partitioned_factor_decompose(
+                h,
+                fm8_partition_ids=fm8_partition_ids,
+                exposures=exposures,
+                rmt_loadings=rmt_loadings,
+                ridge=1e-3,
+            )
+            ones_w0 = torch.ones(n_assets, device=device, dtype=torch.float64)
+            h_mean_p = fm8_partitioned_weighted_mean(
+                h, ones_w0, fm8_partition_ids=fm8_partition_ids
+            )
+            h_c_energy = (h - h_mean_p).pow(2).sum(dim=-1, keepdim=True)
+        else:
+            h_sys, h_idio = self.decompose_factors(
+                h, exposures=exposures, rmt_loadings=rmt_loadings, factor_cache=f_cache
+            )
+            h_c_energy = (h - h.mean(dim=0, keepdim=True)).pow(2).sum(dim=-1, keepdim=True)
         idio_ratio = h_idio.pow(2).sum(dim=-1, keepdim=True) / h_c_energy.clamp_min(1e-6)
         if self.is_v2:
             sys_energy = h_sys.pow(2).sum(dim=-1, keepdim=True)
@@ -2006,7 +2454,11 @@ class DifferentiableQuantToolbox(nn.Module):
 
         # Tool 2: delta puro de propagación hipergráfica + dispersión de pares `peer_disp`
         h_spill, inc_ent, peer_disp = self.run_hypergraph_spillover(
-            h, hypergraph=hypergraph, rmt_loadings=rmt_loadings, return_peer_disp=True
+            h,
+            hypergraph=hypergraph,
+            rmt_loadings=rmt_loadings,
+            return_peer_disp=True,
+            fm8_partition_ids=fm8_partition_ids,
         )
         if self.is_v2:
             t2 = self.tool2_proj(
@@ -2022,13 +2474,14 @@ class DifferentiableQuantToolbox(nn.Module):
         else:
             t2 = self.tool2_proj(torch.cat([h_spill - h, inc_ent.unsqueeze(-1)], dim=-1))
 
-        # Tool 3: verificador de consistencia estructural financiera (P0-4 `horizon_mask`)
+        # Tool 3: verificador de consistencia estructural financiera (P0-4 `horizon_mask`, FM-8!)
         struct_feats, e_struct = self.verify_structure(
             hyp,
             exposures=exposures,
             ood_energy=ood_eff,
             factor_cache=f_cache,
             horizon_mask=horizon_mask,
+            fm8_partition_ids=fm8_partition_ids,
         )
         t3 = self.tool3_proj(struct_feats)
 
@@ -2042,6 +2495,7 @@ class DifferentiableQuantToolbox(nn.Module):
             w_prev=w_prev,
             liq_pct=liq_pct,
             factor_cache=f_cache,
+            fm8_partition_ids=fm8_partition_ids,
         )
         w0 = (
             torch.zeros(n_assets, device=device, dtype=dtype)
@@ -2050,9 +2504,34 @@ class DifferentiableQuantToolbox(nn.Module):
         )
         delta_w = w_opt - w0
         turnover_asset = delta_w.abs()
-        session_turnover = turnover_asset.sum().expand(n_assets)
-        a_centered = alpha0 - alpha0.mean()
-        mu_norm = a_centered / a_centered.abs().sum().clamp_min(1e-6)
+        if fm8_partition_ids is not None and n_assets > 0:
+            from .granular_heads import _FM8_NUM_BUCKETS, _prepare_fm8_buckets
+
+            _, vp_p, p_safe_p = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+            vp_pf = vp_p.to(dtype=torch.float64)
+            cnt_pb = torch.zeros(_FM8_NUM_BUCKETS, device=device, dtype=torch.float64).scatter_add(
+                0, p_safe_p, vp_pf
+            )
+            to64 = torch.where(vp_p, turnover_asset.to(dtype=torch.float64), 0.0)
+            to_sum_b = torch.zeros(
+                _FM8_NUM_BUCKETS, device=device, dtype=torch.float64
+            ).scatter_add(0, p_safe_p, to64)
+            session_turnover = torch.where(vp_p, to_sum_b[p_safe_p], 0.0).to(dtype=dtype)
+            a64 = torch.where(vp_p, _double_where_finite(alpha0.to(dtype=torch.float64)), 0.0)
+            a_sum_b = torch.zeros(_FM8_NUM_BUCKETS, device=device, dtype=torch.float64).scatter_add(
+                0, p_safe_p, a64
+            )
+            a_centered = torch.where(vp_p, a64 - (a_sum_b / cnt_pb.clamp_min(1.0))[p_safe_p], 0.0)
+            abs_sum_b = torch.zeros(
+                _FM8_NUM_BUCKETS, device=device, dtype=torch.float64
+            ).scatter_add(0, p_safe_p, a_centered.abs())
+            mu_norm = torch.where(vp_p, a_centered / abs_sum_b[p_safe_p].clamp_min(1e-6), 0.0).to(
+                dtype=dtype
+            )
+        else:
+            session_turnover = turnover_asset.sum().expand(n_assets)
+            a_centered = alpha0 - alpha0.mean()
+            mu_norm = a_centered / a_centered.abs().sum().clamp_min(1e-6)
         feas_gap = w_opt - mu_norm
         cap_util = w_opt.abs() / max(float(self.portfolio_layer.pos_cap), 1e-6)
         if liq_pct is not None:
@@ -2118,6 +2597,8 @@ class DifferentiableQuantToolbox(nn.Module):
             liq_pct=liq_pct,
             factor_cache=f_cache,
             fm8_partition_ids=fm8_partition_ids,
+            exposures=exposures,
+            rmt_loadings=rmt_loadings,
         )
         t6 = self.tool6_proj(rank_feats)
 
@@ -2134,19 +2615,37 @@ class DifferentiableQuantToolbox(nn.Module):
         )
         t7 = self.tool7_proj(torch.cat([arb_delta, conflict_scalars], dim=-1))
 
-        # Tool 8: simulador contrafactual de estrés compartido (+ soporte placebo_mode)
-        cf_out = self.cf_sim(
-            alpha0,
-            vol0,
-            high_snr_context=high_snr_context,
-            exposures=exposures,
-            rmt_loadings=rmt_loadings,
-            w_opt=w_opt,
-            quantiles=hyp.get("quantiles"),
-            conflict=conflict_score,
-            factor_cache=f_cache,
-            placebo_mode=cf_placebo_mode,
-        )
+        # Tool 8: simulador contrafactual de estrés compartido (+ soporte FM-8 & placebo_mode)
+        if fm8_partition_ids is not None:
+            from .mor_loom_pc import _run_cf_sim_fm8
+
+            cf_out = _run_cf_sim_fm8(
+                self.cf_sim,
+                alpha0,
+                vol0,
+                high_snr_context=high_snr_context,
+                exposures=exposures,
+                rmt_loadings=rmt_loadings,
+                w_opt=w_opt,
+                quantiles=hyp.get("quantiles"),
+                conflict=conflict_score,
+                factor_cache=f_cache,
+                placebo_mode=cf_placebo_mode,
+                fm8_partition_ids=fm8_partition_ids,
+            )
+        else:
+            cf_out = self.cf_sim(
+                alpha0,
+                vol0,
+                high_snr_context=high_snr_context,
+                exposures=exposures,
+                rmt_loadings=rmt_loadings,
+                w_opt=w_opt,
+                quantiles=hyp.get("quantiles"),
+                conflict=conflict_score,
+                factor_cache=f_cache,
+                placebo_mode=cf_placebo_mode,
+            )
         e_cf = cf_out["e_cf"]
         p_flip = cf_out["p_flip"]
         worst_pnl = cf_out["worst_pnl"]
@@ -2170,7 +2669,7 @@ class DifferentiableQuantToolbox(nn.Module):
         )
         urgency = e_struct.detach() + e_cf.detach() + conflict_score.detach()
         t9, next_notes, scratch_hit, scratch_novelty = self.run_scratchpad_ops(
-            h, notes_in, urgency=urgency
+            h, notes_in, urgency=urgency, fm8_partition_ids=fm8_partition_ids
         )
 
         from .mor_loom_pc import _safe_layernorm_fp64
@@ -2297,6 +2796,11 @@ class ToolRouter(nn.Module):
         )
         self.register_buffer("step_ids", torch.arange(self.max_steps, dtype=torch.long))
         self.register_buffer("balance_bias", torch.zeros(n_tools, dtype=torch.float32))
+        self.register_buffer(
+            "_balance_bias_fm8",
+            torch.zeros((128, n_tools), dtype=torch.float32),
+            persistent=False,
+        )
         self.register_buffer("anneal_step", torch.zeros((), dtype=torch.float32))
 
     def get_step_embedding(self, step_idx: int, *, dtype: torch.dtype) -> torch.Tensor:
@@ -2343,6 +2847,7 @@ class ToolRouter(nn.Module):
         *,
         h_state: torch.Tensor | None = None,
         prev_diagnostics: torch.Tensor | None = None,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Devuelve pesos de herramientas `[N, n_tools]` y entropía por activo `[N]`."""
         n_assets = high_snr_context.shape[0]
@@ -2412,7 +2917,20 @@ class ToolRouter(nn.Module):
 
         eff_temp = self.current_temperature().to(device=device, dtype=calc_dtype).clamp_min(1e-4)
         # `.clone()` obligatorio antes de sumar bias para impedir error de versión BPTT in-place!
-        bias_c = self.balance_bias.detach().clone().to(device=device, dtype=calc_dtype).unsqueeze(0)
+        if fm8_partition_ids is not None and n_assets > 0:
+            from .granular_heads import _prepare_fm8_buckets
+
+            _, vp_tr, ps_tr = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+            bias_b = self._balance_bias_fm8.detach().clone().to(device=device, dtype=calc_dtype)
+            bias_c = torch.where(
+                vp_tr.unsqueeze(-1),
+                bias_b.index_select(0, ps_tr),
+                torch.zeros((n_assets, self.n_tools), device=device, dtype=calc_dtype),
+            )
+        else:
+            bias_c = (
+                self.balance_bias.detach().clone().to(device=device, dtype=calc_dtype).unsqueeze(0)
+            )
         logits = raw_logits / eff_temp + bias_c
 
         weights_c = (
@@ -2656,6 +3174,358 @@ class _WeightTiedContractiveCore(nn.Module):
         return l_b * (1.0 - beta) * h + (1.0 - l_b) * (1.0 - beta) * x0 + beta * proposal
 
 
+_ETDRK4_PHI1_COEFFS: tuple[float, ...] = tuple(
+    ((-1.0) ** m) / float((m + 1) * math.factorial(m)) for m in range(11, -1, -1)
+)
+_ETDRK4_PHI2_COEFFS: tuple[float, ...] = tuple(
+    ((-1.0) ** m) / float((m + 2) * math.factorial(m)) for m in range(11, -1, -1)
+)
+_ETDRK4_PHI3_COEFFS: tuple[float, ...] = tuple(
+    ((-1.0) ** m) / float((m + 3) * math.factorial(m)) for m in range(11, -1, -1)
+)
+
+
+def _horner_eval(z: torch.Tensor, coeffs: tuple[float, ...]) -> torch.Tensor:
+    """Evaluate polynomial via Horner's rule (`0` host syncs, `0` `torch.tensor()` allocs)."""
+    acc = torch.full_like(z, coeffs[0])
+    for c in coeffs[1:]:
+        acc = acc * z + c
+    return acc
+
+
+def _etdrk4_phi_weights(
+    z: torch.Tensor,
+    dt: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Cox-Matthews ETD4RK exponential weights for `dh/dt = -c*h + N(h)` (`z = c*dt >= 0`).
+
+    Uses a 12-term Horner Taylor series for `z < 0.35` (`< 5e-16` truncation in FP64, zero FP32
+    catastrophic cancellation) and double-`where` safe closed form for `z >= 0.35` (`0*NaN` bwd).
+    """
+    small = z < 0.35
+    z_safe = torch.where(small, torch.ones_like(z), z)
+    zh = 0.5 * z
+    zh_safe = torch.where(small, torch.ones_like(zh), zh)
+
+    e_full = torch.exp(-z)
+    e_half = torch.exp(-zh)
+    e_safe = torch.exp(-z_safe)
+
+    phi1_h_ex = -torch.expm1(-zh_safe) / zh_safe
+    phi1_ex = -torch.expm1(-z_safe) / z_safe
+    phi2_ex = (phi1_ex - e_safe) / z_safe
+    phi3_ex = (2.0 * phi2_ex - e_safe) / z_safe
+
+    phi1_h = torch.where(small, _horner_eval(zh, _ETDRK4_PHI1_COEFFS), phi1_h_ex)
+    phi1 = torch.where(small, _horner_eval(z, _ETDRK4_PHI1_COEFFS), phi1_ex)
+    phi2 = torch.where(small, _horner_eval(z, _ETDRK4_PHI2_COEFFS), phi2_ex)
+    phi3 = torch.where(small, _horner_eval(z, _ETDRK4_PHI3_COEFFS), phi3_ex)
+
+    half_q = 0.5 * dt * phi1_h
+    w1 = 2.0 * phi3 - phi2
+    w2 = 2.0 * phi2 - 2.0 * phi3
+    w3 = phi1 - 3.0 * phi2 + 2.0 * phi3
+    return e_full, e_half, half_q, w1, w2, w3
+
+
+class LiquidNeuralODECore(nn.Module):
+    """Continuous-time contractive Liquid Neural ODE cell for irregular causal step gaps `dt`.
+
+    Dynamics:
+        dh/dt = -(1 / tau_theta(h, x)) * (h - phi_theta(h, x))
+    with strictly bounded liquid time constants `tau_theta(h, x) >= tau_min > 0` and
+    spectral-normalized `tanh`-bounded equilibrium target `|phi_theta(h, x)| <= L < 1`.
+
+    Global Euclidean logarithmic norm guarantee (`mu_2(J_f(h)) <= -gamma_min < 0` for all `h`):
+      - `||d phi / d h||_2 <= lipschitz_bound / sqrt(3)` via spectral normalization,
+      - channel spread `rho(x) in [1.0, 1.20]` so `-1/(1+0.20) + L/sqrt(3) < -0.255`,
+      - normalized state feedback `h_hat = h / sqrt(||h||_2^2 + D)` gives a dimension-free
+        `<= sqrt(2)` bound on `(h - phi) * d(log tau)/dh`, calibrated so `gamma_min > 0` globally.
+    Integrated via A-stable 4-stage Cox-Matthews ETD4RK (`"etdrk4"`, default), exact
+    Exponential-Euler (`"exp_euler"`), or classical 4-stage RK4 (`"rk4"`) with `0` host syncs.
+    """
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        core_dim: int,
+        *,
+        lipschitz_bound: float = 0.90,
+        tau_min: float = 1.0,
+        tau_max: float = 5.0,
+        n_substeps: int = 8,
+        solver: Literal["etdrk4", "exp_euler", "rk4"] = "etdrk4",
+        max_dt: float = 30.0,
+    ) -> None:
+        super().__init__()
+        if not (0.1 <= lipschitz_bound < 1.0):
+            raise ValueError("lipschitz_bound must satisfy 0.1 <= lipschitz_bound < 1.0")
+        if tau_min <= 0.0 or tau_max <= tau_min:
+            raise ValueError(
+                f"LiquidNeuralODECore requires 0 < tau_min < tau_max; got ({tau_min}, {tau_max})"
+            )
+        if not (1 <= int(n_substeps) <= 64):
+            raise ValueError(f"n_substeps must be in [1, 64]; got {n_substeps}")
+        if solver not in ("etdrk4", "exp_euler", "rk4"):
+            raise ValueError(f"Invalid liquid ODE solver {solver!r}")
+        if max_dt <= 0.0:
+            raise ValueError(f"max_dt must be > 0; got {max_dt}")
+
+        self.hidden_dim = int(hidden_dim)
+        self.core_dim = int(core_dim)
+        self.lipschitz_bound = float(lipschitz_bound)
+        self.tau_min = float(tau_min)
+        self.tau_max = float(tau_max)
+        self.n_substeps = int(n_substeps)
+        self.solver: Literal["etdrk4", "exp_euler", "rk4"] = solver
+        self.max_dt = float(max_dt)
+        self.tau_channel_spread = 0.20
+
+        self._log_tau_ratio = math.log(self.tau_max / self.tau_min)
+        base_margin = (1.0 / (1.0 + self.tau_channel_spread)) - (
+            self.lipschitz_bound / math.sqrt(3.0)
+        )
+        max_safe_gain = (0.45 * base_margin) / (
+            0.25 * math.sqrt(2.0) * max(self._log_tau_ratio, 1e-6)
+        )
+        self.tau_h_gain = float(min(0.15, max_safe_gain))
+        self._contraction_c0 = float(
+            base_margin - 0.25 * math.sqrt(2.0) * self._log_tau_ratio * self.tau_h_gain
+        )
+        self._gamma_min = float(self._contraction_c0 / self.tau_max)
+
+        self.sn_in_h = _SpectralLinear(self.hidden_dim, self.core_dim)
+        self.sn_in_x0 = _SpectralLinear(self.hidden_dim, self.core_dim)
+        self.sn_in_tool = _SpectralLinear(self.hidden_dim, self.core_dim)
+        self.sn_core = _SpectralLinear(self.core_dim, self.core_dim)
+        self.sn_out = _SpectralLinear(self.core_dim, self.hidden_dim)
+
+        self.tool_gate_proj = nn.Linear(2 * self.hidden_dim, self.hidden_dim)
+        self.tau_u_proj = nn.Linear(2 * self.hidden_dim, 1)
+        self.tau_chan_proj = nn.Linear(2 * self.hidden_dim, self.hidden_dim)
+        self.tau_h_vec = nn.Parameter(
+            torch.randn(self.hidden_dim, dtype=torch.float32) / math.sqrt(float(self.hidden_dim))
+        )
+
+    @torch.no_grad()
+    def update_spectral_buffers(self) -> None:
+        """Actualiza buffers espectrales `u`/`v` de las 5 proyecciones tras `optimizer.step()`."""
+        for layer in (self.sn_in_h, self.sn_in_x0, self.sn_in_tool, self.sn_core, self.sn_out):
+            layer.update_spectral_buffers()
+
+    def compute_spectral_weights(self, *, update_buffers: bool = False) -> tuple[torch.Tensor, ...]:
+        """Calcula los 5 pesos normalizados espectralmente una vez por sesión."""
+        return (
+            self.sn_in_h.normalized_weight(update_buffers=update_buffers),
+            self.sn_in_x0.normalized_weight(update_buffers=update_buffers),
+            self.sn_in_tool.normalized_weight(update_buffers=update_buffers),
+            self.sn_core.normalized_weight(update_buffers=update_buffers),
+            self.sn_out.normalized_weight(update_buffers=update_buffers),
+        )
+
+    def lipschitz_upper_bound(self, dt: float = 1.0) -> torch.Tensor:
+        """Certified continuous-time contraction bound `exp(-gamma_min * dt) < 1` (0-D tensor)."""
+        ub_val = math.exp(-self._gamma_min * max(float(dt), 0.0))
+        return torch.full(
+            (),
+            ub_val,
+            device=self.tau_h_vec.device,
+            dtype=self.tau_h_vec.dtype,
+        )
+
+    def _prepare_exogenous(
+        self,
+        x0: torch.Tensor,
+        tool_msg: torch.Tensor,
+        weights: tuple[torch.Tensor, ...],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        _, w_x0, w_tool, _, _ = weights
+        tool_gate = torch.sigmoid(self.tool_gate_proj(torch.cat([x0, tool_msg], dim=-1)))
+        gated_tool = tool_gate * tool_msg
+        u_drive = self.sn_in_x0(x0, cached_weight=w_x0) + self.sn_in_tool(
+            gated_tool, cached_weight=w_tool
+        )
+        x_cat = torch.cat([x0, gated_tool], dim=-1)
+        tau_u_base = self.tau_u_proj(x_cat)
+        rho = 1.0 + self.tau_channel_spread * torch.sigmoid(self.tau_chan_proj(x_cat))
+        w_tau = self.tau_h_vec.to(device=x0.device, dtype=x0.dtype)
+        w_tau_unit = w_tau / torch.sqrt((w_tau * w_tau).sum() + 1e-12).clamp_min(1.0)
+        return u_drive, tau_u_base, rho, w_tau_unit
+
+    def _tau_and_phi_prepared(
+        self,
+        h: torch.Tensor,
+        weights: tuple[torch.Tensor, ...],
+        exog: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        w_h, _, _, w_core, w_out = weights
+        u_drive, tau_u_base, rho, w_tau_unit = exog
+        inv_sqrt3 = 1.0 / math.sqrt(3.0)
+        u = torch.tanh((self.sn_in_h(h, cached_weight=w_h) + u_drive) * inv_sqrt3)
+        u_mid = torch.tanh(self.sn_core(u, cached_weight=w_core))
+        phi = torch.tanh(self.sn_out(u_mid, cached_weight=w_out)) * self.lipschitz_bound
+
+        # F4-AUD-4: Scale-invariant FP64 norm prevents h*h -> +Inf FP32 VJP overflow at h=1e20!
+        h64 = h.to(dtype=torch.float64)
+        s_h = h64.detach().abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
+        h_sc = h64 / s_h
+        r_sc = torch.sqrt(
+            (h_sc * h_sc).sum(dim=-1, keepdim=True) + float(self.hidden_dim) / (s_h * s_h)
+        )
+        h_hat = (h_sc / r_sc).to(dtype=h.dtype)
+        g_base = self.tau_h_gain * (h_hat @ w_tau_unit).unsqueeze(-1) + tau_u_base
+        tau_base = self.tau_min * torch.exp(self._log_tau_ratio * torch.sigmoid(g_base))
+        tau = tau_base * rho
+        return tau, phi
+
+    def tau_and_phi(
+        self,
+        x0: torch.Tensor,
+        h: torch.Tensor,
+        tool_msg: torch.Tensor,
+        *,
+        cached_weights: tuple[torch.Tensor, ...] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Evaluate bounded `(tau_theta(h, x), phi_theta(h, x))` for inspection or oracle tests."""
+        weights = (
+            self.compute_spectral_weights(update_buffers=False)
+            if cached_weights is None
+            else cached_weights
+        )
+        exog = self._prepare_exogenous(x0, tool_msg, weights)
+        return self._tau_and_phi_prepared(h, weights, exog)
+
+    def ode_rhs(
+        self,
+        x0: torch.Tensor,
+        h: torch.Tensor,
+        tool_msg: torch.Tensor,
+        *,
+        cached_weights: tuple[torch.Tensor, ...] | None = None,
+    ) -> torch.Tensor:
+        """Exact continuous-time ODE vector field `dh/dt = -(1 / tau) * (h - phi)`."""
+        tau, phi = self.tau_and_phi(x0, h, tool_msg, cached_weights=cached_weights)
+        return -(h - phi) / tau
+
+    def _resolve_dt(
+        self,
+        dt: torch.Tensor | float | int | None,
+        *,
+        n: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        if dt is None:
+            return torch.ones((n, 1), device=device, dtype=dtype)
+        if isinstance(dt, int | float):
+            v = dt + 0.0
+            if not math.isfinite(v) or v < 0.0:
+                v = 0.0
+            elif v > self.max_dt:
+                v = self.max_dt
+            return torch.full((n, 1), v, device=device, dtype=dtype)
+        _check_optional_fp32(dt)
+        dt_t = dt.to(device=device, dtype=dtype)
+        if dt_t.ndim == 0:
+            dt_col = dt_t.reshape(1, 1).expand(n, 1)
+        elif dt_t.ndim == 1 and int(dt_t.shape[0]) == 1:
+            dt_col = dt_t.reshape(1, 1).expand(n, 1)
+        elif dt_t.ndim == 1 and int(dt_t.shape[0]) == n:
+            dt_col = dt_t.unsqueeze(-1)
+        elif dt_t.ndim == 2 and int(dt_t.shape[0]) in (1, n) and int(dt_t.shape[1]) == 1:
+            dt_col = dt_t.expand(n, 1)
+        else:
+            raise ValueError(
+                f"LiquidNeuralODECore `dt` must be scalar, [N], or [N, 1] (N={n}); "
+                f"got shape {tuple(dt_t.shape)}"
+            )
+        return _double_where_finite(dt_col).clamp(0.0, self.max_dt)
+
+    def forward(
+        self,
+        x0: torch.Tensor,
+        h: torch.Tensor,
+        tool_msg: torch.Tensor,
+        *,
+        dt: torch.Tensor | float | int | None = 1.0,
+        cached_weights: tuple[torch.Tensor, ...] | None = None,
+        solver: Literal["etdrk4", "exp_euler", "rk4"] | None = None,
+        n_substeps: int | None = None,
+    ) -> torch.Tensor:
+        """Integrate the contractive Liquid Neural ODE across causal interval `dt` (`0` syncs)."""
+        _stable_calc_dtype(h.dtype)
+        # F4-AUD-3: Explicit autocast disable enforces strict IEEE-754 FP32/FP64 under BF16 ctx!
+        with torch.amp.autocast(device_type=h.device.type, enabled=False):
+            n = int(h.shape[0])
+            x0_fin = torch.isfinite(x0)
+            h_fin = torch.isfinite(h)
+            tm_fin = torch.isfinite(tool_msg)
+            fin = (
+                x0_fin.all(dim=-1, keepdim=True)
+                & h_fin.all(dim=-1, keepdim=True)
+                & tm_fin.all(dim=-1, keepdim=True)
+            )
+            z_x0, z_h, z_tm = torch.zeros_like(x0), torch.zeros_like(h), torch.zeros_like(tool_msg)
+            x0_c = torch.where(fin, torch.where(x0_fin, x0, z_x0), z_x0)
+            h_cur = torch.where(fin, torch.where(h_fin, h, z_h), z_h)
+            tm_c = torch.where(fin, torch.where(tm_fin, tool_msg, z_tm), z_tm)
+
+            weights = (
+                self.compute_spectral_weights(update_buffers=False)
+                if cached_weights is None
+                else cached_weights
+            )
+            exog = self._prepare_exogenous(x0_c, tm_c, weights)
+            dt_t = self._resolve_dt(dt, n=n, device=h.device, dtype=h.dtype)
+            eff_solver = self.solver if solver is None else solver
+            eff_substeps = self.n_substeps if n_substeps is None else max(1, int(n_substeps))
+            dt_sub = dt_t / float(eff_substeps)
+
+            if eff_solver == "exp_euler":
+                for _ in range(eff_substeps):
+                    tau_k, phi_k = self._tau_and_phi_prepared(h_cur, weights, exog)
+                    decay = -torch.expm1(-(dt_sub / tau_k))
+                    h_cur = h_cur - decay * (h_cur - phi_k)
+            elif eff_solver == "rk4":
+                for _ in range(eff_substeps):
+                    tau1, phi1 = self._tau_and_phi_prepared(h_cur, weights, exog)
+                    k1 = -(h_cur - phi1) / tau1
+                    h2 = h_cur + 0.5 * dt_sub * k1
+                    tau2, phi2 = self._tau_and_phi_prepared(h2, weights, exog)
+                    k2 = -(h2 - phi2) / tau2
+                    h3 = h_cur + 0.5 * dt_sub * k2
+                    tau3, phi3 = self._tau_and_phi_prepared(h3, weights, exog)
+                    k3 = -(h3 - phi3) / tau3
+                    h4 = h_cur + dt_sub * k3
+                    tau4, phi4 = self._tau_and_phi_prepared(h4, weights, exog)
+                    k4 = -(h4 - phi4) / tau4
+                    h_cur = h_cur + (dt_sub / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+            elif eff_solver == "etdrk4":
+                for _ in range(eff_substeps):
+                    tau0, phi0 = self._tau_and_phi_prepared(h_cur, weights, exog)
+                    c = 1.0 / tau0
+                    z = c * dt_sub
+                    e_full, e_half, half_q, w1, w2, w3 = _etdrk4_phi_weights(z, dt_sub)
+                    na = phi0 * c
+                    a = e_half * h_cur + half_q * na
+                    tau_a, phi_a = self._tau_and_phi_prepared(a, weights, exog)
+                    inv_tau_a = 1.0 / tau_a
+                    nb = (c - inv_tau_a) * a + phi_a * inv_tau_a
+                    b = e_half * h_cur + half_q * nb
+                    tau_b, phi_b = self._tau_and_phi_prepared(b, weights, exog)
+                    inv_tau_b = 1.0 / tau_b
+                    nc = (c - inv_tau_b) * b + phi_b * inv_tau_b
+                    c_st = e_half * a + half_q * (2.0 * nc - na)
+                    tau_c, phi_c = self._tau_and_phi_prepared(c_st, weights, exog)
+                    inv_tau_c = 1.0 / tau_c
+                    nd = (c - inv_tau_c) * c_st + phi_c * inv_tau_c
+                    h_cur = e_full * h_cur + dt_sub * (w1 * na + w2 * (nb + nc) + w3 * nd)
+            else:
+                raise ValueError(f"Invalid liquid ODE solver {eff_solver!r}")
+
+            return torch.where(fin, h_cur, torch.zeros_like(h_cur))
+
+
 class TitansCognitiveCore(nn.Module):
     """Núcleo Cognitivo Compacto weight-tied con parada adaptativa y bucle de herramientas."""
 
@@ -2686,6 +3556,11 @@ class TitansCognitiveCore(nn.Module):
         tool_decor_margin: float = 0.85,
         router_anneal_total_steps: int = 2000,
         norm_kind: str = "layernorm",
+        use_f4_continuous_liquid_ode: bool = False,
+        liquid_ode_tau_min: float = 1.0,
+        liquid_ode_tau_max: float = 5.0,
+        liquid_ode_substeps: int = 8,
+        liquid_ode_solver: Literal["etdrk4", "exp_euler", "rk4"] = "etdrk4",
     ) -> None:
         super().__init__()
         if hidden_dim < 8 or context_dim < 1:
@@ -2732,6 +3607,7 @@ class TitansCognitiveCore(nn.Module):
         self.tool_decor_weight = float(tool_decor_weight)
         self.tool_decor_margin = float(tool_decor_margin)
         self.norm_kind = str(norm_kind)
+        self.use_f4_continuous_liquid_ode = bool(use_f4_continuous_liquid_ode)
 
         resolved_n_notes = (8 if self.is_v2 else 4) if n_notes is None else int(n_notes)
         resolved_n_persist = (
@@ -2789,11 +3665,23 @@ class TitansCognitiveCore(nn.Module):
             horizons=horizons,
             cf_placebo_mode=cf_placebo_mode,
         )
-        self.core_cell = _WeightTiedContractiveCore(
-            hidden_dim=hidden_dim,
-            core_dim=resolved_core_dim,
-            lipschitz_bound=lipschitz_bound,
-        )
+        self.core_cell: _WeightTiedContractiveCore | LiquidNeuralODECore
+        if self.use_f4_continuous_liquid_ode:
+            self.core_cell = LiquidNeuralODECore(
+                hidden_dim=hidden_dim,
+                core_dim=resolved_core_dim,
+                lipschitz_bound=lipschitz_bound,
+                tau_min=liquid_ode_tau_min,
+                tau_max=liquid_ode_tau_max,
+                n_substeps=liquid_ode_substeps,
+                solver=liquid_ode_solver,
+            )
+        else:
+            self.core_cell = _WeightTiedContractiveCore(
+                hidden_dim=hidden_dim,
+                core_dim=resolved_core_dim,
+                lipschitz_bound=lipschitz_bound,
+            )
         self.halt_gate = AdaptiveHaltGate(
             hidden_dim=hidden_dim,
             context_dim=context_dim,
@@ -2929,6 +3817,12 @@ class TitansCognitiveCore(nn.Module):
         if prev_notes is None:
             return init_n
         prev_t = prev_notes.to(device=device, dtype=dtype)
+        if prev_t.ndim == 3:
+            n_p = min(self.n_persistent_notes, self.n_notes, int(prev_t.shape[1]))
+            if n_p >= self.n_notes:
+                return prev_t[:, : self.n_notes, :]
+            init_b = init_n[n_p:].unsqueeze(0).expand(int(prev_t.shape[0]), -1, -1)
+            return torch.cat([prev_t[:, :n_p, :], init_b], dim=1)
         n_p = min(self.n_persistent_notes, self.n_notes, prev_t.shape[0])
         if n_p >= self.n_notes:
             return prev_t[: self.n_notes]
@@ -2964,8 +3858,86 @@ class TitansCognitiveCore(nn.Module):
         v15_factor_bridge: object | None = None,
         v15_factors: torch.Tensor | None = None,
         v15_factor_mask: torch.Tensor | None = None,
+        dt: torch.Tensor | float | int | None = None,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor], dict[str, object]]:
         """Ejecuta `1..thinking_steps` iteraciones con parada adaptativa y consistencia monótona."""
+        # F4-AUD-3: Explicit autocast disable enforces strict IEEE-754 FP32/FP64 under BF16 ctx!
+        ref_dev = (
+            x0.device
+            if isinstance(x0, torch.Tensor)
+            else (
+                mod_tokens.device
+                if isinstance(mod_tokens, torch.Tensor)
+                else high_snr_context.device
+            )
+        )
+        with torch.amp.autocast(device_type=ref_dev.type, enabled=False):
+            return self._forward_impl(
+                x0,
+                high_snr_context,
+                mod_tokens=mod_tokens,
+                modality_mask=modality_mask,
+                physics_emb=physics_emb,
+                modality_age=modality_age,
+                prev_notes=prev_notes,
+                state=state,
+                pruned_context_ratio=pruned_context_ratio,
+                exposures=exposures,
+                rmt_loadings=rmt_loadings,
+                hrr_memory=hrr_memory,
+                hypergraph=hypergraph,
+                head=head,
+                probe_targets=probe_targets,
+                w_prev=w_prev,
+                regime_key=regime_key,
+                sector_key=sector_key,
+                ood_energy=ood_energy,
+                horizon_mask=horizon_mask,
+                cf_placebo_mode=cf_placebo_mode,
+                enable_early_exit=enable_early_exit,
+                v15_coupling=v15_coupling,
+                v15_context=v15_context,
+                v15_factor_bridge=v15_factor_bridge,
+                v15_factors=v15_factors,
+                v15_factor_mask=v15_factor_mask,
+                dt=dt,
+                fm8_partition_ids=fm8_partition_ids,
+            )
+
+    def _forward_impl(
+        self,
+        x0: torch.Tensor | None,
+        high_snr_context: torch.Tensor,
+        *,
+        mod_tokens: torch.Tensor | None = None,
+        modality_mask: torch.Tensor | None = None,
+        physics_emb: torch.Tensor | None = None,
+        modality_age: torch.Tensor | None = None,
+        prev_notes: torch.Tensor | None = None,
+        state: dict[str, object] | None = None,
+        pruned_context_ratio: torch.Tensor | None = None,
+        exposures: torch.Tensor | None = None,
+        rmt_loadings: torch.Tensor | None = None,
+        hrr_memory: HRRModernHopfieldMemory | None = None,
+        hypergraph: RMTSpilloverHypergraph | None = None,
+        head: nn.Module | None = None,
+        probe_targets: torch.Tensor | None = None,
+        w_prev: torch.Tensor | None = None,
+        regime_key: torch.Tensor | None = None,
+        sector_key: torch.Tensor | None = None,
+        ood_energy: torch.Tensor | None = None,
+        horizon_mask: torch.Tensor | None = None,
+        cf_placebo_mode: bool | None = None,
+        enable_early_exit: bool = True,
+        v15_coupling: object | None = None,
+        v15_context: object | None = None,
+        v15_factor_bridge: object | None = None,
+        v15_factors: torch.Tensor | None = None,
+        v15_factor_mask: torch.Tensor | None = None,
+        dt: torch.Tensor | float | int | None = None,
+        fm8_partition_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, list[torch.Tensor], dict[str, object]]:
         _check_optional_fp32(
             x0,
             high_snr_context,
@@ -2985,6 +3957,7 @@ class TitansCognitiveCore(nn.Module):
             ood_energy,
             horizon_mask,
             v15_factors,
+            dt if isinstance(dt, torch.Tensor) else None,
         )
         v15_active = (
             v15_coupling is not None
@@ -3021,6 +3994,21 @@ class TitansCognitiveCore(nn.Module):
         eff_prev_notes = prev_notes if prev_notes is not None else state_notes
         context_notes: torch.Tensor | None = eff_prev_notes
 
+        # Resolve FM-8 partition IDs BEFORE ContextEngineer & toolbox so ALL paths stay 0-ULP FM-8!
+        v15_fm8_ids: torch.Tensor | None = fm8_partition_ids
+        if v15_fm8_ids is None and v15_context is not None:
+            from mars_titan.v15.tier_b.intra_family_deep_coupling import (
+                extract_v15_fm8_partition_ids,
+            )
+
+            extracted_fm8_pre = extract_v15_fm8_partition_ids(v15_context)
+            if extracted_fm8_pre is not None:
+                v15_fm8_ids = extracted_fm8_pre
+        if v15_fm8_ids is None and head is not None:
+            head_fm8 = getattr(head, "_fm8_ids", None)
+            if isinstance(head_fm8, torch.Tensor):
+                v15_fm8_ids = head_fm8
+
         if mod_tokens is not None:
             if self.context_engineer is None:
                 raise ValueError(
@@ -3037,6 +4025,7 @@ class TitansCognitiveCore(nn.Module):
                 high_snr_context,
                 modality_age=modality_age,
                 prev_notes=eff_prev_notes,
+                fm8_partition_ids=v15_fm8_ids,
             )
         else:
             if x0 is None:
@@ -3054,14 +4043,21 @@ class TitansCognitiveCore(nn.Module):
 
         n_assets = anchor_x.shape[0]
         device, dtype = anchor_x.device, anchor_x.dtype
+        # Zero-sync 0*NaN-safe double-where row sanitization: bit-exact 0-ULP no-op on finite
+        # inputs, stops a single halted/missing NaN row from poisoning params or cross-market rows!
+        anchor_fin = torch.isfinite(anchor_x)
+        anchor_fin_row = anchor_fin.all(dim=-1, keepdim=True)
+        z_ax = torch.zeros_like(anchor_x)
+        anchor_x = torch.where(anchor_fin_row, torch.where(anchor_fin, anchor_x, z_ax), z_ax)
         v15_diag: dict[str, object] | None = None
-        v15_fm8_ids: torch.Tensor | None = None
         if v15_active:
             from mars_titan.v15.tier_b.intra_family_deep_coupling import (
                 extract_v15_fm8_partition_ids,
             )
 
-            v15_fm8_ids = extract_v15_fm8_partition_ids(v15_context)
+            extracted_fm8 = extract_v15_fm8_partition_ids(v15_context)
+            if extracted_fm8 is not None:
+                v15_fm8_ids = extracted_fm8
             anchor_x, v15_diag = v15_coupling(anchor_x, context=v15_context)  # type: ignore[operator]
         if v15_bridge_active:
             from mars_titan.v15.tier_b.intra_family_deep_coupling import (
@@ -3089,7 +4085,12 @@ class TitansCognitiveCore(nn.Module):
 
             anchor_x = attach_v15_strict_fp32_backward_guard(anchor_x)
         calc_dtype = _stable_calc_dtype(dtype)
-        ctx = high_snr_context.to(device=device, dtype=dtype)
+        ctx_raw = high_snr_context.to(device=device, dtype=dtype)
+        ctx = _double_where_finite(ctx_raw)
+        if exposures is not None:
+            exposures = _double_where_finite(exposures)
+        if rmt_loadings is not None:
+            rmt_loadings = _double_where_finite(rmt_loadings)
         cached_weights = self.core_cell.compute_spectral_weights(update_buffers=False)
         inv_sqrt_d = 1.0 / math.sqrt(float(self.hidden_dim))
 
@@ -3101,6 +4102,7 @@ class TitansCognitiveCore(nn.Module):
                 dtype=dtype,
                 exposures=exposures,
                 rmt_loadings=rmt_loadings,
+                fm8_partition_ids=v15_fm8_ids,
             )
             if self.tool_mode != "no_tools"
             else None
@@ -3130,7 +4132,7 @@ class TitansCognitiveCore(nn.Module):
             pred_cur = (
                 head(h, exposures=exposures)
                 if head is not None
-                else self.toolbox.estimate_hypothesis(h)
+                else self.toolbox.estimate_hypothesis(h, fm8_partition_ids=v15_fm8_ids)
             )
 
         notes_cur: torch.Tensor | None = context_notes
@@ -3162,6 +4164,7 @@ class TitansCognitiveCore(nn.Module):
                 step_idx,
                 h_state=h if self.is_v2 else None,
                 prev_diagnostics=prev_diag if self.is_v2 else None,
+                fm8_partition_ids=v15_fm8_ids,
             )
             step_tool_weights.append(tool_weights)
             step_entropies.append(router_ent)
@@ -3260,7 +4263,30 @@ class TitansCognitiveCore(nn.Module):
                     if rho_0 is None:
                         rho_0 = rho_k
 
-            h_cand = self.core_cell(anchor_x, h, tool_msg, cached_weights=cached_weights)
+            if self.use_f4_continuous_liquid_ode:
+                # F4-AUD-6(b): Clamp TOTAL `dt` to `[0, max_dt]` BEFORE dividing by `thinking_steps`
+                # so total integrated horizon never stretches to `thinking_steps * max_dt`!
+                max_dt_f = float(getattr(self.core_cell, "max_dt", 30.0))
+                step_dt: torch.Tensor | float
+                if dt is None:
+                    step_dt = 1.0 / float(self.thinking_steps)
+                elif isinstance(dt, torch.Tensor):
+                    dt_f = dt if dt.is_floating_point() else dt.to(dtype=dtype)
+                    dt_clamped = _double_where_finite(dt_f).clamp(0.0, max_dt_f)
+                    step_dt = dt_clamped / float(self.thinking_steps)
+                else:
+                    v_dt = dt + 0.0
+                    v_dt = 0.0 if (not math.isfinite(v_dt) or v_dt < 0.0) else min(v_dt, max_dt_f)
+                    step_dt = v_dt / float(self.thinking_steps)
+                h_cand = self.core_cell(
+                    anchor_x,
+                    h,
+                    tool_msg,
+                    dt=step_dt,
+                    cached_weights=cached_weights,
+                )
+            else:
+                h_cand = self.core_cell(anchor_x, h, tool_msg, cached_weights=cached_weights)
             delta_norm = (h_cand - h).norm(dim=-1) * inv_sqrt_d
 
             # Consistencia monótona sin desfase: evalúa E_struct (v1) o E_struct + 0.5*E_cf (v2)
@@ -3288,7 +4314,7 @@ class TitansCognitiveCore(nn.Module):
                 pred_cand = (
                     head(h_cand, exposures=exposures)
                     if head is not None
-                    else self.toolbox.estimate_hypothesis(h_cand)
+                    else self.toolbox.estimate_hypothesis(h_cand, fm8_partition_ids=v15_fm8_ids)
                 )
                 _, e_struct_cand = self.toolbox.verify_structure(
                     pred_cand,
@@ -3296,20 +4322,39 @@ class TitansCognitiveCore(nn.Module):
                     ood_energy=last_tool_aux.get("ood_energy"),
                     factor_cache=factor_cache,
                     horizon_mask=horizon_mask,
+                    fm8_partition_ids=v15_fm8_ids,
                 )
                 if self.is_v2 and self.toolbox.cf_sim is not None:
-                    cf_cand = self.toolbox.cf_sim(
-                        pred_cand["alpha"][:, 0],
-                        pred_cand["vol_pred"][:, 0],
-                        high_snr_context=ctx,
-                        exposures=exposures,
-                        rmt_loadings=rmt_loadings,
-                        w_opt=last_tool_aux.get("portfolio_weights"),
-                        quantiles=pred_cand.get("quantiles"),
-                        conflict=last_tool_aux.get("conflict_score"),
-                        factor_cache=factor_cache,
-                        placebo_mode=cf_placebo_mode,
-                    )
+                    if v15_fm8_ids is not None:
+                        from .mor_loom_pc import _run_cf_sim_fm8
+
+                        cf_cand = _run_cf_sim_fm8(
+                            self.toolbox.cf_sim,
+                            pred_cand["alpha"][:, 0],
+                            pred_cand["vol_pred"][:, 0],
+                            high_snr_context=ctx,
+                            exposures=exposures,
+                            rmt_loadings=rmt_loadings,
+                            w_opt=last_tool_aux.get("portfolio_weights"),
+                            quantiles=pred_cand.get("quantiles"),
+                            conflict=last_tool_aux.get("conflict_score"),
+                            factor_cache=factor_cache,
+                            placebo_mode=cf_placebo_mode,
+                            fm8_partition_ids=v15_fm8_ids,
+                        )
+                    else:
+                        cf_cand = self.toolbox.cf_sim(
+                            pred_cand["alpha"][:, 0],
+                            pred_cand["vol_pred"][:, 0],
+                            high_snr_context=ctx,
+                            exposures=exposures,
+                            rmt_loadings=rmt_loadings,
+                            w_opt=last_tool_aux.get("portfolio_weights"),
+                            quantiles=pred_cand.get("quantiles"),
+                            conflict=last_tool_aux.get("conflict_score"),
+                            factor_cache=factor_cache,
+                            placebo_mode=cf_placebo_mode,
+                        )
                     e_cand = e_struct_cand + 0.5 * cf_cand["e_cf"]
                     p_flip_cand = cf_cand["p_flip"]
                 else:
@@ -3541,6 +4586,7 @@ class TitansCognitiveCore(nn.Module):
             state=next_state,
             last_tool_aux=last_tool_aux,
         )
+        h_acc = torch.where(anchor_fin_row, h_acc, torch.zeros_like(h_acc))
         if v15_diag is not None:
             diagnostics["v15_coupling"] = v15_diag
         return h_acc, step_hiddens, diagnostics
@@ -3557,6 +4603,7 @@ __all__ = [
     "AdaptiveHaltGate",
     "ContextEngineerGPU",
     "DifferentiableQuantToolbox",
+    "LiquidNeuralODECore",
     "TitansCognitiveCore",
     "ToolRouter",
 ]

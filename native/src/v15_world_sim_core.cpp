@@ -183,20 +183,157 @@ inline bool book_contra_depth_inside_band(const V15FlatBookL2 &bk, uint8_t side,
     return true;
 }
 
-// Apply checked OW square-root transient + permanent impact update and price shift.
+// Apply checked OW transient + permanent impact update and price shift.
+// Mode 0 (V15_OW_IMPACT_LEGACY_SQRT): legacy concave sqrt(|q|/ADV) replay (0-bit frozen).
+// Mode 1 (V15_OW_IMPACT_LINEAR_GATHERAL): Gatheral (2010) no-dynamic-arbitrage linear propagator
+// using exact fused UInt256 arithmetic:
+//   - Permanent state uses exact position-anchored monotone potential difference g_P(Q_t) - g_P(Q_{t-1})
+//     (guarantees sum_t q_t h(Q_t) >= 0 exactly for ALL closed trajectories even at comm=0!).
+//   - Transient state uses sub-envelope flooring state + adverse ceiling execution impact (and exact
+//     position-anchored monotone difference when rho == 0 / delta == 1).
+//   - Price shift uses adverse directional rounding (ceil for buys, floor for sells).
 inline V15SimStatus apply_ow_impact_checked(const V15StepConfigV3 &cfg, const V15BarInputV3 &bar,
                                             int64_t desired, int64_t q_for_ow,
-                                            int64_t &ow_trans_q32, int64_t &ow_perm_q32,
-                                            int64_t &px_out) noexcept {
+                                            int64_t prev_qty_micro, int64_t &ow_trans_q32,
+                                            int64_t &ow_perm_q32, int64_t &px_out) noexcept {
+    if (cfg.ow_impact_mode == V15_OW_IMPACT_LINEAR_GATHERAL) {
+        i128 ow_trans_exec = static_cast<i128>(ow_trans_q32);
+        if (q_for_ow > 0LL && bar.adv_micro > 0LL && bar.sigma_q32 > 0LL) {
+            const int64_t signed_q = (desired > 0LL) ? q_for_ow : -q_for_ow;
+            int64_t next_qty_micro = 0LL;
+            if (!checked_add_i64(prev_qty_micro, signed_q, next_qty_micro)) {
+                return V15_SIM_ARITH_OVERFLOW;
+            }
+            const uint64_t sig_u = static_cast<uint64_t>(bar.sigma_q32);
+            const uint64_t adv_u = static_cast<uint64_t>(bar.adv_micro);
+
+            // 1) Permanent impact: exact position-anchored monotone potential difference
+            i128 gp_prev = 0;
+            i128 gp_next = 0;
+            if (!signed_linear_ow_rne_u256(prev_qty_micro, sig_u, cfg.ow_lambda_perm_q32, adv_u,
+                                           gp_prev) ||
+                !signed_linear_ow_rne_u256(next_qty_micro, sig_u, cfg.ow_lambda_perm_q32, adv_u,
+                                           gp_next)) {
+                return V15_SIM_ARITH_OVERFLOW;
+            }
+            i128 dp = 0;
+            int64_t dp_i64 = 0LL;
+            int64_t np = 0LL;
+            if (!checked_sub_i128(gp_next, gp_prev, dp) || !narrow_i128_to_i64(dp, dp_i64) ||
+                !checked_add_i64(ow_perm_q32, dp_i64, np)) {
+                return V15_SIM_ARITH_OVERFLOW;
+            }
+            ow_perm_q32 = np;
+
+            // 2) Transient impact
+            const bool zero_decay =
+                (cfg.rho_ow_step_q32 == 0ULL) || (exp_neg_q32(cfg.rho_ow_step_q32) == Q32_ONE);
+            if (zero_decay) {
+                i128 gt_prev = 0;
+                i128 gt_next = 0;
+                if (!signed_linear_ow_rne_u256(prev_qty_micro, sig_u, cfg.ow_lambda_trans_q32,
+                                               adv_u, gt_prev) ||
+                    !signed_linear_ow_rne_u256(next_qty_micro, sig_u, cfg.ow_lambda_trans_q32,
+                                               adv_u, gt_next)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+                i128 dt = 0;
+                int64_t dt_i64 = 0LL;
+                int64_t nt = 0LL;
+                if (!checked_sub_i128(gt_next, gt_prev, dt) || !narrow_i128_to_i64(dt, dt_i64) ||
+                    !checked_add_i64(ow_trans_q32, dt_i64, nt)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+                ow_trans_q32 = nt;
+                ow_trans_exec = static_cast<i128>(ow_trans_q32);
+            } else {
+                u128 u_fl = 0;
+                u128 rem_t = 0;
+                u128 den_t = 0;
+                if (!mul3_div_u256_q32(static_cast<uint64_t>(q_for_ow), sig_u,
+                                       cfg.ow_lambda_trans_q32, adv_u, u_fl, rem_t, den_t)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+                u128 u_cl = u_fl;
+                if (rem_t != 0) {
+                    if (u_cl == U128_MAX) {
+                        return V15_SIM_ARITH_OVERFLOW;
+                    }
+                    u_cl += u128{1};
+                }
+                if (u_cl > static_cast<u128>(I128_MAX)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+                const i128 s_cl = (desired > 0LL) ? static_cast<i128>(u_cl)
+                                                  : -static_cast<i128>(u_cl);
+                const i128 s_fl = (desired > 0LL) ? static_cast<i128>(u_fl)
+                                                  : -static_cast<i128>(u_fl);
+                if (!checked_add_i128(static_cast<i128>(ow_trans_q32), s_cl, ow_trans_exec)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+                i128 next_t = 0;
+                const bool same_dir =
+                    (ow_trans_q32 == 0LL) || ((ow_trans_q32 > 0LL) == (desired > 0LL));
+                if (same_dir) {
+                    if (!checked_add_i128(static_cast<i128>(ow_trans_q32), s_fl, next_t)) {
+                        return V15_SIM_ARITH_OVERFLOW;
+                    }
+                } else {
+                    const u128 abs_ot = static_cast<u128>(abs_i64_to_u64(ow_trans_q32));
+                    if (u_cl <= abs_ot) {
+                        if (!checked_add_i128(static_cast<i128>(ow_trans_q32), s_cl, next_t)) {
+                            return V15_SIM_ARITH_OVERFLOW;
+                        }
+                    } else {
+                        const u128 overshoot = (u_fl > abs_ot) ? (u_fl - abs_ot) : u128{0};
+                        if (overshoot > static_cast<u128>(I128_MAX)) {
+                            return V15_SIM_ARITH_OVERFLOW;
+                        }
+                        next_t = (desired > 0LL) ? static_cast<i128>(overshoot)
+                                                 : -static_cast<i128>(overshoot);
+                    }
+                }
+                int64_t nt = 0LL;
+                if (!narrow_i128_to_i64(next_t, nt)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+                ow_trans_q32 = nt;
+            }
+        }
+
+        i128 tot_ow = 0;
+        if (!checked_add_i128(ow_trans_exec, static_cast<i128>(ow_perm_q32), tot_ow)) {
+            return V15_SIM_ARITH_OVERFLOW;
+        }
+        i128 shift_prod = 0;
+        if (!checked_mul_i128(static_cast<i128>(bar.open_px_i64), tot_ow, shift_prod)) {
+            return V15_SIM_ARITH_OVERFLOW;
+        }
+        i128 shift_px = 0;
+        if (!adverse_shr32_i128(shift_prod, desired, shift_px)) {
+            return V15_SIM_ARITH_OVERFLOW;
+        }
+        i128 cand_px = 0;
+        if (!checked_add_i128(static_cast<i128>(bar.open_px_i64), shift_px, cand_px)) {
+            return V15_SIM_ARITH_OVERFLOW;
+        }
+        if (cand_px > static_cast<i128>(std::numeric_limits<int64_t>::max())) {
+            return V15_SIM_ARITH_OVERFLOW;
+        }
+        px_out = (cand_px > 1) ? static_cast<int64_t>(cand_px) : 1LL;
+        return V15_SIM_OK;
+    }
+
+    // Legacy mode 0 (V15_OW_IMPACT_LEGACY_SQRT): 100% frozen bit-exact baseline
     if (q_for_ow > 0LL && bar.adv_micro > 0LL && bar.sigma_q32 > 0LL) {
-        u128 sqrt_q32 = 0;
+        u128 impact_q32 = 0;
         const auto sst = isqrt_muldiv_u256(static_cast<u128>(q_for_ow), 64U,
-                                           static_cast<u128>(bar.adv_micro), false, sqrt_q32);
+                                           static_cast<u128>(bar.adv_micro), false, impact_q32);
         if (sst != V15_SIM_OK) {
             return sst;
         }
         u128 prod_sig = 0;
-        if (!checked_mul_u128(static_cast<u128>(bar.sigma_q32), sqrt_q32, prod_sig)) {
+        if (!checked_mul_u128(static_cast<u128>(bar.sigma_q32), impact_q32, prod_sig)) {
             return V15_SIM_ARITH_OVERFLOW;
         }
         const u128 d_raw = round_ties_even_shr_u128(prod_sig, 32U);
@@ -851,11 +988,12 @@ inline bool is_strictly_risk_reducing(int64_t q_old, int64_t delta) noexcept {
 }
 
 inline V15SimStatus simulate_fill_px_checked(const V15StepConfigV3 &cfg, const V15BarInputV3 &bar,
-                                             int64_t desired, int64_t &ow_trans_q32,
-                                             int64_t &ow_perm_q32, V15FlatBookL2 *bk_ptr,
-                                             bool bar_has_book_l2, bool cn_has_band,
-                                             int64_t cn_lower_px, int64_t cn_upper_px,
-                                             bool mutate_state, int64_t &exec_px_out) noexcept {
+                                             int64_t desired, int64_t prev_qty_micro,
+                                             int64_t &ow_trans_q32, int64_t &ow_perm_q32,
+                                             V15FlatBookL2 *bk_ptr, bool bar_has_book_l2,
+                                             bool cn_has_band, int64_t cn_lower_px,
+                                             int64_t cn_upper_px, bool mutate_state,
+                                             int64_t &exec_px_out) noexcept {
     int64_t local_ow_t = ow_trans_q32;
     int64_t local_ow_p = ow_perm_q32;
     V15FlatBookL2 local_bk{};
@@ -917,9 +1055,16 @@ inline V15SimStatus simulate_fill_px_checked(const V15StepConfigV3 &cfg, const V
         }
         q_for_ow = rem_q;
         if (rem_q > 0LL) {
+            int64_t ov_prev_qty = prev_qty_micro;
+            if (filled_from_book > 0LL) {
+                const int64_t signed_bk = (desired > 0LL) ? filled_from_book : -filled_from_book;
+                if (!checked_add_i64(prev_qty_micro, signed_bk, ov_prev_qty)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+            }
             int64_t ov_px = bar.open_px_i64;
-            const auto ow_st = apply_ow_impact_checked(cfg, bar, desired, rem_q, local_ow_t,
-                                                       local_ow_p, ov_px);
+            const auto ow_st = apply_ow_impact_checked(cfg, bar, desired, rem_q, ov_prev_qty,
+                                                       local_ow_t, local_ow_p, ov_px);
             if (ow_st != V15_SIM_OK) {
                 return ow_st;
             }
@@ -948,8 +1093,8 @@ inline V15SimStatus simulate_fill_px_checked(const V15StepConfigV3 &cfg, const V
             exec_px = (avg_px > 1) ? static_cast<int64_t>(avg_px) : 1LL;
         }
     } else {
-        const auto ow_st =
-            apply_ow_impact_checked(cfg, bar, desired, q_for_ow, local_ow_t, local_ow_p, exec_px);
+        const auto ow_st = apply_ow_impact_checked(cfg, bar, desired, q_for_ow, prev_qty_micro,
+                                                   local_ow_t, local_ow_p, exec_px);
         if (ow_st != V15_SIM_OK) {
             return ow_st;
         }
@@ -1359,24 +1504,31 @@ int32_t v15_step_world_v3_ex(const mars_titan::v15::V15StepConfigV3 *cfg,
         cfg->open_ts_ns < cfg->decision_ts_ns ||
         cfg->close_ts_ns < cfg->open_ts_ns || cfg->strict_depl_overflow > 1U ||
         cfg->enforce_margin_and_bankruptcy > 1U || cfg->margin_mode > V15_MARGIN_CRYPTO_PERP ||
-        cfg->max_leverage_x > 125U || prev_account->cfg_strict_depl_overflow > 1U ||
+        cfg->max_leverage_x > 125U || cfg->ow_impact_mode > V15_OW_IMPACT_LINEAR_GATHERAL ||
+        prev_account->cfg_strict_depl_overflow > 1U ||
         prev_account->has_committed_avail_ts > 1U ||
         prev_account->cfg_enforce_margin_and_bankruptcy > 1U ||
         prev_account->margin_mode > V15_MARGIN_CRYPTO_PERP ||
         prev_account->max_leverage_x > 125U || prev_account->is_bankrupt > 1U ||
-        prev_account->margin_call_active > 1U) {
+        prev_account->margin_call_active > 1U ||
+        prev_account->cfg_ow_impact_mode > V15_OW_IMPACT_LINEAR_GATHERAL) {
         return V15_SIM_INVALID_ARGUMENT;
     }
-    // Phase 1 Defect 3: Reject mid-episode mutation of committed margin configuration
+    // Phase 1 Defect 3 + P0-1: Reject mid-episode mutation of committed margin / OW impact config
     // while preserving zero-initialized cfg inheritance for unmodified v15_rollout_soa.cpp.
     if (prev_account->has_committed_avail_ts != 0U) {
         if ((cfg->enforce_margin_and_bankruptcy == 1U &&
              prev_account->cfg_enforce_margin_and_bankruptcy == 0U) ||
             (cfg->margin_mode != V15_MARGIN_AUTO &&
              cfg->margin_mode != prev_account->margin_mode) ||
-            (cfg->max_leverage_x != 0U && cfg->max_leverage_x != prev_account->max_leverage_x)) {
+            (cfg->max_leverage_x != 0U && cfg->max_leverage_x != prev_account->max_leverage_x) ||
+            (cfg->ow_impact_mode != prev_account->cfg_ow_impact_mode)) {
             return V15_SIM_INVALID_ARGUMENT;
         }
+    } else if (prev_account->cfg_ow_impact_mode != 0U &&
+               cfg->ow_impact_mode != prev_account->cfg_ow_impact_mode) {
+        // #345 Defect 2: Reject uncommitted initial_account mode conflict fail-closed on Step 0.
+        return V15_SIM_INVALID_ARGUMENT;
     }
     std::size_t na_bytes = 0;
     std::size_t tr_bytes = 0;
@@ -1423,6 +1575,9 @@ int32_t v15_step_world_v3_ex(const mars_titan::v15::V15StepConfigV3 *cfg,
         (cfg->margin_mode != 0U) ? cfg->margin_mode : prev_account->margin_mode;
     const uint8_t eff_max_lev =
         (cfg->max_leverage_x != 0U) ? cfg->max_leverage_x : prev_account->max_leverage_x;
+    const uint8_t eff_ow_impact_mode = cfg->ow_impact_mode;
+    V15StepConfigV3 eff_cfg = *cfg;
+    eff_cfg.ow_impact_mode = eff_ow_impact_mode;
 
     // Working buffers for atomic rollback semantics on any arithmetic/counter/overflow error.
     std::vector<V15AssetStateV3> work_assets(prev_assets, prev_assets + n_assets);
@@ -1604,10 +1759,16 @@ int32_t v15_step_world_v3_ex(const mars_titan::v15::V15StepConfigV3 *cfg,
                 asset.sellable_start_micro = asset.qty_micro;
             }
 
-            asset.ow_trans_q32 = decay_i64_with_exp_neg(asset.ow_trans_q32, cfg->rho_ow_step_q32);
+            asset.ow_trans_q32 =
+                (eff_ow_impact_mode == V15_OW_IMPACT_LINEAR_GATHERAL)
+                    ? decay_i64_trunc_with_exp_neg(asset.ow_trans_q32, cfg->rho_ow_step_q32)
+                    : decay_i64_with_exp_neg(asset.ow_trans_q32, cfg->rho_ow_step_q32);
             if (books != nullptr && bar_has_book_l2) {
                 auto &bk = work_books[i];
-                bk.ow_trans_q32 = decay_i64_with_exp_neg(bk.ow_trans_q32, cfg->rho_ow_step_q32);
+                bk.ow_trans_q32 =
+                    (eff_ow_impact_mode == V15_OW_IMPACT_LINEAR_GATHERAL)
+                        ? decay_i64_trunc_with_exp_neg(bk.ow_trans_q32, cfg->rho_ow_step_q32)
+                        : decay_i64_with_exp_neg(bk.ow_trans_q32, cfg->rho_ow_step_q32);
                 if (bar.open_px_i64 > 0LL) {
                     const auto pst = book_purge_crossed_overflow(bk, bar.open_px_i64, cfg->open_ts_ns);
                     if (pst != V15_SIM_OK) {
@@ -1829,8 +1990,8 @@ int32_t v15_step_world_v3_ex(const mars_titan::v15::V15StepConfigV3 *cfg,
                 int64_t exec_px = bar.open_px_i64;
                 V15FlatBookL2 *bk_ptr = (books != nullptr) ? &work_books[i] : nullptr;
                 const auto fst = simulate_fill_px_checked(
-                    *cfg, bar, desired, asset.ow_trans_q32, asset.ow_perm_q32, bk_ptr,
-                    bar_has_book_l2, cn_has_band, cn_lower_px, cn_upper_px, true, exec_px);
+                    eff_cfg, bar, desired, asset.qty_micro, asset.ow_trans_q32, asset.ow_perm_q32,
+                    bk_ptr, bar_has_book_l2, cn_has_band, cn_lower_px, cn_upper_px, true, exec_px);
                 if (fst != V15_SIM_OK) {
                     return fst;
                 }
@@ -2106,10 +2267,16 @@ int32_t v15_step_world_v3_ex(const mars_titan::v15::V15StepConfigV3 *cfg,
                 asset.sellable_start_micro = asset.qty_micro;
             }
 
-            asset.ow_trans_q32 = decay_i64_with_exp_neg(asset.ow_trans_q32, cfg->rho_ow_step_q32);
+            asset.ow_trans_q32 =
+                (eff_ow_impact_mode == V15_OW_IMPACT_LINEAR_GATHERAL)
+                    ? decay_i64_trunc_with_exp_neg(asset.ow_trans_q32, cfg->rho_ow_step_q32)
+                    : decay_i64_with_exp_neg(asset.ow_trans_q32, cfg->rho_ow_step_q32);
             if (books != nullptr && bh_l2) {
                 auto &bk = work_books[i];
-                bk.ow_trans_q32 = decay_i64_with_exp_neg(bk.ow_trans_q32, cfg->rho_ow_step_q32);
+                bk.ow_trans_q32 =
+                    (eff_ow_impact_mode == V15_OW_IMPACT_LINEAR_GATHERAL)
+                        ? decay_i64_trunc_with_exp_neg(bk.ow_trans_q32, cfg->rho_ow_step_q32)
+                        : decay_i64_with_exp_neg(bk.ow_trans_q32, cfg->rho_ow_step_q32);
                 if (bar.open_px_i64 > 0LL) {
                     const auto pst = book_purge_crossed_overflow(bk, bar.open_px_i64, cfg->open_ts_ns);
                     if (pst != V15_SIM_OK) {
@@ -2487,8 +2654,9 @@ int32_t v15_step_world_v3_ex(const mars_titan::v15::V15StepConfigV3 *cfg,
                         }
                         int64_t c_px = bar.open_px_i64;
                         const auto pst = simulate_fill_px_checked(
-                            *cfg, bar, cand_delta, asset.ow_trans_q32, asset.ow_perm_q32, bk_ptr,
-                            bh_l2, cn_has_band, cn_lower_px, cn_upper_px, false, c_px);
+                            eff_cfg, bar, cand_delta, asset.qty_micro, asset.ow_trans_q32,
+                            asset.ow_perm_q32, bk_ptr, bh_l2, cn_has_band, cn_lower_px,
+                            cn_upper_px, false, c_px);
                         if (pst != V15_SIM_OK) {
                             if (strict_ovf) {
                                 return pst;
@@ -2641,8 +2809,9 @@ int32_t v15_step_world_v3_ex(const mars_titan::v15::V15StepConfigV3 *cfg,
                     int64_t exec_px = bar.open_px_i64;
                     V15FlatBookL2 *bk_ptr = (books != nullptr) ? &work_books[i] : nullptr;
                     const auto fst = simulate_fill_px_checked(
-                        *cfg, bar, desired, asset.ow_trans_q32, asset.ow_perm_q32, bk_ptr, bh_l2,
-                        cn_has_band, cn_lower_px, cn_upper_px, true, exec_px);
+                        eff_cfg, bar, desired, asset.qty_micro, asset.ow_trans_q32,
+                        asset.ow_perm_q32, bk_ptr, bh_l2, cn_has_band, cn_lower_px, cn_upper_px,
+                        true, exec_px);
                     if (fst != V15_SIM_OK) {
                         return fst;
                     }
@@ -3266,7 +3435,7 @@ int32_t v15_step_world_v3_ex(const mars_titan::v15::V15StepConfigV3 *cfg,
         next_account->is_bankrupt = 0U;
         next_account->margin_call_active = 0U;
     }
-    next_account->reserved[0] = 0U;
+    next_account->cfg_ow_impact_mode = eff_ow_impact_mode;
     if (next_ext != nullptr) {
         next_ext->funding_pnl_femto = V15I128Wire::from_i128(funding_pnl_femto);
         next_ext->borrow_fees_femto = V15I128Wire::from_i128(borrow_fees_femto);
@@ -3341,6 +3510,9 @@ void v15_sha256_full_state_digest(uint32_t n_assets, const mars_titan::v15::V15A
             sha256_update_u8(h, account->max_leverage_x);
             sha256_update_u8(h, account->is_bankrupt);
             sha256_update_u8(h, account->margin_call_active);
+        }
+        if (account->cfg_ow_impact_mode != 0U) {
+            sha256_update_u8(h, account->cfg_ow_impact_mode);
         }
     }
     sha256_update_u8(h, books != nullptr ? 1U : 0U);

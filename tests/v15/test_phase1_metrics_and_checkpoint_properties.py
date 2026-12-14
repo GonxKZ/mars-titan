@@ -211,9 +211,9 @@ def test_metric01_cn_limit_lock_zero_forward_lookahead() -> None:
     bounds = [(0, n_a), (n_a, 2 * n_a)]
     aid = np.tile(np.arange(1, n_a + 1, dtype=np.int64), 2)
     day = np.repeat(np.array([19600, 19601], dtype=np.int64), n_a)
-    pred = np.concatenate(
-        [np.linspace(-1.0, 1.0, n_a), np.linspace(1.0, -1.0, n_a)]
-    ).astype(np.float64)
+    pred = np.concatenate([np.linspace(-1.0, 1.0, n_a), np.linspace(1.0, -1.0, n_a)]).astype(
+        np.float64
+    )
     vol = np.full(2 * n_a, 0.02, dtype=np.float64)
     adv = np.full(2 * n_a, 5e7, dtype=np.float64)
 
@@ -527,9 +527,9 @@ def test_cur07_granular_evaluator_dated_cn_stamp_duty_and_causal_lock() -> None:
     n_a = 6
     bounds = [(0, n_a), (n_a, 2 * n_a)]
     aid = np.tile(np.arange(1, n_a + 1, dtype=np.int64), 2)
-    pred = np.concatenate(
-        [np.linspace(-1.0, 1.0, n_a), np.linspace(1.0, -1.0, n_a)]
-    ).astype(np.float64)
+    pred = np.concatenate([np.linspace(-1.0, 1.0, n_a), np.linspace(1.0, -1.0, n_a)]).astype(
+        np.float64
+    )
     y = np.full(2 * n_a, 0.005, dtype=np.float64)
     vol = np.full(2 * n_a, 0.02, dtype=np.float64)
     adv = np.full(2 * n_a, 5e7, dtype=np.float64)
@@ -626,9 +626,7 @@ def test_e16_dsr_single_annualization_and_e03_zero_matched_rows_fail_closed(tmp_
     dsr_map = w11.compute_campaign_multiplicity_dsr(recs, npz_dir=tmp_path)
     sa = w11.extract_session_eval_series(tmp_path / "run_a.npz", market="US")["net_ret_1x"]
     sb = w11.extract_session_eval_series(tmp_path / "run_b.npz", market="US")["net_ret_1x"]
-    t_sh = [
-        float(np.mean(x) / np.std(x, ddof=1)) for x in (sa, sb)
-    ]
+    t_sh = [float(np.mean(x) / np.std(x, ddof=1)) for x in (sa, sb)]
     ref_dsr = deflated_sharpe_ratio(
         sa, n_trials=2, periods_per_year=252.0, trial_sharpes=t_sh, trial_sharpes_annualized=False
     )

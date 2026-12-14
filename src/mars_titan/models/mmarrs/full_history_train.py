@@ -741,9 +741,9 @@ def train_full_history_variation(
         norm_kind=str(norm_kind),
         **dims,
     )
-    base_model = build_family_model(
-        variation, market=market, family=family, **model_overrides
-    ).to(dev)
+    base_model = build_family_model(variation, market=market, family=family, **model_overrides).to(
+        dev
+    )
     audit = base_model.parameter_audit()
     resolved_family = str(
         audit.get("family")
@@ -906,8 +906,10 @@ def train_full_history_variation(
         OptimalFitController(fit_cfg or OptimalFitConfig()) if use_optimal_fit else None
     )
 
-    tel_dir = telemetry_dir if telemetry_dir is not None else (
-        Path(checkpoint_dir) / "telemetry" if checkpoint_dir is not None else None
+    tel_dir = (
+        telemetry_dir
+        if telemetry_dir is not None
+        else (Path(checkpoint_dir) / "telemetry" if checkpoint_dir is not None else None)
     )
     telemetry: ResearchTelemetryMonitor | None = None
     if tel_dir is not None:
@@ -954,9 +956,7 @@ def train_full_history_variation(
             ep_noise_std = (
                 curriculum.noise_std(ep) if curriculum is not None else float(input_noise_std)
             )
-            ep_mod_drop = (
-                float(mod_drop_prob) if mod_drop_prob > 0.0 else float(modality_dropout)
-            )
+            ep_mod_drop = float(mod_drop_prob) if mod_drop_prob > 0.0 else float(modality_dropout)
 
             # Placebo v05: permutación determinista cross-session del contexto de entrenamiento
             tr_placebo: list[torch.Tensor | None] | None = None
@@ -975,9 +975,7 @@ def train_full_history_variation(
                 if chunk_count == 0 and telemetry is not None:
                     telemetry.begin_step(global_step)
 
-                b_clean = (
-                    featurizer.featurize_batch(batch) if featurizer is not None else batch
-                )
+                b_clean = featurizer.featurize_batch(batch) if featurizer is not None else batch
                 if struct_aug is not None:
                     b_in = struct_aug(
                         b_clean,
@@ -1029,9 +1027,7 @@ def train_full_history_variation(
                             b_in["exposures"].float() if b_in.get("exposures") is not None else None
                         ),
                         energy_total=en_total,
-                        w_prev=(
-                            w_prev_aligned.float() if w_prev_aligned is not None else None
-                        ),
+                        w_prev=(w_prev_aligned.float() if w_prev_aligned is not None else None),
                         horizon_mask=b_in["horizon_mask"].float(),
                         liquidity_weights=liq_w,
                         aux_losses=aux if aux else None,
@@ -1049,9 +1045,7 @@ def train_full_history_variation(
                 if isinstance(rho_t, torch.Tensor):
                     rho_f = rho_t.detach().float().reshape(())
                     rho_fin = torch.isfinite(rho_f)
-                    ep_ic_sum_t = ep_ic_sum_t + torch.where(
-                        rho_fin, rho_f, torch.zeros_like(rho_f)
-                    )
+                    ep_ic_sum_t = ep_ic_sum_t + torch.where(rho_fin, rho_f, torch.zeros_like(rho_f))
                     ep_ic_cnt_t = ep_ic_cnt_t + rho_fin.to(dtype=torch.float32)
                 last_out = out
                 last_ld = ld
@@ -1063,9 +1057,7 @@ def train_full_history_variation(
                     if not isinstance(cur_u_src, torch.Tensor):
                         cur_u_src = out.get("alpha")
                     prev_alpha_u = (
-                        cur_u_src.detach().float()
-                        if isinstance(cur_u_src, torch.Tensor)
-                        else None
+                        cur_u_src.detach().float() if isinstance(cur_u_src, torch.Tensor) else None
                     )
                     prev_alpha_ids = cur_ids.detach() if cur_ids is not None else None
 
@@ -1405,9 +1397,7 @@ def train_multiseed_rank_ensemble(
 
     assert y_ref is not None
     ens_pred = rank_ensemble_predictions(seed_preds, bounds=bounds_ref, method="rank_zscore")
-    ens_summary = evaluate_rank_ensemble(
-        seed_preds, y_ref, bounds=bounds_ref, method="rank_zscore"
-    )
+    ens_summary = evaluate_rank_ensemble(seed_preds, y_ref, bounds=bounds_ref, method="rank_zscore")
     ens_val_report = evaluate_granular_six_dimensions(
         y=y_ref,
         pred=ens_pred.astype(np.float64),

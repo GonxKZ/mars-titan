@@ -128,6 +128,10 @@ V15_MARGIN_REG_T: int = 2
 V15_MARGIN_PORTFOLIO: int = 3
 V15_MARGIN_CRYPTO_PERP: int = 4
 
+# Versioned Obizhaeva-Wang impact kernel modes (mirror of C++20 V15OwImpactMode)
+V15_OW_IMPACT_LEGACY_SQRT: int = 0
+V15_OW_IMPACT_LINEAR_GATHERAL: int = 1
+
 DEFAULT_MARGIN_DEBIT_DAILY_PPB: int = 150_000
 CRYPTO_LIQ_FEE_PPB: int = 5_000_000
 
@@ -609,6 +613,81 @@ def decay_i64_with_exp_neg(val: int, x_q32: int) -> int:
     if scaled >= (I64_MAX + 1):
         return I64_MIN
     return -scaled
+
+
+def decay_i64_trunc_with_exp_neg(val: int, x_q32: int) -> int:
+    """Conservative toward-zero (truncating) decay for Gatheral mode-1 transient impact."""
+    if val == 0 or x_q32 == 0:
+        return val
+    mult = exp_neg_q32_py(x_q32)
+    if mult == Q32_ONE:
+        return val
+    if mult == 0:
+        return 0
+    neg = val < 0
+    scaled = (abs(val) * mult) >> 32
+    return -scaled if neg else scaled
+
+
+def _mul3_div_u256_q32_py(a: int, b: int, c: int, adv_micro: int) -> tuple[bool, int, int, int]:
+    if adv_micro == 0:
+        return False, 0, 0, 0
+    den = adv_micro << 32
+    if a == 0 or b == 0 or c == 0:
+        return True, 0, 0, den
+    q_fl, rem = divmod(a * b * c, den)
+    if q_fl > U128_MAX:
+        return False, 0, 0, 0
+    return True, q_fl, rem, den
+
+
+def _signed_linear_ow_rne_u256_py(
+    signed_qty: int, sigma_q32: int, lam_q32: int, adv_micro: int
+) -> tuple[bool, int]:
+    if signed_qty == 0 or sigma_q32 == 0 or lam_q32 == 0 or adv_micro == 0:
+        return True, 0
+    ok, q_mag, rem, den = _mul3_div_u256_q32_py(abs(signed_qty), sigma_q32, lam_q32, adv_micro)
+    if not ok:
+        return False, 0
+    diff = den - rem
+    if rem > diff or (rem == diff and (q_mag & 1) != 0):
+        if q_mag == U128_MAX:
+            return False, 0
+        q_mag += 1
+    if signed_qty > 0:
+        if q_mag > I128_MAX:
+            return False, 0
+        return True, q_mag
+    neg_lim = I128_MAX + 1
+    if q_mag > neg_lim:
+        return False, 0
+    return True, (I128_MIN if q_mag == neg_lim else -q_mag)
+
+
+def _adverse_shr32_i128_py(prod: int, desired: int) -> tuple[bool, int]:
+    if desired == 0:
+        return True, round_ties_even_shr_i128(prod, 32)
+    mask32 = (1 << 32) - 1
+    neg = prod < 0
+    mag = abs(prod)
+    q = mag >> 32
+    rem = mag & mask32
+    if desired > 0:
+        if not neg:
+            if rem != 0:
+                q += 1
+            if q > I128_MAX:
+                return False, 0
+            return True, q
+        return True, -q
+    if not neg:
+        return True, q
+    if rem != 0:
+        q += 1
+    neg_lim = I128_MAX + 1
+    if q > neg_lim:
+        return False, 0
+    return True, (I128_MIN if q == neg_lim else -q)
 
 
 @dataclass
@@ -1216,6 +1295,7 @@ class AccountStateV3Py:
     max_leverage_x: int = 0
     is_bankrupt: int = 0
     margin_call_active: int = 0
+    cfg_ow_impact_mode: int = V15_OW_IMPACT_LEGACY_SQRT
     funding_pnl_femto: int = 0
     borrow_fees_femto: int = 0
     margin_interest_femto: int = 0
@@ -1245,6 +1325,7 @@ class AccountStateV3Py:
             max_leverage_x=self.max_leverage_x,
             is_bankrupt=self.is_bankrupt,
             margin_call_active=self.margin_call_active,
+            cfg_ow_impact_mode=self.cfg_ow_impact_mode,
             funding_pnl_femto=self.funding_pnl_femto,
             borrow_fees_femto=self.borrow_fees_femto,
             margin_interest_femto=self.margin_interest_femto,
@@ -1279,6 +1360,7 @@ class StepConfigV3Py:
     enforce_margin_and_bankruptcy: int = 0
     margin_mode: int = 0
     max_leverage_x: int = 0
+    ow_impact_mode: int = V15_OW_IMPACT_LEGACY_SQRT
 
 
 WorldConfigV3Py = StepConfigV3Py
@@ -1384,14 +1466,118 @@ def _apply_ow_impact_checked_py(
     bar: BarInputV3Py,
     desired: int,
     q_for_ow: int,
+    prev_qty_micro: int,
     ow_trans_q32: int,
     ow_perm_q32: int,
 ) -> tuple[int, int, int, int]:
+    if cfg.ow_impact_mode == V15_OW_IMPACT_LINEAR_GATHERAL:
+        ow_trans_exec = ow_trans_q32
+        if q_for_ow > 0 and bar.adv_micro > 0 and bar.sigma_q32 > 0:
+            signed_q = q_for_ow if desired > 0 else -q_for_ow
+            ok_nq, next_qty_micro = checked_add_i64(prev_qty_micro, signed_q)
+            if not ok_nq:
+                return V15_SIM_ARITH_OVERFLOW, ow_trans_q32, ow_perm_q32, 0
+
+            # 1) Permanent impact: exact position-anchored monotone potential difference
+            ok_p0, gp_prev = _signed_linear_ow_rne_u256_py(
+                prev_qty_micro, bar.sigma_q32, cfg.ow_lambda_perm_q32, bar.adv_micro
+            )
+            ok_p1, gp_next = _signed_linear_ow_rne_u256_py(
+                next_qty_micro, bar.sigma_q32, cfg.ow_lambda_perm_q32, bar.adv_micro
+            )
+            if not (ok_p0 and ok_p1):
+                return V15_SIM_ARITH_OVERFLOW, ow_trans_q32, ow_perm_q32, 0
+            ok_dp, dp = checked_sub_i128(gp_next, gp_prev)
+            if not ok_dp:
+                return V15_SIM_ARITH_OVERFLOW, ow_trans_q32, ow_perm_q32, 0
+            ok_np2, dp_i64 = narrow_i128_to_i64(dp)
+            if not ok_np2:
+                return V15_SIM_ARITH_OVERFLOW, ow_trans_q32, ow_perm_q32, 0
+            ok_padd, np_val = checked_add_i64(ow_perm_q32, dp_i64)
+            if not ok_padd:
+                return V15_SIM_ARITH_OVERFLOW, ow_trans_q32, ow_perm_q32, 0
+            ow_perm_q32 = np_val
+
+            # 2) Transient impact
+            zero_decay = (cfg.rho_ow_step_q32 == 0) or (
+                exp_neg_q32_py(cfg.rho_ow_step_q32) == Q32_ONE
+            )
+            if zero_decay:
+                ok_t0, gt_prev = _signed_linear_ow_rne_u256_py(
+                    prev_qty_micro, bar.sigma_q32, cfg.ow_lambda_trans_q32, bar.adv_micro
+                )
+                ok_t1, gt_next = _signed_linear_ow_rne_u256_py(
+                    next_qty_micro, bar.sigma_q32, cfg.ow_lambda_trans_q32, bar.adv_micro
+                )
+                if not (ok_t0 and ok_t1):
+                    return V15_SIM_ARITH_OVERFLOW, ow_trans_q32, ow_perm_q32, 0
+                ok_dt, dt = checked_sub_i128(gt_next, gt_prev)
+                if not ok_dt:
+                    return V15_SIM_ARITH_OVERFLOW, ow_trans_q32, ow_perm_q32, 0
+                ok_nt2, dt_i64 = narrow_i128_to_i64(dt)
+                if not ok_nt2:
+                    return V15_SIM_ARITH_OVERFLOW, ow_trans_q32, ow_perm_q32, 0
+                ok_tadd, nt_val = checked_add_i64(ow_trans_q32, dt_i64)
+                if not ok_tadd:
+                    return V15_SIM_ARITH_OVERFLOW, ow_trans_q32, ow_perm_q32, 0
+                ow_trans_q32 = nt_val
+                ow_trans_exec = ow_trans_q32
+            else:
+                ok_m3, u_fl, rem_t, _ = _mul3_div_u256_q32_py(
+                    q_for_ow, bar.sigma_q32, cfg.ow_lambda_trans_q32, bar.adv_micro
+                )
+                if not ok_m3:
+                    return V15_SIM_ARITH_OVERFLOW, ow_trans_q32, ow_perm_q32, 0
+                u_cl = u_fl + (1 if rem_t != 0 else 0)
+                if u_cl > I128_MAX:
+                    return V15_SIM_ARITH_OVERFLOW, ow_trans_q32, ow_perm_q32, 0
+                s_cl = u_cl if desired > 0 else -u_cl
+                s_fl = u_fl if desired > 0 else -u_fl
+                ok_te, ow_trans_exec = checked_add_i128(ow_trans_q32, s_cl)
+                if not ok_te:
+                    return V15_SIM_ARITH_OVERFLOW, ow_trans_q32, ow_perm_q32, 0
+                same_dir = (ow_trans_q32 == 0) or ((ow_trans_q32 > 0) == (desired > 0))
+                if same_dir:
+                    ok_nt, next_t = checked_add_i128(ow_trans_q32, s_fl)
+                    if not ok_nt:
+                        return V15_SIM_ARITH_OVERFLOW, ow_trans_q32, ow_perm_q32, 0
+                else:
+                    abs_ot = abs(ow_trans_q32)
+                    if u_cl <= abs_ot:
+                        ok_nt, next_t = checked_add_i128(ow_trans_q32, s_cl)
+                        if not ok_nt:
+                            return V15_SIM_ARITH_OVERFLOW, ow_trans_q32, ow_perm_q32, 0
+                    else:
+                        overshoot = u_fl - abs_ot if u_fl > abs_ot else 0
+                        if overshoot > I128_MAX:
+                            return V15_SIM_ARITH_OVERFLOW, ow_trans_q32, ow_perm_q32, 0
+                        next_t = overshoot if desired > 0 else -overshoot
+                ok_ntn, nt_i64 = narrow_i128_to_i64(next_t)
+                if not ok_ntn:
+                    return V15_SIM_ARITH_OVERFLOW, ow_trans_q32, ow_perm_q32, 0
+                ow_trans_q32 = nt_i64
+
+        ok_tot, tot_ow = checked_add_i128(ow_trans_exec, ow_perm_q32)
+        if not ok_tot:
+            return V15_SIM_ARITH_OVERFLOW, ow_trans_q32, ow_perm_q32, 0
+        ok_sh, shift_prod = checked_mul_i128(bar.open_px_i64, tot_ow)
+        if not ok_sh:
+            return V15_SIM_ARITH_OVERFLOW, ow_trans_q32, ow_perm_q32, 0
+        ok_sp, shift_px = _adverse_shr32_i128_py(shift_prod, desired)
+        if not ok_sp:
+            return V15_SIM_ARITH_OVERFLOW, ow_trans_q32, ow_perm_q32, 0
+        ok_cp, cand_px = checked_add_i128(bar.open_px_i64, shift_px)
+        if not ok_cp or cand_px > I64_MAX:
+            return V15_SIM_ARITH_OVERFLOW, ow_trans_q32, ow_perm_q32, 0
+        px_out = cand_px if cand_px > 1 else 1
+        return V15_SIM_OK, ow_trans_q32, ow_perm_q32, px_out
+
+    # Legacy mode 0 (V15_OW_IMPACT_LEGACY_SQRT): 100% frozen bit-exact baseline
     if q_for_ow > 0 and bar.adv_micro > 0 and bar.sigma_q32 > 0:
-        sst, sqrt_q32 = isqrt_muldiv_u256_py(q_for_ow, 64, bar.adv_micro, round_nearest=False)
+        sst, impact_q32 = isqrt_muldiv_u256_py(q_for_ow, 64, bar.adv_micro, round_nearest=False)
         if sst != V15_SIM_OK:
             return sst, ow_trans_q32, ow_perm_q32, 0
-        ok_sig, prod_sig = checked_mul_u128(bar.sigma_q32, sqrt_q32)
+        ok_sig, prod_sig = checked_mul_u128(bar.sigma_q32, impact_q32)
         if not ok_sig:
             return V15_SIM_ARITH_OVERFLOW, ow_trans_q32, ow_perm_q32, 0
         d_raw = round_ties_even_shr_u128(prod_sig, 32)
@@ -1521,6 +1707,8 @@ def _validate_step_wire_ranges(
             return V15_SIM_INVALID_ARGUMENT
         if _check_u8(cfg.max_leverage_x, "cfg.max_leverage_x") > 125:
             return V15_SIM_INVALID_ARGUMENT
+        if _check_u8(cfg.ow_impact_mode, "cfg.ow_impact_mode") > V15_OW_IMPACT_LINEAR_GATHERAL:
+            return V15_SIM_INVALID_ARGUMENT
         _check_u8_flag(prev_account.has_committed_avail_ts, "acc.has_committed_avail_ts")
         _check_u8_flag(prev_account.cfg_strict_depl_overflow, "acc.cfg_strict_depl_overflow")
         _check_u8_flag(
@@ -1533,6 +1721,11 @@ def _validate_step_wire_ranges(
             return V15_SIM_INVALID_ARGUMENT
         _check_u8_flag(prev_account.is_bankrupt, "acc.is_bankrupt")
         _check_u8_flag(prev_account.margin_call_active, "acc.margin_call_active")
+        if (
+            _check_u8(prev_account.cfg_ow_impact_mode, "acc.cfg_ow_impact_mode")
+            > V15_OW_IMPACT_LINEAR_GATHERAL
+        ):
+            return V15_SIM_INVALID_ARGUMENT
     except (ValueError, OverflowError):
         return V15_SIM_INVALID_ARGUMENT
 
@@ -2099,6 +2292,7 @@ def _simulate_fill_px_py(
     cfg: StepConfigV3Py,
     bar: BarInputV3Py,
     desired: int,
+    prev_qty_micro: int,
     ow_trans_q32: int,
     ow_perm_q32: int,
     bk_obj: FlatBookL2Py | None,
@@ -2169,8 +2363,14 @@ def _simulate_fill_px_py(
 
         q_for_ow = rem_q
         if rem_q > 0:
+            ov_prev_qty = prev_qty_micro
+            if filled_from_book > 0:
+                signed_bk = filled_from_book if desired > 0 else -filled_from_book
+                ok_ovq, ov_prev_qty = checked_add_i64(prev_qty_micro, signed_bk)
+                if not ok_ovq:
+                    return V15_SIM_ARITH_OVERFLOW, 0, ow_trans_q32, ow_perm_q32
             ow_st, local_ow_t, local_ow_p, ov_px = _apply_ow_impact_checked_py(
-                cfg, bar, desired, rem_q, local_ow_t, local_ow_p
+                cfg, bar, desired, rem_q, ov_prev_qty, local_ow_t, local_ow_p
             )
             if ow_st != V15_SIM_OK:
                 return ow_st, 0, ow_trans_q32, ow_perm_q32
@@ -2192,7 +2392,7 @@ def _simulate_fill_px_py(
             exec_px = avg_px if avg_px > 1 else 1
     else:
         ow_st, local_ow_t, local_ow_p, exec_px = _apply_ow_impact_checked_py(
-            cfg, bar, desired, q_for_ow, local_ow_t, local_ow_p
+            cfg, bar, desired, q_for_ow, prev_qty_micro, local_ow_t, local_ow_p
         )
         if ow_st != V15_SIM_OK:
             return ow_st, 0, ow_trans_q32, ow_perm_q32
@@ -2205,7 +2405,6 @@ def _simulate_fill_px_py(
     if mutate_state:
         return V15_SIM_OK, exec_px, local_ow_t, local_ow_p
     return V15_SIM_OK, exec_px, ow_trans_q32, ow_perm_q32
-
 
 
 def _eval_buying_power_cand_py(
@@ -2239,6 +2438,7 @@ def _eval_buying_power_cand_py(
         cfg,
         bar,
         cand_delta,
+        asset.qty_micro,
         asset.ow_trans_q32,
         asset.ow_perm_q32,
         bk_obj,
@@ -2375,7 +2575,6 @@ def _apply_forced_close_trade_py(
     trade.notional_femto = next_not
     trade.reason = liq_reason
     return V15_SIM_OK, cash_femto, fees_femto, turnover_femto, mtm_femto
-
 
 
 def _exit_fee_ppb_for_asset_py(asset: AssetStateV3Py, bar: BarInputV3Py) -> tuple[bool, int]:
@@ -2563,6 +2762,7 @@ def step_world_v3_py(
             )
             or (cfg.margin_mode != V15_MARGIN_AUTO and cfg.margin_mode != prev_account.margin_mode)
             or (cfg.max_leverage_x != 0 and cfg.max_leverage_x != prev_account.max_leverage_x)
+            or (cfg.ow_impact_mode != prev_account.cfg_ow_impact_mode)
         ):
             return (
                 V15_SIM_INVALID_ARGUMENT,
@@ -2570,12 +2770,25 @@ def step_world_v3_py(
                 prev_account.clone(),
                 [],
             )
+    elif (
+        prev_account.cfg_ow_impact_mode != 0
+        and cfg.ow_impact_mode != prev_account.cfg_ow_impact_mode
+    ):
+        # #345 Defect 2: Reject uncommitted initial_account mode conflict fail-closed on Step 0.
+        return (
+            V15_SIM_INVALID_ARGUMENT,
+            [a._rollback_copy() for a in prev_assets],
+            prev_account.clone(),
+            [],
+        )
 
     strict_mode = (cfg.enforce_margin_and_bankruptcy != 0) or (
         prev_account.cfg_enforce_margin_and_bankruptcy != 0
     )
     eff_margin_mode = cfg.margin_mode if cfg.margin_mode != 0 else prev_account.margin_mode
     eff_max_lev = cfg.max_leverage_x if cfg.max_leverage_x != 0 else prev_account.max_leverage_x
+    eff_ow_impact_mode = cfg.ow_impact_mode
+    eff_cfg = cfg
 
     work_assets = [a.clone() for a in prev_assets]
     work_trades = [TradeOutputV3Py() for _ in range(n_assets)]
@@ -2724,10 +2937,18 @@ def step_world_v3_py(
             else:
                 asset.sellable_start_micro = asset.qty_micro
 
-            asset.ow_trans_q32 = decay_i64_with_exp_neg(asset.ow_trans_q32, cfg.rho_ow_step_q32)
+            asset.ow_trans_q32 = (
+                decay_i64_trunc_with_exp_neg(asset.ow_trans_q32, cfg.rho_ow_step_q32)
+                if eff_ow_impact_mode == V15_OW_IMPACT_LINEAR_GATHERAL
+                else decay_i64_with_exp_neg(asset.ow_trans_q32, cfg.rho_ow_step_q32)
+            )
             if work_books is not None and bar_has_book_l2:
                 bk = work_books[i]
-                bk.ow_trans_q32 = decay_i64_with_exp_neg(bk.ow_trans_q32, cfg.rho_ow_step_q32)
+                bk.ow_trans_q32 = (
+                    decay_i64_trunc_with_exp_neg(bk.ow_trans_q32, cfg.rho_ow_step_q32)
+                    if eff_ow_impact_mode == V15_OW_IMPACT_LINEAR_GATHERAL
+                    else decay_i64_with_exp_neg(bk.ow_trans_q32, cfg.rho_ow_step_q32)
+                )
                 if bar.open_px_i64 > 0:
                     pst = book_purge_crossed_overflow_py(bk, bar.open_px_i64, cfg.open_ts_ns)
                     if pst != V15_SIM_OK:
@@ -2921,9 +3142,10 @@ def step_world_v3_py(
             if desired != 0:
                 bk_obj = work_books[i] if work_books is not None else None
                 fst, exec_px, asset.ow_trans_q32, asset.ow_perm_q32 = _simulate_fill_px_py(
-                    cfg,
+                    eff_cfg,
                     bar,
                     desired,
+                    asset.qty_micro,
                     asset.ow_trans_q32,
                     asset.ow_perm_q32,
                     bk_obj,
@@ -3154,10 +3376,18 @@ def step_world_v3_py(
             else:
                 asset.sellable_start_micro = asset.qty_micro
 
-            asset.ow_trans_q32 = decay_i64_with_exp_neg(asset.ow_trans_q32, cfg.rho_ow_step_q32)
+            asset.ow_trans_q32 = (
+                decay_i64_trunc_with_exp_neg(asset.ow_trans_q32, cfg.rho_ow_step_q32)
+                if eff_ow_impact_mode == V15_OW_IMPACT_LINEAR_GATHERAL
+                else decay_i64_with_exp_neg(asset.ow_trans_q32, cfg.rho_ow_step_q32)
+            )
             if work_books is not None and bh_l2:
                 bk = work_books[i]
-                bk.ow_trans_q32 = decay_i64_with_exp_neg(bk.ow_trans_q32, cfg.rho_ow_step_q32)
+                bk.ow_trans_q32 = (
+                    decay_i64_trunc_with_exp_neg(bk.ow_trans_q32, cfg.rho_ow_step_q32)
+                    if eff_ow_impact_mode == V15_OW_IMPACT_LINEAR_GATHERAL
+                    else decay_i64_with_exp_neg(bk.ow_trans_q32, cfg.rho_ow_step_q32)
+                )
                 if bar.open_px_i64 > 0:
                     pst = book_purge_crossed_overflow_py(bk, bar.open_px_i64, cfg.open_ts_ns)
                     if pst != V15_SIM_OK:
@@ -3269,9 +3499,7 @@ def step_world_v3_py(
                 if pre_mark_v[i] <= 0:
                     all_held_pre_valued = False
                     break
-                ok_pm, pre_mtm = checked_add_i128(
-                    pre_mtm, work_assets[i].qty_micro * pre_mark_v[i]
-                )
+                ok_pm, pre_mtm = checked_add_i128(pre_mtm, work_assets[i].qty_micro * pre_mark_v[i])
                 if not ok_pm:
                     return rollback(V15_SIM_ARITH_OVERFLOW)
         ok_pe1, pre_equity = checked_add_i128(cash_femto, receivable_femto)
@@ -3492,7 +3720,7 @@ def step_world_v3_py(
                     bk_obj = work_books[i] if work_books is not None else None
 
                     bp_ctx = (
-                        cfg,
+                        eff_cfg,
                         asset,
                         bar,
                         bk_obj,
@@ -3564,9 +3792,10 @@ def step_world_v3_py(
                 if desired != 0:
                     bk_obj = work_books[i] if work_books is not None else None
                     fst, exec_px, asset.ow_trans_q32, asset.ow_perm_q32 = _simulate_fill_px_py(
-                        cfg,
+                        eff_cfg,
                         bar,
                         desired,
+                        asset.qty_micro,
                         asset.ow_trans_q32,
                         asset.ow_perm_q32,
                         bk_obj,
@@ -4114,6 +4343,7 @@ def step_world_v3_py(
         max_leverage_x=eff_max_lev if strict_mode else 0,
         is_bankrupt=is_bankrupt if strict_mode else 0,
         margin_call_active=margin_call_active if strict_mode else 0,
+        cfg_ow_impact_mode=eff_ow_impact_mode,
         funding_pnl_femto=funding_pnl_femto,
         borrow_fees_femto=borrow_fees_femto,
         margin_interest_femto=margin_interest_femto,
@@ -4121,6 +4351,7 @@ def step_world_v3_py(
         realized_ruin_writeoff_femto=ruin_writeoff_femto,
     )
     return V15_SIM_OK, work_assets, next_acc, work_trades
+
 
 def sha256_state_digest_py(
     assets: Sequence[AssetStateV3Py],
@@ -4176,6 +4407,13 @@ def sha256_state_digest_py(
                 _check_u8(account.max_leverage_x, "acc.max_leverage_x"),
                 _check_u8_flag(account.is_bankrupt, "acc.is_bankrupt"),
                 _check_u8_flag(account.margin_call_active, "acc.margin_call_active"),
+            )
+        )
+    if account.cfg_ow_impact_mode != 0:
+        h.update(
+            struct.pack(
+                "<B",
+                _check_u8(account.cfg_ow_impact_mode, "acc.cfg_ow_impact_mode"),
             )
         )
     h.update(struct.pack("<B", 1 if books is not None else 0))
@@ -4468,7 +4706,7 @@ class CTypesAccountStateV3(ct.Structure):
         ("max_leverage_x", ct.c_uint8),
         ("is_bankrupt", ct.c_uint8),
         ("margin_call_active", ct.c_uint8),
-        ("reserved", ct.c_uint8 * 1),
+        ("cfg_ow_impact_mode", ct.c_uint8),
     ]
 
 
@@ -4510,7 +4748,8 @@ class CTypesStepConfigV3(ct.Structure):
         ("enforce_margin_and_bankruptcy", ct.c_uint8),
         ("margin_mode", ct.c_uint8),
         ("max_leverage_x", ct.c_uint8),
-        ("reserved", ct.c_uint8 * 4),
+        ("ow_impact_mode", ct.c_uint8),
+        ("reserved", ct.c_uint8 * 3),
     ]
 
 
@@ -4842,6 +5081,7 @@ def _py_account_to_ct(acc: AccountStateV3Py) -> CTypesAccountStateV3:
         max_leverage_x=_check_u8(acc.max_leverage_x, "acc.max_leverage_x"),
         is_bankrupt=_check_u8_flag(acc.is_bankrupt, "acc.is_bankrupt"),
         margin_call_active=_check_u8_flag(acc.margin_call_active, "acc.margin_call_active"),
+        cfg_ow_impact_mode=_check_u8(acc.cfg_ow_impact_mode, "acc.cfg_ow_impact_mode"),
     )
 
 
@@ -4880,6 +5120,7 @@ def _ct_account_to_py(
         max_leverage_x=int(acc.max_leverage_x),
         is_bankrupt=int(acc.is_bankrupt),
         margin_call_active=int(acc.margin_call_active),
+        cfg_ow_impact_mode=int(acc.cfg_ow_impact_mode),
         funding_pnl_femto=ext.funding_pnl_femto.to_int() if ext is not None else 0,
         borrow_fees_femto=ext.borrow_fees_femto.to_int() if ext is not None else 0,
         margin_interest_femto=ext.margin_interest_femto.to_int() if ext is not None else 0,
@@ -5416,6 +5657,7 @@ class V15NativeWorldSimBridge:
             ),
             margin_mode=_check_u8(cfg.margin_mode, "cfg.margin_mode"),
             max_leverage_x=_check_u8(cfg.max_leverage_x, "cfg.max_leverage_x"),
+            ow_impact_mode=_check_u8(cfg.ow_impact_mode, "cfg.ow_impact_mode"),
         )
         c_prev = (CTypesAssetStateV3 * n)(*(_py_asset_to_ct(a) for a in prev_assets))
         c_bars = (CTypesBarInputV3 * n)(*(_py_bar_to_ct(b) for b in bars))

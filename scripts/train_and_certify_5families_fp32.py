@@ -8759,9 +8759,7 @@ def run_super_champion_trial(
                     tv_row_b = tv_row_b & (raw_hm[:, 0].to(device=y_in.device) > 0.5)
                 tv_in = b_in.get("target_valid_mask")
                 if isinstance(tv_in, torch.Tensor) and int(tv_in.numel()) == int(y_in.shape[0]):
-                    tv_row_b = tv_row_b & tv_in.to(
-                        device=y_in.device, dtype=torch.bool
-                    ).reshape(-1)
+                    tv_row_b = tv_row_b & tv_in.to(device=y_in.device, dtype=torch.bool).reshape(-1)
                 b_in["_loss_tv_row"] = tv_row_b
                 b_in["horizon_mask"] = _build_causal_decision_horizon_mask(
                     b_in, n_horizons=6, device=y_in.device, dtype=torch.float32
@@ -10107,9 +10105,7 @@ def _split_cal_disjoint_stage2_vs_rl(
             ev_min_day is None
             or (sess_mat_days[i] < ev_min_day and sess_days[i] + eff_purge < ev_min_day)
         )
-        and (
-            ev_min_dec_ns is None or sess_mat_ns is None or sess_mat_ns[i] < ev_min_dec_ns
-        )
+        and (ev_min_dec_ns is None or sess_mat_ns is None or sess_mat_ns[i] < ev_min_dec_ns)
     ]
     if not s2_idx:
         raise ValueError(
@@ -10118,23 +10114,17 @@ def _split_cal_disjoint_stage2_vs_rl(
         )
     s2_max_day = max(sess_days[i] for i in s2_idx)
     s2_max_mat = max(sess_mat_days[i] for i in s2_idx)
-    s2_max_mat_ns = (
-        max(sess_mat_ns[i] for i in s2_idx) if sess_mat_ns is not None else None
-    )
+    s2_max_mat_ns = max(sess_mat_ns[i] for i in s2_idx) if sess_mat_ns is not None else None
     rl_idx = [
         i
         for i in range(mid, len(bounds))
         if sess_days[i] > max(s2_max_day + eff_purge, s2_max_mat)
-        and (
-            s2_max_mat_ns is None or sess_dec_ns is None or sess_dec_ns[i] > s2_max_mat_ns
-        )
+        and (s2_max_mat_ns is None or sess_dec_ns is None or sess_dec_ns[i] > s2_max_mat_ns)
         and (
             ev_min_day is None
             or (sess_mat_days[i] < ev_min_day and sess_days[i] + eff_purge < ev_min_day)
         )
-        and (
-            ev_min_dec_ns is None or sess_mat_ns is None or sess_mat_ns[i] < ev_min_dec_ns
-        )
+        and (ev_min_dec_ns is None or sess_mat_ns is None or sess_mat_ns[i] < ev_min_dec_ns)
     ]
     if not rl_idx:
         raise ValueError(
@@ -10154,8 +10144,7 @@ def _split_cal_disjoint_stage2_vs_rl(
     ) -> dict[str, np.ndarray]:
         n_rows_cal = int(np.asarray(arr_map["cal_pred"]).shape[0])
         b_all = [
-            tuple(int(x) for x in row)
-            for row in np.asarray(arr_map["cal_bounds"], dtype=np.int64)
+            tuple(int(x) for x in row) for row in np.asarray(arr_map["cal_bounds"], dtype=np.int64)
         ]
         row_parts: list[np.ndarray] = []
         new_bounds: list[tuple[int, int]] = []

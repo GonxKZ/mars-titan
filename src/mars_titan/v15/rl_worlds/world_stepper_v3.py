@@ -36,6 +36,8 @@ from .exact_math_py import (
     QTY_MICRO_SCALE,
     V15_MARGIN_AUTO,
     V15_MARGIN_CRYPTO_PERP,
+    V15_OW_IMPACT_LEGACY_SQRT,
+    V15_OW_IMPACT_LINEAR_GATHERAL,
     V15_SIM_OK,
     AccountStateV3Py,
     AssetStateV3Py,
@@ -139,6 +141,7 @@ class WorldStepperConfig:
     enforce_margin_and_bankruptcy: bool = True
     margin_mode: int = V15_MARGIN_AUTO
     max_leverage_x: int = 0
+    ow_impact_mode: int = V15_OW_IMPACT_LEGACY_SQRT
     verify_double_entry: bool = False
 
 
@@ -266,10 +269,14 @@ class WorldStepperV3:
             ml = _require_strict_int(config.max_leverage_x, "config.max_leverage_x")
             if not (0 <= ml <= 125):
                 raise ValueError(f"config.max_leverage_x must be in 0..125, got {ml}")
+            om = _require_strict_int(config.ow_impact_mode, "config.ow_impact_mode")
+            if om not in (V15_OW_IMPACT_LEGACY_SQRT, V15_OW_IMPACT_LINEAR_GATHERAL):
+                raise ValueError(f"config.ow_impact_mode must be in {{0, 1}}, got {om}")
         if initial_account is not None:
             for flg_name, flg_val in (
                 ("has_committed_avail_ts", initial_account.has_committed_avail_ts),
                 ("cfg_strict_depl_overflow", initial_account.cfg_strict_depl_overflow),
+                ("cfg_ow_impact_mode", initial_account.cfg_ow_impact_mode),
             ):
                 if not isinstance(flg_val, bool) and (
                     not isinstance(flg_val, int) or flg_val not in (0, 1)
@@ -297,6 +304,7 @@ class WorldStepperV3:
                 ),
                 margin_mode=int(initial_account.margin_mode),
                 max_leverage_x=int(initial_account.max_leverage_x),
+                ow_impact_mode=int(initial_account.cfg_ow_impact_mode),
                 verify_double_entry=(
                     bool(config.verify_double_entry) if config is not None else False
                 ),
@@ -314,6 +322,7 @@ class WorldStepperV3:
                     "enforce_margin_and_bankruptcy",
                     "margin_mode",
                     "max_leverage_x",
+                    "ow_impact_mode",
                 ):
                     lhs = getattr(config, fname)
                     rhs = getattr(committed_cfg, fname)
@@ -328,7 +337,27 @@ class WorldStepperV3:
                     )
             self.config = committed_cfg
         else:
-            self.config = config or WorldStepperConfig()
+            if (
+                initial_account is not None
+                and initial_account.cfg_ow_impact_mode != 0
+                and config is not None
+                and config.ow_impact_mode != initial_account.cfg_ow_impact_mode
+            ):
+                raise ValueError(
+                    "4B-P1-2 uncommitted initial_account.cfg_ow_impact_mode="
+                    f"{initial_account.cfg_ow_impact_mode} mismatches "
+                    f"config.ow_impact_mode={config.ow_impact_mode}"
+                )
+            if (
+                initial_account is not None
+                and initial_account.cfg_ow_impact_mode != 0
+                and config is None
+            ):
+                self.config = WorldStepperConfig(
+                    ow_impact_mode=int(initial_account.cfg_ow_impact_mode)
+                )
+            else:
+                self.config = config or WorldStepperConfig()
         self.assets: list[AssetStateV3Py] = [a.clone() for a in initial_assets]
         # 10B-P1-7: Enforce unique asset_uid across the world!
         seen_uids: set[int] = set()
@@ -552,6 +581,7 @@ class WorldStepperV3:
             enforce_margin_and_bankruptcy=1 if self.config.enforce_margin_and_bankruptcy else 0,
             margin_mode=int(self.config.margin_mode),
             max_leverage_x=int(self.config.max_leverage_x),
+            ow_impact_mode=int(self.config.ow_impact_mode),
         )
 
         if self.config.backend == "python":

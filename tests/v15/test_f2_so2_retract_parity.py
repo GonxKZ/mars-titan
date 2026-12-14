@@ -131,15 +131,11 @@ def test_so2_seed_2252_1024x128_strict_parity(
 
 @pytest.mark.parametrize("dev_str,backend", _BACKENDS)
 @pytest.mark.parametrize("preserve_radius", [False, True])
-def test_so2_exp_a1_adversarial_grid(
-    dev_str: str, backend: str, preserve_radius: bool
-) -> None:
+def test_so2_exp_a1_adversarial_grid(dev_str: str, backend: str, preserve_radius: bool) -> None:
     """Experiment A1 adversarial grid: h=2^-80, nearly-radial g, |d|/|h| in [1,100], cancel."""
     # 1. h = 2^-80 (unscaled h^2 underflows in FP32; dyadic scaling MUST stay exact!)
     h_tiny = torch.tensor([[2.0**-80, 2.0**-80], [2.0**-80, -3.0 * 2.0**-81]], dtype=torch.float32)
-    d_tiny = torch.tensor(
-        [[2.0**-78, -2.0**-79], [2.0**-77, 2.0**-78]], dtype=torch.float32
-    )
+    d_tiny = torch.tensor([[2.0**-78, -(2.0**-79)], [2.0**-77, 2.0**-78]], dtype=torch.float32)
     g_tiny = torch.tensor([[1.0, 0.5], [-0.7, 1.3]], dtype=torch.float32)
     _check_fwd_bwd_parity(
         h_tiny,
@@ -193,9 +189,7 @@ def test_so2_exp_a1_adversarial_grid(
     d_col = torch.tensor(
         [[1.0 - 1e-4, 1e-5], [0.5, -0.5], [-1e-30, 3e-30], [-2e30, 1e30]], dtype=torch.float32
     )
-    g_col = torch.tensor(
-        [[0.3, 1.1], [0.7, -0.2], [0.5, -0.8], [0.4, -0.6]], dtype=torch.float32
-    )
+    g_col = torch.tensor([[0.3, 1.1], [0.7, -0.2], [0.5, -0.8], [0.4, -0.6]], dtype=torch.float32)
     _check_fwd_bwd_parity(
         h_col,
         d_col,

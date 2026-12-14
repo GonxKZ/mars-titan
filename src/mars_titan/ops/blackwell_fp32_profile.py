@@ -1076,8 +1076,7 @@ def detect_hardware_target(
             is_native_blackwell=True,
         )
     if cc_pair == (12, 0) or (
-        cc_pair == (0, 0)
-        and ("rtx 5050" in lname or "rtx pro 6000" in lname or "gb202" in lname)
+        cc_pair == (0, 0) and ("rtx 5050" in lname or "rtx pro 6000" in lname or "gb202" in lname)
     ):
         is_unverified_consumer = bool(
             re.search(r"\brtx\s*50(?:60|70|80|90)\b|\b50(?:60|70|80|90)\b", lname)
@@ -1116,10 +1115,7 @@ def detect_hardware_target(
                 and vram_ok_5050
                 and sms_ok_5050
                 and (
-                    "5050" in lname
-                    or "gb207" in lname
-                    or (0.0 < mem_gb <= 10.0)
-                    or (0 < sms <= 24)
+                    "5050" in lname or "gb207" in lname or (0.0 < mem_gb <= 10.0) or (0 < sms <= 24)
                 )
             )
             is_pro6000 = not is_5050

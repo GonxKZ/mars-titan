@@ -609,7 +609,7 @@ def test_rl01_exp_a3_analytic_pg_identity_2_18_draws_and_variable_n_additivity()
         # Identity 1: E[score] == 0 (constant reward)
         m1 = float(score.mean().item())
         se1 = float(score.std(unbiased=True).item()) / math.sqrt(n_draws)
-        assert abs(m1) <= 5.0 * se1, f"Identity 1 failed at mu={mu_val}: z={abs(m1)/se1:.2f} SE"
+        assert abs(m1) <= 5.0 * se1, f"Identity 1 failed at mu={mu_val}: z={abs(m1) / se1:.2f} SE"
 
         # Identity 2: E[clip(z, -1, 1) * score] == Phi(1 - mu) - Phi(-1 - mu)
         a_clip = z.clamp(-1.0, 1.0)
@@ -619,7 +619,7 @@ def test_rl01_exp_a3_analytic_pg_identity_2_18_draws_and_variable_n_additivity()
         exact_grad = _norm_cdf(1.0 - mu_val) - _norm_cdf(-1.0 - mu_val)
         assert abs(m2 - exact_grad) <= 5.0 * se2, (
             f"Identity 2 failed at mu={mu_val}: got={m2:.6f}, exact={exact_grad:.6f}, "
-            f"z={abs(m2 - exact_grad)/se2:.2f} SE"
+            f"z={abs(m2 - exact_grad) / se2:.2f} SE"
         )
 
     # Part B: Live `ResidualExecutionOverlayPolicy` boundary test (original 45.3-sigma repro!)
@@ -700,9 +700,7 @@ def test_rl01_exp_a3_analytic_pg_identity_2_18_draws_and_variable_n_additivity()
     f5_means: list[float] = []
     for _ in range(16):
         f5_pol.zero_grad(set_to_none=True)
-        out_f5 = f5_pol(
-            w_dfl_f5, ctx_f5, fm8_f5, deterministic=False, sample_generator=gen_f5
-        )
+        out_f5 = f5_pol(w_dfl_f5, ctx_f5, fm8_f5, deterministic=False, sample_generator=gen_f5)
         out_f5.log_prob_fp64.sum().backward()
         assert f5_pol.w_out.bias.grad is not None
         f5_means.append(float(f5_pol.w_out.bias.grad.item()) / (4096 * 2))
@@ -782,9 +780,7 @@ def test_pillar1b_jepa_warmstart_zero_label_ynxt_0ulp_invariance() -> None:
     assert res_sup["allow_label_targets"] is True
 
     # Positive control: SSL genuinely updated encoder weights (> 1e-4 from init)
-    delta_ssl = max(
-        float((enc_a.state_dict()[k] - sd0[k]).abs().max().item()) for k in sd0
-    )
+    delta_ssl = max(float((enc_a.state_dict()[k] - sd0[k]).abs().max().item()) for k in sd0)
     assert delta_ssl > 1e-4
 
     # Literal 0-ULP invariance across base, wildly permuted y_nxt, and poison-trapped y_nxt!
@@ -1017,10 +1013,15 @@ def test_dual_ssa_bridge_k2_csssa_default_and_vectorized_realign_0ulp_parity() -
     vm[0, 1, 2] = False
     vm[1, 0, 3] = False
     base_ts = 1_672_531_200_000_000_000
-    dec_ts = torch.tensor(
-        [[base_ts + t_i * 86_400_000_000_000 for t_i in range(3)] for _ in range(2)],
-        dtype=torch.int64,
-    ).unsqueeze(-1).expand(2, 3, 4).contiguous()
+    dec_ts = (
+        torch.tensor(
+            [[base_ts + t_i * 86_400_000_000_000 for t_i in range(3)] for _ in range(2)],
+            dtype=torch.int64,
+        )
+        .unsqueeze(-1)
+        .expand(2, 3, 4)
+        .contiguous()
+    )
     h_in = torch.randn((2, 3, 4, 16), dtype=torch.float32)
 
     h_f = h_in.clone().requires_grad_(True)

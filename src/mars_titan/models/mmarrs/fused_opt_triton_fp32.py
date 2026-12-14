@@ -626,10 +626,11 @@ if HAS_FUSED_OPT_TRITON:
             tl.atomic_add(p_bad_ptr + tid, 1)
 
         g64 = g.to(tl.float64)
-        tl.atomic_add(gg_f64_ptr + tid, tl.sum(g64 * g64))
+        g2_64 = g64 * g64
+        tl.atomic_add(gg_f64_ptr + tid, tl.sum(g2_64))
 
-        row_sum = tl.sum(g2, axis=1)
-        col_sum = tl.sum(g2, axis=0)
+        row_sum = tl.sum(g2_64, axis=1)
+        col_sum = tl.sum(g2_64, axis=0)
         tl.atomic_add(g2_row_acc_ptr + vr_base + rs, row_sum, mask=rm)
         tl.atomic_add(g2_col_acc_ptr + vc_base + cs, col_sum, mask=cm)
 
@@ -718,8 +719,8 @@ if HAS_FUSED_OPT_TRITON:
         vr_ptr = tl.cast(tl.load(vr_ptrs_ptr + tid), tl.pointer_type(tl.float32))
         vc_ptr = tl.cast(tl.load(vc_ptrs_ptr + tid), tl.pointer_type(tl.float32))
         bc2 = tl.load(sc_bc2_ptr + tid)
-        inv_cols = 1.0 / ncols.to(tl.float32)
-        inv_rows = 1.0 / nrows.to(tl.float32)
+        inv_cols_f64 = 1.0 / ncols.to(tl.float64)
+        inv_rows_f64 = 1.0 / nrows.to(tl.float64)
 
         # 1. Update v_row in-place and accumulate sum(v_row) in FP64
         r_sum = tl.zeros((), dtype=tl.float64)
@@ -727,12 +728,14 @@ if HAS_FUSED_OPT_TRITON:
             rs = r0 + tl.arange(0, BLOCK_V)
             rm = rs < nrows
             vr = tl.load(vr_ptr + rs, mask=rm, other=0.0)
-            g2_r = tl.load(g2_row_acc_ptr + vr_base + rs, mask=rm, other=0.0) * inv_cols
+            g2_r = (tl.load(g2_row_acc_ptr + vr_base + rs, mask=rm, other=0.0) * inv_cols_f64).to(
+                tl.float32
+            )
             vr_new = vr + one_minus_b2 * (g2_r - vr)
             tl.store(vr_ptr + rs, vr_new, mask=rm)
             r_sum += tl.sum(tl.where(rm, vr_new.to(tl.float64), 0.0), axis=0)
 
-        r_mean = tl.maximum((r_sum * inv_rows.to(tl.float64)).to(tl.float32), 1e-12)
+        r_mean = tl.maximum((r_sum * inv_rows_f64).to(tl.float32), 1e-12)
         inv_denom_r = 1.0 / (r_mean * bc2)
 
         for r0 in range(0, nrows, BLOCK_V):
@@ -750,7 +753,9 @@ if HAS_FUSED_OPT_TRITON:
             cs = c0 + tl.arange(0, BLOCK_V)
             cm = cs < ncols
             vc = tl.load(vc_ptr + cs, mask=cm, other=0.0)
-            g2_c = tl.load(g2_col_acc_ptr + vc_base + cs, mask=cm, other=0.0) * inv_rows
+            g2_c = (tl.load(g2_col_acc_ptr + vc_base + cs, mask=cm, other=0.0) * inv_rows_f64).to(
+                tl.float32
+            )
             vc_new = vc + one_minus_b2 * (g2_c - vc)
             tl.store(vc_ptr + cs, vc_new, mask=cm)
             tl.store(vc_s_ptr + vc_base + cs, _tl_libdevice.sqrt_rn(vc_new), mask=cm)
@@ -1373,8 +1378,8 @@ def _build_fcaw_topo(
         gg_f64=torch.empty((n_t,), dtype=torch.float64, device=dev),
         pos_cnt=torch.empty((n_t,), dtype=torch.int32, device=dev),
         scalars=torch.empty((3, n_t), dtype=torch.float32, device=dev),
-        g2_row_acc=torch.empty((max(tot_m, 1),), dtype=torch.float32, device=dev),
-        g2_col_acc=torch.empty((max(tot_k, 1),), dtype=torch.float32, device=dev),
+        g2_row_acc=torch.empty((max(tot_m, 1),), dtype=torch.float64, device=dev),
+        g2_col_acc=torch.empty((max(tot_k, 1),), dtype=torch.float64, device=dev),
         vr_s=torch.empty((max(tot_m, 1),), dtype=torch.float32, device=dev),
         vc_s=torch.empty((max(tot_k, 1),), dtype=torch.float32, device=dev),
         dummy_scalar=torch.zeros((1,), dtype=torch.int32, device=dev),

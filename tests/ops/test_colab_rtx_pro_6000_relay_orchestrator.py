@@ -633,7 +633,7 @@ def test_cli_flag_contract_parity_with_launcher_and_stage6(tmp_path: Path) -> No
     old_launcher = tmp_path / "old_launcher.sh"
     old_launcher.write_text(
         "#!/usr/bin/env bash\n"
-        "case \"$1\" in\n"
+        'case "$1" in\n'
         "  --node-id) shift 2 ;;\n"
         "  --suite) shift 2 ;;\n"
         "  --max-epochs-safety) shift 2 ;;\n"
@@ -852,9 +852,7 @@ def test_merge_nodes_sha256_fm8_isolation_and_brutal_benchmark_aggregation(tmp_p
     dir_b = _seed_verified_node("node_b_cn", "CN", sr2_on=4.2, sr2_off=2.0)
 
     # 1) Happy path --merge-nodes via CLI
-    assert orch.main(
-        ["--merge-nodes", "--campaign-id", cid, "--drive-root", str(drive_root)]
-    ) == 0
+    assert orch.main(["--merge-nodes", "--campaign-id", cid, "--drive-root", str(drive_root)]) == 0
     merged_dir = drive_root / "merged" / cid
     lb_json = json.loads((merged_dir / "unified_phd_leaderboard.json").read_text(encoding="utf-8"))
     lb_md = (merged_dir / "unified_phd_leaderboard.md").read_text(encoding="utf-8")
@@ -1111,9 +1109,7 @@ def test_verifier_595_p1_regressions_gross_floor_vram_packing_and_telemetry_skip
     il_rows, _ = orch._collect_node_leaderboard_rows(
         run_dir=run_dir,
         expected_market="US",
-        files_map={
-            rel_il: {"size_bytes": il_gz.stat().st_size, "sha256": orch.sha256_file(il_gz)}
-        },
+        files_map={rel_il: {"size_bytes": il_gz.stat().st_size, "sha256": orch.sha256_file(il_gz)}},
     )
     assert len(il_rows) == 1
     assert il_rows[0]["mean_oos_sr_2x"] == 5.8
@@ -1300,9 +1296,7 @@ def test_redteam_661_p0_2_per_worker_preload_vram_and_manifest_hijack_guard(tmp_
     os.utime(base_p, (st_c.st_atime + 120.0, st_c.st_mtime + 120.0))
 
     drive_locked = tmp_path / "drive_node_a" / "locked_full_dataset_manifest_US.json"
-    m_res = orch.mirror_locked_dataset_manifest(
-        local_run, drive_locked, effective_market="US"
-    )
+    m_res = orch.mirror_locked_dataset_manifest(local_run, drive_locked, effective_market="US")
     assert m_res["mirrored"] is True
     assert m_res["skipped_baselines_off"] == 1
     assert "champions_on" in m_res["source"]
@@ -1319,9 +1313,7 @@ def test_redteam_661_p0_2_per_worker_preload_vram_and_manifest_hijack_guard(tmp_
         json.dumps({"innovations_off": True, "dataset_sha256": "bad", "max_epoch_day": 19720}),
         encoding="utf-8",
     )
-    m_skip = orch.mirror_locked_dataset_manifest(
-        only_base_run, drive_locked, effective_market="US"
-    )
+    m_skip = orch.mirror_locked_dataset_manifest(only_base_run, drive_locked, effective_market="US")
     assert m_skip["mirrored"] is False
     assert m_skip["skipped_baselines_off"] == 1
     kept = json.loads(drive_locked.read_text(encoding="utf-8"))
@@ -1589,8 +1581,9 @@ def test_wave8e_master_v8_fail_closed_auto_build_zero_collision_and_baselines_of
     )
     assert rc_ab == 0
     st_ab = json.loads(
-        (drive_root / "node_b_cn" / "runs" / "w8e_autobuild_dry" / "relay_resume_state.json")
-        .read_text(encoding="utf-8")
+        (
+            drive_root / "node_b_cn" / "runs" / "w8e_autobuild_dry" / "relay_resume_state.json"
+        ).read_text(encoding="utf-8")
     )
     assert st_ab["auto_build_master_v8"] is True
     assert st_ab["master_v8_auto_build"]["markets_planned"] == ["CN"]
@@ -1677,11 +1670,7 @@ def test_w9f_p2_1_v9_auto_build_routing_schema_mismatch_and_strict_gates(tmp_pat
         )
         assert rc == 0
         st_path = (
-            drive_root
-            / node_name
-            / "runs"
-            / f"w9f_v9_autobuild_{mkt}"
-            / "relay_resume_state.json"
+            drive_root / node_name / "runs" / f"w9f_v9_autobuild_{mkt}" / "relay_resume_state.json"
         )
         st = json.loads(st_path.read_text(encoding="utf-8"))
         ab = st["master_v8_auto_build"]
@@ -1789,8 +1778,9 @@ def test_w9f_p2_1_v9_auto_build_routing_schema_mismatch_and_strict_gates(tmp_pat
     )
     assert rc_reuse == 0
     st_reuse = json.loads(
-        (drive_root / "node_a_us" / "runs" / "w9f_v9_reuse_ok" / "relay_resume_state.json")
-        .read_text(encoding="utf-8")
+        (
+            drive_root / "node_a_us" / "runs" / "w9f_v9_reuse_ok" / "relay_resume_state.json"
+        ).read_text(encoding="utf-8")
     )
     assert st_reuse["master_v8_auto_build"]["reused_existing"] is True
     assert "node_a_us/master_v9" in st_reuse["master_v8_auto_build"]["output_dir"]
@@ -1916,7 +1906,7 @@ def test_wave9g_gb10_unified_memory_guard_v9_mps_packing_and_alloc_conf_propagat
     launcher_txt = LAUNCHER_PATH.read_text(encoding="utf-8")
     assert f'PYTORCH_CUDA_ALLOC_CONF="{expected_alloc}"' in launcher_txt
     assert "USABLE_VRAM_GB=54" in launcher_txt
-    assert "preload_gb = 19.5 if mkt == \"US\" else 4.5" in launcher_txt
+    assert 'preload_gb = 19.5 if mkt == "US" else 4.5' in launcher_txt
 
     for nb_p in (NOTEBOOK_NODE_A, NOTEBOOK_NODE_B, NOTEBOOK_MASTER):
         nb_txt = nb_p.read_text(encoding="utf-8")
@@ -1943,18 +1933,30 @@ def test_wave9g_gb10_unified_memory_guard_v9_mps_packing_and_alloc_conf_propagat
         s6.resolve_cuda_memory_fraction(-0.1, hardware_target="sm_121", market="US")
 
     # Auto SelectiveCkpt on sm_121 US D>=256, explicit opt-out respected
-    assert s6.resolve_gradient_checkpointing(
-        None, hardware_target="sm_121", market="US", hidden_dim=256, env={}
-    ) is True
-    assert s6.resolve_gradient_checkpointing(
-        False, hardware_target="sm_121", market="US", hidden_dim=256, env={}
-    ) is False
-    assert s6.resolve_gradient_checkpointing(
-        None, hardware_target="sm_121", market="CN", hidden_dim=256, env={}
-    ) is False
-    assert s6.resolve_gradient_checkpointing(
-        None, hardware_target="sm_120", market="US", hidden_dim=256, env={}
-    ) is False
+    assert (
+        s6.resolve_gradient_checkpointing(
+            None, hardware_target="sm_121", market="US", hidden_dim=256, env={}
+        )
+        is True
+    )
+    assert (
+        s6.resolve_gradient_checkpointing(
+            False, hardware_target="sm_121", market="US", hidden_dim=256, env={}
+        )
+        is False
+    )
+    assert (
+        s6.resolve_gradient_checkpointing(
+            None, hardware_target="sm_121", market="CN", hidden_dim=256, env={}
+        )
+        is False
+    )
+    assert (
+        s6.resolve_gradient_checkpointing(
+            None, hardware_target="sm_120", market="US", hidden_dim=256, env={}
+        )
+        is False
+    )
 
     ns_def = s6.parse_args([])
     assert ns_def.cuda_memory_fraction == 0.0
@@ -1973,8 +1975,7 @@ def test_wave9g_gb10_unified_memory_guard_v9_mps_packing_and_alloc_conf_propagat
         and isinstance(node.func, _ast.Attribute)
         and node.func.attr == "setdefault"
         and any(
-            isinstance(a, _ast.Constant) and a.value == "PYTORCH_CUDA_ALLOC_CONF"
-            for a in node.args
+            isinstance(a, _ast.Constant) and a.value == "PYTORCH_CUDA_ALLOC_CONF" for a in node.args
         )
     )
     import_torch_line = next(
@@ -2024,9 +2025,7 @@ def test_wave11_master_v10_dual_era_orchestration_5fam_isolation_and_8_notebooks
         ),
         encoding="utf-8",
     )
-    meta_mod = orch.verify_master_v8_dir(
-        v10_mod, markets=["US"], expected_dataset_version="v10"
-    )
+    meta_mod = orch.verify_master_v8_dir(v10_mod, markets=["US"], expected_dataset_version="v10")
     assert meta_mod["US"]["schema_version"] == "master_multimodal_v10_sota_v1"
     assert meta_mod["US"]["dataset_era_mode"] == "moderno_2000_2023"
     assert meta_mod["US"]["has_continuous_century_extension"] is False
@@ -2344,8 +2343,3 @@ def test_wave11_master_v10_dual_era_orchestration_5fam_isolation_and_8_notebooks
         "colab_rtx_pro_6000_f5_apex_3mem.ipynb",
     ):
         assert tok in rb_txt, f"Missing {tok!r} in runbook"
-
-
-
-
-

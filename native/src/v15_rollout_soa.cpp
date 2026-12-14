@@ -1254,6 +1254,7 @@ int32_t v15_rollout_soa_execute(
                 cfg.ow_lambda_trans_q32 = wcfg.ow_lambda_trans_q32;
                 cfg.ow_lambda_perm_q32 = wcfg.ow_lambda_perm_q32;
                 cfg.strict_depl_overflow = wcfg.strict_depl_overflow;
+                cfg.ow_impact_mode = cur_acc.cfg_ow_impact_mode;
 
                 const std::size_t step_bar_off = bar_w + static_cast<std::size_t>(t) * N;
                 const std::size_t step_qty_off = qty_w + static_cast<std::size_t>(t) * N;

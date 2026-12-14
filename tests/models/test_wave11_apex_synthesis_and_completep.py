@@ -716,9 +716,7 @@ def test_gross_floor_lock_precision_yaad_coupling_and_liquidity_amplitude_head()
         o_noi = mem_noise(base_noise, e_bulk=torch.full((32, 1), 3.0))
         assert float(o_sig["precision"].mean()) > float(o_noi["precision"].mean()) + 0.15
 
-        d_sig = mem_sig.step_matured(
-            o_sig["yaad_k"], base_sig, o_sig["precision"], targets_shock
-        )
+        d_sig = mem_sig.step_matured(o_sig["yaad_k"], base_sig, o_sig["precision"], targets_shock)
         d_noi = mem_noise.step_matured(
             o_noi["yaad_k"], base_noise, o_noi["precision"], targets_shock
         )
@@ -1135,9 +1133,7 @@ def test_enable_10tf_fusion_cli_and_all_families_zero_sync_fp32() -> None:
             enable_10tf_fusion=False,
         )
         assert not isinstance(m_off, s6._MultiScale10TFModelWrapper)
-        assert not any(
-            isinstance(sub, s6._MultiScale10TFModelWrapper) for sub in m_off.modules()
-        )
+        assert not any(isinstance(sub, s6._MultiScale10TFModelWrapper) for sub in m_off.modules())
 
         # (b) enable_10tf_fusion=True attaches MultiScale10TFFusionAdapter cleanly
         m_on, _ = s6.build_super_champion_model(
@@ -1341,7 +1337,8 @@ def test_closed_loop_noise_coupled_dual_head_beta_nll_ortho_gradcheck_and_f2_fix
     )
     loss_v2.backward()
     dead = [
-        n for n, p in op_v2.closed_loop_noise_head.named_parameters()
+        n
+        for n, p in op_v2.closed_loop_noise_head.named_parameters()
         if p.requires_grad and (p.grad is None or float(p.grad.abs().max().detach()) == 0.0)
     ]
     assert dead == [], f"Dead params in ClosedLoopNoiseCoupledDualHead: {dead}"
@@ -1364,6 +1361,3 @@ def test_closed_loop_noise_coupled_dual_head_beta_nll_ortho_gradcheck_and_f2_fix
         )
 
     assert torch.autograd.gradcheck(_fn64, (h64,), eps=1e-6, atol=1e-4, rtol=1e-3)
-
-
-

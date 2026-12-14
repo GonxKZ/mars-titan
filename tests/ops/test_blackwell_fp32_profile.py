@@ -38,11 +38,7 @@ from mars_titan.ops.blackwell_fp32_profile import (
 )
 
 MODULE_PATH = (
-    Path(__file__).resolve().parents[2]
-    / "src"
-    / "mars_titan"
-    / "ops"
-    / "blackwell_fp32_profile.py"
+    Path(__file__).resolve().parents[2] / "src" / "mars_titan" / "ops" / "blackwell_fp32_profile.py"
 )
 
 

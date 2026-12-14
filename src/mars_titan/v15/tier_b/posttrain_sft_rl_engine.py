@@ -3162,9 +3162,7 @@ class PostTrainSFTEngine:
                 dist_res["total_loss"].backward()
                 b_grads, b_norm_t = self._grad_norm_fp64_tensor(self._belief_params, dev)
                 # Sync #2: fail-closed check of belief grad norm + deferred forward/bwd flags
-                b_sync = torch.stack(
-                    (b_norm_t, dstate.err_flag.to(dtype=torch.float64))
-                ).tolist()
+                b_sync = torch.stack((b_norm_t, dstate.err_flag.to(dtype=torch.float64))).tolist()
                 belief_gnorm = float(b_sync[0])
                 if b_sync[1] != 0.0:
                     raise ValueError(
@@ -3214,9 +3212,7 @@ class PostTrainSFTEngine:
                 if not math.isfinite(dfl_gnorm):
                     raise ValueError("Non-finite gradient detected during SFT optimization step")
                 if not all(math.isfinite(float(v)) for v in d_sync[2:7]):
-                    raise ValueError(
-                        "Non-finite loss scalar detected during SFT optimization step"
-                    )
+                    raise ValueError("Non-finite loss scalar detected during SFT optimization step")
                 if d_grads and dfl_gnorm > self.config.grad_clip_norm and dfl_gnorm > 0.0:
                     torch._foreach_mul_(d_grads, self.config.grad_clip_norm / dfl_gnorm)
                 self.opt_dfl.step()
@@ -3691,9 +3687,7 @@ class F5ExecutionOverlayPolicy(nn.Module):
                 f"given_latent_u shape {tuple(given_latent_u.shape)} != {tuple(w_dfl.shape)}"
             )
         if sample_eps is not None and tuple(sample_eps.shape) != tuple(w_dfl.shape):
-            raise ValueError(
-                f"sample_eps shape {tuple(sample_eps.shape)} != {tuple(w_dfl.shape)}"
-            )
+            raise ValueError(f"sample_eps shape {tuple(sample_eps.shape)} != {tuple(w_dfl.shape)}")
         given_u_c = (
             None
             if given_latent_u is None

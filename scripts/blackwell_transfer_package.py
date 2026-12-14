@@ -520,9 +520,9 @@ def _run_all_six_probes(
     random.seed(42)
     model = _CompactTransferProbeModel().to(dev)
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-2)
-    overlay = ResidualExecutionOverlayPolicy(
-        hidden_dim=32, max_delta=0.15, max_abs_weight=0.20
-    ).to(dev)
+    overlay = ResidualExecutionOverlayPolicy(hidden_dim=32, max_delta=0.15, max_abs_weight=0.20).to(
+        dev
+    )
 
     if ckpt_payload is not None:
         model.load_state_dict(ckpt_payload["model_state_dict"])
@@ -573,9 +573,7 @@ def _run_all_six_probes(
     if not (math.isfinite(loss_sft_nan) and math.isfinite(gn_sft_nan)):
         d02_nan_mask_diff = float("inf")
     else:
-        d02_nan_mask_diff = max(
-            d02_st_diff, abs(loss_sft - loss_sft_nan), abs(gn_sft - gn_sft_nan)
-        )
+        d02_nan_mask_diff = max(d02_st_diff, abs(loss_sft - loss_sft_nan), abs(gn_sft - gn_sft_nan))
 
     # Probe 3: WorldStepperV3 C++20/Py 0-bit/0-femto + ResidualExecutionOverlayPolicy latent-z
     ws_probe = _run_world_stepper_parity_probe()
@@ -869,9 +867,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
         mode_a_cfg = json.loads(
             (bundle / "configs" / "mode_a_allowlist_hashes.json").read_text(encoding="utf-8")
         )
-        if mode_a_cfg.get("data_mode") != "MODE_A_PRE2024" or int(
-            mode_a_cfg.get("mode_b_files_count", 1)
-        ) != 0:
+        if (
+            mode_a_cfg.get("data_mode") != "MODE_A_PRE2024"
+            or int(mode_a_cfg.get("mode_b_files_count", 1)) != 0
+        ):
             failures.append("MODE_A_CONFIG_VIOLATION")
 
         slice_path = bundle / "reference_inputs" / "mode_a_causal_slice.npz"
@@ -928,9 +927,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
             if not (math.isfinite(gv) and gv == 0.0 and math.isfinite(ev) and ev == 0.0):
                 failures.append(f"ZERO_INVARIANT_FAIL({zero_key}):got={gv},gold={ev}")
 
-        if int(got_sc.get("within_device_resume_max_ulp", -1)) != 0 or int(
-            gold_sc.get("within_device_resume_max_ulp", -1)
-        ) != 0:
+        if (
+            int(got_sc.get("within_device_resume_max_ulp", -1)) != 0
+            or int(gold_sc.get("within_device_resume_max_ulp", -1)) != 0
+        ):
             failures.append(
                 f"RESUME_ULP_NONZERO:got={got_sc.get('within_device_resume_max_ulp')},"
                 f"gold={gold_sc.get('within_device_resume_max_ulp')}"

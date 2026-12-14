@@ -935,7 +935,11 @@ def ridge_stacking_weights(
         math.isfinite(se_shrinkage) and se_shrinkage >= 0.0,
         f"se_shrinkage debe ser finito y >= 0; se recibió {se_shrinkage!r}",
     )
-    times = np.arange(n_sessions, dtype=np.int64) if session_times is None else np.asarray(session_times, dtype=np.int64)
+    times = (
+        np.arange(n_sessions, dtype=np.int64)
+        if session_times is None
+        else np.asarray(session_times, dtype=np.int64)
+    )
     sc = np.ones(n_sessions, dtype=bool) if scored is None else np.asarray(scored, dtype=bool)
     if type(maturity_lag) is not int or maturity_lag < 1:
         raise ValueError(f"maturity_lag debe ser un entero >= 1; se recibió {maturity_lag!r}")
@@ -958,7 +962,9 @@ def ridge_stacking_weights(
             matured = np.flatnonzero((mat_arr[:t] <= times[t]) & sc[:t])
         else:
             cutoff = t - maturity_lag
-            matured = np.flatnonzero(sc[: cutoff + 1]) if cutoff >= 0 else np.empty(0, dtype=np.int64)
+            matured = (
+                np.flatnonzero(sc[: cutoff + 1]) if cutoff >= 0 else np.empty(0, dtype=np.int64)
+            )
         if window is not None and matured.size > window:
             matured = matured[-window:]
         if matured.size == 0:
@@ -1779,9 +1785,7 @@ def build_shared_panel_cache(
             plus_alpha_on_operable=summarize_session_dict(base_plus_op),
             minus_alpha_on_label=summarize_session_dict(base_minus_lbl),
         )
-        aligned_all = {
-            sp: _transform_split_to_operable(aligned_all[sp], scales) for sp in splits
-        }
+        aligned_all = {sp: _transform_split_to_operable(aligned_all[sp], scales) for sp in splits}
 
     full_streams = _build_market_streams(aligned_all, splits, min_assets=min_assets)
     all_names = aligned_all["evaluation"]["model_names"]
@@ -2092,7 +2096,9 @@ def run_aggregation(
         if operable:
             _require(
                 len(operable_scales) >= 2
-                and all(isinstance(s, float) and math.isfinite(s) and s > 0 for s in operable_scales)
+                and all(
+                    isinstance(s, float) and math.isfinite(s) and s > 0 for s in operable_scales
+                )
                 and list(operable_scales) == sorted(set(operable_scales)),
                 "La rejilla de factores operables son reales positivos, distintos y crecientes",
             )
@@ -2423,8 +2429,7 @@ def run_aggregation(
     abs_diag_eval: dict[str, Any] = {}
     if "session_abstention" in active_set:
         w_ra_pre = {
-            mkt: rank_average_weights(len(st["times"]), n_models)
-            for mkt, st in pre_streams.items()
+            mkt: rank_average_weights(len(st["times"]), n_models) for mkt, st in pre_streams.items()
         }
         ra_ics_pre: dict[str, np.ndarray] = {}
         for mkt, st in pre_streams.items():

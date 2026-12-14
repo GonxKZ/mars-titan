@@ -3,10 +3,11 @@
 Guía práctica, paso a paso y **sin jergas oscuras**, para lanzar entrenamientos de máxima calidad y cero errores de las **5 familias de modelos (`F1`, `F2`, `F3`, `F4`, `F5`)** de **MARS-TITAN V15** en precisión exacta **`IEEE-754 FP32/FP64`** (cero `BF16`/`FP16`/`FP8`/`TF32`, cero `.ftz`, cero atajos y sello estricto `Mode A < 2024-01-01` manteniendo `2024+` `100 %` sellado).
 
 Soporta de forma nativa **exclusivamente arquitectura NVIDIA Blackwell** en flujo de dos etapas (los objetivos anteriores de generación Hopper quedan retirados del repositorio):
-- **Etapa 1 — Laboratorio Local: NVIDIA GeForce RTX 5050 Laptop (`sm_120`, `8 GiB` GDDR7 / `6,37 GiB` útiles reales en WSL2)** para depuración, pruebas de regresión GPU, auditoría PTX/SASS y Experimentos A y B.
-- **Etapa 2 — Producción: Google Cloud G4 y Google Colab G4 con GPU NVIDIA RTX PRO 6000 Blackwell (`sm_120`, `1× 96 GiB` o `2× 192 GiB` GDDR7 ECC, `120 TFLOPS`)** para entrenamientos completos `DS1`/`DS2`, multi-semilla y HPO.
-- **Contingencia opcional de gran escala: Google Cloud A4 con NVIDIA HGX B200 (`sm_100`, `180 GiB` HBM3e)** si `DS1` completo exige máxima VRAM sin *sharding* agresivo.
-- **Referencia histórica Olas 1–5: Estación local NVIDIA DGX Spark (`GB10`, `sm_121`, memoria unificada `<= 117,0 GiB`)**.
+- **Etapa 1 — Laboratorio Local: NVIDIA GeForce RTX 5050 Laptop (`sm_120`, `8 GiB` GDDR7 / techo empírico WDDM2 `C_alloc = 5.400 MiB`, `K <= 4` `CUDAGraph`)** para depuración, pruebas de regresión GPU, certificación `16/16` Triton cero-`.ftz`, Olas 1–4 controladas y empaquetado *Local-to-Definitive*.
+- **Etapa 2A — Producción Google Cloud G4: `g4-standard-48` (`1× 96 GiB`) y `g4-standard-96` (`2× 192 GiB`) con NVIDIA RTX PRO 6000 Blackwell Server Edition (`sm_120`, `188` SMs/GPU, `84 GiB` útiles/GPU, `120 TFLOPS`)** para entrenamientos completos `DS1`/`DS2`, `shard_workers` o `DDP/ZeRO-2` real multi-GPU y escala `500M / 1B / 4B`.
+- **Etapa 2B — Google Colab G4: `1× NVIDIA RTX PRO 6000 Blackwell` (`sm_120`, `96 GiB` / `84 GiB` útiles)** con relevo atómico inmune a desconexiones (`_SYNC_OK.json` + `.sha256` emitidos estrictamente tras sincronización verificada a Drive/GCS) vía `notebooks/mars_titan_v15_colab_and_gcp_master.ipynb`.
+- **Contingencia opcional de gran escala: Google Cloud A4 con NVIDIA HGX B200 (`sm_100`, `180 GiB` HBM3e / `160 GiB` útiles)** para `4B` residente en `1× GPU` sin *offload* a host.
+- **Referencia histórica Olas 1–5: Estación local NVIDIA DGX Spark (`GB10`, `sm_121`, memoria unificada `<= 117,0 GiB`, *offload* a CPU bloqueado *fail-closed*)**.
 
 ---
 
@@ -60,37 +61,55 @@ Todas las mejoras de frontera tienen valor por defecto `False` / `off` (garantiz
   - `--v15-expert-tied-loop` / `--no-v15-expert-tied-loop` — Activa `ExpertTiedBlockLoopOrgan` tomando automáticamente la **primera mitad de autocodificación** del modelo (`resolve_etblom_intermediate_layers(L) = max(2, L // 2)` desde `auto_hpo_plan.recommended_depth` o `--backbone-layers`, válido para cualquier profundidad de `0` a `128+` sin errores) + desacoplamiento por vuelta en `LoopedCrossAssetTransformer` y `_F3LoopedDCAAdapter`. Comparte los bancos pesados de expertos enrutados (`SGEMM` fusionado) y proyecciones `Q/K/V/Out` mientras mantiene independientes por vuelta los *landmarks* de atención `FM-8` (`0-sync`, capturable en `CUDAGraph`, aislado contra `NaN`), routers `Aux-Loss-Free`, normas `RMSNorm`, anclajes de entrada (`pass_input_anchor_gates`), lectura adaptativa multi-pasada (`pass_agg_logits`), contracción de Banach por fila ($q = 0,85$) y transición Triton `KM-RMSNorm` `4,61×` en `FP64`.
   - `--v15-etblom-passes {2,3}` — Elige el número de pasadas sobre la mitad de autocodificación: **`2` (defecto canónico fiel al paper: `-48,3 %` pesos VRAM, `+0,14 %` parámetros extra a `D=512`, `390,8 MiB` pico VRAM)** o **`3` (modo extendido de prueba: `-65,1 %` pesos VRAM, `+0,28 %` parámetros extra a `D=512`, `-18,0 %` menos `val_mse` y `+16,8 %` más `RankIC` a 30 épocas frente a duplicar capas)**.
 
-### C. Observabilidad Extrema, Perfilado y Control de Épocas
+### C. Observabilidad Extrema, Perfilado de `3` Modos y Control de Épocas
 - `--v15-trace-observability --v15-trace-flush-every 16` — Activa `V15ZeroSyncTraceHub` (máscara de fallos 16-bit sin sincronizaciones, auditoría de `NaN`/cruces de cuantiles y trazas de dominancia de gradiente).
+- `--profiler-mode {off,lightweight,extreme}` (en el lanzador unificado `scripts/launch_v15_cloud_and_colab_autosize.sh` y en `scripts/profile_extreme_blackwell.py`) — Perfilador por función `ExtremeFunctionProfiler` (`src/mars_titan/profiling/extreme_function_profiler.py`): **`off`** (`0-ULP` exacto), **`lightweight`** (rangos NVTX + eventos CUDA diferidos capturables en `CUDAGraph`) y **`extreme`** (métricas por función/submódulo en los `9` subsistemas, `HiddenSyncGuard` + escáner AST, detección del primer origen de `NaN`/`Inf`, guardia `PrecisionViolationError` y sello `ModeBSealViolationError`). El lanzador valida por AST los argumentos del entrenador objetivo y falla cerrado (`UnsupportedTrainerFlagError`) si el script no declara `--profiler-mode`.
 - `--stop-mode adaptive_learning --min-epochs 30 --max-epochs 60 --patience 6 --warmdown-epochs 5` — Para entrenamientos largos de producción (`>30` / `>50` épocas con parada inteligente anti-sobreajuste y enfriamiento `WSD`).
 - `--stop-mode fixed --epochs 55` — Para campañas fijas exactas de `55` épocas en todas las familias.
 
+### D. Interruptores Arquitectónicos Verificados por Familia (`F1..F5`), Horizontes `O20 != O2O` y Simulador `ow_impact_mode = 1`
+Todas las mejoras recientes se activan de forma independiente manteniendo paridad **`0-ULP`** y compatibilidad `strict=True` de *checkpoints* cuando permanecen en su valor por defecto:
+- **`F1` (`src/mars_titan/models/mmarrs/mars_titan_3mem_sota.py`):** `use_f1_semigroup_clock=False` (reloj continuo en semigrupo $\alpha = -\operatorname{expm1}(-\lambda A_t)$ + proyección en bola euclídea sobre `B_fast/B_med/B_slow`) y ortogonalidad espectral cuadrática (`P0-8`).
+- **`F2` (`src/mars_titan/models/mmarrs/neuro_brain_sota.py`):** `use_f2_damped_so2_chord=False` (`DampedSO2ChordCell` en `FP64` con `||h_t||_2 <= 1`, `0` parámetros extra, inmunidad `0*NaN` y aislamiento `FM-8` `0-ULP` + `0` syncs en `t=0` y `step_matured`).
+- **`F3` (`src/mars_titan/models/mmarrs/mor_loom_pc.py`):** `use_f3_stress_abstention=False` (cabeza de abstención de `129` parámetros sin alterar `alpha`/`quantiles`), `eval_graph_1` `0`-sync (`28,13×`/`32,90×` en `RTX 5050`) y `--v15-expert-tied-loop` (`ET-BLoM`, preservado también en `OMNI_5FAM`).
+- **`F4` (`src/mars_titan/models/mmarrs/massive_tool_arsenal_32_sota.py` + `cognitive_core.py`):** `use_causal_mad_tool_norm=False` (auditoría forense `T01..T32`), contrato explícito `NamedMarketFeatureBundle` (`T05/T08/T10/T12/T24/T29/T31` con normalización temporal causal de macro `T29`) y `use_f4_continuous_liquid_ode=False` (`LiquidNeuralODECore`, integrador A-estable Cox-Matthews ETD4RK de `4` etapas con norma logarítmica euclídea $\mu_2(J_f) \le -\gamma_{\min} < 0$).
+- **`F5` (`src/mars_titan/models/mmarrs/mars_titan_f5_apex_agentic.py`):** `use_f5_tabm_mini_head=False` (`_F5TabMMiniHead` `< 8K` parámetros con `tabm_epistemic_std` gratuita en `FP64` y ancla DDP `0-NaN`).
+- **Multi-horizonte y simulación libre de arbitraje:** escalado único $\sqrt{h}$ (`legacy_double_sqrt_vol_env=False` en `carbon_verified_winners.py` y `granular_heads.py`, `0-ULP` en `h=1`), registro canónico `CANONICAL_HORIZON_REGISTRY` (`src/mars_titan/v15/canonical_horizons_and_first_passage.py`, `18` horizontes con rechazo *fail-closed* de `O20 <-> O2O` + `FirstPassageHazardHead` $u_j + d_j + s_j = 1$), adaptador `PerStockInstantForecastAdapter` (`src/mars_titan/v15/per_stock_instant_forecast.py`, `enabled=False` `0-ULP`) y simulador `C++20` `WorldStepperV3SoA` con **`ow_impact_mode = 1`** (`V15_OW_IMPACT_LINEAR_GATHERAL` en `native/src/v15_world_sim_core.cpp`, manteniendo `ow_impact_mode = 0` `0`-bit solo para reproducción histórica congelada).
+
 ---
 
-## 4. Comandos Listos para Copiar y Ejecutar por Entorno GPU (100 % NVIDIA Blackwell)
+## 4. Flujos Operativos Separados por Entorno GPU (100 % NVIDIA Blackwell)
 
-> **Estado verificado (Cierre Formal Fase 1 `CLEAR` por `GPT-6.3 Astra Max Review #3` · Fase 2A Run 1 Auditado · Run 2 `EN CURSO`):** **`Astra Review #3`** (`thread_id=01a26fff-aeec-7b23-8716-1c1b53658067`, `10m 11s`, `12.684` tokens de razonamiento) aprobó formalmente **`Cierre Fase 1 = CLEAR` (`8/8 C1–C8 ACCEPTED`)** sobre `1d7483dc` / `66c706f2` (`155/155` GPU PASS, `0`-sync `F1–F5`, Transfer Package `0-ULP`). Sobre **Run 1 (`F1 + F3`, `3h 56m 41s`, `194,3 MiB`, `PBO 0,2266`)**, dictaminó **`Ingeniería = GO` / `Valor económico = FAIL TO ESTABLISH` / `Promoción = BLOCK`** y **`Run 2 = CONDITIONAL-GO` restringido** tras aplicar `4` reparaciones obligatorias al evaluador (*bootstrap* unilateral de media diaria, `5` sesiones bursátiles US reales de purga, libro canónico único + tope causal `10 %` vol ex-ante, y calibradores `cal_stage2` `a>=0, b=0, λ=2` + `T>0`). **Run 2 (`P0` F1/F3 → `F2 TA` → `F5 TA`)** está **`EN CURSO` (`IN_PROGRESS`)** en **Entorno 1 (`RTX 5050`)**, manteniendo `0` campañas completas `DS1`/`DS2` en **Entorno 2 (`Google Cloud / Colab G4 RTX PRO 6000`)** y **`Mode B (2024+)` `100 %` sellado**. En todos los entornos, configura `REPO_DIR` hacia la raíz del clon y usa el entorno bloqueado `uv` (`.venv/bin/python`, nunca rutas fijas de usuario).
+> **Estado verificado (`f4508c0f` + cierre en silicio `RTX 5050`):** el cierre global **`16/16` Triton cero-`.ftz` (`96/96` cubins Blackwell, `203/203` GPU PASS + `AUDIT-13/14/15` `18/18` PASS)** y **`5/5` familias `0-ULP` en `CUDAGraph` (`train + eval`, `F3 350,06× / 28,13×`)** están certificados en silicio local; las Olas 1–4 de mejora científica están en ejecución sobre `RTX 5050`, con **`0` campañas completas `DS1`/`DS2` lanzadas aún en Google Cloud / Colab G4 `RTX PRO 6000`** y **`Mode B (2024+)` `100 %` SELLADO**. Configura siempre `REPO_DIR` hacia la raíz del clon y usa el entorno bloqueado `uv` (`.venv/bin/python`).
 
-### Entorno 1 — Laboratorio Local WSL2 con NVIDIA GeForce RTX 5050 Laptop (`sm_120`, `8 GiB` / `6,37 GiB` útiles)
+### Entorno 1 — Laboratorio Local WSL2: NVIDIA GeForce RTX 5050 Laptop (`sm_120`, `8 GiB`, `C_alloc = 5.400 MiB`, `K <= 4` `CUDAGraph`)
 ```bash
 cd "${REPO_DIR:-$PWD}"
 export CUBLAS_WORKSPACE_CONFIG=:4096:8
 export PYTHONPATH=src
 PY="${MARS_TITAN_PYTHON:-.venv/bin/python}"
 
-# 1. Puerta rápida CPU + C++20 + Web antes de tocar GPU:
+# 1. Puertas obligatorias en CPU + C++20 + Web + Repositorio antes de tocar GPU:
 CUDA_VISIBLE_DEVICES="" make test-native
 CUDA_VISIBLE_DEVICES="" make docs
 CUDA_VISIBLE_DEVICES="" "$PY" scripts/check_repository.py
+CUDA_VISIBLE_DEVICES="" "$PY" -m pytest -q -W error \
+  tests/v15/test_blackwell_pro6000_dual_stage.py \
+  tests/v15/test_p0_1_gatheral_no_arbitrage.py \
+  tests/v15/test_canonical_horizons_and_first_passage.py
 
-# 2. Pruebas GPU Blackwell FP32 estricto (1 único trabajo GPU a la vez, <= 5 GiB VRAM):
+# 2. Compuerta 16/16 Triton Zero-FTZ (96/96 cubins Blackwell) y regresión GPU en RTX 5050 (C_alloc <= 5400 MiB):
 "$PY" -m pytest -q -W error \
-  tests/models/test_blackwell_fp32_kernels_v2.py \
-  tests/v15/test_w5_baremetal_learning_and_invariants_properties.py
+  tests/v15/test_strict_fp32_ptx_gate.py \
+  tests/models/titans/test_fused_memory_write.py
 
-# 3. Validación controlada Mode A en local (D=128..256; 500M/1B/4B exceden 8 GiB y van a Cloud G4):
+# 3. Validación dry-run del lanzador unificado para Etapa 1 (rtx_5050) y smoke Mode A (D=128..512; 500M/1B/4B -> G4):
+bash scripts/launch_v15_cloud_and_colab_autosize.sh \
+  --hardware rtx_5050 --dataset ds2 --stage train_certify \
+  --market US --families F1,F2,F3,F4,F5 --seeds 42 --dry-run
+
 "$PY" scripts/train_and_certify_5families_fp32.py \
-  --hardware-target sm_120 --precision fp32_strict \
+  --hardware-target sm_120_rtx5050 --precision fp32_strict \
   --champions F1_super_champ,F3_super_champ --seeds 42 --stop-mode fixed --epochs 5 \
   --v15-native-mode --v15-denoise-v2 --v15-wave3-arch --v15-trace-observability \
   --optimizer-mode muon_fp32_cwd --use-wsd-bema-tail --enable-completedp \
@@ -101,37 +120,56 @@ CUDA_VISIBLE_DEVICES="" "$PY" scripts/check_repository.py
 
 ---
 
-### Entorno 2 — Producción: Google Cloud G4 y Google Colab G4 con NVIDIA RTX PRO 6000 Blackwell (`sm_120`, `1× 96 GiB` o `2× 192 GiB` GDDR7) y Contingencia A4 (`HGX B200`, `sm_100`, `180 GiB`)
+### Entorno 2A — Producción Google Cloud G4 (`g4-standard-48` `1× 96 GiB` / `g4-standard-96` `2× 192 GiB` NVIDIA RTX PRO 6000 Blackwell `sm_120`) y Contingencia A4 (`HGX B200`, `sm_100`, `180 GiB`)
+El lanzador unificado [`scripts/launch_v15_cloud_and_colab_autosize.sh`](scripts/launch_v15_cloud_and_colab_autosize.sh) (y su envoltorio [`scripts/launch_v15_blackwell_gcp_dgx_autosize.sh`](scripts/launch_v15_blackwell_gcp_dgx_autosize.sh)) exige hardware Blackwell verificado (`PROHIBIDO` para generaciones no-Blackwell o CPU), ejecuta la **compuerta pre-paso-0 cero-FTZ PTX** antes de entrenar, valida por AST que el entrenador soporte cualquier bandera de escalado/perfilado solicitada (`UnsupportedTrainerFlagError`) y sincroniza los artefactos con exclusión *case-insensitive* (`--ignore-case` + `<pat>/**`) de `Mode B` (`2024/2025/2026/holdout`) y secretos hacia Drive/GCS:
 ```bash
-# 1. Clonar o sincronizar el repositorio y los datasets sellados (máquina GCP G4 o terminal de Colab G4):
-rclone copy gdrive2:mars-titan-v15/full_local_repo ./mars-titan --transfers 8 --checkers 16
+# 1. Sincronizar repositorio limpio y datasets Mode A sellados en SSD NVMe local:
+rclone copy gdrive2:mars-titan-v15/full_local_repo ./mars-titan --transfers 8 --checkers 16 --ignore-case
 cd mars-titan
 export CUBLAS_WORKSPACE_CONFIG=:4096:8
 export PYTHONPATH=src
-export HW_TARGET="sm_120"   # Usa "sm_100" únicamente en nodos de contingencia Google Cloud A4 (HGX B200 180 GiB)
 
-# 2. Verificar integridad y puertas Blackwell IEEE FP32 antes de arrancar:
-python3 -m pytest -q -W error \
-  tests/v15/test_w6_frontier_pillars_1235_properties.py \
-  tests/v15/test_w5_baremetal_learning_and_invariants_properties.py
+# 2. Compuerta pre-paso-0 Zero-FTZ (96/96 cubins) + calibración dry-run en 1x G4 (g4-standard-48):
+.venv/bin/python -m pytest -q -W error tests/v15/test_strict_fp32_ptx_gate.py
+bash scripts/launch_v15_cloud_and_colab_autosize.sh \
+  --hardware g4-standard-48 --dataset ds1 --stage full \
+  --market ALL_WITH_CRYPTO --families F1,F2,F3,F4,F5,OMNI_5FAM --seeds 42 \
+  --gcs-uri gs://<tu-bucket>/mars-titan-v15/runs --resume --dry-run
 
-# 3. Lanzador dinámico oficial (calcula anchura/profundidad óptimas desde DS1 o DS2; sin tamaños manuales):
-bash scripts/launch_v15_blackwell_gcp_dgx_autosize.sh --dataset ds1 --dry-run
-bash scripts/launch_v15_blackwell_gcp_dgx_autosize.sh --dataset ds2 --dry-run
+# 3. Producción 2x RTX PRO 6000 (g4-standard-96):
+#    (a) Paralelismo disjunto de trabajos (0-ULP vs 1 GPU, defecto compatible con train_and_certify_5families_fp32.py):
+bash scripts/launch_v15_cloud_and_colab_autosize.sh \
+  --hardware g4-standard-96 --distributed-mode shard_workers \
+  --dataset dual --stage train_certify \
+  --market ALL_WITH_CRYPTO --families F1,F2,F3,F4,F5,OMNI_5FAM --seeds 42,43,44 \
+  --gcs-uri gs://<tu-bucket>/mars-titan-v15/runs --resume
 
-# 4. Entrenamiento 5 familias en Google Cloud / Colab G4 RTX PRO 6000 (pinning PCIe automático):
-python3 scripts/train_and_certify_5families_fp32.py \
-  --hardware-target "$HW_TARGET" --precision fp32_strict --gpu-preload-sessions \
-  --champions ALL --seeds 42,43,44 \
-  --stop-mode adaptive_learning --min-epochs 35 --max-epochs 65 --patience 6 --warmdown-epochs 5 \
-  --v15-native-mode --v15-denoise-v2 --v15-wave3-arch --v15-trace-observability \
-  --optimizer-mode muon_fp32_cwd --use-wsd-bema-tail --enable-completedp \
-  --loss-balancer-mode famo --dfl-pcgrad-kappa 0.5 \
-  --v15-frontier-all --v15-dataset-world ds1 \
-  --no-v15-posttrain-sft-rl \
-  --artifact-dir ./artifacts/gcp_rtx_pro_6000_ds1
+#    (b) DDP / ZeRO-2 compartido sobre el mismo trabajo en ambas GPUs (0 GPU inactiva; requiere --trainer-script DDP):
+bash scripts/launch_v15_cloud_and_colab_autosize.sh \
+  --hardware g4-standard-96 --distributed-mode ddp --sharding zero2 \
+  --micro-batch 2 --grad-accum 4 --profiler-mode lightweight \
+  --trainer-script <ruta_entrenador_ddp_validado.py> \
+  --dataset ds2 --stage train_certify --market US --families F1 --seeds 42 \
+  --gcs-uri gs://<tu-bucket>/mars-titan-v15/runs --resume
 ```
-*(En nodos `2× RTX PRO 6000` usar `scripts/launch_v15_blackwell_gcp_dgx_autosize.sh --dataset ds1`, que selecciona automáticamente `ZeRO-2` / `FSDP` según familia manteniendo `FP32` puro. Para campañas de post-entrenamiento RL en Fase 2+, activar solo tras superar `P0.5–P0.7` y los Experimentos A y B. Los notebooks de Colab G4 dedicados viven en `notebooks/`.)*
+*(En contingencia **Google Cloud A4 `HGX B200` (`180 GiB` HBM3e)**, cambia `--hardware g4-standard-48` por `--hardware a4-highgpu`; `4B` cabe íntegro en `1× GPU` a `28 B/p` sin offload a host.)*
+
+---
+
+### Entorno 2B — Google Colab G4 (`1× NVIDIA RTX PRO 6000 Blackwell`, `sm_120`, `96 GiB`) con Relevo Inmune a Desconexiones
+Para ejecuciones largas en Google Colab G4, usa el cuaderno maestro verificado [`notebooks/mars_titan_v15_colab_and_gcp_master.ipynb`](notebooks/mars_titan_v15_colab_and_gcp_master.ipynb) (o su línea equivalente en terminal Colab G4):
+- **Staging local obligatorio en NVMe (`/content/mars_titan_v15_work`):** jamás escribir checkpoints directamente sobre FUSE de Google Drive; descarga estrictamente los ficheros `MODE_A_PRE2024` autorizados por `ModeAAllowlist` (`--files-from`).
+- **Compuerta pre-paso-0 + Transfer Package opcional:** compila `make native-build && make test-native`, ejecuta `test_strict_fp32_ptx_gate.py` y verifica opcionalmente el paquete *Local-to-Definitive* (`scripts/blackwell_transfer_package.py verify`) sobre `cuda:0`.
+- **Protocolo atómico anti-desconexión (`_SYNC_OK.json` post-sync):** cada `5 min` y en el cierre tras `RELAY_HOURS` (`22 h`), el cuaderno elimina cualquier marcador antiguo, construye y verifica `resume_manifest.json` + `.sha256` (64 hex), ejecuta **`rclone copy --ignore-case`** (y/o `gcloud storage rsync`) con `check=True` excluyendo `Mode B` (`*2024*`, `*2025*`, `*2026*`, `*holdout*`, `*mode_b*` y sus directorios `<pat>/**`) y secretos (`.env*`, `*.key`, `*.pem`, `*.p8`, `*service-account*`, `*api_key*`, `rclone.conf`), y **únicamente tras confirmar el volcado remoto** llama a `write_sync_ok_marker(...)`. La liberación automática `runtime.unassign()` queda bloqueada *fail-closed* por `can_safely_unassign_runtime(run_dir)` si falla cualquier verificación.
+```bash
+# Equivalente directo desde terminal de Colab G4 (1x RTX PRO 6000 96 GiB):
+bash scripts/launch_v15_cloud_and_colab_autosize.sh \
+  --hardware colab_g4 --dataset ds2 --stage train_certify \
+  --market US --families F1,F2,F3,F4,F5,OMNI_5FAM --seeds 42 \
+  --data-root /content/mars_titan_v15_work/data/dataset_v15_purified_sealed \
+  --out-dir /content/mars_titan_v15_work/runs/v15_ds2_us \
+  --drive-remote gdrive2:mars-titan-v15 --resume --dry-run
+```
 
 ---
 
@@ -156,21 +194,55 @@ PY="${MARS_TITAN_PYTHON:-.venv/bin/python}"
 
 ---
 
-## 5. Cómo Verificar que No Hay Ningún Error ni Degradación Numérica Antes de Lanzar
+## 5. Perfilador Extremo de `3` Modos (`nsys`/`ncu`) y Compuertas Previas al Paso 0
 
-Ejecuta siempre esta puerta rápida de comprobación (tarda `~30 s` en GPU):
+### 5.1 Referencia CLI del Perfilador Extremo por Función (`scripts/profile_extreme_blackwell.py`)
+El perfilador `ExtremeFunctionProfiler` cubre los `9` subsistemas (`data_fe`, `ssl`, `sft`, `model_f1_f5`, `calibration`, `rl`, `cpp20_sim`, `checkpoint`, `reporting`) con `0-ULP` en modo `off`:
 ```bash
-CUBLAS_WORKSPACE_CONFIG=:4096:8 PYTHONPATH=src python3 -m pytest -q -W error \
-  tests/v15/test_w6_frontier_pillars_1235_properties.py \
-  tests/v15/test_w5_baremetal_learning_and_invariants_properties.py \
-  tests/v15/test_v15_observability_traces.py
+PY="${MARS_TITAN_PYTHON:-.venv/bin/python}"
+
+# 1. Auditoría estática AST de sincronizaciones GPU->CPU ocultas (.item, nonzero, to("cpu")):
+CUDA_VISIBLE_DEVICES="" "$PY" scripts/profile_extreme_blackwell.py \
+  --mode off --device cpu \
+  --static-sync-scan src/mars_titan/models/mmarrs/massive_tool_arsenal_32_sota.py \
+                     src/mars_titan/models/mmarrs/cognitive_core.py \
+  --fail-on-inconsistency
+
+# 2. Banco sintético extremo multi-subsistema (CPU o GPU Blackwell):
+CUDA_VISIBLE_DEVICES="" "$PY" scripts/profile_extreme_blackwell.py \
+  --mode extreme --device cpu --steps 4 \
+  --output-dir /tmp/mars_titan_extreme_profile_cpu \
+  --synthetic-e2e-bench --fail-on-inconsistency
+
+# 3. Captura Nsight Systems (nsys) con rangos NVTX del perfilador lightweight/extreme en GPU Blackwell:
+nsys profile --trace=cuda,nvtx,osrt --sample=none -o /tmp/mars_titan_bw_nsys \
+  "$PY" scripts/profile_extreme_blackwell.py \
+  --mode lightweight --device cuda --steps 8 --synthetic-e2e-bench
+
+# 4. Inspección de núcleos con Nsight Compute (ncu — requiere permisos de contadores hardware):
+#    Si el host restringe contadores (ERR_NVGPUCTRPERM / RmProfilingAdminOnly=1), ncu fallará de forma explícita y nunca se evade.
+ncu --set basic --target-processes all -o /tmp/mars_titan_bw_ncu \
+  "$PY" scripts/profile_extreme_blackwell.py \
+  --mode lightweight --device cuda --steps 2 --synthetic-e2e-bench
 ```
-Si las suites pasan con `0` avisos (`-W error`) —junto a **`155/155` GPU V15 + Ola 2**, `blackwell_transfer_package.py` `0-ULP`, `make test-cuda` (`221/221`), `make test-native` (`4/4`) y `make docs` (`85/85`) certificados en `1d7483dc`/`66c706f2` (`Cierre Fase 1 CLEAR` en `Astra Review #3`)—, están garantizados:
-- `IEEE FP32/FP64` exacto (`0` PTX `.ftz`, `0` `.approx`, `0` SASS `.FTZ` prohibido, `0` Tensor-Core MMA en `131` cubins Fase 1 y `44` cubins Ola 2 `sm_120a`, `0` literales Triton recortados y `5/5` sondas subnormales vivas),
-- **`0`-sync en las `5` familias `F1–F5`** en GPU (`F5 8→0` vía Jacobi cíclico, `PostTrainSFT 274→7` `-97,4 %`, `F4` opcional `-24,1 %` / `-22,0 %` VRAM) y aislamiento `0-ULP` `FM-8`,
-- Sello *fail-closed* `ModeAAllowlist` (`< 2024-01-01Z`, rechazo automático ante datos `2024+`, rutas sin listar o enlaces simbólicos),
-- Contabilidad C++20 `WorldStepperV3SoA` (`0-bit` paridad Py/C++, `DoubleEntryAccountingVerifier` `0`-femto, `453,7×` vs Python Fase 0),
-- `ET-BLoM` (`L//2`, QKV compartido real en `F3`, `1,30–1,62×` más rápido y `-25,0 %` VRAM) y paridad exacta `0.000e+00` cuando los módulos opcionales están desactivados.
+
+### 5.2 Compuerta Completa de Verificación Antes de Lanzar (Zero-FTZ, Gatheral `ow_impact_mode=1`, `O20 != O2O` y Dual-Stage)
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 PYTHONPATH=src .venv/bin/python -m pytest -q -W error \
+  tests/v15/test_strict_fp32_ptx_gate.py \
+  tests/v15/test_p0_1_gatheral_no_arbitrage.py \
+  tests/v15/test_canonical_horizons_and_first_passage.py \
+  tests/v15/test_extreme_function_profiler.py \
+  tests/v15/test_blackwell_pro6000_dual_stage.py \
+  tests/v15/test_f1_f5_fm8_and_scientific_invariants.py \
+  tests/v15/test_f4_32tools_and_ode_invariants.py
+```
+Si estas compuertas —junto a `make test-native` (`4/4` C++20), `make docs` (`85/85`) y `scripts/check_repository.py` (`exit 0`)— pasan con `0` avisos (`-W error`), quedan garantizados:
+- **`16/16` módulos Triton cero-`.ftz` (`96/96` cubins Blackwell `sm_120`/`sm_100`)**: `0` PTX `.ftz`, `0` `.approx`, `0` SASS `.FTZ` prohibido, `0` Tensor-Core MMA, `AUDIT-13/14/15` en `FP64` (`18/18` PASS en `RTX 5050`) y `5/5` sondas subnormales vivas.
+- **`5/5` familias `F1–F5` `0-ULP` en `CUDAGraph` (`train + eval`) y `0`-sync** con aislamiento `FM-8` estricto (`0-ULP`) en `t=0` y `step_matured`.
+- **Simulador `C++20` `WorldStepperV3SoA` sin arbitraje dinámico (`ow_impact_mode = 1`, Gatheral 2010)**, `DoubleEntryAccountingVerifier` `0`-femto y paridad `0`-bit Py/C++20.
+- **Registro canónico de `18` horizontes (`O20 != O2O`)**, primer paso conjunto $u_j + d_j + s_j = 1$ y sello *fail-closed* `ModeAAllowlist` (`< 2024-01-01Z`, rechazo automático ante `2024+`, `2025`, `2026`, `holdout` y secretos).
+- **`ET-BLoM` (`L//2`, `F3`, `F5` y `OMNI_5FAM`)** y paridad exacta `0,000e+00` cuando los interruptores opcionales permanecen apagados.
 
 ---
 

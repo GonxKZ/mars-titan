@@ -61,9 +61,7 @@ DEFAULT_MODE_A_MANIFEST_RELPATHS: tuple[str, ...] = (
 
 
 def _reject_nonfinite_json_constant(token: str) -> None:
-    raise SealViolationError(
-        f"Non-finite JSON constant {token!r} forbidden in Mode A manifest"
-    )
+    raise SealViolationError(f"Non-finite JSON constant {token!r} forbidden in Mode A manifest")
 
 
 def _norm_rel(rel: str, *, strict_validate: bool = False) -> str:

@@ -4902,9 +4902,9 @@ class _ExactBoxNeutralKKTFn(torch.autograd.Function):
             if zero_sync:
                 if out_err_flag is not None:
                     out_err_flag.bitwise_or_(
-                        any_err.to(
-                            device=out_err_flag.device, dtype=out_err_flag.dtype
-                        ).reshape_as(out_err_flag)
+                        any_err.to(device=out_err_flag.device, dtype=out_err_flag.dtype).reshape_as(
+                            out_err_flag
+                        )
                     )
             elif bool(any_err.item()):
                 flags = torch.stack(
@@ -4925,9 +4925,7 @@ class _ExactBoxNeutralKKTFn(torch.autograd.Function):
                         "feasible free-coordinate box sum interval [sum(lo_free), sum(hi_free)]"
                     )
                 if flags[3]:
-                    raise ValueError(
-                        "KKT_SUM_CERT_FAILED: non-finite returned weights after cast"
-                    )
+                    raise ValueError("KKT_SUM_CERT_FAILED: non-finite returned weights after cast")
                 if flags[4]:
                     raise ValueError(
                         f"KKT_BOX_CERT_FAILED: returned ({orig_dtype}) weights violate declared "

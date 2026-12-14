@@ -805,3 +805,188 @@ flowchart LR
 | `6` | **Cierre PTX cero-`.ftz` de Triton** | **`GO` (`_fcaw_*`) / `CONDITIONAL-GO` (AS241)** | Prohibida toda exención general a `libdevice`; ampliar `OWNED_TRITON_MODULES` a todos los lanzadores alcanzables, verificar en vivo PTX/SASS, subnormales y trayectorias completas, y certificar por separado `RTX 5050`, `RTX PRO 6000` y `B200`. Certificación global del repositorio: **`OPEN`**. |
 
 - **Estado inmediato en ejecución (`scratch/`, cero cambios a código de producción fuera de la verificación pendiente del cierre PTX):** (1) auditoría independiente en CPU y en `RTX 5050` de los `3` archivos del cierre PTX `56 → 0` `.ftz`; (2) construcción del módulo `H_frozen_entry` + `C++20 SoA` por lotes + correcciones conformales estáticas (`scratch/fast_eval_and_astra4_diagnostics.py`); (3) construcción del motor ligero `Track A K <= 4` (`scratch/lean_track_a_gpu_engine.py`) con certificación de trayectorias cambiantes `Eager == K=1 == K=4` y `9` códigos `FM-8`; y (4) estudios matemáticos paralelos sobre datos, `SFT`, entornos RL y las `5` familias — manteniendo **Puerta 2 `FAIL`**, **Puerta 4 y Cloud G4 `BLOCK`**, **certificación global cero-`.ftz` `OPEN`** y **`Mode B (2024+)` `100 %` SELLADO**.
+
+---
+
+### 11.8 Cierre global `16/16` Triton cero-`.ftz` (`96/96` cubins Blackwell), captura `FP64` en silicio `RTX 5050` y cierre `AUDIT-13/14/15` + `AUDIT-33/34`
+
+- **Cierre estático y en silicio del `100 %` de los núcleos Triton alcanzables (`f4508c0f` → cierre en `RTX 5050`):** tras la advertencia de `ASTRA-REVIEW-04` (`§11.7`, Ítem 6), se auditaron los **`16/16`** módulos Triton alcanzables del repositorio y se amplió `tests/v15/test_strict_fp32_ptx_gate.py` hasta **`96/96` cubins Blackwell (`48 × 2` en `sm_120` y `sm_100`)**.
+- **Captura real exclusiva de silicio `NVIDIA GeForce RTX 5050 Laptop (sm_120)` (`scratch/verify_f4508c0f_live_gpu.json`, `all_checks_passed = True`):**
+  - Las pruebas CPU no compilaban el AST Triton en precisión `FP64`; al ejecutar en vivo sobre `sm_120` emergió un `CompilationError: Expected dtype ['fp32'] but got fp64` en `_dca_sqrt_rn` (`src/mars_titan/models/mmarrs/deep_cross_attention_sota.py`) y `_fmw_sqrt_rn` (`src/mars_titan/models/titans/fused_memory_write.py`) por ausencia de la rama `else:` antes de `return tl.sqrt_rn(x)` (provocando `6 failed / 9 passed` en `test_fused_memory_write.py`).
+  - La corrección quirúrgica de `2` líneas y la incorporación permanente de `dca_{fwd,bwd}_fp64` y `titans_fmw_{fwd,bwd}_fp64` en `test_strict_fp32_ptx_gate.py` produjeron **`24/24` PTX y cubins frescos en `sm_120`** con **`ptx_ftz = 0`, `ptx_approx = 0`, `ptx_mma = 0`, `sass_forbidden_ftz = 0`, `sass_subfp32_mma = 0`** (`ALL_ZERO_VERIFIED = True`, conservando únicamente `87` *stubs* benignos `sqrt.rn.f32` de `libdevice`), y **`203 passed, 0 failed`** en vivo sobre `RTX 5050`:
+    - `DCA` (`triton_dca_depth_mix`): `FP32 PASS` (`out = 9,54e-07`, `grad_stack = 4,77e-07`) y **`FP64 PASS`** (`out = 1,33e-15`, `grad_stack = 8,88e-16`).
+    - `FE` (`RevIN` + `19Q exact_conv` + `RankGauss`): **`101 passed`** (`revin = 6,79e-06`, `19q_exact_conv = 2,78e-16`).
+    - `Decision` (`CRPS+FZ0` + respaldo `FP64` + `KKT`): **`77 passed`** (`loss_diff = 5,68e-08`, **`grad_q_diff = 0,00e+00`**).
+    - `Titans FMW` (`fused_associative_write`): pasó de `6 failed` a **`15/15 passed`**.
+    - `test_strict_fp32_ptx_gate.py` (`96/96` cubins): **`10 passed`**.
+- **Cierre adicional `AUDIT-13/14/15` y `AUDIT-33/34` en vivo sobre `RTX 5050` (`scratch/verify_titans_fmw_audit13_15_gpu.json`):**
+  - En `src/mars_titan/models/titans/fused_memory_write.py` se promovió la varianza `LayerNorm` a `FP64` en *forward* y *backward* (`AUDIT-13`), se ensancharon a `FP64` los productos exteriores y cotangentes previos a la compuerta de tasa de aprendizaje (`AUDIT-14`) y se sustituyó `1 + erf` por `_fmw_erfc_rn_f64` en colas negativas GELU (`AUDIT-15`). En `tests/v15/test_strict_fp32_ptx_gate.py` se blindó el descubrimiento AST frente a lanzamientos unarios/por palabra clave (`AUDIT-33`) y alias de `triton.language`/`.math`/`libdevice` (`AUDIT-34`).
+  - **Recibos medidos en silicio:** `tests/models/titans/test_fused_memory_write.py` = **`18 passed in 53,71 s`** (incluyendo contraejemplos `T13/T14/T15`), auditoría `cuobjdump` fresca de **`8/8` PTX y cubins** (`FP32/FP64 × LN True/False × fwd/bwd`) = **`ptx_ftz = 0`, `ptx_approx = 0`, `ptx_mma = 0`, `sass_forbidden_ftz = 0`, `sass_subfp32_mma = 0`, `sass_total_ftz = 0` (`PASS = True`)**, y `6 passed` en pruebas de compuerta AST (`0` falsos positivos en `16/16` módulos).
+  - **Estado global de certificación Triton cero-`.ftz`:** transiciona de `OPEN` a **`100 % CERRADO EN SILICIO RTX 5050` (`16/16` módulos, `96/96` cubins Blackwell)**.
+
+---
+
+### 11.9 Auditorías persistentes `GPT-6.3 Astra` (`persistent + fast`), arbitraje `P0-1` (Gatheral 2010) en `C++20` y Registro Maestro Deduplicado (`§04 A..U`, `P0-1..8`, `AUDIT-01..37`, `H1..H3`)
+
+Se ejecutaron dos hilos **persistentes** reales (sin `--ephemeral`, `codex.exe v0.177.3`, `gpt-6.3-astra`, `model_reasoning_effort="persistent"`, `service_tier="fast"`, `--enable fast_mode`, `-s read-only`, cero Mode B, cero secretos) listos para continuación con recibos empíricos de las Olas 1–4:
+
+1. **Dossier Científico Turno 1 (`thread_id = 01a270a8-6e7b-7d21-92fd-439fbb698bf3`):** `39m 36s`, `32` búsquedas bibliográficas, `85` llamadas MCP, `186.604 B` / `46` secciones en `scratch/astra_persistent_effort_fast_turn01.md` (SHA-256 `a5b1eb7f...4682`). Identificó `P0-1 .. P0-8` y `6` mejoras quirúrgicas `<= 100 LOC` con paridad `0-ULP` apagadas.
+2. **Auditoría Hostil de Código Completo Turno 1 (`thread_id = 01a270c4-595b-7780-9bd8-bd751c17a366`):** `15m 43s`, `45` archivos (`121.528` líneas, `5,22 MB`) en `scratch/code_audit_dossier/`, `79.433 B` en `scratch/astra_hostile_code_audit_full_turn01.md` (SHA-256 `3b991246...4845e`). Documentó **`37` defectos verificados en código (`AUDIT-01..37`: `1 P0`, `16 P1`, `20 P2`)** y `3` hipótesis críticas (`H1–H3`).
+
+#### Hallazgo crítico `P0-1` — Reproducción al femtodólar de arbitraje dinámico Gatheral (2010) en `C++20` y cierre versionado `ow_impact_mode = 1`
+
+Toda hipótesis fue contrastada en vivo contra `libv15_world_sim_core.so` y `libv15_rollout_soa.so` (`scratch/verify_astra_persistent_p0_1_to_8.md`, SHA-256 `25e6bace...8ffb8`). Dado que el impacto permanente heredado en `native/src/v15_world_sim_core.cpp:187-243` usaba la raíz cóncava $\sqrt{|q_t|/\text{ADV}_t}$ ($n\sqrt{1} > \sqrt{n}$), una trayectoria cerrada sobre un **precio completamente plano de `$128,00`** (`Q_T = 0`, `I_T^P = 0`, `I_T^T = 0`, conservación de doble entrada **`0` femto**) produjo beneficio libre de riesgo positivo en `C++20`:
+
+| Escenario en vivo (`libv15_world_sim_core.so` + `SoA`, precio plano `$128,00`) | Impacto heredado (`sqrt`, `ow_impact_mode=0`) | Reparación lineal Gatheral (`ow_impact_mode=1`) | Veredicto |
+|---|---:|---:|---|
+| 34 pasos solo impacto permanente ($\lambda_P=1/2,\ \lambda_T=0,\ \text{comm}=0$) | **`+$14,000000000`** (`+14e15` femto) | **`-$1,062500`** (`0` arbitraje) | **`P0-1 CONFIRMED -> CERRADO`** |
+| 126 pasos defaults RL (`posttrain_sft_rl_engine:4139`, `1×` coste) | **`+$0,211143750`** | **`-$7,278800`** | **`P0-1 CONFIRMED -> CERRADO`** |
+| 126 pasos defaults RL (`2×` coste) | **`+$0,415874994`** | `< $0` (estricto) | **`P0-1 CONFIRMED -> CERRADO`** |
+| 126 pasos defaults RL (`3×` coste — triplicar el coste triplicaba el arbitraje) | **`+$0,614193750`** | **`-$21,836400`** | **`P0-1 CONFIRMED -> CERRADO`** |
+| 126 pasos defaults `WorldStepperConfig` ($\lambda_T=1/4,\ \lambda_P=1/8$) | **`+$1,676687500`** | `< $0` (estricto) | **`P0-1 CONFIRMED -> CERRADO`** |
+| Control `zero_impact` / `missing_adv (adv_micro=0)` | `$0,000000` | `$0,000000` | Control sano |
+
+- **Reparación ABI-compatible (`ow_impact_mode`):** `sizeof(Account)=160`, `sizeof(StepConfig)=80`, `sizeof(WorldConfig)=64` intactos; `ow_impact_mode = 0` preserva paridad `0`-bit exacta con las huellas congeladas (`1100fee4...`, `6790de85...`), mientras `ow_impact_mode = 1` (`V15_OW_IMPACT_LINEAR_GATHERAL`) aplica impacto permanente lineal $\Delta I_t^P = \lambda_P \sigma_t (q_t/\text{ADV}_t)$ (`4/4 ctest`, `10/10` + `66/66` PASS, `0/40` arbitrajes en *fuzzing* Hypothesis, `440/440` trayectorias adversarias no degeneradas `< 0`, `9/9` mutantes `/tmp` eliminados).
+- **Transparencia ante auditoría hostil independiente (`#345`, en cierre inmediato `#353` #1):** la auditoría hostil detectó `2` bordes residuales de precisión entera en `ow_impact_mode = 1`: (1) las `3` divisiones secuenciales `round_ties_even` en Q32.32 a escala AAPL/SPY con `comm = 0` permiten sobre-redondeo de `4×–8×` (`+$0,000026` en 34 pasos, `+$0,00745` en `N=256`); y (2) un `initial_account` no comprometido (`has_committed_avail_ts = 0`) con discrepancia de modo ejecuta el paso 0 silenciosamente antes de fallar en el paso 1. Ambos se cierran fusionando las 3 divisiones en una única división exacta `UInt256` con cota adversa de resto y rechazo *fail-closed* en paso 0 sin alterar el ABI ni `ow_impact_mode = 0`.
+
+#### Registro Maestro Deduplicado de Defectos e Hipótesis (`§04 A..U` + `P0-1..8` + `AUDIT-01..37` + `H1..H3`)
+
+| Grupo / Causa Raíz | IDs Consolidados | Archivo(s) exacto(s) | Estado verificado |
+|---|---|---|---|
+| **1. Simulador `C++20` sin arbitraje dinámico (Gatheral 2010)** | `P0-1`, `§05` | `native/src/v15_world_sim_core.cpp`, `v15_rollout_soa.cpp`, `exact_math_py.py`, `world_stepper_v3.py` | **Impacto lineal `ow_impact_mode=1` compilado (`4/4 ctest`, `10/10` PASS, `9/9` mutantes);** endurecimiento final de redondeo `UInt256` único y cuenta inicial no comprometida (`#345`) en curso (`#353` #1) |
+| **2. Fronteras causales *as-of*, solapamiento histórico `D`/`E` y `target_valid_mask`** | `P0-2`, `H1`, `§04 D`, `§04 E` | `scratch/run_phase2_5family_campaign.py`, `lean_track_a_gpu_engine.py`, `scratch/forensic_audit_section04_dejtu.md` | **CERRADO (`#316`, `#324`, `#339`, `#362`):** auditoría `#339` probó en disco el solapamiento histórico `17157 == 17157` (`2016-12-22`) entre `train` de Run 1 y `cal_stage2` recalculado en P0, paridad `DEV` `0,000e+00` (`n=756`) y desplazamiento `EVAL` `750 -> 747`. `#362` persiste `train_last_day`, `feature_pipeline_signature` y `family_arch_toggles` en cada `.pt` con compuertas *fail-closed* `REEVAL_TRAIN_CAL_OVERLAP_VIOLATION` y `REEVAL_FEATURE_PIPELINE_MISMATCH` |
+| **3. Identidad `asset_uid` en rotaciones PIT y `prev_ids <= 0`** | `P0-3`, `BUG-15/16`, `AUDIT-04/05`, `§10 T31` | `coherent_dist_and_astra_bugfixes.py`, `lean_track_a_gpu_engine.py`, `massive_tool_arsenal_32_sota.py` | **100 % CERRADO (`#303`, `#316`, `#328`, `#347`, `#352`):** paridad `0-ULP` en permutaciones/salidas PIT y `NamedMarketFeatureBundle` (`T31`) |
+| **4. Integridad `CUDAGraph`, sincronizaciones ocultas y carreras de *stream*** | `AUDIT-01/35`, `H3`, `P0-6`, `eval_graph_1` | `coherent_dist_and_astra_bugfixes.py`, `lean_track_a_gpu_engine.py`, `mor_loom_pc.py`, `adapter_registry.py` | **100 % CERRADO (`#303`, `#305`, `#316`, `#352`, `#360`):** `5/5` familias `0-ULP` train+eval `CUDAGraph`, `PanelAlignedKwarg` `0` syncs estáticos/dinámicos (`22/22` PASS) |
+| **5. `0*NaN` en *backward*, desbordamiento `FP32`, `SO(2)`, `Frob` y `LayerNorm`** | `AUDIT-02/03/09/10/12/13/14/15/25/32`, `BUG-F4-1`, `#313` | `hypergraph_hrr.py`, `coherent_dist`, `fused_memory_write.py`, `neuro_brain_sota.py`, `omni_5family_grand_synthesis_sota.py`, `cognitive_core.py` | **100 % CERRADO (`#316`, `#328`, `#337`, `#352`, `#358`, `#360`):** `F1..F5` Ronda 2 **`PASS` (`#358`)**, `AUDIT-13/14/15` **`18/18` en silicio (`#360`)**, `AUDIT-32` proyección Frobenius `FP64` (`2**70 -> 1,0`, `1e308`) **`PASS` (`#352`)** |
+| **6. Aislamiento `FM-8` estricto (`0-ULP` entre mercados y sentinels `int64`)** | `P0-5`, `AUDIT-11`, `BUG-F4-2..4`, `#313` | `v15_expert_tied_block_loop.py`, `neuro_brain_sota.py`, `mars_titan_3mem_sota.py`, `cognitive_core.py`, `massive_tool_arsenal_32_sota.py` | **100 % CERRADO (`#316`, `#328`, `#337`, `#347`, `#358`):** `F2` `t=0 -> step_matured -> t=1` `0-ULP` y `0` syncs; `F1` dilución `step_matured` `6,53e-3 -> 7,10e-9`; `F5` `TabM-mini` ancla DDP `0` `NaN` |
+| **7. Coherencia probabilística, doble-$\sqrt{h}$, asignador `J`, cinta `T` e ingesta `U`** | `P0-4`, `P0-7`, `AUDIT-06..08/16/17/21/22`, `§04 G,H,I,J,T,U` | `granular_heads.py`, `carbon_verified_winners.py`, `run_phase2_5family_campaign.py`, `canonical_horizons_and_first_passage.py`, `src/mars_titan/data/*` | **`P0-4` doble-$\sqrt{h}$ CERRADO (`#349`, `4/4` + `15/15` PASS, `0-ULP` en `h=1`)**; **`T` (`#339`: `US/meta.json` `r_cc_next_minus_causal_beta_f_cc_no_alpha`, `corr(demean_C2C)=0,9614` vs `corr(O2O)=0,5927`) CERRADO en `#362`** (col 0 renombrada `H_1D_BETA_NEUT_C2C_RESID` + `--sim-real-price-tape` sobre OHLC real sin cobertura beta gratuita, `0`-femto); **`U` limpio en panel activo** (`0` reparación `O_t`; `5` respaldos legados `O_t <- C_t` documentados); **`J`** sub-optimalidades abiertas de `prev_w` binario documentadas para Ola 4+ |
+| **8. Validez estadística `P0-8`, mejoras Astra `#1/#2/#5/#6` y RL Ola 4** | `P0-8`, `H2`, `D1..D12` (`#333`) | `fast_eval_and_astra4_diagnostics.py`, `astra_persistent_upgrades.py`, `run_wave4_5family_causal_rl.py`, `build_causal_wf_rl_buffer.py` | **100 % CERRADO (`#324`, `#354`, `#360`):** `12/12` defectos `D1..D12` cerrados (`29/29` PASS), búfer `6.048` regenerado en `ow_impact_mode=1` con posiciones rellenadas (`0` femto), y replay `F3` completo `756d/747d` certificado en `RTX 5050` |
+| **9. Escalamiento Blackwell, Perfilador Extremo y Respaldo `gdrive2:`** | `GAP-01..10`, `#330`, `#326`/`#327`, `§24` | `blackwell_dual_stage_scale.py`, `launch_v15_*`, `extreme_function_profiler.py`, `section24_gdrive2_backup_and_restore.py` | **Perfilador Extremo `PASS` (`#330` + `#349`: `18/18` PASS, `9/9` mutantes);** **`7/7` defectos `#326` cerrados (`#364`: `35/35` + `37/37` + `5/5` = `77/77` PASS, `rclone` `<pat>/**` `0/17` fugas en vivo)** |
+
+---
+
+### 11.10 Prueba decisiva en `RTX 5050`: `5/5` familias en `CUDAGraph` (`train + eval`), rescate conformal `Astra #5` y Factorial `2×2` Rango vs. Magnitud (`§09`, `756d DEV` + `747d EVAL`)
+
+- **Cierre `5/5` familias `0-ULP` en `train` + `eval` `CUDAGraph` sobre `RTX 5050` (`scratch/certify_f3_eval_graph_live.json`):** la reparación de `1` línea en `mor_loom_pc.py:337` desbloqueó `eval_graph_1` en `F3` con paridad exacta `0,000e+00 / 0-ULP` (`Eager == K=1 == K=4` y `CkptResume`):
+  - `F3` (`max_loops=1`): **`eval_graph_1 = 32,90×`** (`10,386 s -> 0,3157 s`).
+  - `F3` (`use_looped_transformer=True, max_loops=2`, configuración archivada exacta): **`K=4` train = `350,06×`** (`902 MiB` reservados) y **`eval_graph_1 = 28,13×`** (`14,647 s -> 0,5207 s`). La caché completa de predicciones Stage-0 de los `4` checkpoints `F3` (`123d cal + 756d DEV + 747d EVAL = 1.626` sesiones × `4`) se generó en **`98,62 s`** (`~17,9 s/checkpoint` frente a `~848 s` *eager*) con paridad puntual **`0,0e+00 / 0-ULP`**.
+- **Rescate conformal causal `Astra #5` (`adaptive_conformal_delayed`, `maturity_lag=2`, cero re-entreno, pesos `0-ULP` intactos) + contraste diario HAC `P0-8` sobre `F3` real completo (`scratch/stage0_f3_full_astra5_factorial_report.{json,md}`, `0` cruces de cuantiles, causalidad `0-ULP` en `379` sesiones, `0`-femto `C++20`):**
+
+| Partición Mode A US (`F3`, media de `4` modelos `TA/TB × s42/s137`) | `VaR05` (`Raw → Stat → Adapt`) | Reducción de error vs. `Static` | `PICP80` (`Raw → Stat → Adapt`) | `PICP90` (`Raw → Stat → Adapt`) | `WIS` (`Raw → Stat → Adapt`) | `P0-8` HAC `p` (`Stat → Adapt`) | Inflación de clúster (`Stat → Adapt`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`DEV` (`2018–2020`, `756` sesiones)** | `0,1880 → 0,0860 →` **`0,0515`** | **`+95,6 %`** | `0,339 → 0,748 →` **`0,798`** | `0,549 → 0,849 →` **`0,898`** | `0,00889 → 0,00662 →` **`0,00644`** (`-2,61 %`) | `0,0000 →` **`0,5482..0,6868` (`4/4` PASS)** | `13,7× → 8,5×` |
+| **`EVAL` (`2021–2023`, `747` sesiones, solo diagnóstico retrospectivo)** | `0,2138 → 0,0964 →` **`0,0507`** | **`+98,3 %`** | `0,304 → 0,725 →` **`0,799`** | `0,504 → 0,832 →` **`0,899`** | `0,00986 → 0,00726 →` **`0,00699`** (`-3,61 %`) | `0,0000 →` **`0,6892..0,7850` (`4/4` PASS)** | `7,9× → 6,3×` |
+
+- **Prueba decisiva del Factorial `2×2` Rango vs. Magnitud (`§09`, `TA` vs. `TB`, `F3_s42` y `F3_s137` completos en `756d DEV` y `747d EVAL`, `0`-femto `C++20`):**
+
+| Partición y par | Celda factorial | `RankIC` | `RMSE` | `OOS R²` | `PredStd` | `SR 1×` | `SR 2×` | `MaxDD 1×` | Rotación diaria |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `DEV` `F3_s42` | `RankTA_MagTA` | `-0,0247` | `0,01994` | `-0,0033` | `0,00075` | `+0,87` | `+0,76` | `0,1325` | `0,0887` |
+| `DEV` `F3_s42` | `RankTB_MagTA` | **`+0,0035`** | `0,01995` | `-0,0034` | `0,00075` | `+0,53` | `+0,52` | **`0,1064`** | `0,0030` |
+| `DEV` `F3_s42` | `RankTA_MagTB` | `-0,0247` | `0,54049` | `-735,78` | `0,54000` (`713×`) | `-2,05` | `-3,60` | `0,6942` | `1,5036` |
+| `DEV` `F3_s42` | `RankTB_MagTB` | `+0,0035` | `0,53556` | `-722,40` | `0,53484` | `+0,88` | `+0,37` | `0,1074` | `0,2540` |
+| `DEV` `F3_s137` | `RankTA_MagTA` | `-0,0068` | `0,02005` | `-0,0142` | `0,00202` | `+0,97` | `+0,95` | `0,1027` | `0,0053` |
+| `DEV` `F3_s137` | `RankTB_MagTA` | **`+0,0073`** | `0,02003` | `-0,0122` | `0,00202` | **`+1,01`** | **`+0,99`** | **`0,0916`** | `0,0060` |
+| `DEV` `F3_s137` | `RankTA_MagTB` | `-0,0068` | `0,05051` | `-5,4336` | `0,04612` (`23×`) | `+0,25` | `-0,81` | `0,1505` | `0,5960` |
+| `DEV` `F3_s137` | `RankTB_MagTB` | `+0,0073` | `0,05036` | `-5,3975` | `0,04617` | `+0,57` | `-0,29` | `0,1508` | `0,5563` |
+| `EVAL` `F3_s42` | `RankTA_MagTA` / `RankTB_MagTA` | `-0,0129 → +0,0184` | `0,02143` | `-0,0019 → -0,0012` | `0,00077` | `+0,54 → +0,56` | `+0,43 → +0,54` | **`0,3103 → 0,1134`** | `0,0995 → 0,0020` |
+| `EVAL` `F3_s42` | `RankTA_MagTB` / `RankTB_MagTB` | `-0,0129 → +0,0184` | `0,54442 → 0,54029` | `-645,41 → -635,64` | `0,54384` | `-1,47 → +0,64` | `-2,94 → +0,09` | `0,5972 → 0,1151` | `1,5101 → 0,2674` |
+| `EVAL` `F3_s137` | `RankTA_MagTA` / `RankTB_MagTA` | `+0,0112 → +0,0133` | `0,02151` | `-0,0094` | `0,00212` | `+1,27 → +1,13` | `+1,25 → +1,11` | `0,0736 → 0,0826` | `0,0044 → 0,0074` |
+| `EVAL` `F3_s137` | `RankTA_MagTB` / `RankTB_MagTB` | `+0,0112 → +0,0133` | `0,05156 → 0,05164` | `-4,80 → -4,82` | `0,04704` | `-0,13 → +0,48` | `-1,33 → -0,45` | `0,1787 → 0,1101` | `0,6042 → 0,5338` |
+
+- **Veredicto científico del Factorial `§09`:** el efecto principal del preentrenamiento SSL (`TB`) sobre el ordenamiento transversal fue **positivo en `4/4` combinaciones `(semilla × partición)`** (**`+0,18..+1,86 SR`**: `F3_s42 DEV +1,30/+1,86`, `F3_s137 DEV +0,18/+0,28`, `F3_s42 EVAL +1,06/+1,57`, `F3_s137 EVAL +0,24/+0,37`), mientras que la explosión de magnitud inducida por el término DFL invariante a escala (`23×–713×` en `PredStd`) destruyó **`-0,58..-2,26 SR`** en **`4/4`**, aislando por completo la causa del aparente fallo de `TB` en Run 1.
+
+---
+
+### 11.11 Registro Canónico de Horizontes (`§02`, `O20 != O2O`), Probabilidad Conjunta de Primer Paso (`§03`, $u_j + d_j + s_j = 1$) y Adaptador por Acción e Instante (`§16`)
+
+1. **Registro Canónico y Cabeza de Primer Paso (`src/mars_titan/v15/canonical_horizons_and_first_passage.py`, `21/21` PASS en `tests/v15/test_canonical_horizons_and_first_passage.py`):**
+   - Formaliza los **`18` horizontes auténticos** (`1m, 5m, 15m, 30m, 1h, 4h, 1d, O2O, 2d, 5d, 7d, 10d, O20, 21d, 42d, 63d, 126d, 1y`) con reloj de origen, reloj de ejecución, regla de maduración y sello Mode A (`< SEAL_CUTOFF_TS_NS`), bloqueando *fail-closed* toda confusión `O20 <-> O2O` (`HorizonConflationError`), ambigüedades `1M`/`3M` (`HorizonAmbiguityError`) y divergencias de cuadrícula `P0-4`.
+   - `FirstPassageHazardHead` opera en IEEE-754 `FP32` estricto con matemática interna `FP64`, `0` sincronizaciones de *host* (`scatter_` sin `F.one_hot`), inmunidad `0*NaN` en *backward*, conservación exacta `< 1e-15` ($\sum_j (u_j + d_j) + s_J = 1$), NLL censurada en barras OHLC ambiguas (`AMBIGUOUS_BOTH_TOUCHED`), cotas acopladas de identificación parcial `[lower, upper]` verificadas exhaustivamente en `2^8 = 256` casos y descomposición exacta de Brier multiclase `< 1e-15`. *(Transparencia: la auditoría hostil independiente `#356` eliminó `8/8` mutantes `/tmp` y detectó `11` endurecimientos de entrada *fail-closed* — mayúsculas/minúsculas en alias, `NaN`/`bool` en marcas temporales, `dtype` de pesos y forma de `hit_step` — ya en cola de parche `#357` antes de commit.)*
+2. **Adaptador Unificado por Acción e Instante (`src/mars_titan/v15/per_stock_instant_forecast.py`, `31/31` PASS con `tests/v15/test_per_stock_instant_forecast.py`):**
+   - `PerStockInstantForecastAdapter` se acopla a la representación `hidden` compartida de las `5` familias (`F1..F5`, `0` sexta familia, `enabled=False` por defecto = paridad `0-ULP`), produciendo en `FP32/FP64` y `0` syncs: distribución anidada de primer paso (`15m/30m/1h/4h`), descomposición factorial causal (`mercado`, `sector`, `idiosincrático`, residuo `0,00e+00`), separación exacta de varianza epistémica vs. aleatórica (`0,00e+00`), excursiones monótonas `MAE`/`MFE`, eventos estructurales y economía de decisión `(ev_act_now, ev_wait, ev_abstain)` + `signal_half_life_steps`.
+   - Añade `audit_multihorizon_coherence` y el paquete aditivo `§16` `compute_per_stock_instant_metrics` con valores anulables `MetricValue(value=None, defined=False, reason=...)` cuando una métrica no está definida (jamás fabrica `0,0`).
+3. **Sondas empíricas reales Mode A intradía `15m` y multi-horizonte (`15m, 30m, 1h, 4h`) (`scratch/phase4_intraday_15m_probe_report.{json,md}`, `scratch/phase4_multihorizon_coherence_report.{json,md}`):**
+   - Construidas sobre **`14.875` barras `15m` contiguas** agregadas desde **`223.195` barras `1m` sin huecos** (`crypto_1m_causal_prefix_fp64.parquet`, `5` activos, `2023-12-01..2023-12-31`, `max_avail_ts_ns < SEAL_CUTOFF_TS_NS`), con prueba de causalidad **`0-ULP` (`max|feat_diff| = 0,0`, `max|sigma_diff| = 0,0`, `max|beta_diff| = 0,0` frente a `79.195` filas futuras perturbadas)**.
+   - **Sonda `15m` (`J=4` `60m` ±30 bps / `0,75·σ_24h` y `J=1` `15m` ±15 bps):** entre el **`26,60 %` y el `32,56 %`** de los episodios tocaron barrera y cerraron dentro (y `7,61 %–9,93 %` cerraron más allá de la barrera *opuesta*, probando por qué el retorno terminal no equivale al primer paso); ganancia OOS en NLL censurada **`+0,28756` nats** (Régimen A), `+0,05458` (Régimen B) y `+0,14868` (Régimen C); y **`72/72` (`100 %`)** de las realizaciones reales de `1` minuto cayeron estrictamente dentro de las cotas de identificación parcial OHLC `[lower, upper]` (nota honesta: la intensidad temporal de cruce es altamente predecible OOS con `lower > 0`, mientras el signo direccional puro a `15m` neto de `2 bps` aún no certifica `lower > 0`).
+   - **Sonda Multi-Horizonte (`15m, 30m, 1h, 4h`, ±50 bps, purga `6h`, `5.075` obs Val):**
+     - NLL censurada completa `J=16`: `3,09410 → 2,80380` (**`+0,29029` nats**).
+     - Coherencia temporal: `PerStockInstantForecastAdapter` = **`passed = True` (`0` violaciones de supervivencia, `max_mass_err = 6,66e-16`)** frente a **`34` inversiones reales de monotonicidad (`max = 0,1897`)** en la línea base desacoplada.
+     - Ganancia Brier de `3` vías OOS `lower > 0` en **`4/4` horizontes**: `15m [+0,09979, +0,10113]` (`q90 MAE/MFE 88,6 % / 89,6 %`), `30m [+0,14243, +0,14497]` (`89,5 % / 90,1 %`), `1h [+0,12027, +0,12336]` (`87,9 % / 89,2 %`), `4h [+0,00319, +0,00617]` (`88,0 % / 90,0 %`).
+     - Valor añadido de la abstención certificado positivo (`lower > 0`) en **`4h` (`[+0,084, +0,195]` bps, `62,5 %` abstención)** y **`1h` (`[+0,085, +0,231]` bps, `80,3 %` abstención)**.
+
+---
+
+### 11.12 Auditoría Forense Cero-Duplicados (`67,30M` filas Mode A) y Suficiencia de Información Efectiva (`N_eff`, `#343`)
+
+Auditoría de solo lectura sobre el `100 %` del corpus Mode A en disco (`scratch/duplicates_and_data_sufficiency_report.{json,md}`, SHA-256 `993f52e7...52b7` / `531f61e0...6e3c`, `296` ficheros autorizados por `ModeAAllowlist`, `2` parquets no estrictamente PIT rechazados, `mode_b_rows_read == 0`, `max_epoch_day == 19722`):
+
+- **Pilar 1 — Cero duplicados en filas, claves, particiones y RL; deduplicación de columnas de características:**
+  - **`67.296.761` filas diarias** (`panels/US`, `panels/CN`, `century_purified/US`, `century_purified/CN`, `store/CRYPTO/modern`) + **`19.703.895` filas en `119` parquets** (`489,87 MiB`): **`0` fechas duplicadas, `0` pares `(día, activo)` duplicados, `0` duplicados de clave primaria en las `21` tablas compuestas, `0` solapamientos de costura `1999 -> 2000`, `0` desajustes SHA-256, `0` cruces multi-horizonte tras `#276` y `0` solapamientos entre particiones o en el búfer RL (`48/48` costuras `done=True`)**. Documentados `3` riesgos de expansión por *join* ingenuo (`market_intraday_checkpoints`, `delisting_quarantine_overlay`, `fed_net_liquidity`) y `4` solapamientos de almacenamiento entre ficheros.
+  - **Duplicación `0-ULP` de columnas expuesta y cerrada:** la matriz US heredada de `79` columnas contenía **`24` columnas muertas a cero** y **`33` pares exactos `0-ULP`** (`physics_v4 == prices`, `rmt_loadings == exposures == prices` contados por triplicado, `hsnr == macro`), dejando solo `29` clústeres únicos (`r_eff = 12,92`; con `--use-physics-v4-causal-8d` persistían `24` pares `0-ULP`, `r_eff = 16,47`); asimismo los `11` parquets Encyclopedia/Wave-2 presentan alta duplicación interna (`7.891` pares en `fm8_market_breadth_physics_encyclopedia_US`, `r_eff = 6,44`), frente a `0` duplicados en `blocks/CRYPTO`. El interruptor `--dedup-campaign-features` en `#362` reduce la matriz activa continua a `51` columnas con **`0` pares exactos `0-ULP`** (manteniendo paridad `0-ULP` cuando está apagado).
+- **Pilar 2 — Subutilización de datos (`1.043,2×`), `N_eff` medido y potencia estadística (`MDE80`):**
+
+| Corte Mode A en disco | Filas activas | `T_eff (1d)` | `M_eff` | `N_eff` efectivo | Crisis `>15 % / >25 %` DD | `RankIC MDE80` | `RL ΔSR MDE80` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `US Top-64 train (2012–2016, 1.008d)` | `64.512` (**`0,0959 %`** del disco) | `777,7` | `23,98` (MN) / `4,8` (raw) | **`18.649,2`** (MN) / **`3.733,0`** (raw, `17,3×` sobrecuenta) | **`1 / 0`** (escasez severa) | `0,0122` (`DEV 756d`; `0,0303` en `cal 123d`) | `2,526` (`cal_rl 124d`) / `0,886` (`WF-OOF 1.008d`) |
+| `US DS2 Top-2000 (2000–2023, 6.037d)` | `~12,1M` | `3.486,6` (`219,4` a `21d`, `35,7` a `126d`) | `163,03` | **`568.420,4`** (`30,5×`) | **`11 / 5`** | **`0,00216`** | **`0,362`** |
+| `US DS1 Siglo (1926–2023, 19.611d)` + `CN` + `CRYPTO` | **`67,30M`** (`1.043,2×` disponible) | Máximo histórico | Multi-mercado `FM-8` | `N_eff / param = 1,06–4,62` en `F1..F5` | **`27 / 12`** (`136` días `3σ` US DS1; `19/10` CN; `18/11` CRYPTO) | Potencia plena para interacciones de 2.º orden (`1,06M–5,28M`) | **`0,176`** |
+
+- **Parámetros exactos `F1..F5` (`D=96 / D=128`) vs. `N_eff` local (`18.649`):** `F1 = 178,6k / 307,5k` (`9,58× / 16,49×`), `F2 = 381,7k / 655,8k` (`20,47× / 35,17×`), `F3 = 695,4k / 1,21M` (`37,29× / 64,84×`), `F4 = 460,9k / 783,4k` (`24,71× / 42,01×`), `F5 = 771,2k / 1,34M` (`41,36× / 72,0×`), confirmando la necesidad de regularización estricta en `RTX 5050` y la promoción de `DS1+DS2+CN+CRYPTO` a **Google Cloud G4 (`RTX PRO 6000`)** una vez superada la Puerta 2.
+- **Tres bombas de código descubiertas antes de las Olas 1–4 y cerradas las `3/3` en `#362` (`scratch/run_phase2_5family_campaign.py`, SHA-256 `56827458...fda9`, `7/7` compuertas CPU PASS):** (1) `BOMBSHELL-1` (`target_y` residual beta-neutralizado → `--sim-real-price-tape`); (2) `BOMBSHELL-2` (muestreo secuencial truncado en `TB` que descartaba íntegramente el año `2016` → muestreo cronológico uniformemente estratificado `_select_chronological_stratified_indices` cubriendo `100 %` de los años de entrenamiento); y (3) `BOMBSHELL-3` (`store[idx] -> store.get(idx)` desbloqueando `CRYPTO` y `DS1`).
+
+---
+
+### 11.13 Evolución Quirúrgica `F1..F5`, Perfilador Extremo, Escalamiento Dual-Stage Blackwell, RL Causal `ow_impact_mode=1` y Estado `[EN EJECUCIÓN — PENDIENTE]` de las Olas 1–5
+
+```mermaid
+flowchart TD
+    subgraph Arch["Familias F1..F5 · Mejoras Toggleables 0-ULP"]
+        F1["F1 · 3-MEM\nReloj semigrupo + orto cuadratica"]
+        F2["F2 · NeuroBrain\nFM-8 0-ULP + DampedSO2ChordCell"]
+        F3["F3 · MoR-LOOM\neval_graph_1 28x + abstencion 129p"]
+        F4["F4 · CognitiveCore\nNamedBundle + LiquidNeuralODE ETD4RK"]
+        F5["F5 · Apex Agentic\nTabM-mini <8K + ancla DDP 0-NaN"]
+    end
+
+    subgraph Sci["Motor Cientifico, Perfilador y Escala Blackwell"]
+        CD["CoherentDist v2 + P0-4\n0 H2D / 0*NaN / single-sqrt-h"]
+        FP["Horizons O20!=O2O +\nFirstPassage + Adapter s16"]
+        HAC["P0-8 HAC Diario +\nAstra #5 Conformal Delayed"]
+        RL["Wave-4 Offline RL\n6.048 trans. / ow_impact=1 / 0 femto"]
+        BW["Dual-Stage Blackwell\nRTX 5050 <-> GCP G4 RTX PRO 6000"]
+    end
+
+    F1 --> CD
+    F2 --> CD
+    F3 --> CD
+    F4 --> CD
+    F5 --> CD
+    CD --> FP
+    FP --> HAC
+    HAC --> RL
+    RL --> BW
+```
+
+1. **Cierre arquitectónico de las `5` familias (`F1..F5`, `0-ULP` apagadas y `strict=True` en checkpoints):**
+   - **`F1`, `F2`, `F3`, `F5` (`#305` + `#337` → auditoría hostil Ronda 2 `#358` `PASS`, listo para commit):** cerrados `6/6` bordes + un *host sync* adicional en `F2` `t=1` (`13/13` + `81/81` PASS, `7/8` mutantes `/tmp` eliminados, `P0-8` ortogonalidad espectral `F1` cuadrática = `1,000000` en colinealidad `+/-1`).
+   - **`F4` (`#328` + `#347`, `massive_tool_arsenal_32_sota.py` + `cognitive_core.py`, `44/44` + `14/14` PASS, `0` syncs estáticos):** auditoría forense de las `32` herramientas (`BUG-F4-1..6` cerrados), contrato explícito `NamedMarketFeatureBundle` (repara `T05/T08/T10/T12/T24/T29/T31` con normalización temporal causal de macro `T29` y `0-ULP` cuando se omite) y núcleo toggleable continuo `LiquidNeuralODECore` con integrador A-estable **Cox-Matthews ETD4RK** de `4` etapas (`<= 1,40e-6` frente a referencia `FP64` en `dt ∈ [0, 30]`, `gradcheck` PASS, certificado de norma logarítmica euclídea $\mu_2(J_f) \le -\gamma_{\min} < 0$, en auditoría hostil independiente `#350`).
+2. **Perfilador Extremo de `3` modos (`off / lightweight / extreme`, `#330` Ronda 2 `PASS` + `#349` `3/3` residuales cerrados):** `src/mars_titan/profiling/extreme_function_profiler.py` y `scripts/profile_extreme_blackwell.py` verificados en **`18/18 PASSED`** (`9/9` mutantes eliminados, comparación exacta entera de marcas temporales nanosegundo frente a `MODE_B_TIMESTAMP_NS_START`, balance `0` de rangos NVTX y `0` falsos positivos en `scan_file_for_hidden_syncs`).
+3. **Escalamiento Dual-Stage Blackwell (`RTX 5050` ↔ `Google Cloud G4 1×/2× RTX PRO 6000` / `A4 B200`) y Respaldo `§24` (`gdrive2:`):**
+   - Tras cerrar `10` brechas (`GAP-01..10`, `#312`), la auditoría hostil `#326` detectó `7` defectos cerrados al `100 %` en `#364` (`blackwell_dual_stage_scale.py`, `launch_v15_rank_worker.py`, `launch_v15_cloud_and_colab_autosize.sh`, `mars_titan_v15_colab_and_gcp_master.ipynb`, `section24_gdrive2_backup_and_restore.py`): `rclone --ignore-case` con expansión de directorios `<pat>/**` probada en vivo (`0/17` fugas en rutas mayúsculas, directorios anidados, `2025`/`2026`/`holdout`, `service-account`, `api_key`, `*.p8`), ejecución real compartida `ddp` en ambos rangos de `g4-standard-96` (`0` GPU inactiva en 1 trabajo) con validación AST *fail-closed* `UnsupportedTrainerFlagError`, escritura atómica de `_SYNC_OK.json` + `.sha256` estrictamente *después* del volcado remoto verificado y puerta `can_safely_unassign_runtime`, analizador seguro de 64 hexadecimales para sidecars `.sha256` truncados (`0` `IndexError`), rechazo *fail-closed* de `cert_summary.json` fallidos o sin firmar y preservación de `--v15-expert-tied-loop` en `OMNI_5FAM`.
+   - **Recibos CPU (`#364`):** `35/35` (`test_blackwell_pro6000_dual_stage.py`) + `37/37` (`test_phase2_cloud_g4_colab_and_transfer.py` + `test_blackwell_hardware_gate_and_cache.py`) + `5/5` (`test_section24_gdrive2_backup.py`) = **`77/77 PASSED`**, `ruff 0`, `bash -n 0`, `scripts/check_repository.py exit 0`. Conectividad `rclone` de `gdrive2:mars-titan-v15/` verificada en solo lectura (`9` directorios intactos, `0` subidas aún).
+4. **Búfer RL *offline* causal regenerado con `ow_impact_mode = 1` y posiciones rellenadas (`#354`, SHA-256 `ac1b0d7a...a5e` reproducible bit a bit en `2` ejecuciones):** `6.048` transiciones, `48` episodios, `1.008` sesiones OOF US (`[15349, 16863] < cal_stage2 = 17157 < 19723`), `$1.079.564,05` en comisiones + **`$83.539,27` en impacto real Gatheral** (`B0 = $0,00`, `B1..B5 > $0`), residuo contable **`0` femto**, error telescópico **`3,47e-18`** (`6,94e-18` en log-retorno puro) y `96.742` posiciones reales rellenadas persistidas (`max_target_vs_filled_l1 = 1,982e-10`).
+
+#### Matriz Transparente de Olas Empíricas `1–5` (`[EN EJECUCIÓN — PENDIENTE]`, `0` cifras proyectadas)
+
+> **Regla inviolable de transparencia científica:** ninguna celda de las Olas 1–5 se rellena hasta disponer de artefactos reales ejecutados en silicio **NVIDIA Blackwell** bajo `Mode A (< 2024-01-01Z)`, `FTZ = 0`, `ow_impact_mode = 1` y cinta de precios OHLC real (`--sim-real-price-tape`). **`Mode B (2024+)` permanece `100 %` SELLADO.**
+
+| Ola / Experimento | Hardware objetivo | Familias / Semillas | Estado real | Recibos exigidos (`45` métricas + Puerta 2 / Puerta 4) |
+|---|---|---|---|---|
+| **Referencia Clásica SOTA + Escalado Histórico `25/50/75/100 %` (`§06`/`§17`)** | CPU (`Mode A` US `DEV 756d`, `Top-64` vs `Top-256`) | Persistence, RW, Ridge, B5, HistGBDT | **`[EN EJECUCIÓN]`** (`#355`) | `RankIC`, `ICIR`, `OOS R²`, `RMSE`, `SR 1×/2×/3×` en ambas cintas (`ow_impact_mode=1`) |
+| **Stage-0 Replay `F1` Completo (`756d/747d`) + `T35` CUDA** | `RTX 5050 (sm_120, 8 GiB)` | `F1` (`TA/TB × s42/s137`) | **`[EN EJECUCIÓN]`** (`#361`) | `VaR05`, `PICP80/90`, `P0-8` HAC, Factorial `§09` `F1`, `T35` CUDAGraph |
+| **Ola 1 (`L2` Línea Base Reparada `SG-1..3` + `D1`)** | `RTX 5050 (sm_120, K=4)` | `F1, F2, F3, F4, F5` (`TA`, `s42, s137`) | **`[EN EJECUCIÓN]`** (`#363`) | `45` métricas, `SR 1×/2×` cinta real vs. legada, `H_frozen_entry`, `MaxDD`, VRAM |
+| **Ola 2 (`2A CoherentDist G` + `2B B5 Residual` + `2C Mode S` + Perfil Extremo)** | `RTX 5050 (sm_120, K=4)` | `F1..F5` (`TA`, `s42, s137`) | **`[EN EJECUCIÓN]`** (`#363`) | `Δ` vs. Ola 1 y `B5`, `CRPS`, `VaR05`, `WIS`, `0` syncs / `0` sub-FP32 en silicio |
+| **Ola 3 (Mejoras `F1..F5`, `F4` Liquid ODE y `SSL` `5..30` épocas)** | `RTX 5050 (sm_120, K=4)` | `F1..F5` (`TA`, `TB`, `E`, `F`) | **`[PENDIENTE]`** | Ganancia neta por arquitectura, rango efectivo `r_eff`, curva `SSL` por épocas |
+| **Ola 4 (RL *offline* causal `6.048` trans., `ow_impact_mode=1`)** | `RTX 5050 (sm_120)` | `F1..F5` (núcleo congelado vs. entrenable) | **`[PENDIENTE]`** | `||Δθ_core|| > 1e-3`, `Δ_specific > 0`, `0` femto, `10` estrés + `M0..M5` |
+| **Ola 5 / Promoción Escala Definitiva (`500M` / `1B` / `4B`)** | `Google Cloud G4 (1×/2× RTX PRO 6000 Blackwell)` | Super-campeonas promovidas (`DS1+DS2`) | **`[BLOQUEADO hasta Puerta 2 PASS]`** | Paquete Local-to-Definitive verificado + certificación completa Mode A (`2024+` sellado) |

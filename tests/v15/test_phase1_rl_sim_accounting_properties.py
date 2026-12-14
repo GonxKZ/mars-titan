@@ -176,8 +176,7 @@ def test_build01_x86_64_werror_compile_and_unused_var_mutant_kill(tmp_path: Path
     mut_inc.mkdir()
     orig_hdr = hdr_path.read_text(encoding="utf-8")
     guard_line = (
-        "#if defined(__aarch64__) || defined(_M_ARM64) "
-        "|| defined(__AVX512F__) || defined(__AVX2__)"
+        "#if defined(__aarch64__) || defined(_M_ARM64) || defined(__AVX512F__) || defined(__AVX2__)"
     )
     assert guard_line in orig_hdr
     mut_hdr = orig_hdr.replace(

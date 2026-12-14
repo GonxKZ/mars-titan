@@ -204,9 +204,7 @@ def _masked_percentile_rank_2d(vals: torch.Tensor, valid: torch.Tensor) -> torch
     return torch.where(valid, pct, 0.0)
 
 
-def _rolling_sum_2d(
-    x: torch.Tensor, window: int, *, assume_finite: bool = False
-) -> torch.Tensor:
+def _rolling_sum_2d(x: torch.Tensor, window: int, *, assume_finite: bool = False) -> torch.Tensor:
     """Suma rodante estrictamente causal O(T*N) sobre el eje temporal 0."""
     t_len, n_assets = x.shape
     if t_len == 0 or window <= 0:
@@ -675,9 +673,7 @@ class MissingnessResilientFeaturizer(nn.Module):
         # Reutilizar `x_sorted_val`/`ord_val` (0 sorts redundantes!): orden estable por grupo
         # contiguo + searchsorted extrae `[start_g, end_g)` y la mediana exacta de cada grupo!
         g_base = (
-            torch.where(has_peer, dom_group, n_groups)
-            .unsqueeze(1)
-            .expand(t_len, f_dim, n_assets)
+            torch.where(has_peer, dom_group, n_groups).unsqueeze(1).expand(t_len, f_dim, n_assets)
         )
         g_eff = torch.where(v_tfn, g_base, n_groups)  # [T, F, N] en 0..n_groups (n_groups=inválido)
         g_by_val = g_eff.gather(-1, ord_val)  # [T, F, N]
@@ -749,10 +745,7 @@ class MissingnessResilientFeaturizer(nn.Module):
         staleness_is_log1p: bool = False,
         exposures: torch.Tensor | None = None,
         rmt_loadings: torch.Tensor | None = None,
-        level_mode: Literal[
-            "winsorized_level", "robust_cs_z", "causal_expanding_z"
-        ]
-        | None = None,
+        level_mode: Literal["winsorized_level", "robust_cs_z", "causal_expanding_z"] | None = None,
         include_gaussian_rank: bool | None = None,
     ) -> dict[str, torch.Tensor]:
         """Transforma `[N, F]` o `[T, N, F]` en representación causal resiliente a ausencias."""
@@ -1043,9 +1036,7 @@ class MissingnessResilientFeaturizer(nn.Module):
             return out_tri, fresh_row
 
         # Políticas por modalidad (`include_gaussian_rank=False` evita 2 sorts redundantes/sesión)
-        modality_specs: tuple[
-            tuple[int, str, Literal["winsorized_level", "robust_cs_z"]], ...
-        ] = (
+        modality_specs: tuple[tuple[int, str, Literal["winsorized_level", "robust_cs_z"]], ...] = (
             (0, "prices", "winsorized_level"),
             (1, "fundamentals", "robust_cs_z"),
             (2, "macro", "winsorized_level"),
@@ -1149,9 +1140,7 @@ def _compute_pit_fundamental_composites(
         f_vals, f_obs, f_lage = torch.split(f_t, 26, dim=-1)  # [T, N, 26] cada uno
         slot_ok = torch.isfinite(f_vals) & (f_obs > 0.5) & base_mask.unsqueeze(-1)
         lage_safe = torch.where(slot_ok & torch.isfinite(f_lage), f_lage, 0.0).clamp(0.0, 10.0)
-        slot_fresh = torch.where(
-            slot_ok, torch.exp(-lage_safe / max(staleness_scale, 1e-6)), 0.0
-        )
+        slot_fresh = torch.where(slot_ok, torch.exp(-lage_safe / max(staleness_scale, 1e-6)), 0.0)
         vals_safe = torch.where(slot_ok, f_vals, 0.0)
         g_slots = gaussian_rank_features(vals_safe, mask=slot_ok, clip_val=LIMIT).to(compute_dtype)
 
@@ -1439,9 +1428,7 @@ def _enrich_full_dataset_sota_core(
         fin_cc = torch.isfinite(ret_cc)
         cnt_m = fin_cc.sum(dim=1, keepdim=True)
         sum_m = torch.where(fin_cc, ret_cc, 0.0).sum(dim=1, keepdim=True)
-        r_mkt = torch.where(
-            cnt_m > 0, sum_m / cnt_m.clamp_min(1).to(compute_dtype), float("nan")
-        )
+        r_mkt = torch.where(cnt_m > 0, sum_m / cnt_m.clamp_min(1).to(compute_dtype), float("nan"))
 
     # -------------------------------------------------------------------------
     # 1) Jump vs Continuous Volatility Decomposition (Barndorff-Nielsen & Shephard)
@@ -1484,12 +1471,8 @@ def _enrich_full_dataset_sota_core(
     vol_of_vol_63 = torch.where(vov_cnt63 >= 15.0, torch.sqrt(vov_var63.clamp_min(0.0)), 0.0)
 
     # Semivarianza firmada BNS/Bollerslev-Li-Zhao: (RS+ - RS-) / (RS+ + RS-)
-    rs_pos = _rolling_sum_2d(
-        torch.where(r_fin & (ret_cc > 0.0), r_sq, 0.0), 21, assume_finite=True
-    )
-    rs_neg = _rolling_sum_2d(
-        torch.where(r_fin & (ret_cc < 0.0), r_sq, 0.0), 21, assume_finite=True
-    )
+    rs_pos = _rolling_sum_2d(torch.where(r_fin & (ret_cc > 0.0), r_sq, 0.0), 21, assume_finite=True)
+    rs_neg = _rolling_sum_2d(torch.where(r_fin & (ret_cc < 0.0), r_sq, 0.0), 21, assume_finite=True)
     rs_tot = rs_pos + rs_neg
     realized_skew_signed_21 = torch.where(
         (rv_cnt >= 5.0) & (rs_tot > 1e-12),
@@ -1569,14 +1552,12 @@ def _enrich_full_dataset_sota_core(
     dn_ok = torch.isfinite(illiq) & (ret_cc < 0.0)
     cnt_up = _rolling_sum_2d(up_ok.to(compute_dtype), 21, assume_finite=True)
     cnt_dn = _rolling_sum_2d(dn_ok.to(compute_dtype), 21, assume_finite=True)
-    am_up = (
-        _rolling_sum_2d(torch.where(up_ok, illiq, 0.0), 21, assume_finite=True)
-        / cnt_up.clamp_min(1.0)
-    )
-    am_dn = (
-        _rolling_sum_2d(torch.where(dn_ok, illiq, 0.0), 21, assume_finite=True)
-        / cnt_dn.clamp_min(1.0)
-    )
+    am_up = _rolling_sum_2d(
+        torch.where(up_ok, illiq, 0.0), 21, assume_finite=True
+    ) / cnt_up.clamp_min(1.0)
+    am_dn = _rolling_sum_2d(
+        torch.where(dn_ok, illiq, 0.0), 21, assume_finite=True
+    ) / cnt_dn.clamp_min(1.0)
     amihud_asym_up_down_21 = torch.where(
         (cnt_up >= 2.0) & (cnt_dn >= 2.0),
         (am_dn - am_up) / (am_dn + am_up + 1e-6),
@@ -1648,9 +1629,7 @@ def _enrich_full_dataset_sota_core(
         mask=both_pf.unsqueeze(-1),
         clip_val=LIMIT,
     ).squeeze(-1)
-    price_vs_fund_quality_gap = torch.where(
-        both_pf, g_r63 * fund_fresh - pit_fund_quality, 0.0
-    )
+    price_vs_fund_quality_gap = torch.where(both_pf, g_r63 * fund_fresh - pit_fund_quality, 0.0)
 
     # Cross-modal 3: `chart_vs_vol_exhaustion` (0.0 exacto si faltan gráficos)
     ch_ok_opt: torch.Tensor | None = None
@@ -1695,9 +1674,7 @@ def _enrich_full_dataset_sota_core(
 
         mac_fin = torch.isfinite(mac_2d)
         mac_t_ok = mac_fin.any(dim=1, keepdim=True)  # [T, 1]
-        m_mask_tn = _normalize_optional_mask(
-            macro_mask, target_shape=(t_len, n_assets), device=dev
-        )
+        m_mask_tn = _normalize_optional_mask(macro_mask, target_shape=(t_len, n_assets), device=dev)
         mac_valid_tn = traded & m_mask_tn & mac_t_ok.expand(t_len, n_assets)
 
         # Innovación macro estrictamente causal: ||m_t - media_63(m)_{t-1}|| / sqrt(D_m)
@@ -1772,10 +1749,9 @@ def _enrich_full_dataset_sota_core(
         0.0,
     )
     vs_cnt = vol_surge_ok.to(compute_dtype).sum(dim=1, keepdim=True)
-    vs_mean = (
-        torch.where(vol_surge_ok, bv_ratio_5_21, 0.0).sum(dim=1, keepdim=True)
-        / vs_cnt.clamp_min(1.0)
-    )
+    vs_mean = torch.where(vol_surge_ok, bv_ratio_5_21, 0.0).sum(
+        dim=1, keepdim=True
+    ) / vs_cnt.clamp_min(1.0)
     vs_diff = torch.where(vol_surge_ok, bv_ratio_5_21 - vs_mean, 0.0)
     vs_std = torch.sqrt(
         ((vs_diff * vs_diff).sum(dim=1, keepdim=True) / vs_cnt.clamp_min(1.0)).clamp_min(0.0)

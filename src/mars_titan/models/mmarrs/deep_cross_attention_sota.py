@@ -158,7 +158,8 @@ if _HAS_TRITON:  # pragma: no cover
     def _dca_sqrt_rn(x, ACC_DTYPE: tl.constexpr):
         if ACC_DTYPE == tl.float64:
             return _dca_libdevice.sqrt(x)
-        return tl.sqrt_rn(x)
+        else:
+            return tl.sqrt_rn(x)
 
     @triton.jit
     def _dca_depth_mix_fwd_kernel(

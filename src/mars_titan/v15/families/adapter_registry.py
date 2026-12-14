@@ -1790,10 +1790,13 @@ class PanelAlignedKwarg:
             )
         if self.tensor.is_floating_point():
             _assert_float_ieee_tensor(self.tensor, name="PanelAlignedKwarg.tensor")
-        if (self.tensor.is_floating_point() or self.tensor.is_complex()) and not bool(
-            torch.isfinite(self.tensor).all().item()
-        ):
-            raise ValueError("NON-FINITE PanelAlignedKwarg: tensor contains NaN or Inf values")
+        if self.tensor.is_floating_point() or self.tensor.is_complex():
+            _record_or_raise_device_flag(
+                ~torch.isfinite(self.tensor).all(),
+                "NON-FINITE PanelAlignedKwarg: tensor contains NaN or Inf values",
+                bit=1,
+                check_finite=None,
+            )
 
 
 def _validate_and_unwrap_panel_aligned(
@@ -1803,6 +1806,8 @@ def _validate_and_unwrap_panel_aligned(
     t: int,
     n: int,
     invariant_cols: bool,
+    check_finite: bool | None = None,
+    out_err_flag: Tensor | None = None,
 ) -> Tensor:
     """Validate ``PanelAlignedKwarg`` layout, tail axes, dtype & finiteness and return Tensor."""
     raw = getattr(obj, "tensor", None)
@@ -1817,8 +1822,15 @@ def _validate_and_unwrap_panel_aligned(
         )
     if raw.is_floating_point():
         _assert_float_ieee_tensor(raw, name="PanelAlignedKwarg.tensor")
-    if (raw.is_floating_point() or raw.is_complex()) and not bool(torch.isfinite(raw).all().item()):
-        raise ValueError("NON-FINITE PanelAlignedKwarg: tensor contains NaN or Inf values")
+    if raw.is_floating_point() or raw.is_complex():
+        eff_check = False if _is_cuda_capturing(raw.device) else check_finite
+        _record_or_raise_device_flag(
+            ~torch.isfinite(raw).all(),
+            "NON-FINITE PanelAlignedKwarg: tensor contains NaN or Inf values",
+            out_err_flag=out_err_flag,
+            bit=1,
+            check_finite=eff_check,
+        )
     if not (int(raw.shape[0]) in (b, 1) and int(raw.shape[1]) in (t, 1) and int(raw.shape[2]) == n):
         raise ValueError(
             f"MALFORMED PanelAlignedKwarg: tensor shape {tuple(raw.shape)} does not match "
@@ -1962,6 +1974,11 @@ def _has_multiple_asset_axes(obj: Tensor, n: int) -> bool:
     return sum(1 for s in obj.shape if int(s) == n) >= 2
 
 
+def _idx_on_device(idx: Tensor, device: torch.device) -> Tensor:
+    """Avoid redundant ``Tensor.to(device)`` calls when index tensor is already on ``device``."""
+    return idx if idx.device == device else idx.to(device)
+
+
 def _slice_asset_tree(
     obj: Any,
     col_idx: Tensor,
@@ -1972,7 +1989,7 @@ def _slice_asset_tree(
     """Slice asset-indexed tensors (``(N, ...)``, ``(1, N, ...)``, ``(1, 1, N, ...)``) in trees."""
     if isinstance(obj, PanelAlignedKwarg):
         raw = _validate_and_unwrap_panel_aligned(obj, b=1, t=1, n=n_assets, invariant_cols=True)
-        return raw.index_select(2, col_idx.to(raw.device))
+        return raw.index_select(2, _idx_on_device(col_idx, raw.device))
     if isinstance(obj, Tensor):
         if strict_kwargs and _has_multiple_asset_axes(obj, n_assets):
             raise ValueError(
@@ -2108,7 +2125,7 @@ def _slice_panel_tree(
         )
         if time_len is not None and int(sub.shape[1]) == t and t > 1:
             sub = sub[:, :time_len]
-        return sub.index_select(2, col_idx.to(sub.device))
+        return sub.index_select(2, _idx_on_device(col_idx, sub.device))
     if isinstance(obj, Tensor):
         _assert_no_ambiguous_1d_axis(obj, b=b, t=t, n=n, strict_kwargs=spatial_strict)
         if strict_kwargs and _has_multiple_asset_axes(obj, n):
@@ -2396,13 +2413,13 @@ def _gather_prefix_tree(
             tail = raw.shape[3:]
             flat = raw[b_src].reshape(t * n, *tail)
             b_off = b_idx * t * n
-            src_rel = (src_flat_t - b_off).to(raw.device)
+            src_rel = _idx_on_device(src_flat_t - b_off, raw.device)
             out_f = flat.new_zeros((t_len * k_el, *tail)).index_put(
-                (dst_flat_t.to(raw.device),),
+                (_idx_on_device(dst_flat_t, raw.device),),
                 flat.index_select(0, src_rel),
             )
             return out_f.view(1, t_len, k_el, *tail)
-        return raw[b_src : b_src + 1].index_select(2, elig_col_t.to(raw.device))
+        return raw[b_src : b_src + 1].index_select(2, _idx_on_device(elig_col_t, raw.device))
     if isinstance(obj, Tensor):
         _assert_no_ambiguous_1d_axis(obj, b=b, t=t, n=n, strict_kwargs=spatial_strict)
         if strict_kwargs and _has_multiple_asset_axes(obj, n):

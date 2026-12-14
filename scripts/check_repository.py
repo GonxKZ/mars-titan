@@ -239,9 +239,7 @@ def v15_site_and_memory_problems(root: Path) -> list[str]:
         text = path.read_text(encoding="utf-8")
         match = HOPPER_FORBIDDEN_RE.search(text)
         if match:
-            problems.append(
-                f"Referencia Hopper/no-Blackwell prohibida «{match.group(0)}» en {rel}"
-            )
+            problems.append(f"Referencia Hopper/no-Blackwell prohibida «{match.group(0)}» en {rel}")
 
     for rel in NO_COLAB_PUBLIC_FILES:
         path = root / rel

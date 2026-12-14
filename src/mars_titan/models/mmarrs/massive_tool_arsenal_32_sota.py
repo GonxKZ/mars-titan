@@ -68,6 +68,7 @@ __all__ = [
     "Arsenal32AttachmentHandle",
     "MassiveArsenal32Config",
     "MassiveQuantToolArsenal32",
+    "NamedMarketFeatureBundle",
     "ToolSpec32",
     "VectorizedMarketSignalBank32",
     "attach_massive_tool_arsenal_32_to_f4",
@@ -365,7 +366,165 @@ def _safe_xsec_zscore_2d_fm8(
     return 2.5 * torch.tanh(z / 2.5) * w_row
 
 
+_MAD_TO_SIGMA: float = 1.4826022185056018
+_IQR_TO_SIGMA: float = 1.3489795003921634
+
+
+def _safe_xsec_mad_norm_2d(
+    x: Tensor,
+    w_row: Tensor,
+    eps: float = 1e-4,
+    *,
+    w_bool_2d: Tensor | None = None,
+    z0: Tensor | None = None,
+) -> Tensor:
+    """Robust causal cross-sectional MAD norm `[N, C]` (`0` syncs, `0*NaN` backward-safe).
+
+    Order statistics run strictly inside `torch.no_grad()` (Envelope-Theorem detached location
+    and scale -> smooth finite gradients, zero `torch.sort` in autograd). Uses a 3-tier
+    breakdown-safe scale hierarchy: `1.4826*MAD` -> `IQR/1.349` -> median-centered `RMS`.
+    """
+    n, _c = int(x.shape[0]), int(x.shape[1])
+    dev, cd = x.device, x.dtype
+    zero_v: Tensor | float = 0.0 if z0 is None else z0
+    w_bool = (w_row > 0.5) if w_bool_2d is None else w_bool_2d  # [N, 1]
+    valid_2d = w_bool & torch.isfinite(x)  # [N, C]
+    x_s = torch.where(valid_2d, x, zero_v)
+    if n <= 1:
+        return x_s * 0.0
+    with torch.no_grad():
+        cnt = valid_2d.to(dtype=torch.int64).sum(dim=0, keepdim=True)  # [1, C]
+        has_xsec = (cnt > 1) & valid_2d  # [N, C]
+        cnt_c = cnt.clamp_min(1)
+        lo = ((cnt_c - 1) >> 1).clamp(0, n - 1)
+        hi = (cnt_c >> 1).clamp(0, n - 1)
+        q25_i = ((cnt_c - 1) >> 2).clamp(0, n - 1)
+        q75_i = (((cnt_c - 1) * 3) >> 2).clamp(0, n - 1)
+        inf_s = torch.full((), float("inf"), device=dev, dtype=cd)
+        x_det = x_s.detach()
+
+        x_sorted = torch.sort(torch.where(valid_2d, x_det, inf_s), dim=0).values
+        med = 0.5 * (x_sorted.gather(0, lo) + x_sorted.gather(0, hi))
+        med = torch.where(cnt > 0, med, zero_v)
+        iqr_scale = (x_sorted.gather(0, q75_i) - x_sorted.gather(0, q25_i)) / _IQR_TO_SIGMA
+        iqr_scale = torch.where(cnt > 1, iqr_scale.clamp_min(0.0), zero_v)
+
+        dev_abs = torch.where(valid_2d, (x_det - med).abs(), inf_s)
+        dev_sorted = torch.sort(dev_abs, dim=0).values
+        mad_raw = 0.5 * (dev_sorted.gather(0, lo) + dev_sorted.gather(0, hi))
+        mad_scale = torch.where(cnt > 1, mad_raw.clamp_min(0.0) * _MAD_TO_SIGMA, zero_v)
+
+        xc_det = torch.where(valid_2d, x_det - med, zero_v)
+        rms_fb = torch.sqrt(
+            (xc_det * xc_det).sum(dim=0, keepdim=True) / cnt_c.to(dtype=cd) + eps * eps
+        )
+        scale_raw = torch.where(
+            mad_scale > eps,
+            mad_scale,
+            torch.where(iqr_scale > eps, iqr_scale, rms_fb),
+        )
+        scale_safe = torch.sqrt(scale_raw * scale_raw + eps * eps)
+
+    xc = torch.where(valid_2d, x_s - med, zero_v)
+    z = torch.where(has_xsec, xc / scale_safe, zero_v)
+    return 2.5 * torch.tanh(z / 2.5) * w_row
+
+
+def _safe_xsec_mad_norm_2d_fm8(
+    x: Tensor,
+    w_row: Tensor,
+    pm: Tensor | None,
+    eps: float = 1e-4,
+    *,
+    pm_b3: Tensor | None = None,
+    p_cnt: Tensor | None = None,
+    w_bool_2d: Tensor | None = None,
+    z0: Tensor | None = None,
+) -> Tensor:
+    """Per-FM-8-partition robust causal MAD norm `[N, C]` (`0` syncs, literal `0-ULP` FM-8)."""
+    if pm is None:
+        return _safe_xsec_mad_norm_2d(x, w_row, eps=eps, w_bool_2d=w_bool_2d, z0=z0)
+    del p_cnt
+    n, c = int(x.shape[0]), int(x.shape[1])
+    dev, cd = x.device, x.dtype
+    zero_v: Tensor | float = 0.0 if z0 is None else z0
+    pm_bool_3 = (pm > 0.5).unsqueeze(-1) if pm_b3 is None else pm_b3  # [N, 9, 1]
+    pm_bool_2 = pm_bool_3.squeeze(-1)  # [N, 9]
+    has_p = pm_bool_2.any(dim=-1)  # [N]
+    valid_2d = has_p.unsqueeze(-1) & torch.isfinite(x)  # [N, C]
+    x_s = torch.where(valid_2d, x, zero_v)
+    if n <= 1:
+        return x_s * 0.0
+    with torch.no_grad():
+        n_buckets_ext = _NUM_FM8_BUCKETS + 1
+        b_arg = pm_bool_2.to(dtype=torch.int64).argmax(dim=-1)  # [N] in 0..8
+        part_id = torch.where(has_p, b_arg, torch.full_like(b_arg, _NUM_FM8_BUCKETS))
+        ones_i64 = torch.ones_like(part_id)
+        tot_b = torch.zeros((n_buckets_ext,), device=dev, dtype=torch.int64).scatter_add(
+            0, part_id, ones_i64
+        )
+        starts_b = torch.cumsum(tot_b, dim=0) - tot_b
+        start_n = starts_b.index_select(0, part_id).unsqueeze(-1)  # [N, 1]
+
+        part_nc = part_id.unsqueeze(-1).expand(n, c)
+        cnt_v_bc = torch.zeros((n_buckets_ext, c), device=dev, dtype=torch.int64).scatter_add(
+            0, part_nc, valid_2d.to(dtype=torch.int64)
+        )
+        n_v = cnt_v_bc.index_select(0, part_id)  # [N, C]
+        n_v_c = n_v.clamp_min(1)
+        has_xsec = (n_v > 1) & valid_2d  # [N, C]
+
+        lo = (start_n + ((n_v_c - 1) >> 1)).clamp(0, n - 1)
+        hi = (start_n + (n_v_c >> 1)).clamp(0, n - 1)
+        q25_i = (start_n + ((n_v_c - 1) >> 2)).clamp(0, n - 1)
+        q75_i = (start_n + (((n_v_c - 1) * 3) >> 2)).clamp(0, n - 1)
+
+        key = (part_nc << 1) + (~valid_2d).to(dtype=torch.int64)
+        inf_s = torch.full((), float("inf"), device=dev, dtype=cd)
+        x_det = x_s.detach()
+
+        # Pass 1: exact per-partition sorted values -> median & IQR (`0-ULP` FM-8 isolated)
+        x_masked = torch.where(valid_2d, x_det, inf_s)
+        val_ord = torch.argsort(x_masked, dim=0, stable=True)
+        key_ord = torch.argsort(key.gather(0, val_ord), dim=0, stable=True)
+        order = val_ord.gather(0, key_ord)
+        x_sorted = x_det.gather(0, order)
+        med = 0.5 * (x_sorted.gather(0, lo) + x_sorted.gather(0, hi))
+        med = torch.where(valid_2d, med, zero_v)
+        iqr_scale = (x_sorted.gather(0, q75_i) - x_sorted.gather(0, q25_i)) / _IQR_TO_SIGMA
+        iqr_scale = torch.where(has_xsec, iqr_scale.clamp_min(0.0), zero_v)
+
+        # Pass 2: exact per-partition sorted |x - med| -> MAD (`0-ULP` FM-8 isolated)
+        dev_abs = torch.where(valid_2d, (x_det - med).abs(), zero_v)
+        dev_masked = torch.where(valid_2d, dev_abs, inf_s)
+        d_val_ord = torch.argsort(dev_masked, dim=0, stable=True)
+        d_key_ord = torch.argsort(key.gather(0, d_val_ord), dim=0, stable=True)
+        d_order = d_val_ord.gather(0, d_key_ord)
+        d_sorted = dev_abs.gather(0, d_order)
+        mad_raw = 0.5 * (d_sorted.gather(0, lo) + d_sorted.gather(0, hi))
+        mad_scale = torch.where(has_xsec, mad_raw.clamp_min(0.0) * _MAD_TO_SIGMA, zero_v)
+
+        # Tier-3 fallback: deterministic per-FM-8 RMS around median (ultra-sparse event tools)
+        sq_det = torch.where(valid_2d, (x_det - med).square(), zero_v)
+        sq_k = torch.where(pm_bool_3, sq_det.unsqueeze(1), zero_v).sum(dim=0)  # [9, C]
+        cnt_kc = cnt_v_bc[:_NUM_FM8_BUCKETS].to(dtype=cd).clamp_min(1.0)  # [9, C]
+        rms_kc = torch.sqrt(sq_k / cnt_kc + eps * eps)
+        rms_fb = torch.where(pm_bool_3, rms_kc.unsqueeze(0), zero_v).sum(dim=1)  # [N, C]
+
+        scale_raw = torch.where(
+            mad_scale > eps,
+            mad_scale,
+            torch.where(iqr_scale > eps, iqr_scale, rms_fb),
+        )
+        scale_safe = torch.sqrt(scale_raw * scale_raw + eps * eps)
+
+    xc = torch.where(valid_2d, x_s - med, zero_v)
+    z = torch.where(has_xsec, xc / scale_safe, zero_v)
+    return 2.5 * torch.tanh(z / 2.5) * w_row
+
+
 _ARSENAL32_CACHE_BATCH_KEYS: tuple[str, ...] = (
+    "fm8_partition_ids",
     "fm8_partition_id",
     "prices",
     "fundamentals",
@@ -385,7 +544,311 @@ _ARSENAL32_CACHE_BATCH_KEYS: tuple[str, ...] = (
     "corwin_schultz_hl2",
     "realized_vol",
     "adv_usd",
+    "named_features",
 )
+
+_NAMED_FEATURE_FIELDS: tuple[str, ...] = (
+    "liquidity",
+    "high_low_range",
+    "dollar_volume",
+    "hist_high",
+    "hist_low",
+    "modality_age",
+    "macro_regime_series",
+    "asset_uid",
+    "asof_valid_mask",
+)
+
+
+@dataclass(frozen=True)
+class NamedMarketFeatureBundle:
+    """Explicit named feature contract replacing fragile positional `prices[:, idx]` reads.
+
+    100% optional: when omitted (`None`) and absent from `batch["named_features"]`,
+    `VectorizedMarketSignalBank32` and `MassiveQuantToolArsenal32` run the exact legacy path
+    with literal `0.000e+00 / 0-ULP` parity.
+
+    Fields (`N` = active assets in session `t`):
+      - `liquidity`: `[N]` or `[N, 1]` explicit liquidity score -> `T05`.
+      - `high_low_range`: `[N]` or `[N, 1]` explicit realized intraday high-low range -> `T08`.
+      - `dollar_volume`: `[N]` or `[N, 1]` explicit dollar volume (`>= 0`) -> `T10` (`log1p` xsec
+        surprise) & `adv` fallback when `adv_usd` is omitted (`T09`, `T11`, `T16`).
+      - `hist_high`, `hist_low`: `[N, T>=2]` chronological causal high/low bars (`[:, -1]` = bar
+        `t`, `[:, -2]` = bar `t-1`) -> `T12` Corwin-Schultz 2-bar effective spread.
+      - `modality_age`: `[N, M]` or `[N]` (1D = fundamentals filing age in days) -> `T24` / `T25`.
+      - `macro_regime_series`: causal time-series ending at session `t` (`[T]`, `[1, T]`, `[N, T]`,
+        `[1, T, C]`, or `[N, T, C]`; or 2D `[T, C]` ONLY when `macro_regime_layout="tc"`!) -> `T29`
+        normalized along time (NOT cross-section!) so broadcast session macro survives instead of
+        collapsing to `std == 0.0` with zero `[N, T]` vs `[T, C]` transposition collision at `T==N`.
+      - `macro_regime_layout`: explicit 2D disambiguator (`"nt"` default = `[1 or N, T]`,
+        `"tc"` = broadcast `[T, C]`).
+      - `asset_uid`: `[N]` permanent integer asset ID -> `T31` `prev_alpha` rollover alignment.
+      - `asof_valid_mask`: `[N]` or `[N, 1]` strictly as-of causal validity mask intersected into
+        `w_row` before any cross-sectional reduction (`0*NaN` & `0-ULP` bleed immunity).
+    """
+
+    liquidity: Tensor | None = None
+    high_low_range: Tensor | None = None
+    dollar_volume: Tensor | None = None
+    hist_high: Tensor | None = None
+    hist_low: Tensor | None = None
+    modality_age: Tensor | None = None
+    macro_regime_series: Tensor | None = None
+    macro_regime_layout: Literal["nt", "tc"] = "nt"
+    asset_uid: Tensor | None = None
+    asof_valid_mask: Tensor | None = None
+
+
+def _extract_fm8_partition_ids(
+    batch: Mapping[str, Any] | None,
+    *,
+    expected_n: int | None = None,
+) -> Tensor | None:
+    """Read canonical `fm8_partition_ids` or legacy `fm8_partition_id` (`F4-AUD-1`)."""
+    if not isinstance(batch, Mapping):
+        return None
+    for key in ("fm8_partition_ids", "fm8_partition_id"):
+        cand = batch.get(key)
+        if isinstance(cand, Tensor) and (expected_n is None or int(cand.numel()) == expected_n):
+            return cand
+    return None
+
+
+def _resolve_named_features(
+    batch: Mapping[str, Any] | None,
+    named_features: NamedMarketFeatureBundle | None,
+) -> NamedMarketFeatureBundle | None:
+    if named_features is not None:
+        return named_features
+    if isinstance(batch, Mapping):
+        cand = batch.get("named_features")
+        if isinstance(cand, NamedMarketFeatureBundle):
+            return cand
+    return None
+
+
+def _nf_1d(
+    t: Tensor | None,
+    n: int,
+    dev: torch.device,
+    cd: torch.dtype,
+    *,
+    fill: float = 0.0,
+    clip: float | None = 50.0,
+) -> Tensor | None:
+    """Validate and extract a 1D `[N]` or `[N, 1]` named tensor (`0` syncs)."""
+    if not isinstance(t, Tensor):
+        return None
+    if not (
+        (t.ndim == 1 and int(t.shape[0]) == n)
+        or (t.ndim == 2 and int(t.shape[0]) == n and int(t.shape[1]) == 1)
+    ):
+        return None
+    return _sanitize(_as_dev_dtype(t.reshape(n), dev, cd), fill, clip=clip)
+
+
+def _nf_asof_bool(
+    nf: NamedMarketFeatureBundle | None,
+    n: int,
+    dev: torch.device,
+    cd: torch.dtype,
+) -> Tensor | None:
+    """Extract 1D bool `[N]` as-of validity mask from `NamedMarketFeatureBundle` (`0` syncs)."""
+    if nf is None or not isinstance(nf.asof_valid_mask, Tensor):
+        return None
+    m = nf.asof_valid_mask
+    if not (
+        (m.ndim == 1 and int(m.shape[0]) == n)
+        or (m.ndim == 2 and int(m.shape[0]) == n and int(m.shape[1]) == 1)
+    ):
+        return None
+    m1 = m.reshape(n)
+    if m1.dtype == torch.bool:
+        return m1 if m1.device == dev else m1.to(device=dev)
+    mc = _as_dev_dtype(m1, dev, cd)
+    return torch.isfinite(mc) & (mc > 0.5)
+
+
+def _extract_modality_age(
+    raw_age: Any,
+    n: int,
+    dev: torch.device,
+    cd: torch.dtype,
+) -> Tensor:
+    """Extract sanitized `[N, 5]` modality staleness ages (supports `[N, M]` and 1D `[N]`)."""
+    if isinstance(raw_age, Tensor) and int(raw_age.shape[0]) == n:
+        if raw_age.ndim >= 2 and int(raw_age.shape[1]) > 0:
+            ma_c = _sanitize(_as_dev_dtype(raw_age[:, :5], dev, cd), 0.0).clamp(0.0, 600.0)
+            if int(ma_c.shape[1]) < 5:
+                pad_a = torch.zeros((n, 5 - int(ma_c.shape[1])), device=dev, dtype=cd)
+                ma_c = torch.cat((ma_c, pad_a), dim=-1)
+            return ma_c
+        if raw_age.ndim == 1:
+            age_f = _sanitize(_as_dev_dtype(raw_age, dev, cd), 0.0).clamp(0.0, 600.0)
+            z_col = torch.zeros_like(age_f)
+            return torch.stack((z_col, age_f, z_col, z_col, z_col), dim=-1)
+    return torch.zeros((n, 5), device=dev, dtype=cd)
+
+
+def _compute_corwin_schultz_spread(
+    hl4_raw: Tensor | None,
+    n: int,
+    dev: torch.device,
+    cd: torch.dtype,
+) -> Tensor:
+    """Exact causal Corwin-Schultz (2012) 2-bar high-low spread from `[N, 4]=(H_t,L_t,H_p,L_p)`."""
+    if (
+        not isinstance(hl4_raw, Tensor)
+        or hl4_raw.ndim < 2
+        or int(hl4_raw.shape[0]) != n
+        or int(hl4_raw.shape[-1]) < 4
+    ):
+        return torch.zeros(n, device=dev, dtype=cd)
+    hl4 = _as_dev_dtype(hl4_raw[:, :4], dev, cd)
+    hl_ok = (
+        torch.isfinite(hl4).all(dim=-1)
+        & (hl4 > 0.0).all(dim=-1)
+        & (hl4[:, 0] >= hl4[:, 1])
+        & (hl4[:, 2] >= hl4[:, 3])
+    )
+    h_t = torch.where(hl_ok, hl4[:, 0], 1.0)
+    l_t = torch.where(hl_ok, hl4[:, 1], 1.0)
+    h_p = torch.where(hl_ok, hl4[:, 2], 1.0)
+    l_p = torch.where(hl_ok, hl4[:, 3], 1.0)
+    beta_cs = torch.log(h_p / l_p).square() + torch.log(h_t / l_t).square()
+    gamma_cs = torch.log(torch.maximum(h_t, h_p) / torch.minimum(l_t, l_p)).square()
+    cs_denom = 3.0 - 2.0 * math.sqrt(2.0)
+    alpha_cs = (
+        (math.sqrt(2.0) - 1.0) * torch.sqrt(beta_cs.clamp_min(0.0)) / cs_denom
+        - torch.sqrt((gamma_cs / cs_denom).clamp_min(0.0))
+    ).clamp(-10.0, 10.0)
+    ea_cs = torch.exp(alpha_cs)
+    s_cs = (2.0 * (ea_cs - 1.0) / (1.0 + ea_cs)).clamp_min(0.0)
+    return torch.where(hl_ok, s_cs, 0.0)
+
+
+def _resolve_corwin_schultz_hl4(
+    nf: NamedMarketFeatureBundle | None,
+    b: Mapping[str, Any],
+    n: int,
+) -> Tensor | None:
+    """Resolve `[N, 4] = (H_t, L_t, H_{t-1}, L_{t-1})` from named H/L bars or legacy batch."""
+    if (
+        nf is not None
+        and isinstance(nf.hist_high, Tensor)
+        and isinstance(nf.hist_low, Tensor)
+        and nf.hist_high.ndim >= 2
+        and nf.hist_low.ndim >= 2
+        and int(nf.hist_high.shape[0]) == n
+        and int(nf.hist_low.shape[0]) == n
+        and int(nf.hist_high.shape[-1]) >= 2
+        and int(nf.hist_low.shape[-1]) >= 2
+    ):
+        hh = nf.hist_high
+        hl = nf.hist_low
+        return torch.stack((hh[:, -1], hl[:, -1], hh[:, -2], hl[:, -2]), dim=-1)
+    cs_hl2 = b.get("corwin_schultz_hl2")
+    return cs_hl2 if isinstance(cs_hl2, Tensor) else None
+
+
+def _causal_rolling_macro_t29(
+    series: Tensor,
+    n: int,
+    dev: torch.device,
+    cd: torch.dtype,
+    *,
+    use_mad: bool = False,
+    eps: float = 1e-4,
+    max_window: int = 63,
+    layout: Literal["nt", "tc"] = "nt",
+) -> Tensor:
+    """Causal rolling time-series normalization for `T29` (`0` syncs, `0*NaN`, `0-ULP` FM-8).
+
+    Normalizes current session `t` (`[:, -1]`) strictly against its own trailing causal history
+    `[:, -W:]` along the time axis (NEVER across assets!), preserving broadcast session macro
+    signals instead of annihilating them to `std == 0.0` via cross-sectional centering.
+    """
+    if not isinstance(series, Tensor) or series.numel() == 0:
+        return torch.zeros(n, device=dev, dtype=cd)
+    s_raw = _as_dev_dtype(series, dev, cd)
+
+    def _masked_chan_mean(x_c: Tensor) -> Tensor:
+        ok_c = torch.isfinite(x_c)
+        cnt_c = ok_c.to(dtype=cd).sum(dim=-1)
+        x_clean = torch.where(ok_c, x_c, 0.0)
+        mean_c = x_clean.sum(dim=-1) / cnt_c.clamp_min(1.0)
+        nan_s = torch.full((), float("nan"), device=dev, dtype=cd)
+        return torch.where(cnt_c > 0.5, mean_c, nan_s)
+
+    if s_raw.ndim == 1:
+        s2 = s_raw.unsqueeze(0)  # [1, T]
+    elif s_raw.ndim == 2:
+        if layout == "tc":
+            s2 = _masked_chan_mean(s_raw).unsqueeze(0)  # explicit [T, C] -> [1, T]
+        elif layout == "nt":
+            if int(s_raw.shape[0]) not in (1, n):
+                raise ValueError(
+                    f"Ambiguous 2D macro_regime_series shape {tuple(s_raw.shape)} for N={n} "
+                    "under layout='nt' (expected [1, T] or [N, T]; pass 3D [1, T, C]/[N, T, C] "
+                    "or set macro_regime_layout='tc' for broadcast [T, C])"
+                )
+            s2 = s_raw  # unambiguous [1 or N, T]
+        else:
+            raise ValueError(f"Unknown macro_regime_layout {layout!r}; expected 'nt' or 'tc'")
+    elif s_raw.ndim == 3 and int(s_raw.shape[0]) in (1, n):
+        s2 = _masked_chan_mean(s_raw)  # [1 or N, T, C] -> [1 or N, T]
+    else:
+        return torch.zeros(n, device=dev, dtype=cd)
+
+    t_len = int(s2.shape[-1])
+    if t_len == 0:
+        return torch.zeros(n, device=dev, dtype=cd)
+    w_len = min(t_len, max(1, int(max_window)))
+    win = s2[:, -w_len:]  # [M, W], strictly <= t
+    win_ok = torch.isfinite(win)
+    cur_ok = win_ok[:, -1]
+    win_s = torch.where(win_ok, win, 0.0)
+    cur_v = win_s[:, -1]
+    cnt = win_ok.to(dtype=torch.int64).sum(dim=-1)  # [M]
+
+    if use_mad:
+        with torch.no_grad():
+            cnt_c = cnt.clamp_min(1)
+            lo = ((cnt_c - 1) >> 1).clamp(0, w_len - 1).unsqueeze(-1)
+            hi = (cnt_c >> 1).clamp(0, w_len - 1).unsqueeze(-1)
+            q25_i = ((cnt_c - 1) >> 2).clamp(0, w_len - 1).unsqueeze(-1)
+            q75_i = (((cnt_c - 1) * 3) >> 2).clamp(0, w_len - 1).unsqueeze(-1)
+            inf_s = torch.full((), float("inf"), device=dev, dtype=cd)
+            win_det = win_s.detach()
+            w_sorted = torch.sort(torch.where(win_ok, win_det, inf_s), dim=-1).values
+            med = 0.5 * (w_sorted.gather(-1, lo) + w_sorted.gather(-1, hi)).squeeze(-1)
+            med = torch.where(cnt > 0, med, 0.0)
+            iqr_s = (w_sorted.gather(-1, q75_i) - w_sorted.gather(-1, q25_i)).squeeze(
+                -1
+            ) / _IQR_TO_SIGMA
+            iqr_s = torch.where(cnt > 1, iqr_s.clamp_min(0.0), 0.0)
+            dev_abs = torch.where(win_ok, (win_det - med.unsqueeze(-1)).abs(), inf_s)
+            d_sorted = torch.sort(dev_abs, dim=-1).values
+            mad_raw = 0.5 * (d_sorted.gather(-1, lo) + d_sorted.gather(-1, hi)).squeeze(-1)
+            mad_s = torch.where(cnt > 1, mad_raw.clamp_min(0.0) * _MAD_TO_SIGMA, 0.0)
+            xc_det = torch.where(win_ok, win_det - med.unsqueeze(-1), 0.0)
+            rms_fb = torch.sqrt((xc_det * xc_det).sum(dim=-1) / cnt_c.to(dtype=cd) + eps * eps)
+            scale_raw = torch.where(mad_s > eps, mad_s, torch.where(iqr_s > eps, iqr_s, rms_fb))
+            scale_safe = torch.sqrt(scale_raw * scale_raw + eps * eps)
+        z_multi = (cur_v - med) / scale_safe
+    else:
+        cnt_f = cnt.to(dtype=cd).clamp_min(1.0)
+        mu = win_s.sum(dim=-1) / cnt_f
+        xc = torch.where(win_ok, win_s - mu.unsqueeze(-1), 0.0)
+        var = (xc * xc).sum(dim=-1) / cnt_f
+        sd = torch.sqrt(var + eps * eps)
+        z_multi = (cur_v - mu) / sd
+
+    z_raw = torch.where(cnt > 1, z_multi, cur_v)
+    out = torch.where(cur_ok, 2.5 * torch.tanh(z_raw / 2.5), 0.0)
+    if int(out.shape[0]) == 1:
+        return out.expand(n)
+    return out
 
 
 def _snapshot_cache_refs(
@@ -393,15 +856,22 @@ def _snapshot_cache_refs(
     prev_alpha: Tensor | None,
     context: Tensor | None,
     fm8_partition_id: Tensor | None,
+    named_features: NamedMarketFeatureBundle | None = None,
 ) -> tuple[tuple[Any, int | None], ...]:
     """Snapshot strong object refs + tensor `._version` (0 ops, 0 syncs; defeats id() reuse)."""
     b = batch if isinstance(batch, Mapping) else None
+    nf = _resolve_named_features(b, named_features)
     vals: list[Any] = [prev_alpha, context, fm8_partition_id]
     if b is not None:
         for k in _ARSENAL32_CACHE_BATCH_KEYS:
             vals.append(b.get(k))
     else:
         vals.extend([None] * len(_ARSENAL32_CACHE_BATCH_KEYS))
+    if nf is not None:
+        for fk in _NAMED_FEATURE_FIELDS:
+            vals.append(getattr(nf, fk))
+    else:
+        vals.extend([None] * len(_NAMED_FEATURE_FIELDS))
     return tuple((v, int(v._version)) if isinstance(v, Tensor) else (v, None) for v in vals)
 
 
@@ -411,9 +881,10 @@ def _cache_refs_match(
     prev_alpha: Tensor | None,
     context: Tensor | None,
     fm8_partition_id: Tensor | None,
+    named_features: NamedMarketFeatureBundle | None = None,
 ) -> bool:
     """True iff every cached input has identical object identity AND tensor `._version`."""
-    expected_len = 3 + len(_ARSENAL32_CACHE_BATCH_KEYS)
+    expected_len = 3 + len(_ARSENAL32_CACHE_BATCH_KEYS) + len(_NAMED_FEATURE_FIELDS)
     if not isinstance(saved, tuple) or len(saved) != expected_len:
         return False
     for i, cur in enumerate((prev_alpha, context, fm8_partition_id)):
@@ -424,8 +895,19 @@ def _cache_refs_match(
         elif cur is not ref_obj:
             return False
     b = batch if isinstance(batch, Mapping) else None
-    for idx, k in enumerate(_ARSENAL32_CACHE_BATCH_KEYS, start=3):
+    base_b = 3
+    for idx, k in enumerate(_ARSENAL32_CACHE_BATCH_KEYS, start=base_b):
         cur = b.get(k) if b is not None else None
+        ref_obj, ref_ver = saved[idx]
+        if isinstance(cur, Tensor):
+            if cur is not ref_obj or int(cur._version) != ref_ver:
+                return False
+        elif cur is not ref_obj:
+            return False
+    nf = _resolve_named_features(b, named_features)
+    base_nf = base_b + len(_ARSENAL32_CACHE_BATCH_KEYS)
+    for idx, fk in enumerate(_NAMED_FEATURE_FIELDS, start=base_nf):
+        cur = getattr(nf, fk) if nf is not None else None
         ref_obj, ref_ver = saved[idx]
         if isinstance(cur, Tensor):
             if cur is not ref_obj or int(cur._version) != ref_ver:
@@ -439,12 +921,19 @@ def _batch_is_cacheable(
     batch: Mapping[str, Any] | None,
     prev_alpha: Tensor | None,
     context: Tensor | None = None,
+    named_features: NamedMarketFeatureBundle | None = None,
 ) -> bool:
     """True iff none of the session batch inputs carry autograd requirements (0 ops, 0 syncs)."""
     if prev_alpha is not None and prev_alpha.requires_grad:
         return False
     if context is not None and context.requires_grad:
         return False
+    nf = _resolve_named_features(batch, named_features)
+    if nf is not None:
+        for fk in _NAMED_FEATURE_FIELDS:
+            fv = getattr(nf, fk)
+            if isinstance(fv, Tensor) and fv.requires_grad:
+                return False
     if isinstance(batch, Mapping):
         for v in batch.values():
             if isinstance(v, Tensor) and v.requires_grad:
@@ -475,6 +964,9 @@ class MassiveArsenal32Config:
     # Phase 1 (F4-04 / Exp B): explicit STALE_PIT policy & optional verified tool subset selector
     allow_stale_pit: bool = False
     active_tool_indices: tuple[int, ...] | None = None
+    # EXP-NEXT-4 (Persistent Astra #280): opt-in FM-8-isolated robust causal MAD tool norm
+    # (False by default -> literal 0.000e+00 / 0-ULP parity with existing z-score normalization!)
+    use_causal_mad_tool_norm: bool = False
 
     def __post_init__(self) -> None:
         if self.market not in VALID_MARKETS:
@@ -526,6 +1018,7 @@ class VectorizedMarketSignalBank32(nn.Module):
         n_clusters: int = 16,
         eps: float = 1e-6,
         allow_stale_pit: bool = False,
+        use_causal_mad_tool_norm: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_dim = int(hidden_dim)
@@ -533,6 +1026,7 @@ class VectorizedMarketSignalBank32(nn.Module):
         self.n_clusters = int(n_clusters)
         self.eps = float(eps)
         self.allow_stale_pit = bool(allow_stale_pit)
+        self.use_causal_mad_tool_norm = bool(use_causal_mad_tool_norm)
         if market == "CN":
             self.cost_2x_base = _CN_COST_2X
         elif market == "CRYPTO":
@@ -572,15 +1066,15 @@ class VectorizedMarketSignalBank32(nn.Module):
         fm8_partition_id: Tensor | None = None,
         v15_coupling_enabled: bool = False,
         allow_stale_pit: bool | None = None,
+        named_features: NamedMarketFeatureBundle | None = None,
     ) -> dict[str, Any]:
         """Precompute all `h`- and `w_row`-independent session batch signals once (`1x/sess`)."""
         b = batch if isinstance(batch, Mapping) else {}
+        nf = _resolve_named_features(b, named_features)
         eff_allow_stale = self.allow_stale_pit if allow_stale_pit is None else bool(allow_stale_pit)
         fm8_pid = fm8_partition_id
-        if fm8_pid is None and isinstance(b.get("fm8_partition_id"), Tensor):
-            cand_pid = b.get("fm8_partition_id")
-            if isinstance(cand_pid, Tensor) and int(cand_pid.numel()) == n:
-                fm8_pid = cand_pid
+        if fm8_pid is None:
+            fm8_pid = _extract_fm8_partition_ids(b, expected_n=n)
         pm_raw: Tensor | None = None
         if fm8_pid is not None:
             pid = fm8_pid.reshape(-1, 1)
@@ -629,15 +1123,12 @@ class VectorizedMarketSignalBank32(nn.Module):
             else:
                 mm = torch.ones((n, 5), device=dev, dtype=cd)
 
-        raw_age = b.get("modality_age")
-        if isinstance(raw_age, Tensor) and int(raw_age.shape[0]) == n and raw_age.ndim >= 2:
-            ma_c = _sanitize(_as_dev_dtype(raw_age[:, :5], dev, cd), 0.0).clamp(0.0, 600.0)
-            if int(ma_c.shape[1]) < 5:
-                pad_a = torch.zeros((n, 5 - int(ma_c.shape[1])), device=dev, dtype=cd)
-                ma_c = torch.cat((ma_c, pad_a), dim=-1)
-            m_age = ma_c
-        else:
-            m_age = torch.zeros((n, 5), device=dev, dtype=cd)
+        raw_age = (
+            nf.modality_age
+            if (nf is not None and nf.modality_age is not None)
+            else b.get("modality_age")
+        )
+        m_age = _extract_modality_age(raw_age, n, dev, cd)
 
         m_fund = mm[:, 1]
         m_news = mm[:, 3]
@@ -647,42 +1138,21 @@ class VectorizedMarketSignalBank32(nn.Module):
         has_any_mod = (mm_sum > 0.5).to(dtype=cd)
         miss_frac = 1.0 - mm.mean(dim=-1)
 
-        # Corwin-Schultz 2-bar H/L spread (depends strictly on batch)
-        cs_hl2 = b.get("corwin_schultz_hl2")
-        if (
-            isinstance(cs_hl2, Tensor)
-            and cs_hl2.ndim >= 2
-            and int(cs_hl2.shape[0]) == n
-            and int(cs_hl2.shape[-1]) >= 4
-        ):
-            hl4 = _as_dev_dtype(cs_hl2[:, :4], dev, cd)
-            hl_ok = (
-                torch.isfinite(hl4).all(dim=-1)
-                & (hl4 > 0.0).all(dim=-1)
-                & (hl4[:, 0] >= hl4[:, 1])
-                & (hl4[:, 2] >= hl4[:, 3])
-            )
-            h_t = torch.where(hl_ok, hl4[:, 0], 1.0)
-            l_t = torch.where(hl_ok, hl4[:, 1], 1.0)
-            h_p = torch.where(hl_ok, hl4[:, 2], 1.0)
-            l_p = torch.where(hl_ok, hl4[:, 3], 1.0)
-            beta_cs = torch.log(h_p / l_p).square() + torch.log(h_t / l_t).square()
-            gamma_cs = torch.log(torch.maximum(h_t, h_p) / torch.minimum(l_t, l_p)).square()
-            cs_denom = 3.0 - 2.0 * math.sqrt(2.0)
-            alpha_cs = (
-                (math.sqrt(2.0) - 1.0) * torch.sqrt(beta_cs.clamp_min(0.0)) / cs_denom
-                - torch.sqrt((gamma_cs / cs_denom).clamp_min(0.0))
-            ).clamp(-10.0, 10.0)
-            ea_cs = torch.exp(alpha_cs)
-            s_cs = (2.0 * (ea_cs - 1.0) / (1.0 + ea_cs)).clamp_min(0.0)
-            t12_base = torch.where(hl_ok, s_cs, 0.0)
-        else:
-            t12_base = torch.zeros(n, device=dev, dtype=cd)
+        # Corwin-Schultz 2-bar H/L spread (named hist_high/hist_low or legacy corwin_schultz_hl2)
+        hl4_src = _resolve_corwin_schultz_hl4(nf, b, n)
+        t12_base = _compute_corwin_schultz_spread(hl4_src, n, dev, cd)
 
         z0 = torch.zeros((), device=dev, dtype=cd)
         o1 = torch.ones((), device=dev, dtype=cd)
         cache: dict[str, Any] = {
-            "_key": (n, dev, cd, bool(v15_coupling_enabled), eff_allow_stale),
+            "_key": (
+                n,
+                dev,
+                cd,
+                bool(v15_coupling_enabled),
+                eff_allow_stale,
+                self.use_causal_mad_tool_norm,
+            ),
             "z0": z0,
             "o1": o1,
             "fm8_pid": fm8_pid,
@@ -721,6 +1191,20 @@ class VectorizedMarketSignalBank32(nn.Module):
             if isinstance(adv_raw, Tensor) and int(adv_raw.shape[0]) == n
             else None
         )
+        nf_liq = _nf_1d(nf.liquidity, n, dev, cd) if nf is not None else None
+        nf_rng = _nf_1d(nf.high_low_range, n, dev, cd) if nf is not None else None
+        nf_dv = (
+            _nf_1d(nf.dollar_volume, n, dev, cd, fill=0.0, clip=None) if nf is not None else None
+        )
+        if nf is not None and isinstance(nf.macro_regime_series, Tensor):
+            cache["t29_time_norm"] = _causal_rolling_macro_t29(
+                nf.macro_regime_series,
+                n,
+                dev,
+                cd,
+                use_mad=self.use_causal_mad_tool_norm,
+                layout=nf.macro_regime_layout,
+            )
 
         has_prices = prices is not None and int(prices.shape[0]) == n
         cache["has_prices"] = has_prices
@@ -738,14 +1222,30 @@ class VectorizedMarketSignalBank32(nn.Module):
             path_tv = p0.abs() + (p1 - p0).abs() + (p2 - p1).abs() + 1e-4
             t02 = (p0 + p1 + p2) / path_tv
             t03 = (0.6 * p1 + 0.4 * p2) / (vol * 20.0 + 0.1)
-            liq_col = _safe_col(prices, 5, n, dev, cd)
+            liq_col = nf_liq if nf_liq is not None else _safe_col(prices, 5, n, dev, cd)
             t05 = -p0 * torch.sigmoid(liq_col)
             t06 = F.relu(p0) * F.relu(-p3) - F.relu(-p0) * F.relu(p3)
-            rng_col = _safe_col(prices, 6, n, dev, cd).abs() + 0.1
+            rng_col = (
+                (nf_rng.abs() + 0.1)
+                if nf_rng is not None
+                else (_safe_col(prices, 6, n, dev, cd).abs() + 0.1)
+            )
             t08 = (p1 - p2) / (rng_col + vol * 10.0)
-            adv = adv_batch if adv_batch is not None else torch.exp(16.0 + liq_col.clamp(-4.0, 4.0))
+            adv = (
+                adv_batch
+                if adv_batch is not None
+                else (
+                    nf_dv.clamp(1e4, 1e12)
+                    if nf_dv is not None
+                    else torch.exp(16.0 + liq_col.clamp(-4.0, 4.0))
+                )
+            )
             log1p_adv = torch.log1p(adv)
-            vol_chg = _safe_col(prices, 7, n, dev, cd)
+            vol_chg = (
+                torch.log1p(nf_dv.clamp(0.0, 1e15))
+                if nf_dv is not None
+                else _safe_col(prices, 7, n, dev, cd)
+            )
             part = (1e6 / adv).clamp(1e-6, 0.25)
             cost_2x = cost_base_raw + 0.20 * vol * torch.sqrt(part)
             t11 = (t01.abs() * 0.02 - cost_2x) / vol.clamp_min(1e-4)
@@ -782,6 +1282,9 @@ class VectorizedMarketSignalBank32(nn.Module):
         else:
             cache["vol_batch"] = vol_batch
             cache["adv_batch"] = adv_batch
+            cache["nf_liq"] = nf_liq
+            cache["nf_rng"] = nf_rng
+            cache["nf_dv"] = nf_dv
             cache["pa_batch"] = (
                 _sanitize(_as_dev_dtype(prev_alpha.reshape(n), dev, cd), 0.0)
                 if prev_alpha is not None and int(prev_alpha.numel()) == n
@@ -850,6 +1353,7 @@ class VectorizedMarketSignalBank32(nn.Module):
         pm_precomputed: Tensor | None = None,
         pm_b2_precomputed: Tensor | None = None,
         pm_cnt_precomputed: Tensor | None = None,
+        named_features: NamedMarketFeatureBundle | None = None,
     ) -> Tensor:
         """Compute all 32 normalized causal market-casuistry signals `[N, 32]` (`0` loops)."""
         dev = h.device
@@ -860,11 +1364,15 @@ class VectorizedMarketSignalBank32(nn.Module):
             z_anchor = z_anchor + _as_dev_dtype(self.signal_scale, dev, cd).sum() * 0.0
             return torch.zeros((0, NUM_ARSENAL_TOOLS), device=dev, dtype=cd) + z_anchor
 
+        nf = _resolve_named_features(batch, named_features)
         hc = _sanitize(_as_dev_dtype(h, dev, cd), 0.0, clip=50.0)
         if valid_row_w is None:
             w_row = torch.isfinite(h).all(dim=-1).to(dtype=cd).unsqueeze(-1)
         else:
             w_row = _as_dev_dtype(valid_row_w, dev, cd).reshape(n, 1)
+        asof_b = _nf_asof_bool(nf, n, dev, cd)
+        if asof_b is not None:
+            w_row = w_row * asof_b.to(dtype=cd).unsqueeze(-1)
         w1 = w_row.squeeze(-1)
         w_bool = w1 > 0.5
         w_bool_2d = w_bool.unsqueeze(-1)
@@ -878,6 +1386,7 @@ class VectorizedMarketSignalBank32(nn.Module):
             cd,
             bool(v15_coupling_enabled),
             eff_allow_stale,
+            self.use_causal_mad_tool_norm,
         ):
             z0 = batch_cache["z0"]
             o1 = batch_cache["o1"]
@@ -1043,7 +1552,10 @@ class VectorizedMarketSignalBank32(nn.Module):
                     pm_cnt_clamped=pm_cnt_clamped,
                     z0=z0,
                 )
-                liq_col = _safe_col(hc, 5, n, dev, cd)
+                nf_liq_c = batch_cache.get("nf_liq")
+                nf_rng_c = batch_cache.get("nf_rng")
+                nf_dv_c = batch_cache.get("nf_dv")
+                liq_col = nf_liq_c if nf_liq_c is not None else _safe_col(hc, 5, n, dev, cd)
                 t05 = -p0 * torch.sigmoid(liq_col)
                 t06 = F.relu(p0) * F.relu(-p3) - F.relu(-p0) * F.relu(p3)
                 p0_mu = _seg_mean_1d(
@@ -1070,16 +1582,28 @@ class VectorizedMarketSignalBank32(nn.Module):
                 )
                 p0_z = ((p0 - p0_mu) / p0_sd).clamp(-4.0, 4.0)
                 t07 = -(p0_z * p0_z * p0_z) / 8.0
-                rng_col = _safe_col(hc, 6, n, dev, cd).abs() + 0.1
+                rng_col = (
+                    (nf_rng_c.abs() + 0.1)
+                    if nf_rng_c is not None
+                    else (_safe_col(hc, 6, n, dev, cd).abs() + 0.1)
+                )
                 t08 = (p1 - p2) / (rng_col + vol * 10.0)
                 adv = (
                     batch_cache["adv_batch"]
                     if batch_cache["adv_batch"] is not None
-                    else torch.exp(16.0 + liq_col.clamp(-4.0, 4.0))
+                    else (
+                        nf_dv_c.clamp(1e4, 1e12)
+                        if nf_dv_c is not None
+                        else torch.exp(16.0 + liq_col.clamp(-4.0, 4.0))
+                    )
                 )
                 log_adv = torch.where(w_bool, torch.log1p(adv), z0)
                 t09 = p0.abs() / log_adv.clamp_min(1.0)
-                vol_chg = _safe_col(hc, 7, n, dev, cd)
+                vol_chg = (
+                    torch.log1p(nf_dv_c.clamp(0.0, 1e15))
+                    if nf_dv_c is not None
+                    else _safe_col(hc, 7, n, dev, cd)
+                )
                 t10 = vol_chg - _seg_mean_1d(
                     vol_chg,
                     w1,
@@ -1304,19 +1828,27 @@ class VectorizedMarketSignalBank32(nn.Module):
                     ),
                     dim=-1,
                 )
-            z_32 = _safe_xsec_zscore_2d_fm8(
-                raw_32, w_row, pm, pm_b3=pm_b3, p_cnt=p_cnt, w_bool_2d=w_bool_2d, z0=z0
-            )
+            if self.use_causal_mad_tool_norm:
+                z_32 = _safe_xsec_mad_norm_2d_fm8(
+                    raw_32, w_row, pm, pm_b3=pm_b3, p_cnt=p_cnt, w_bool_2d=w_bool_2d, z0=z0
+                )
+            else:
+                z_32 = _safe_xsec_zscore_2d_fm8(
+                    raw_32, w_row, pm, pm_b3=pm_b3, p_cnt=p_cnt, w_bool_2d=w_bool_2d, z0=z0
+                )
+            t29_time = batch_cache.get("t29_time_norm")
+            if isinstance(t29_time, Tensor):
+                t29_m = (pm_b2.any(dim=-1) & w_bool) if pm_b2 is not None else w_bool
+                t29_col = torch.where(t29_m, t29_time, z0)
+                z_32 = torch.cat((z_32[:, :28], t29_col.unsqueeze(-1), z_32[:, 29:]), dim=-1)
             scale = F.softplus(_as_dev_dtype(self.signal_scale, dev, cd)).unsqueeze(0)
             return z_32 * scale
 
         b = batch if isinstance(batch, Mapping) else {}
 
         fm8_pid = fm8_partition_id
-        if fm8_pid is None and isinstance(b.get("fm8_partition_id"), Tensor):
-            cand_pid = b.get("fm8_partition_id")
-            if isinstance(cand_pid, Tensor) and int(cand_pid.numel()) == n:
-                fm8_pid = cand_pid
+        if fm8_pid is None:
+            fm8_pid = _extract_fm8_partition_ids(b, expected_n=n)
         pm = (
             pm_precomputed
             if pm_precomputed is not None
@@ -1372,21 +1904,23 @@ class VectorizedMarketSignalBank32(nn.Module):
             else:
                 mm = torch.ones((n, 5), device=dev, dtype=cd)
 
-        raw_age = b.get("modality_age")
-        if isinstance(raw_age, Tensor) and int(raw_age.shape[0]) == n and raw_age.ndim >= 2:
-            ma_c = _sanitize(_as_dev_dtype(raw_age[:, :5], dev, cd), 0.0).clamp(0.0, 600.0)
-            if int(ma_c.shape[1]) < 5:
-                pad_a = torch.zeros((n, 5 - int(ma_c.shape[1])), device=dev, dtype=cd)
-                ma_c = torch.cat((ma_c, pad_a), dim=-1)
-            m_age = ma_c
-        else:
-            m_age = torch.zeros((n, 5), device=dev, dtype=cd)
+        raw_age = (
+            nf.modality_age
+            if (nf is not None and nf.modality_age is not None)
+            else b.get("modality_age")
+        )
+        m_age = _extract_modality_age(raw_age, n, dev, cd)
 
         # Fallback latent slices when explicit raw modalities are omitted
         h_chunks = torch.tensor_split(hc, 8, dim=-1)
         h_s = [ch.mean(dim=-1) for ch in h_chunks]
 
         p_src = prices if (prices is not None and int(prices.shape[0]) == n) else hc
+        nf_liq = _nf_1d(nf.liquidity, n, dev, cd) if nf is not None else None
+        nf_rng = _nf_1d(nf.high_low_range, n, dev, cd) if nf is not None else None
+        nf_dv = (
+            _nf_1d(nf.dollar_volume, n, dev, cd, fill=0.0, clip=None) if nf is not None else None
+        )
         # Domain 0: Trend / Momentum (T01-T04)
         p0 = _safe_col(p_src, 0, n, dev, cd)
         p1 = _safe_col(p_src, 1, n, dev, cd)
@@ -1407,7 +1941,7 @@ class VectorizedMarketSignalBank32(nn.Module):
         )  # xsec_mom_accel
 
         # Domain 1: Reversion / Traps (T05-T08)
-        liq_col = _safe_col(p_src, 5, n, dev, cd)
+        liq_col = nf_liq if nf_liq is not None else _safe_col(p_src, 5, n, dev, cd)
         t05 = -p0 * torch.sigmoid(liq_col)  # short_term_liquidity_reversal
         t06 = F.relu(p0) * F.relu(-p3) - F.relu(-p0) * F.relu(p3)  # false_breakout_bull_trap
         p0_mu = _seg_mean_1d(
@@ -1426,18 +1960,28 @@ class VectorizedMarketSignalBank32(nn.Module):
         )
         p0_z = ((p0 - p0_mu) / p0_sd).clamp(-4.0, 4.0)
         t07 = -(p0_z * p0_z * p0_z) / 8.0  # extreme_zscore_skew_dislocation
-        rng_col = _safe_col(p_src, 6, n, dev, cd).abs() + 0.1
+        rng_col = (
+            (nf_rng.abs() + 0.1)
+            if nf_rng is not None
+            else (_safe_col(p_src, 6, n, dev, cd).abs() + 0.1)
+        )
         t08 = (p1 - p2) / (rng_col + vol * 10.0)  # vol_squeeze_breakout_readiness
 
         # Domain 2: Microstructure / Costs (T09-T12)
         adv_raw = b.get("adv_usd")
         if isinstance(adv_raw, Tensor) and int(adv_raw.shape[0]) == n:
             adv = _sanitize(_as_dev_dtype(adv_raw.reshape(n), dev, cd), 1e7).clamp(1e4, 1e12)
+        elif nf_dv is not None:
+            adv = nf_dv.clamp(1e4, 1e12)
         else:
             adv = torch.exp(16.0 + liq_col.clamp(-4.0, 4.0))
         log_adv = torch.where(w_bool, torch.log1p(adv), 0.0)
         t09 = p0.abs() / log_adv.clamp_min(1.0)  # amihud_kyle_impact
-        vol_chg = _safe_col(p_src, 7, n, dev, cd)
+        vol_chg = (
+            torch.log1p(nf_dv.clamp(0.0, 1e15))
+            if nf_dv is not None
+            else _safe_col(p_src, 7, n, dev, cd)
+        )
         t10 = vol_chg - _seg_mean_1d(
             vol_chg, w1, w_sum, pm, w_bool=w_bool, pm_bool=pm_b2, pm_cnt_clamped=pm_cnt_clamped
         )  # volume_surprise_spike
@@ -1452,38 +1996,10 @@ class VectorizedMarketSignalBank32(nn.Module):
             cost_base = self.cost_2x_base
         cost_2x = cost_base + 0.20 * vol * torch.sqrt(part)
         t11 = (t01.abs() * 0.02 - cost_2x) / vol.clamp_min(1e-4)  # turnover_sr2x_net_edge
-        # T12: true causal Corwin-Schultz (2012) 2-bar high-low spread when explicit 2-bar H/L
-        # `[N, 4] = (H_t, L_t, H_{t-1}, L_{t-1})` is provided; explicitly disabled (0.0) otherwise.
-        cs_hl2 = b.get("corwin_schultz_hl2")
-        if (
-            isinstance(cs_hl2, Tensor)
-            and cs_hl2.ndim >= 2
-            and int(cs_hl2.shape[0]) == n
-            and int(cs_hl2.shape[-1]) >= 4
-        ):
-            hl4 = _as_dev_dtype(cs_hl2[:, :4], dev, cd)
-            hl_ok = (
-                torch.isfinite(hl4).all(dim=-1)
-                & (hl4 > 0.0).all(dim=-1)
-                & (hl4[:, 0] >= hl4[:, 1])
-                & (hl4[:, 2] >= hl4[:, 3])
-            )
-            h_t = torch.where(hl_ok, hl4[:, 0], 1.0)
-            l_t = torch.where(hl_ok, hl4[:, 1], 1.0)
-            h_p = torch.where(hl_ok, hl4[:, 2], 1.0)
-            l_p = torch.where(hl_ok, hl4[:, 3], 1.0)
-            beta_cs = torch.log(h_p / l_p).square() + torch.log(h_t / l_t).square()
-            gamma_cs = torch.log(torch.maximum(h_t, h_p) / torch.minimum(l_t, l_p)).square()
-            cs_denom = 3.0 - 2.0 * math.sqrt(2.0)
-            alpha_cs = (
-                (math.sqrt(2.0) - 1.0) * torch.sqrt(beta_cs.clamp_min(0.0)) / cs_denom
-                - torch.sqrt((gamma_cs / cs_denom).clamp_min(0.0))
-            ).clamp(-10.0, 10.0)
-            ea_cs = torch.exp(alpha_cs)
-            s_cs = (2.0 * (ea_cs - 1.0) / (1.0 + ea_cs)).clamp_min(0.0)
-            t12 = torch.where(hl_ok & w_bool, s_cs, 0.0)
-        else:
-            t12 = torch.zeros(n, device=dev, dtype=cd)
+        # T12: true causal Corwin-Schultz (2012) 2-bar high-low spread from named
+        # `hist_high`/`hist_low` or legacy `corwin_schultz_hl2`; explicitly 0.0 otherwise.
+        hl4_src = _resolve_corwin_schultz_hl4(nf, b, n)
+        t12 = torch.where(w_bool, _compute_corwin_schultz_spread(hl4_src, n, dev, cd), 0.0)
 
         # Domain 3: Factor / Graph Structure (T13-T16, strictly O(N * M), 0 N x N, 0-ULP FM-8!)
         mkt_mean = _seg_mean_1d(
@@ -1646,9 +2162,26 @@ class VectorizedMarketSignalBank32(nn.Module):
             ),
             dim=-1,
         )  # [N, 32]
-        z_32 = _safe_xsec_zscore_2d_fm8(
-            raw_32, w_row, pm, pm_b3=pm_b3, p_cnt=p_cnt, w_bool_2d=w_bool_2d
-        )
+        if self.use_causal_mad_tool_norm:
+            z_32 = _safe_xsec_mad_norm_2d_fm8(
+                raw_32, w_row, pm, pm_b3=pm_b3, p_cnt=p_cnt, w_bool_2d=w_bool_2d
+            )
+        else:
+            z_32 = _safe_xsec_zscore_2d_fm8(
+                raw_32, w_row, pm, pm_b3=pm_b3, p_cnt=p_cnt, w_bool_2d=w_bool_2d
+            )
+        if nf is not None and isinstance(nf.macro_regime_series, Tensor):
+            t29_time = _causal_rolling_macro_t29(
+                nf.macro_regime_series,
+                n,
+                dev,
+                cd,
+                use_mad=self.use_causal_mad_tool_norm,
+                layout=nf.macro_regime_layout,
+            )
+            t29_m = (pm_b2.any(dim=-1) & w_bool) if pm_b2 is not None else w_bool
+            t29_col = torch.where(t29_m, t29_time, 0.0)
+            z_32 = torch.cat((z_32[:, :28], t29_col.unsqueeze(-1), z_32[:, 29:]), dim=-1)
         scale = F.softplus(_as_dev_dtype(self.signal_scale, dev, cd)).unsqueeze(0)
         return z_32 * scale
 
@@ -1687,6 +2220,7 @@ class MassiveQuantToolArsenal32(nn.Module):
             n_clusters=self.config.n_clusters,
             eps=self.eps,
             allow_stale_pit=self.config.allow_stale_pit,
+            use_causal_mad_tool_norm=self.config.use_causal_mad_tool_norm,
         )
         # Optional verified tool subset mask (`active_tool_indices=None` => all 32 active)
         self.has_tool_subset = self.config.active_tool_indices is not None
@@ -2090,6 +2624,7 @@ class MassiveQuantToolArsenal32(nn.Module):
         v15_coupling_enabled: bool = False,
         session_cache: dict[str, Any] | None = None,
         compute_readout_heads: bool = True,
+        named_features: NamedMarketFeatureBundle | None = None,
     ) -> dict[str, Tensor]:
         """Run 32-tool signal extraction -> 2-stage sparse routing -> precision consensus."""
         orig_dt = h.dtype
@@ -2124,14 +2659,20 @@ class MassiveQuantToolArsenal32(nn.Module):
             )
 
         with _no_autocast(dev):
+            nf = _resolve_named_features(batch, named_features)
             hc_raw = _as_dev_dtype(h, dev, cd)
             fin_row = torch.isfinite(hc_raw).all(dim=-1)
+            asof_b = _nf_asof_bool(nf, n, dev, cd)
+            if asof_b is not None:
+                fin_row = fin_row & asof_b
             w_row = fin_row.to(dtype=cd).unsqueeze(-1)  # [N, 1]
             hc = torch.where(torch.isfinite(hc_raw), hc_raw, 0.0)
+            if asof_b is not None:
+                hc = torch.where(asof_b.unsqueeze(-1), hc, 0.0)
 
             sig_cache: dict[str, Any] | None = None
             ctx_r: Tensor | None = None
-            if session_cache is not None and _batch_is_cacheable(batch, prev_alpha, context):
+            if session_cache is not None and _batch_is_cacheable(batch, prev_alpha, context, nf):
                 cache_key = (
                     n,
                     dev,
@@ -2140,6 +2681,7 @@ class MassiveQuantToolArsenal32(nn.Module):
                     self.signal_bank.allow_stale_pit,
                     self.signal_bank.market,
                     self.context_dim,
+                    self.signal_bank.use_causal_mad_tool_norm,
                 )
                 cached_sc = session_cache.get("sig_cache")
                 is_dynamo = torch.compiler.is_compiling()
@@ -2154,6 +2696,7 @@ class MassiveQuantToolArsenal32(nn.Module):
                             prev_alpha,
                             context,
                             fm8_partition_id,
+                            nf,
                         )
                     )
                 )
@@ -2169,12 +2712,13 @@ class MassiveQuantToolArsenal32(nn.Module):
                         prev_alpha=prev_alpha,
                         fm8_partition_id=fm8_partition_id,
                         v15_coupling_enabled=v15_coupling_enabled,
+                        named_features=nf,
                     )
                     session_cache["sig_cache"] = sig_cache
                     session_cache["sig_meta"] = cache_key
                     if not is_dynamo:
                         session_cache["sig_refs"] = _snapshot_cache_refs(
-                            batch, prev_alpha, context, fm8_partition_id
+                            batch, prev_alpha, context, fm8_partition_id, nf
                         )
                     else:
                         session_cache["sig_refs"] = None
@@ -2213,10 +2757,8 @@ class MassiveQuantToolArsenal32(nn.Module):
                 z0 = torch.zeros((), device=dev, dtype=cd)
                 o1 = torch.ones((), device=dev, dtype=cd)
                 fm8_pid = fm8_partition_id
-                if fm8_pid is None and isinstance(batch, Mapping):
-                    cand_pid = batch.get("fm8_partition_id")
-                    if isinstance(cand_pid, Tensor) and int(cand_pid.numel()) == n:
-                        fm8_pid = cand_pid
+                if fm8_pid is None:
+                    fm8_pid = _extract_fm8_partition_ids(batch, expected_n=n)
                 pm = _build_fm8_part_weights(fm8_pid, w_row, self.signal_bank.fm8_part_ids_buf)
 
             pm_b2 = (pm > 0.5) if pm is not None else None
@@ -2252,6 +2794,7 @@ class MassiveQuantToolArsenal32(nn.Module):
                 pm_precomputed=pm,
                 pm_b2_precomputed=pm_b2,
                 pm_cnt_precomputed=pm_cnt,
+                named_features=nf,
             )
             act_m = _as_dev_dtype(self.active_tool_mask, dev, cd)
             if self.has_tool_subset:
@@ -2308,8 +2851,7 @@ class MassiveQuantToolArsenal32(nn.Module):
                 ).unsqueeze(0)  # [1, 8]
                 dom_gate_mean = g_dom.mean()
                 _in_ckpt_recompute = (not torch.compiler.is_compiling()) and bool(
-                    torch.is_anomaly_enabled()
-                    or getattr(torch.utils.checkpoint, "_is_recomputing", False)
+                    getattr(torch.utils.checkpoint, "_is_recomputing", False)
                 )
                 need_next_inertia = bool(
                     (update_domain_inertia and not _in_ckpt_recompute) or return_inertia_state
@@ -2508,8 +3050,7 @@ class MassiveQuantToolArsenal32(nn.Module):
             w_top = F.softmax(top_logits, dim=-1) * w_eff_row  # [N, K]
 
             _in_ckpt_recompute_b = (not torch.compiler.is_compiling()) and bool(
-                torch.is_anomaly_enabled()
-                or getattr(torch.utils.checkpoint, "_is_recomputing", False)
+                getattr(torch.utils.checkpoint, "_is_recomputing", False)
             )
             if update_balance_bias and self.training and not _in_ckpt_recompute_b:
                 self._update_balance_bias(top_idx.detach(), w_eff_row.detach(), pm=pm_eff)
@@ -2680,6 +3221,60 @@ def _unbind_arsenal32_method(owner: nn.Module, bound_or_fn: Any) -> tuple[Any, b
     return bound_or_fn, False
 
 
+def _extract_asset_uids(batch: Mapping[str, Any] | None) -> Tensor | None:
+    """Extract 1D permanent asset UID tensor (`named_features.asset_uid` / `asset_ids`)."""
+    if not isinstance(batch, Mapping):
+        return None
+    nf = batch.get("named_features")
+    if isinstance(nf, NamedMarketFeatureBundle) and isinstance(nf.asset_uid, Tensor):
+        if nf.asset_uid.ndim >= 1:
+            return nf.asset_uid.reshape(-1)
+    for key in ("asset_uid", "asset_ids"):
+        cand = batch.get(key)
+        if isinstance(cand, Tensor) and cand.ndim >= 1:
+            return cand.reshape(-1)
+    return None
+
+
+def _align_prev_alpha_by_uid(
+    prev_alpha: Tensor | None,
+    prev_uids: Tensor | None,
+    curr_uids: Tensor | None,
+) -> Tensor | None:
+    """Zero-sync `O(N log N)` permanent `asset_uid` alignment for T31 `prev_alpha` (`P0-3`/`§10`).
+
+    Preserves literal `0-ULP` parity when UIDs are absent or identically ordered, aligns surviving
+    assets across row permutations & monthly PIT Top-K rollovers (even when `N_curr != N_prev`),
+    and zeros newly entering or padded (`uid < 0`) slots.
+    """
+    if prev_alpha is None or prev_uids is None or curr_uids is None:
+        return prev_alpha
+    pa_1d = prev_alpha.reshape(-1)
+    p_uid = prev_uids.reshape(-1)
+    c_uid = curr_uids.reshape(-1)
+    n_p = int(pa_1d.numel())
+    n_c = int(c_uid.numel())
+    if n_p == 0 or int(p_uid.numel()) != n_p or n_c == 0:
+        return None
+    p_id = p_uid.to(device=pa_1d.device, dtype=torch.int64)
+    c_id = c_uid.to(device=pa_1d.device, dtype=torch.int64)
+    p_ord = torch.argsort(p_id, stable=True)
+    p_sorted = p_id.index_select(0, p_ord)
+    pa_sorted = pa_1d.index_select(0, p_ord)
+    pos = torch.searchsorted(p_sorted, c_id).clamp(0, n_p - 1)
+    # Reject negative & canonical sentinel `1 << 62` (`granular_heads.py`) + non-finite values!
+    _asset_uid_sentinel = 1 << 62
+    valid_uid = (c_id >= 0) & (c_id < _asset_uid_sentinel)
+    matched = valid_uid & (p_sorted.index_select(0, pos) == c_id)
+    gathered = pa_sorted.index_select(0, pos)
+    fin_g = torch.isfinite(gathered)
+    return torch.where(
+        matched & fin_g,
+        torch.where(fin_g, gathered, torch.zeros_like(gathered)),
+        torch.zeros_like(gathered),
+    )
+
+
 def _arsenal32_cog_pre_hook(mod: nn.Module, _inputs: tuple[Any, ...]) -> None:
     st_l = getattr(mod, "_arsenal32_cog_ctx", None)
     if isinstance(st_l, dict):
@@ -2737,6 +3332,7 @@ def attach_massive_tool_arsenal_32_to_f4(
     domain_churn_weight: float = 0.02,
     cache_session_signals: bool = True,
     apply_to_final_head_only: bool = False,
+    use_causal_mad_tool_norm: bool = False,
 ) -> Arsenal32AttachmentHandle:
     """Reversibly attach `MassiveQuantToolArsenal32` onto F4 (`F4_arsenal32`).
 
@@ -2781,6 +3377,7 @@ def attach_massive_tool_arsenal_32_to_f4(
         domain_inertia_decay=float(domain_inertia_decay),
         domain_inertia_gate_init=float(domain_inertia_gate_init),
         domain_churn_weight=float(domain_churn_weight),
+        use_causal_mad_tool_norm=bool(use_causal_mad_tool_norm),
     )
     arsenal = MassiveQuantToolArsenal32(ars_cfg).to(
         device=ref_p.device, dtype=_calc_dtype(ref_p.dtype)
@@ -2921,9 +3518,24 @@ def attach_massive_tool_arsenal_32_to_f4(
             if isinstance(st, dict):
                 if "spec_alphas" in last:
                     st["last_arsenal32_spec_alphas"] = last["spec_alphas"].detach()
+                    st_l_cur = self_m._arsenal32_ctx  # type: ignore[attr-defined]
+                    b_cur_fin = st_l_cur.get("batch")
+                    fm8_fin = _extract_fm8_partition_ids(
+                        b_cur_fin, expected_n=int(last["spec_alphas"].shape[0])
+                    )
+                    if fm8_fin is not None:
+                        st["last_arsenal32_fm8_partition_id"] = fm8_fin.detach()
+                    else:
+                        st["last_arsenal32_fm8_partition_id"] = None
                 if isinstance(out.get("alpha"), Tensor) and int(out["alpha"].shape[0]) > 0:
                     a0 = out["alpha"][:, 0] if out["alpha"].ndim == 2 else out["alpha"]
                     st["last_arsenal32_prev_alpha"] = a0.detach()
+                    st_l_uid = self_m._arsenal32_ctx  # type: ignore[attr-defined]
+                    uid_fin = _extract_asset_uids(st_l_uid.get("batch"))
+                    if uid_fin is not None and int(uid_fin.numel()) == int(a0.numel()):
+                        st["last_arsenal32_prev_asset_ids"] = uid_fin.detach()
+                    else:
+                        st["last_arsenal32_prev_asset_ids"] = None
         return out
 
     def _wrapped_forward(self_m: nn.Module, *args: Any, **kwargs: Any) -> Any:
@@ -2932,7 +3544,7 @@ def attach_massive_tool_arsenal_32_to_f4(
         st_l["depth"] = int(st_l["depth"]) + 1
         if is_outer:
             b_cur, s_cur = _extract_batch_state(args, kwargs)
-            pa_cur = (
+            pa_raw = (
                 s_cur.get("last_arsenal32_prev_alpha")
                 if (
                     isinstance(s_cur, dict)
@@ -2940,6 +3552,15 @@ def attach_massive_tool_arsenal_32_to_f4(
                 )
                 else None
             )
+            prev_uids = (
+                s_cur.get("last_arsenal32_prev_asset_ids")
+                if (
+                    isinstance(s_cur, dict)
+                    and isinstance(s_cur.get("last_arsenal32_prev_asset_ids"), Tensor)
+                )
+                else None
+            )
+            pa_cur = _align_prev_alpha_by_uid(pa_raw, prev_uids, _extract_asset_uids(b_cur))
             st_l["batch"] = b_cur
             st_l["prev"] = pa_cur
             st_l["v15"] = _resolve_v15_on(kwargs)
@@ -2973,7 +3594,7 @@ def attach_massive_tool_arsenal_32_to_f4(
             st_l["depth"] = int(st_l["depth"]) + 1
             if is_outer:
                 b_cur, s_cur = _extract_batch_state(args, kwargs)
-                pa_cur = (
+                pa_raw = (
                     s_cur.get("last_arsenal32_prev_alpha")
                     if (
                         isinstance(s_cur, dict)
@@ -2981,6 +3602,15 @@ def attach_massive_tool_arsenal_32_to_f4(
                     )
                     else None
                 )
+                prev_uids = (
+                    s_cur.get("last_arsenal32_prev_asset_ids")
+                    if (
+                        isinstance(s_cur, dict)
+                        and isinstance(s_cur.get("last_arsenal32_prev_asset_ids"), Tensor)
+                    )
+                    else None
+                )
+                pa_cur = _align_prev_alpha_by_uid(pa_raw, prev_uids, _extract_asset_uids(b_cur))
                 st_l["batch"] = b_cur
                 st_l["prev"] = pa_cur
                 st_l["v15"] = _resolve_v15_on(kwargs)
@@ -3023,6 +3653,10 @@ def attach_massive_tool_arsenal_32_to_f4(
         def _wrapped_step_matured(self_m: nn.Module, state: Any, *args: Any, **kwargs: Any) -> Any:
             grpo_kw: dict[str, Any] = {}
             call_kw = dict(kwargs)
+            explicit_fm8_pid = _extract_fm8_partition_ids(call_kw)
+            for _fk in ("fm8_partition_ids", "fm8_partition_id"):
+                if _fk in call_kw and not _orig_sm_has_varkw and _fk not in _orig_sm_params:
+                    call_kw.pop(_fk)
             for _k in _grpo_keys:
                 if _k in call_kw:
                     grpo_kw[_k] = call_kw[_k]
@@ -3059,6 +3693,19 @@ def attach_massive_tool_arsenal_32_to_f4(
                 y_1d = m_tgt[:, 0] if m_tgt.ndim >= 2 else m_tgt.reshape(-1)
                 ars_call_kw = dict(grpo_kw)
                 ars_call_kw["require_matured"] = eff_req
+                m_batch_sm = call_kw.get("matured_batch")
+                batch_fm8_sm = _extract_fm8_partition_ids(m_batch_sm)
+                fm8_sm = (
+                    explicit_fm8_pid
+                    if isinstance(explicit_fm8_pid, Tensor)
+                    else (
+                        batch_fm8_sm
+                        if isinstance(batch_fm8_sm, Tensor)
+                        else state.get("last_arsenal32_fm8_partition_id")
+                    )
+                )
+                if isinstance(fm8_sm, Tensor) and int(fm8_sm.numel()) == int(y_1d.shape[0]):
+                    ars_call_kw["fm8_partition_id"] = fm8_sm
                 self_m.massive_tool_arsenal_32.update_grpo_loto_prior(  # type: ignore[union-attr]
                     state["last_arsenal32_spec_alphas"], y_1d, **ars_call_kw
                 )

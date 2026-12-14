@@ -1358,9 +1358,7 @@ if _HAS_TRITON:
                 gtang64 = _geo_f64_sub_rn(
                     _geo_f64_mul_rn(gi64, yur64), _geo_f64_mul_rn(gr64, yui64)
                 )
-                grad64 = _geo_f64_add_rn(
-                    _geo_f64_mul_rn(gr64, yur64), _geo_f64_mul_rn(gi64, yui64)
-                )
+                grad64 = _geo_f64_add_rn(_geo_f64_mul_rn(gr64, yur64), _geo_f64_mul_rn(gi64, yui64))
                 rc2_64 = _geo_f64_add_rn(_geo_f64_mul_rn(rh64, rh64), _geo_f64_mul_rn(tp64, tp64))
                 num64 = _geo_f64_sub_rn(rc2_64, _geo_f64_mul_rn(rh64, qd64))
                 src2_64 = tl.where(rc2_64 > 0.0, rc2_64, 1.0)

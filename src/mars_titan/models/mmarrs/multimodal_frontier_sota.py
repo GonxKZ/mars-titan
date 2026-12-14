@@ -1296,9 +1296,7 @@ class EvidentialPrecisionMultimodalFusion(nn.Module):
                 ).expand(n_assets, 1)
                 kv_log_prec = torch.cat([anchor_lp, lp_present], dim=1)  # [N, M+1]
             else:
-                log_prec_masked = torch.where(
-                    mask_bool, torch.zeros_like(mask_f), float("-inf")
-                )
+                log_prec_masked = torch.where(mask_bool, torch.zeros_like(mask_f), float("-inf"))
                 prec_val = mask_f
                 kv_log_prec = torch.zeros((n_assets, m_plus_1), device=device, dtype=calc_dt)
 

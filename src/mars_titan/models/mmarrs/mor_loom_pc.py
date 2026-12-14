@@ -334,12 +334,13 @@ class HighSNRMoELayer(nn.Module):
                 flat_e = flat_e - flat_e.mean(dim=1, keepdim=True)
                 norms = flat_e.norm(dim=1, keepdim=True).clamp_min(1e-8)
                 corr_m = (flat_e / norms) @ (flat_e / norms).T
-                off_diag = corr_m[~torch.eye(self.n_routed, dtype=torch.bool, device=x.device)]
-                mean_corr = (
-                    off_diag.mean().to(dtype=x.dtype)
-                    if off_diag.numel()
-                    else torch.zeros((), device=x.device, dtype=x.dtype)
-                )
+                if self.n_routed > 1:
+                    mean_corr = (
+                        (corr_m.sum() - corr_m.diagonal().sum())
+                        / float(self.n_routed * (self.n_routed - 1))
+                    ).to(dtype=x.dtype)
+                else:
+                    mean_corr = torch.zeros((), device=x.device, dtype=x.dtype)
 
         diag: dict[str, object] = dict(
             router_probs=probs,
@@ -2230,6 +2231,7 @@ class LoopedCrossAssetTransformer(nn.Module):
         use_decoupled_v3_balance: bool = False,
         loop_integrator_kind: str = "banach_tanh",
         expert_tied_block_loop: bool = False,
+        use_f3_stress_abstention: bool = False,
     ) -> None:
         super().__init__()
         if hidden_dim < 8 or context_dim < 1:
@@ -2261,6 +2263,7 @@ class LoopedCrossAssetTransformer(nn.Module):
         self.use_peri_ln = bool(use_peri_ln)
         self.use_decoupled_v3_balance = bool(use_decoupled_v3_balance)
         self.loop_integrator_kind = str(loop_integrator_kind)
+        self.use_f3_stress_abstention = bool(use_f3_stress_abstention)
 
         # Compatibilidad de estado con `model.py:step_matured` (`layer_precision <= 1.0`)
         self.register_buffer("layer_precision", torch.ones(self.hidden_dim, dtype=torch.float32))
@@ -2379,6 +2382,16 @@ class LoopedCrossAssetTransformer(nn.Module):
 
         # Simulador contrafactual compartido (0 parámetros) + compuerta humana de parada por activo
         self.cf_sim = CounterfactualStressSimulator(pos_cap=pos_cap, placebo_mode=self.placebo_mode)
+        # Component 2B: Toggleable 129-param row-wise 2-pass stress abstention head (0-ULP OFF!)
+        if self.use_f3_stress_abstention:
+            _ab_l1 = nn.Linear(6, 16)
+            _ab_l2 = nn.Linear(16, 1)
+            nn.init.constant_(_ab_l2.bias, 2.2)
+            self.stress_abstain_head: nn.Sequential | None = nn.Sequential(
+                _ab_l1, nn.SiLU(), _ab_l2
+            )
+        else:
+            self.stress_abstain_head = None
         self.halt_gate = AdaptiveLoopHaltGate(
             self.hidden_dim,
             self.context_dim,
@@ -2934,6 +2947,7 @@ class LoopedCrossAssetTransformer(nn.Module):
         halt_probs_list: list[torch.Tensor] = []
         accept_list: list[torch.Tensor] = []
 
+        pred_k0: dict[str, torch.Tensor] | None = None
         best_risk: torch.Tensor | None = None
         best_pred: dict[str, torch.Tensor] | None = None
         best_energy: dict[str, torch.Tensor] | None = None
@@ -3092,6 +3106,7 @@ class LoopedCrossAssetTransformer(nn.Module):
             )
 
             if k == 0:
+                pred_k0 = pred_cand
                 e_cf_k0 = e_cf_cand
                 risk_k0_det = risk_cand.detach()
                 best_risk = risk_k0_det
@@ -3341,6 +3356,43 @@ class LoopedCrossAssetTransformer(nn.Module):
             diagnostics["diff_lambda_mean"] = (
                 torch.stack(diff_lambdas, dim=0).detach().mean().to(dtype=dtype)
             )
+        # Component 2B: Row-wise 2-pass stress abstention gate (0-ULP no-op when OFF!)
+        abstain_gate: torch.Tensor | None = None
+        stress_features: torch.Tensor | None = None
+        if self.stress_abstain_head is not None and pred_k0 is not None:
+            da_norm = (final_pred["alpha"][:, 0] - pred_k0["alpha"][:, 0]).abs() / (
+                pred_k0["vol_pred"][:, 0].clamp_min(1e-4)
+            )
+            ep_raw = final_pred.get("epistemic_error")
+            if isinstance(ep_raw, torch.Tensor) and ep_raw.ndim >= 2:
+                e_epist = ep_raw[:, 0]
+            elif isinstance(ep_raw, torch.Tensor):
+                e_epist = ep_raw.reshape(n_assets)
+            else:
+                e_epist = torch.zeros(n_assets, device=device, dtype=dtype)
+            r_raw = torch.stack(
+                [
+                    best_e_cf.clamp(0.0, 20.0),
+                    best_p_flip.clamp(0.0, 1.0),
+                    best_scen_dd.max(dim=-1).values.clamp(0.0, 5.0),
+                    e_epist.clamp(0.0, 20.0),
+                    da_norm.clamp(0.0, 20.0),
+                    eff_diag4[:, 0].clamp(0.0, 20.0),
+                ],
+                dim=-1,
+            ).to(dtype=dtype)
+            r_clean = torch.where(torch.isfinite(r_raw), r_raw, torch.zeros_like(r_raw))
+            if eff_v_nat is not None:
+                r_clean = torch.where(eff_v_nat.unsqueeze(-1), r_clean, torch.zeros_like(r_clean))
+            g_raw = torch.sigmoid(self.stress_abstain_head(r_clean).squeeze(-1)).to(dtype=dtype)
+            abstain_gate = (
+                torch.where(eff_v_nat, g_raw, torch.zeros_like(g_raw))
+                if eff_v_nat is not None
+                else g_raw
+            )
+            stress_features = r_clean.detach()
+            diagnostics["abstain_gate_mean"] = abstain_gate.detach().mean().to(dtype=dtype)
+
         res: dict[str, object] = dict(
             final_pred=final_pred,
             final_hidden=final_hidden,
@@ -3350,6 +3402,10 @@ class LoopedCrossAssetTransformer(nn.Module):
             ponder_kl_loss=ponder_kl_loss,
             cf_fragility_loss=cf_fragility_loss,
         )
+        if abstain_gate is not None:
+            res["abstain_gate"] = abstain_gate
+        if stress_features is not None:
+            res["stress_features"] = stress_features
         if v15_diag is not None:
             v15_moe_steps = [
                 d["v15_moe"] for d in router_diags if isinstance(d, dict) and "v15_moe" in d

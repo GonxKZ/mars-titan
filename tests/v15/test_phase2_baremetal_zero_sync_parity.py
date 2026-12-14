@@ -177,9 +177,7 @@ def test_cyclic_jacobi_exact_fp64_parity_and_gradcheck() -> None:
     for k_dim in (1, 2, 3, 4, 5, 6, 8, 12, 16):
         # Mix well-conditioned covariance, cond=1e8, repeated eigenvalues, and extreme scales
         x_raw = torch.randn((4, 32, k_dim), dtype=torch.float64)
-        a_well = x_raw.transpose(1, 2) @ x_raw / 32.0 + 1e-4 * torch.eye(
-            k_dim, dtype=torch.float64
-        )
+        a_well = x_raw.transpose(1, 2) @ x_raw / 32.0 + 1e-4 * torch.eye(k_dim, dtype=torch.float64)
         u_mat, _ = torch.linalg.qr(torch.randn((4, k_dim, k_dim), dtype=torch.float64))
         d_ill = torch.logspace(-4, 4, k_dim, dtype=torch.float64)
         a_ill = u_mat @ torch.diag_embed(d_ill.expand(4, k_dim)) @ u_mat.transpose(-1, -2)
@@ -521,9 +519,11 @@ def test_posttrain_sft_fail_closed_contracts_preserved() -> None:
         assert torch.equal(p.detach(), p0)
 
     # 6. Standalone invert_20atom_unconditional_simple_quantiles_fp64: <= 1 sync + fail-closed
-    q_ok = torch.linspace(-0.2, 0.2, len(CANONICAL_QUANTILE_LEVELS), dtype=torch.float64).expand(
-        4, -1
-    ).clone()
+    q_ok = (
+        torch.linspace(-0.2, 0.2, len(CANONICAL_QUANTILE_LEVELS), dtype=torch.float64)
+        .expand(4, -1)
+        .clone()
+    )
     p_ok = torch.full((4,), 0.05, dtype=torch.float64)
     # Warm cached taus
     _ = invert_20atom_unconditional_simple_quantiles_fp64(q_ok, p_ok, 0.1)
@@ -787,9 +787,7 @@ def test_rmsnorm_sota_0_ulp_parity_and_hoisted_import() -> None:
     # AST check: zero Import/ImportFrom nodes inside RMSNormSOTA.forward or DeepNormResidual.forward
     for cls in (RMSNormSOTA, DeepNormResidual):
         tree = ast.parse(textwrap.dedent(inspect.getsource(cls.forward)))
-        dyn_imports = [
-            n for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))
-        ]
+        dyn_imports = [n for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))]
         assert dyn_imports == [], f"Dynamic import found in {cls.__name__}.forward: {dyn_imports}"
 
     torch.manual_seed(123)

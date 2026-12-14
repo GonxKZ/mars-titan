@@ -328,8 +328,10 @@ class RMSNormSOTA(nn.Module):
             mean_sq = x_c.pow(2).mean(dim=-1, keepdim=True)
             y_c = x_c * torch.rsqrt(mean_sq + self.eps)
             if w is not None:
-                w_c = w if (w.device == x.device and w.dtype == calc_dt) else w.to(
-                    device=x.device, dtype=calc_dt
+                w_c = (
+                    w
+                    if (w.device == x.device and w.dtype == calc_dt)
+                    else w.to(device=x.device, dtype=calc_dt)
                 )
                 y_c = y_c * w_c
             return y_c if orig_dtype == calc_dt else y_c.to(dtype=orig_dtype)
@@ -338,8 +340,10 @@ class RMSNormSOTA(nn.Module):
             mean_sq = x_c.pow(2).mean(dim=-1, keepdim=True)
             y_c = x_c * torch.rsqrt(mean_sq + self.eps)
             if w is not None:
-                w_c = w if (w.device == x.device and w.dtype == calc_dt) else w.to(
-                    device=x.device, dtype=calc_dt
+                w_c = (
+                    w
+                    if (w.device == x.device and w.dtype == calc_dt)
+                    else w.to(device=x.device, dtype=calc_dt)
                 )
                 y_c = y_c * w_c
         return y_c if orig_dtype == calc_dt else y_c.to(dtype=orig_dtype)

@@ -251,8 +251,7 @@ class DualSSABridgeConfig:
             opt_val = getattr(self, opt_bname)
             if opt_val is not None and type(opt_val) is not bool:
                 raise TypeError(
-                    f"{opt_bname} must be strict bool or None, "
-                    f"got {type(opt_val).__name__}"
+                    f"{opt_bname} must be strict bool or None, got {type(opt_val).__name__}"
                 )
         for iname, lo_val in (
             ("hidden_dim", 1),

@@ -219,8 +219,10 @@ class _FM8IsolatedLandmarkCrossAttn(nn.Module):
                 (n_a, self.hidden_dim), device=x.device, dtype=x.dtype
             )
         # Sanitize invalid/PAD rows BEFORE projections so NaN/Inf in PAD rows NEVER poison valid
-        # outputs (`0.0 * NaN = NaN`) in either single-market or FM-8 segmented paths.
-        x_clean = torch.where(valid_mask.unsqueeze(-1), x, torch.zeros_like(x))
+        # outputs (`0.0 * NaN = NaN`) in either single-market or FM-8 segmented paths (incl. direct
+        # calls where `fm8_safe < 0` with `valid_mask=True`, `#385`).
+        eff_vm = valid_mask if fm8_safe is None else (valid_mask & (fm8_safe >= 0))
+        x_clean = torch.where(eff_vm.unsqueeze(-1), x, torch.zeros_like(x))
         h_cnt, d_h = self.n_heads, self.head_dim
         scale = 1.0 / math.sqrt(float(d_h))
         pb = self._proj()
@@ -255,19 +257,19 @@ class _FM8IsolatedLandmarkCrossAttn(nn.Module):
 
         # Strict per-FM-8 partition execution via zero-sync `sort` + `searchsorted` offsets across
         # ALL partitions (eliminates `k_cap=12` silent zeroing AND `[N, R, H, d_h]` temp thrash!).
-        sentinel_pid = (1 << 62) - 1
-        pid_clean = torch.where(
-            valid_mask & (fm8_safe >= 0), fm8_safe, torch.full_like(fm8_safe, sentinel_pid)
-        )
+        # AUDIT-11: sign-bit flip maps every legal int64 PID [0, 2^63-1] order-preservingly into
+        # [-2^63, -1] with collision-free sentinel 0; CUDA uses static n_a slots (0 syncs, 0 drop).
+        pid_key = fm8_safe ^ (-(1 << 63))
+        pid_clean = torch.where(valid_mask & (fm8_safe >= 0), pid_key, torch.zeros_like(fm8_safe))
         sorted_pid, order = torch.sort(pid_clean, stable=True)
-        is_valid_s = sorted_pid < sentinel_pid
+        is_valid_s = sorted_pid < 0
         is_new = torch.ones_like(sorted_pid, dtype=torch.bool)
         if n_a > 1:
             is_new[1:] = sorted_pid[1:] != sorted_pid[:-1]
         new_valid = is_new & is_valid_s
         group_sorted = new_valid.to(dtype=torch.int64).cumsum(dim=0) - 1
-        # CPU knows exact unbounded partition count; CUDA uses fixed 128-bucket ceiling (0 syncs!)
-        n_slots = min(n_a, _FM8_NUM_BUCKETS) if x.is_cuda else int(new_valid.sum().item())
+        # CPU uses exact group count; CUDA uses static n_a upper bound (0 host syncs, 0 group drop)
+        n_slots = n_a if x.is_cuda else int(new_valid.sum().item())
         if n_slots <= 0:
             return torch.zeros_like(x), torch.zeros(
                 (n_a, self.hidden_dim), device=x.device, dtype=x.dtype
@@ -521,9 +523,7 @@ class _PerPassControlUnit(nn.Module):
         if bb_key in state_dict and isinstance(state_dict[bb_key], Tensor):
             bb_val = state_dict[bb_key]
             if bb_val.ndim == 1 and tuple(bb_val.shape) == (int(self.balance_bias.shape[-1]),):
-                state_dict[bb_key] = (
-                    bb_val.unsqueeze(0).expand(_FM8_NUM_BUCKETS, -1).contiguous()
-                )
+                state_dict[bb_key] = bb_val.unsqueeze(0).expand(_FM8_NUM_BUCKETS, -1).contiguous()
         super()._load_from_state_dict(
             state_dict,
             prefix,

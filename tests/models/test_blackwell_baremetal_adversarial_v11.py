@@ -373,7 +373,6 @@ def test_dual_blackwell_and_colab_g4_profiles_and_env() -> None:
         assert y.shape == x.shape and torch.isfinite(y).all()
 
 
-
 # ---------------------------------------------------------------------------
 # Wave-11.6 Bare-Metal Deep Frontier Tests: K7, K8 & Transversal K6 Wiring
 # ---------------------------------------------------------------------------

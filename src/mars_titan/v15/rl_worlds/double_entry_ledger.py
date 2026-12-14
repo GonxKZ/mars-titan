@@ -180,16 +180,9 @@ class DoubleEntryAccountingVerifier:
                     # Reject spoofed liquidation on purely risk-increasing trades!
                     tgt_d = int(bars[i].target_delta_qty_micro)
                     if (
-                        (
-                            q_prev_i >= 0
-                            and t.exec_qty_micro > 0
-                            and t.exec_qty_micro >= max(0, tgt_d)
-                        )
-                        or (
-                            q_prev_i <= 0
-                            and t.exec_qty_micro < 0
-                            and t.exec_qty_micro <= min(0, tgt_d)
-                        )
+                        q_prev_i >= 0 and t.exec_qty_micro > 0 and t.exec_qty_micro >= max(0, tgt_d)
+                    ) or (
+                        q_prev_i <= 0 and t.exec_qty_micro < 0 and t.exec_qty_micro <= min(0, tgt_d)
                     ):
                         raise AccountingViolationError(f"SPOOFED_LIQUIDATION_REASON: idx={i}")
                     if tgt_d == 0 and t.notional_femto != t.exec_qty_micro * t.exec_px_i64:
@@ -298,9 +291,7 @@ class DoubleEntryAccountingVerifier:
         for i in range(n):
             q_prev, m_prev = self._qtys[i], self._marks[i]
             q_next = int(next_assets[i].qty_micro)
-            just_delisted = (
-                self._delisted[i] == 0 and int(next_assets[i].delisted_permanently) != 0
-            )
+            just_delisted = self._delisted[i] == 0 and int(next_assets[i].delisted_permanently) != 0
             p_eff = max(0, int(bars[i].delist_recovery_px_i64)) if just_delisted else next_marks[i]
             if q_prev != 0:
                 mtm_i = q_prev * (p_eff - m_prev)
@@ -381,9 +372,7 @@ class DoubleEntryAccountingVerifier:
         fp64_residual = fp64_actual - fp64_expected
         scale_usd = max(1.0, abs(float(self.initial_nav_femto) / float(FEMTO_SCALE)))
         if not math.isfinite(fp64_residual) or abs(fp64_residual) > self.fp64_rel_tol * scale_usd:
-            raise AccountingViolationError(
-                f"FP64_CONSERVATION_DRIFT: residual={fp64_residual:.3e}"
-            )
+            raise AccountingViolationError(f"FP64_CONSERVATION_DRIFT: residual={fp64_residual:.3e}")
 
         audit = DoubleEntryStepAudit(
             step_idx=self.step_count,

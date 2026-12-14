@@ -1720,9 +1720,7 @@ def compute_crypto_causal_targets(
 
                         ep0 = dt.date(1970, 1, 1)
                         hol_fn = (
-                            is_us_nyse_holiday_date
-                            if mkt_p == "US"
-                            else is_cn_a_share_holiday_date
+                            is_us_nyse_holiday_date if mkt_p == "US" else is_cn_a_share_holiday_date
                         )
                         for t_i in range(n_t - 1):
                             d0 = int(se[t_i])
@@ -1745,9 +1743,7 @@ def compute_crypto_causal_targets(
     # Build strictly causal crypto market factor f_crypto[t]
     # 4A-P0-2 + 5A-P0-4: Exclude quarantined/overflowing glitches & clock stitches BEFORE clipping!
     ok_factor = ok_cc & np.isfinite(r_cc) & (~bad_cc)
-    r_cl = np.where(
-        ok_factor, np.clip(r_cc, -float(clip_factor_ret), float(clip_factor_ret)), 0.0
-    )
+    r_cl = np.where(ok_factor, np.clip(r_cc, -float(clip_factor_ret), float(clip_factor_ret)), 0.0)
     cnt = ok_factor.sum(axis=1)
     ew_all = np.where(cnt > 0, r_cl.sum(axis=1) / np.maximum(cnt, 1), np.nan)
 
@@ -2190,10 +2186,7 @@ def compute_crypto_base_tensors(
 
     # Causal log returns & 21d realized volatility (9A-P1-6: align price floor to 1e-30!)
     c_safe = np.where(
-        traded_mask
-        & np.isfinite(c)
-        & (c >= _MIN_VALID_CRYPTO_PX)
-        & (c <= _MAX_VALID_CRYPTO_PX),
+        traded_mask & np.isfinite(c) & (c >= _MIN_VALID_CRYPTO_PX) & (c <= _MAX_VALID_CRYPTO_PX),
         c.astype(np.float64),
         np.nan,
     )

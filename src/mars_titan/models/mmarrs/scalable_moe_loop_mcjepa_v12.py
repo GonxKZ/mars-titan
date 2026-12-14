@@ -256,9 +256,7 @@ class _ZeroSyncSparseSwiGLUMoEFn(torch.autograd.Function):
             h_routed = h_routed + torch.where(m_e, out_e, zero) * route_w[e_id].unsqueeze(-1)
 
         ctx.n_routed = n_routed
-        ctx.save_for_backward(
-            xf, topk_idx, route_mask, route_w, active_e, *w_gu_list, *w_dn_list
-        )
+        ctx.save_for_backward(xf, topk_idx, route_mask, route_w, active_e, *w_gu_list, *w_dn_list)
         return h_routed
 
     @staticmethod

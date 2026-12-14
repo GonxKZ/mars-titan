@@ -4674,9 +4674,7 @@ def _build_local_cuda_hardware_profile(
             HARDWARE_SPECS.get("sm_120")
             if is_rtx_pro_6000
             else (
-                HARDWARE_SPECS.get("sm_121")
-                if arch == "sm_121"
-                else HARDWARE_SPECS.get("sm_100")
+                HARDWARE_SPECS.get("sm_121") if arch == "sm_121" else HARDWARE_SPECS.get("sm_100")
             )
         )
     )

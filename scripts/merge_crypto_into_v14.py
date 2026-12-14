@@ -655,6 +655,7 @@ def _build_crypto_session_rows(
         ),
         "is_crypto": torch.ones((n_c,), dtype=torch.bool),
     }
+
     def _build_ctx_tensor(eq_ctx_t: torch.Tensor, ctx_key: str) -> torch.Tensor:
         ctx_dim = int(eq_ctx_t.shape[-1])
         eq_ctx = eq_ctx_t.detach().cpu().numpy()
@@ -1816,9 +1817,7 @@ def merge_crypto_into_market_v14(
                             r_idx = 1
                             while (
                                 f"crypto_overlay__g{ov_sig}_r{r_idx}" == live_ov_cur
-                                or (
-                                    b_root / bname / f"crypto_overlay__g{ov_sig}_r{r_idx}"
-                                ).exists()
+                                or (b_root / bname / f"crypto_overlay__g{ov_sig}_r{r_idx}").exists()
                             ):
                                 r_idx += 1
                             ov_name = f"crypto_overlay__g{ov_sig}_r{r_idx}"

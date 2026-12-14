@@ -782,9 +782,7 @@ def _get_validated_taus_fp64(
     prev = 0.0
     for idx, tv in enumerate(q_tuple):
         if not math.isfinite(tv) or tv <= 0.0 or tv >= 1.0:
-            raise ValueError(
-                "quantile_levels must be finite probabilities strictly inside (0, 1)"
-            )
+            raise ValueError("quantile_levels must be finite probabilities strictly inside (0, 1)")
         if idx > 0 and tv <= prev:
             raise ValueError("quantile_levels must be strictly increasing without duplicates")
         prev = tv

@@ -133,6 +133,12 @@ enum V15MarginMode : uint8_t {
     V15_MARGIN_CRYPTO_PERP = 4,  // Crypto perp isolated (gross/max_lev init, tiered MMR + 0.5% liq fee)
 };
 
+// Versioned Obizhaeva-Wang impact kernel mode (P0-1 Gatheral 2010 No-Dynamic-Arbitrage repair)
+enum V15OwImpactMode : uint8_t {
+    V15_OW_IMPACT_LEGACY_SQRT = 0,     // Legacy concave sqrt(|q|/ADV) replay (0-bit frozen baseline)
+    V15_OW_IMPACT_LINEAR_GATHERAL = 1, // Gatheral (2010) arbitrage-free linear (q/ADV) permanent+transient
+};
+
 inline constexpr uint64_t DEFAULT_MARGIN_DEBIT_DAILY_PPB = 150'000ULL;  // 1.5 bps/day (~5.4% ACT/360)
 inline constexpr uint64_t CRYPTO_LIQ_FEE_PPB = 5'000'000ULL;            // 0.5% liquidation fee
 
@@ -2011,6 +2017,136 @@ inline int64_t decay_i64_with_exp_neg(int64_t val, uint64_t x_q32) noexcept {
     return decay_i64_with_mult(val, exp_neg_q32(x_q32));
 }
 
+// Conservative toward-zero (truncating) decay for Gatheral mode-1 transient impact:
+// ensures |I_{t^-}^T| <= delta * |I_{t-1}^T| with zero sticky-quantization freeze.
+inline int64_t decay_i64_trunc_with_exp_neg(int64_t val, uint64_t x_q32) noexcept {
+    if (val == 0 || x_q32 == 0ULL) {
+        return val;
+    }
+    const uint64_t mult = exp_neg_q32(x_q32);
+    if (mult == Q32_ONE) {
+        return val;
+    }
+    if (mult == 0ULL) {
+        return 0;
+    }
+    const bool neg = val < 0;
+    const u128 mag = static_cast<u128>(abs_i64_to_u64(val));
+    const u128 scaled = (mag * static_cast<u128>(mult)) >> 32U;
+    return neg ? -static_cast<int64_t>(scaled) : static_cast<int64_t>(scaled);
+}
+
+// Exact fused 256-bit division: (a * b * c) / (adv_micro * 2^32) -> (q_floor, rem, den).
+// Eliminates all intermediate Q32.32 rounding amplification (a, b, c, adv < 2^63 => num < 2^189).
+inline bool mul3_div_u256_q32(uint64_t a, uint64_t b, uint64_t c, uint64_t adv_micro,
+                              u128 &q_floor_out, u128 &rem_out, u128 &den_out) noexcept {
+    if (adv_micro == 0ULL) {
+        return false;
+    }
+    if (a == 0ULL || b == 0ULL || c == 0ULL) {
+        q_floor_out = 0;
+        rem_out = 0;
+        den_out = static_cast<u128>(adv_micro) << 32U;
+        return true;
+    }
+    const u128 ab = static_cast<u128>(a) * static_cast<u128>(b);
+    const uint64_t ab_lo = static_cast<uint64_t>(ab);
+    const uint64_t ab_hi = static_cast<uint64_t>(ab >> 64U);
+    const u128 p0 = static_cast<u128>(ab_lo) * static_cast<u128>(c);
+    const u128 p1 = static_cast<u128>(ab_hi) * static_cast<u128>(c) + (p0 >> 64U);
+    const UInt256 num{{static_cast<uint64_t>(p0), static_cast<uint64_t>(p1),
+                       static_cast<uint64_t>(p1 >> 64U), 0ULL}};
+    const u128 den = static_cast<u128>(adv_micro) << 32U;
+    UInt256 q256 = UInt256::zero();
+    u128 rem = 0;
+    if (!divmod_u256_u128(num, den, q256, rem) || !q256.fits_u128()) {
+        return false;
+    }
+    q_floor_out = q256.low_u128();
+    rem_out = rem;
+    den_out = den;
+    return true;
+}
+
+// Monotone non-decreasing signed Q32.32 linear impact potential g(Q) = sign(Q) * rne(|Q|*sig*lam / (ADV*2^32)).
+inline bool signed_linear_ow_rne_u256(int64_t signed_qty, uint64_t sigma_q32, uint64_t lam_q32,
+                                      uint64_t adv_micro, i128 &out) noexcept {
+    if (signed_qty == 0LL || sigma_q32 == 0ULL || lam_q32 == 0ULL || adv_micro == 0ULL) {
+        out = 0;
+        return true;
+    }
+    u128 q_mag = 0;
+    u128 rem = 0;
+    u128 den = 0;
+    if (!mul3_div_u256_q32(abs_i64_to_u64(signed_qty), sigma_q32, lam_q32, adv_micro, q_mag, rem,
+                           den)) {
+        return false;
+    }
+    const u128 diff = den - rem;
+    if (rem > diff || (rem == diff && ((q_mag & u128{1}) != 0))) {
+        if (q_mag == U128_MAX) {
+            return false;
+        }
+        q_mag += u128{1};
+    }
+    if (signed_qty > 0LL) {
+        if (q_mag > static_cast<u128>(I128_MAX)) {
+            return false;
+        }
+        out = static_cast<i128>(q_mag);
+    } else {
+        const u128 neg_lim = static_cast<u128>(I128_MAX) + u128{1};
+        if (q_mag > neg_lim) {
+            return false;
+        }
+        out = (q_mag == neg_lim) ? I128_MIN : -static_cast<i128>(q_mag);
+    }
+    return true;
+}
+
+// Adverse directional Q32.32 shift rounding for Gatheral mode-1 execution price:
+// desired > 0 (buy) -> ceil(prod / 2^32); desired < 0 (sell) -> floor(prod / 2^32).
+inline bool adverse_shr32_i128(i128 prod, int64_t desired, i128 &out) noexcept {
+    if (desired == 0LL) {
+        out = round_ties_even_shr_i128(prod, 32U);
+        return true;
+    }
+    constexpr u128 MASK32 = (u128{1} << 32U) - u128{1};
+    const bool neg = prod < 0;
+    const u128 mag = abs_i128_to_u128(prod);
+    u128 q = mag >> 32U;
+    const u128 rem = mag & MASK32;
+    if (desired > 0LL) {
+        // Ceiling toward +inf
+        if (!neg) {
+            if (rem != 0) {
+                q += u128{1};
+            }
+            if (q > static_cast<u128>(I128_MAX)) {
+                return false;
+            }
+            out = static_cast<i128>(q);
+        } else {
+            out = -static_cast<i128>(q);
+        }
+    } else {
+        // Floor toward -inf
+        if (!neg) {
+            out = static_cast<i128>(q);
+        } else {
+            if (rem != 0) {
+                q += u128{1};
+            }
+            const u128 neg_lim = static_cast<u128>(I128_MAX) + u128{1};
+            if (q > neg_lim) {
+                return false;
+            }
+            out = (q == neg_lim) ? I128_MIN : -static_cast<i128>(q);
+        }
+    }
+    return true;
+}
+
 // 4B-P1-1 + 5B-P1-1: Detect fresh uninitialized L2 book (has_committed_ts==0 AND either INT64_MIN
 // sentinel or zero-initialized empty book) so negative pre-1970 timestamps work while a committed
 // zero-fill at Unix epoch t=0 rejects subsequent backdated t=-1 ns fail-closed!
@@ -2480,12 +2616,13 @@ struct V15AccountStateV3 {
     uint8_t max_leverage_x;                    // Committed max leverage override (0=mode default, 1..125)
     uint8_t is_bankrupt;                       // 1 = absorbing ruin state (nav=0 forever, orders halted)
     uint8_t margin_call_active;                // 1 = maintenance margin breach / forced liquidation triggered
-    uint8_t reserved[1];
+    uint8_t cfg_ow_impact_mode;                // Committed V15OwImpactMode (0=legacy sqrt, 1=linear Gatheral)
 };
 static_assert(sizeof(V15AccountStateV3) == 160);
 static_assert(offsetof(V15AccountStateV3, cfg_enforce_margin_and_bankruptcy) == 154);
 static_assert(offsetof(V15AccountStateV3, is_bankrupt) == 157);
 static_assert(offsetof(V15AccountStateV3, margin_call_active) == 158);
+static_assert(offsetof(V15AccountStateV3, cfg_ow_impact_mode) == 159);
 
 // Companion 128-bit accounting breakdown wire struct (naturally 8-byte aligned, preserves 160B V15AccountStateV3)
 struct V15AccountExtV3 {
@@ -2537,12 +2674,14 @@ struct V15StepConfigV3 {
     uint8_t enforce_margin_and_bankruptcy; // 0 = legacy ABI, 1 = strict margin/bankruptcy/SSR/funding
     uint8_t margin_mode;                   // V15MarginMode (0..4)
     uint8_t max_leverage_x;                // 0 = mode default, else 1..125
-    uint8_t reserved[4];
+    uint8_t ow_impact_mode;                // V15OwImpactMode (0=legacy sqrt, 1=linear Gatheral)
+    uint8_t reserved[3];
 };
 using V15WorldConfig = V15StepConfigV3;
 static_assert(sizeof(V15StepConfigV3) == 80);
 static_assert(alignof(V15StepConfigV3) == 8);
 static_assert(offsetof(V15StepConfigV3, strict_depl_overflow) == 72);
+static_assert(offsetof(V15StepConfigV3, ow_impact_mode) == 76);
 static_assert(std::is_standard_layout_v<V15StepConfigV3>);
 static_assert(std::is_trivially_copyable_v<V15StepConfigV3>);
 

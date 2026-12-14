@@ -1752,19 +1752,12 @@ def _group_sessions_causal_prefix(
     if n == 0:
         z = np.zeros(0, dtype=np.int64)
         return z, z, z, np.zeros(0, dtype=bool)
-    bar_ok = (
-        _valid_ohlcv(bars)
-        & (bars["h"] >= bars["l"])
-        & (key >= 0)
-        & (key < int(n_slices))
-    )
+    bar_ok = _valid_ohlcv(bars) & (bars["h"] >= bars["l"]) & (key >= 0) & (key < int(n_slices))
     same_prev = np.zeros(n, dtype=bool)
     same_prev[1:] = (ti[1:] == ti[:-1]) & (si[1:] == si[:-1])
     same_next = np.zeros(n, dtype=bool)
     same_next[:-1] = same_prev[1:]
-    dup_key = (same_prev & (key == np.roll(key, 1))) | (
-        same_next & (key == np.roll(key, -1))
-    )
+    dup_key = (same_prev & (key == np.roll(key, 1))) | (same_next & (key == np.roll(key, -1)))
     out_of_order = np.zeros(n, dtype=bool)
     if n > 1 and np.any(same_prev & (key < np.roll(key, 1))):
         run_max = -1
@@ -1916,9 +1909,7 @@ def _clean_minutes_causal_prefix(
     same_next[:-1] = same_prev[1:]
     dup_key = (
         same_prev & ((key == np.roll(key, 1)) | (minute_local == np.roll(minute_local, 1)))
-    ) | (
-        same_next & ((key == np.roll(key, -1)) | (minute_local == np.roll(minute_local, -1)))
-    )
+    ) | (same_next & ((key == np.roll(key, -1)) | (minute_local == np.roll(minute_local, -1))))
     out_of_order = np.zeros(n, dtype=bool)
     if n > 1 and np.any(same_prev & (key < np.roll(key, 1))):
         run_max = -1

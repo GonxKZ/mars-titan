@@ -26,8 +26,8 @@
     },
     {
       "path": "data/research_memories.json",
-      "bytes": 275741,
-      "sha256": "9d61d9dee567d33b321c060d20f15c227d9de1c0f31bd550a985807120df66f8"
+      "bytes": 323584,
+      "sha256": "1731b3af471ee274f8b83cdde28352bab4b0e8afbf267612f5d2f59ae959c7b3"
     },
     {
       "path": "decimate.mjs",

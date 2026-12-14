@@ -249,21 +249,15 @@ def is_table_separator(line: str) -> bool:
 
 
 _MERMAID_HEADER_RE = re.compile(r"^(?:flowchart|graph)\s+(LR|RL|TD|TB|BT)\s*$", re.I)
-_MERMAID_SUBGRAPH_RE = re.compile(
-    r'^subgraph\s+([A-Za-z0-9_]+)(?:\s*\["([^"]+)"\]|\s+(.+))?$'
-)
+_MERMAID_SUBGRAPH_RE = re.compile(r'^subgraph\s+([A-Za-z0-9_]+)(?:\s*\["([^"]+)"\]|\s+(.+))?$')
 _MERMAID_NODE_RE = re.compile(r'^([A-Za-z0-9_]+)\s*\["([^"]+)"\]$')
-_MERMAID_EDGE_SPLIT_RE = re.compile(
-    r'\s*(?:-\.\s*"([^"]*)"\s*\.->|-->\|([^|]*)\||-\.->|-->)\s*'
-)
+_MERMAID_EDGE_SPLIT_RE = re.compile(r'\s*(?:-\.\s*"([^"]*)"\s*\.->|-->\|([^|]*)\||-\.->|-->)\s*')
 
 
 def _compile_mermaid_flowchart(text: str) -> dict[str, Any] | None:
     """Compile a Mermaid flowchart block into a deterministic, zero-XSS SVG AST."""
     raw_lines = [
-        ln.strip()
-        for ln in text.splitlines()
-        if ln.strip() and not ln.strip().startswith("%%")
+        ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("%%")
     ]
     if not raw_lines:
         return None
@@ -298,9 +292,7 @@ def _compile_mermaid_flowchart(text: str) -> dict[str, Any] | None:
             nodes.append(node)
         elif label is not None:
             lines = [
-                part.strip()
-                for part in label.replace("\\n", "\n").splitlines()
-                if part.strip()
+                part.strip() for part in label.replace("\\n", "\n").splitlines() if part.strip()
             ]
             nodes_by_id[node_id]["lines"] = lines or [node_id]
         if cur_sg and node_id not in sg_stack[-1]["node_ids"]:

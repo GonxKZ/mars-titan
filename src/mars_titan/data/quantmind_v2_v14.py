@@ -1759,9 +1759,7 @@ def compute_quantmind_v2_csr(
     aids = np.empty(nnz, dtype=np.int32)
     feats = np.empty((nnz, QUANTMIND_V2_NUM_FEATURES), dtype=np.float32)
     mask = (
-        np.zeros((nnz, 2), dtype=np.uint8)
-        if emit_dual_mask
-        else np.ones((nnz, 1), dtype=np.uint8)
+        np.zeros((nnz, 2), dtype=np.uint8) if emit_dual_mask else np.ones((nnz, 1), dtype=np.uint8)
     )
     pos = 0
     for t in range(t_len):

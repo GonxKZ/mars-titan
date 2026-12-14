@@ -296,8 +296,8 @@ from mars_titan.data.external_multimodal_harvester_sota import load_external_mul
 bundle = load_external_multimodal_bundle(external_multimodal_dir, market="US")
 # Verified fail-closed: FM-8 market match, max_epoch_day < 19723, gates_passed == True
 regime_mm = bundle["regime_features"]  # memmap float32 [T, 28] -> FiLM / regime conditioning
-asset_mm = bundle["asset_features"]    # memmap float32 [T, N, 12] -> cross-sectional backbone
-ext_sha = bundle["dataset_sha256"]     # fold into composite dataset_sha256 when enabled
+asset_mm = bundle["asset_features"]  # memmap float32 [T, N, 12] -> cross-sectional backbone
+ext_sha = bundle["dataset_sha256"]  # fold into composite dataset_sha256 when enabled
 ```
 
 ---

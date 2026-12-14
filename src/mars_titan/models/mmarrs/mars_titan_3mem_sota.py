@@ -427,6 +427,7 @@ class EpistemicPrecisionWriteGate(nn.Module):
         mod_mask: torch.Tensor | None = None,
         ctx: torch.Tensor | None = None,
         n_assets: int | None = None,
+        row_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
         """Return `(pi_session [3], pi_asset [N, 3], diag)` in FP32 master precision."""
         device = session_noise_ratio.device
@@ -502,8 +503,16 @@ class EpistemicPrecisionWriteGate(nn.Module):
                     (n_assets, max(1, self.context_dim)), device=device, dtype=calc_dt
                 )
 
-            ep_sess = ep_clean.mean()
-            miss_sess = miss_frac.mean()
+            rm_1d: torch.Tensor | None = None
+            rm_cnt: torch.Tensor | None = None
+            if row_mask is not None and int(row_mask.shape[0]) == n_assets:
+                rm_1d = row_mask.detach().to(device=device, dtype=calc_dt).reshape(n_assets)
+                rm_cnt = rm_1d.sum().clamp_min(1.0)
+                ep_sess = (ep_clean * rm_1d).sum() / rm_cnt
+                miss_sess = (miss_frac * rm_1d).sum() / rm_cnt
+            else:
+                ep_sess = ep_clean.mean()
+                miss_sess = miss_frac.mean()
 
             # Learned bounded context precision factor g_ctx in [0.5, 1.0]
             phi = torch.cat(
@@ -524,7 +533,10 @@ class EpistemicPrecisionWriteGate(nn.Module):
                     self.router_pi_fc2.bias.to(device=device, dtype=calc_dt),
                 )
             )  # [N, 3]
-            g_sess = g_asset.mean(dim=0)  # [3]
+            if rm_1d is not None and rm_cnt is not None:
+                g_sess = (g_asset * rm_1d.unsqueeze(-1)).sum(dim=0) / rm_cnt
+            else:
+                g_sess = g_asset.mean(dim=0)  # [3]
 
             # Inverse-variance precision damping (strictly monotonic decreasing in noise/epist/miss)
             pi_stat_sess = 1.0 / (
@@ -592,6 +604,8 @@ class CausalThreeMemoryBank(nn.Module):
         use_3mem_delta_erasure: bool = False,
         use_3mem_causal_consolidation: bool = False,
         use_3mem_peer_coldstart: bool = False,
+        use_f1_semigroup_clock: bool = False,
+        f1_write_ball_cap: float = 10.0,
     ) -> None:
         super().__init__()
         if n_heads < 1 or hidden_dim % n_heads != 0:
@@ -616,6 +630,8 @@ class CausalThreeMemoryBank(nn.Module):
         self.use_3mem_delta_erasure = bool(use_3mem_delta_erasure)
         self.use_3mem_causal_consolidation = bool(use_3mem_causal_consolidation)
         self.use_3mem_peer_coldstart = bool(use_3mem_peer_coldstart)
+        self.use_f1_semigroup_clock = bool(use_f1_semigroup_clock)
+        self.f1_write_ball_cap = float(f1_write_ball_cap)
 
         self.register_buffer(
             "_alpha_lo",
@@ -641,6 +657,31 @@ class CausalThreeMemoryBank(nn.Module):
                 [self.theta_max_fast, self.theta_max_med, self.theta_max_slow],
                 dtype=torch.float32,
             ),
+        )
+        # Non-persistent continuous decay-rate bounds lambda = -log(1 - alpha) > 0
+        # (persistent=False keeps strict=True frozen checkpoint compatibility!)
+        _lam_lo = [
+            -math.log1p(-self.alpha_fast_range[0]),
+            -math.log1p(-self.alpha_med_range[0]),
+            -math.log1p(-self.alpha_slow_range[0]),
+        ]
+        _lam_hi = [
+            -math.log1p(-self.alpha_fast_range[1]),
+            -math.log1p(-self.alpha_med_range[1]),
+            -math.log1p(-self.alpha_slow_range[1]),
+        ]
+        self.register_buffer(
+            "_lambda_lo",
+            torch.tensor(_lam_lo, dtype=torch.float32),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_lambda_span",
+            torch.tensor(
+                [hi - lo for lo, hi in zip(_lam_lo, _lam_hi, strict=True)],
+                dtype=torch.float32,
+            ),
+            persistent=False,
         )
 
         # Associative Q / K / V projections (BPTT-trainable)
@@ -1266,14 +1307,20 @@ class CausalThreeMemoryBank(nn.Module):
         mem_slow = self.slow_norm(mkt_slow + rg * self.asset_read_norm(b_slow))
 
         # Upgrade D: Explicit 3-Memory Spectral Orthogonality Regularizer & 3x3 Cosine Telemetry
+        # (#307 P0-8: square per-asset cosines BEFORE .mean() so +/-1 collinearity cannot cancel!)
         with _autocast_disabled(device):
             u_f = F.normalize(mem_fast.to(dtype=calc_dt), dim=-1, eps=1e-6)
             u_m = F.normalize(mem_med.to(dtype=calc_dt), dim=-1, eps=1e-6)
             u_s = F.normalize(mem_slow.to(dtype=calc_dt), dim=-1, eps=1e-6)
-            cos_fm = (u_f * u_m).sum(dim=-1).mean()
-            cos_fs = (u_f * u_s).sum(dim=-1).mean()
-            cos_ms = (u_m * u_s).sum(dim=-1).mean()
-            mem_ortho_loss = (cos_fm.pow(2) + cos_fs.pow(2) + cos_ms.pow(2)) / 3.0
+            c_fm_row = (u_f * u_m).sum(dim=-1)
+            c_fs_row = (u_f * u_s).sum(dim=-1)
+            c_ms_row = (u_m * u_s).sum(dim=-1)
+            cos_fm = c_fm_row.mean()
+            cos_fs = c_fs_row.mean()
+            cos_ms = c_ms_row.mean()
+            mem_ortho_loss = (
+                c_fm_row.pow(2).mean() + c_fs_row.pow(2).mean() + c_ms_row.pow(2).mean()
+            ) / 3.0
 
         # Shock-adaptive timescale blend for base residual path
         shock_raw = state.get("last_shock_z")
@@ -1302,6 +1349,34 @@ class CausalThreeMemoryBank(nn.Module):
         )
         return fused, (mem_fast, mem_med, mem_slow), diag
 
+    def compute_semigroup_alpha(
+        self,
+        a_raw: torch.Tensor,
+        clock_a_t: torch.Tensor | float,
+        *,
+        bank_idx: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Continuous semigroup decay `alpha = -expm1(-lam * A_t)` (0 NaN, |grad| <= A_t)."""
+        device, dtype = a_raw.device, a_raw.dtype
+        if bank_idx is None:
+            lam_lo = self._lambda_lo.to(device=device, dtype=dtype).unsqueeze(1)
+            lam_span = self._lambda_span.to(device=device, dtype=dtype).unsqueeze(1)
+        else:
+            lam_lo = self._lambda_lo[int(bank_idx)].to(device=device, dtype=dtype)
+            lam_span = self._lambda_span[int(bank_idx)].to(device=device, dtype=dtype)
+        lam = lam_lo + lam_span * torch.sigmoid(a_raw)
+        if isinstance(clock_a_t, torch.Tensor):
+            a_t = clock_a_t.to(device=device, dtype=dtype)
+            a_dt = torch.where(torch.isfinite(a_t), a_t, torch.ones_like(a_t)).clamp(0.0, 10.0)
+        else:
+            val = float(clock_a_t)
+            if not math.isfinite(val):
+                val = 1.0
+            a_dt_scalar = max(0.0, min(10.0, val))
+            return -torch.expm1(-(lam * a_dt_scalar)), lam
+        alpha = -torch.expm1(-(lam * a_dt))
+        return alpha, lam
+
     def update(
         self,
         x: torch.Tensor,
@@ -1317,6 +1392,8 @@ class CausalThreeMemoryBank(nn.Module):
         ctx: torch.Tensor | None = None,
         regime_vec: torch.Tensor | None = None,
         detach_state: bool = False,
+        clock_a_t: torch.Tensor | float | None = None,
+        row_mask: torch.Tensor | None = None,
         v15_coupling: Any | None = None,
         v15_context: Any | None = None,
     ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
@@ -1565,6 +1642,7 @@ class CausalThreeMemoryBank(nn.Module):
                     mod_mask=mod_mask,
                     ctx=ctx,
                     n_assets=n_assets,
+                    row_mask=row_mask,
                 )
             else:
                 pi_sess = torch.ones((3,), device=device, dtype=calc_dt)
@@ -1577,7 +1655,11 @@ class CausalThreeMemoryBank(nn.Module):
                 )
 
             # Timescale-boxed cohort gates `[3, H]`
-            x_sum = x.to(dtype=calc_dt).mean(dim=0)
+            if row_mask is not None and int(row_mask.shape[0]) == n_assets:
+                rm_x = row_mask.detach().to(device=device, dtype=calc_dt).reshape(n_assets, 1)
+                x_sum = (x.to(dtype=calc_dt) * rm_x).sum(dim=0) / rm_x.sum().clamp_min(1.0)
+            else:
+                x_sum = x.to(dtype=calc_dt).mean(dim=0)
             g_raw = F.linear(
                 x_sum,
                 self.router_mkt_gates.weight.to(device=device, dtype=calc_dt),
@@ -1591,7 +1673,47 @@ class CausalThreeMemoryBank(nn.Module):
             a_span = self._alpha_span.to(device=device, dtype=calc_dt).unsqueeze(1)
             t_max = self._theta_max.to(device=device, dtype=calc_dt).unsqueeze(1)
 
-            alpha_3 = a_lo + a_span * torch.sigmoid(a_raw_3h)
+            a_dt_row_c: torch.Tensor | None = None
+            if self.use_f1_semigroup_clock:
+                if clock_a_t is None:
+                    a_dt_row_c = torch.ones((n_assets, 1), device=device, dtype=calc_dt)
+                    a_dt_sess: torch.Tensor | float = 1.0
+                elif isinstance(clock_a_t, torch.Tensor):
+                    ct_c = clock_a_t.detach().to(device=device, dtype=calc_dt)
+                    if ct_c.ndim == 0 or ct_c.numel() == 1:
+                        ct_0 = ct_c.reshape(())
+                        ct_s = torch.where(torch.isfinite(ct_0), ct_0, torch.ones_like(ct_0)).clamp(
+                            0.0, 10.0
+                        )
+                        a_dt_row_c = ct_s.view(1, 1).expand(n_assets, 1)
+                        a_dt_sess = ct_s
+                    else:
+                        ct_1 = ct_c.reshape(-1)[:n_assets].view(n_assets, 1)
+                        a_dt_row_c = torch.where(
+                            torch.isfinite(ct_1), ct_1, torch.ones_like(ct_1)
+                        ).clamp(0.0, 10.0)
+                        if row_mask is not None and int(row_mask.shape[0]) == n_assets:
+                            rm_dt = (
+                                row_mask.detach()
+                                .to(device=device, dtype=calc_dt)
+                                .reshape(n_assets, 1)
+                            )
+                            rm_dt_cnt = rm_dt.sum()
+                            a_dt_sess = torch.where(
+                                rm_dt_cnt > 0.5,
+                                (a_dt_row_c * rm_dt).sum() / rm_dt_cnt.clamp_min(1.0),
+                                torch.ones((), device=device, dtype=calc_dt),
+                            )
+                        else:
+                            a_dt_sess = a_dt_row_c.mean()
+                else:
+                    cv = float(clock_a_t)
+                    cv = 1.0 if not math.isfinite(cv) else max(0.0, min(10.0, cv))
+                    a_dt_row_c = torch.full((n_assets, 1), cv, device=device, dtype=calc_dt)
+                    a_dt_sess = cv
+                alpha_3, _ = self.compute_semigroup_alpha(a_raw_3h, a_dt_sess)
+            else:
+                alpha_3 = a_lo + a_span * torch.sigmoid(a_raw_3h)
             theta_3 = t_max * torch.sigmoid(t_raw_3h) * pi_sess.unsqueeze(1)
 
             # Upgrade A: Gated Delta-Rule Selective Erasure gate `[3, H]` (timescale-ordered cap)
@@ -1733,9 +1855,14 @@ class CausalThreeMemoryBank(nn.Module):
 
         # 3) Axis 2: 3-timescale per-asset causal banks with timescale-ordered decay & Pi protection
         ag = self.router_asset_gates(x).chunk(5, dim=-1)
-        a_lo_0 = self.alpha_fast_range[0]
-        a_sp_0 = self.alpha_fast_range[1] - self.alpha_fast_range[0]
-        alpha_a1 = a_lo_0 + a_sp_0 * torch.sigmoid(ag[0])
+        if self.use_f1_semigroup_clock and a_dt_row_c is not None:
+            alpha_a1, _ = self.compute_semigroup_alpha(
+                ag[0], a_dt_row_c.to(dtype=orig_dt), bank_idx=0
+            )
+        else:
+            a_lo_0 = self.alpha_fast_range[0]
+            a_sp_0 = self.alpha_fast_range[1] - self.alpha_fast_range[0]
+            alpha_a1 = a_lo_0 + a_sp_0 * torch.sigmoid(ag[0])
         eta_a1 = self.eta_hi * torch.sigmoid(ag[1])
 
         write_gate_a = w_tukey.to(dtype=orig_dt).unsqueeze(-1)
@@ -1851,6 +1978,11 @@ class CausalThreeMemoryBank(nn.Module):
             fast_new = (1.0 - alpha_a1) * cur_banks["B_fast"] + mom_new
             fast_new = 10.0 * torch.tanh(fast_new / 10.0)
             mom_new = 5.0 * torch.tanh(mom_new / 5.0)
+        if self.use_f1_semigroup_clock:
+            _b_cap = float(self.f1_write_ball_cap)
+            fast_new = fast_new * torch.clamp(
+                _b_cap / (fast_new.norm(dim=-1, keepdim=True) + 1e-6), max=1.0
+            )
         if v15_ks_active:
             fast_new = torch.where(v15_frz_col, cur_banks["B_fast"], fast_new)
             mom_new = torch.where(v15_frz_col, cur_banks["B_fast_mom"], mom_new)
@@ -1918,7 +2050,13 @@ class CausalThreeMemoryBank(nn.Module):
             b_med_base = cur_banks["B_med"]
             med_delta_write = torch.zeros_like(surp_med)
 
-        alpha_a2 = 0.5 * (self.alpha_med_range[0] + self.alpha_med_range[1]) * v15_lr_col_o
+        if self.use_f1_semigroup_clock and a_dt_row_c is not None:
+            _lam_m = self._lambda_lo[1].to(device=device, dtype=orig_dt) + 0.5 * self._lambda_span[
+                1
+            ].to(device=device, dtype=orig_dt)
+            alpha_a2 = (-torch.expm1(-(_lam_m * a_dt_row_c.to(dtype=orig_dt)))) * v15_lr_col_o
+        else:
+            alpha_a2 = 0.5 * (self.alpha_med_range[0] + self.alpha_med_range[1]) * v15_lr_col_o
         cons_med = 0.06 * v15_lr_col_o * write_gate_a * pi_a_dt[:, 1:2] * cons_gate_a_fm
         med_new = (
             (1.0 - alpha_a2) * b_med_base
@@ -1927,6 +2065,11 @@ class CausalThreeMemoryBank(nn.Module):
             + theta_a2 * surp_med
         )
         med_new = 10.0 * torch.tanh(med_new / 10.0)
+        if self.use_f1_semigroup_clock:
+            _b_cap_m = float(self.f1_write_ball_cap)
+            med_new = med_new * torch.clamp(
+                _b_cap_m / (med_new.norm(dim=-1, keepdim=True) + 1e-6), max=1.0
+            )
         if v15_ks_active:
             med_new = torch.where(v15_frz_col, cur_banks["B_med"], med_new)
 
@@ -1982,7 +2125,13 @@ class CausalThreeMemoryBank(nn.Module):
             b_slow_base = cur_banks["B_slow"]
             slow_delta_write = torch.zeros_like(surp_slow)
 
-        alpha_a3 = 0.5 * (self.alpha_slow_range[0] + self.alpha_slow_range[1]) * v15_lr_col_o
+        if self.use_f1_semigroup_clock and a_dt_row_c is not None:
+            _lam_s = self._lambda_lo[2].to(device=device, dtype=orig_dt) + 0.5 * self._lambda_span[
+                2
+            ].to(device=device, dtype=orig_dt)
+            alpha_a3 = (-torch.expm1(-(_lam_s * a_dt_row_c.to(dtype=orig_dt)))) * v15_lr_col_o
+        else:
+            alpha_a3 = 0.5 * (self.alpha_slow_range[0] + self.alpha_slow_range[1]) * v15_lr_col_o
         cons_slow = 0.015 * v15_lr_col_o * write_gate_a * pi_a_dt[:, 2:3] * cons_gate_a_ms
         slow_new = (
             (1.0 - alpha_a3) * b_slow_base
@@ -1991,6 +2140,11 @@ class CausalThreeMemoryBank(nn.Module):
             + theta_a3 * surp_slow
         )
         slow_new = 10.0 * torch.tanh(slow_new / 10.0)
+        if self.use_f1_semigroup_clock:
+            _b_cap_s = float(self.f1_write_ball_cap)
+            slow_new = slow_new * torch.clamp(
+                _b_cap_s / (slow_new.norm(dim=-1, keepdim=True) + 1e-6), max=1.0
+            )
         if v15_ks_active:
             slow_new = torch.where(v15_frz_col, cur_banks["B_slow"], slow_new)
 
@@ -2982,6 +3136,10 @@ class MarsTitan3MemConfig:
     tool_router_mode: Literal["soft", "uniform"] = "soft"
     w_tool_aux: float = 0.01
     fista_steps: int = 6
+    # Component 3B: Toggleable continuous semigroup clock + Euclidean write ball cap (0-ULP OFF!)
+    use_f1_semigroup_clock: bool = False
+    f1_clock_mode: Literal["session", "calendar", "vol_bounded"] = "calendar"
+    f1_write_ball_cap: float = 10.0
 
     def __post_init__(self) -> None:
         if self.market not in VALID_MARKETS:
@@ -3006,6 +3164,13 @@ class MarsTitan3MemConfig:
             raise ValueError(
                 "3-memory timescale decay bands must be strictly separated (Slow < Med < Fast)"
             )
+        if self.f1_clock_mode not in ("session", "calendar", "vol_bounded"):
+            raise ValueError(
+                f"f1_clock_mode inválido {self.f1_clock_mode!r}; "
+                "válidos: ('session', 'calendar', 'vol_bounded')"
+            )
+        if self.f1_write_ball_cap <= 0.0:
+            raise ValueError("f1_write_ball_cap must be > 0.0")
 
     def fingerprint(self) -> str:
         payload = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
@@ -3173,6 +3338,8 @@ class MarsTitanThreeMemoryV3(nn.Module):
             use_3mem_delta_erasure=config.use_3mem_delta_erasure,
             use_3mem_causal_consolidation=config.use_3mem_causal_consolidation,
             use_3mem_peer_coldstart=config.use_3mem_peer_coldstart,
+            use_f1_semigroup_clock=config.use_f1_semigroup_clock,
+            f1_write_ball_cap=config.f1_write_ball_cap,
         )
         # Alias for `full_history_train.py:has_bptt_state` auto-detection
         self.neuromod_memory = self.memory_bank
@@ -4379,6 +4546,10 @@ class MarsTitanThreeMemoryV3(nn.Module):
         liq_w = batch.get("liquidity_weights")
         if isinstance(liq_w, torch.Tensor):
             st["last_liq_weights"] = liq_w.detach()
+        if self.config.use_f1_semigroup_clock:
+            st["last_clock_a_t"] = self._resolve_f1_clock_at(
+                batch, n_assets=n_assets, device=device, dtype=dtype
+            ).detach()
         st.setdefault("matured_steps", 0)
 
         diag: dict[str, object] = dict(
@@ -4449,6 +4620,51 @@ class MarsTitanThreeMemoryV3(nn.Module):
             v15_factor_mask=v15_factor_mask,
         )
 
+    def _resolve_f1_clock_at(
+        self,
+        batch: dict[str, torch.Tensor] | None,
+        *,
+        n_assets: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Resolve strictly causal `A_t` clock tensor `[N, 1]` for Component 3B."""
+        mode = self.config.f1_clock_mode
+        if mode == "session" or batch is None or n_assets == 0:
+            return torch.ones((n_assets, 1), device=device, dtype=dtype)
+        if mode == "vol_bounded":
+            v_raw: torch.Tensor | None = None
+            for v_key in ("realized_vol", "volatility", "hist_vol"):
+                cand = batch.get(v_key)
+                if isinstance(cand, torch.Tensor):
+                    v_raw = cand
+                    break
+            if v_raw is None:
+                return torch.ones((n_assets, 1), device=device, dtype=dtype)
+            vt = v_raw.detach().to(device=device, dtype=dtype)
+            if vt.ndim == 0 or vt.numel() == 1:
+                vt = vt.reshape(1, 1).expand(n_assets, 1)
+            elif vt.ndim >= 2:
+                vt = vt[:n_assets, :1]
+            else:
+                vt = vt[:n_assets].view(n_assets, 1)
+            ratio = vt / 0.02
+            return torch.where(torch.isfinite(ratio), ratio, torch.ones_like(ratio)).clamp(
+                0.25, 4.0
+            )
+        # Default "calendar" mode: causal elapsed days `session_dt_days` in [0.0, 10.0]
+        dt_raw = batch.get("session_dt_days")
+        if not isinstance(dt_raw, torch.Tensor):
+            return torch.ones((n_assets, 1), device=device, dtype=dtype)
+        dt_t = dt_raw.detach().to(device=device, dtype=dtype)
+        if dt_t.ndim == 0 or dt_t.numel() == 1:
+            dt_t = dt_t.reshape(1, 1).expand(n_assets, 1)
+        elif dt_t.ndim == 1:
+            dt_t = dt_t[:n_assets].view(n_assets, 1)
+        else:
+            dt_t = dt_t[:n_assets, :1]
+        return torch.where(torch.isfinite(dt_t), dt_t, torch.ones_like(dt_t)).clamp(0.0, 10.0)
+
     def step_matured(
         self,
         state: dict[str, object] | None,
@@ -4460,6 +4676,7 @@ class MarsTitanThreeMemoryV3(nn.Module):
         matured_ne: torch.Tensor | None = None,
         asset_ids: torch.Tensor | None = None,
         keep_grad: bool = False,
+        clock_a_t: torch.Tensor | float | None = None,
         v15_coupling: Any | None = None,
         v15_context: Any | None = None,
     ) -> dict[str, object]:
@@ -4659,6 +4876,40 @@ class MarsTitanThreeMemoryV3(nn.Module):
                         and int(eff_reg.shape[0]) == n_m
                         else (eff_reg if isinstance(eff_reg, torch.Tensor) else None)
                     )
+                    eff_clock_c: torch.Tensor | float | None = None
+                    if self.config.use_f1_semigroup_clock:
+                        raw_clk = (
+                            clock_a_t
+                            if clock_a_t is not None
+                            else (
+                                self._resolve_f1_clock_at(
+                                    matured_batch, n_assets=n_m, device=device, dtype=master_dt
+                                )
+                                if matured_batch is not None
+                                else st.get("last_clock_a_t")
+                            )
+                        )
+                        if (
+                            isinstance(raw_clk, torch.Tensor)
+                            and raw_clk.ndim >= 1
+                            and int(raw_clk.shape[0]) == n_m
+                        ):
+                            rk_t = raw_clk.to(device=device, dtype=master_dt).reshape(n_m, -1)[
+                                :, :1
+                            ]
+                            rk_fin = torch.where(
+                                mc_col & torch.isfinite(rk_t), rk_t, torch.ones_like(rk_t)
+                            ).clamp(0.0, 10.0)
+                            mc_cnt = mc_col.to(dtype=master_dt).sum()
+                            dt_mean_c = torch.where(
+                                mc_cnt > 0.5,
+                                torch.where(mc_col, rk_fin, torch.zeros_like(rk_fin)).sum()
+                                / mc_cnt.clamp_min(1.0),
+                                torch.ones((), device=device, dtype=master_dt),
+                            )
+                            eff_clock_c = torch.where(mc_col, rk_fin, dt_mean_c.expand_as(rk_fin))
+                        elif isinstance(raw_clk, (torch.Tensor, int, float)):
+                            eff_clock_c = raw_clk
                     upd_c, d_upd_c = self.memory_bank.update(
                         x_c,
                         prev_c,
@@ -4672,6 +4923,8 @@ class MarsTitanThreeMemoryV3(nn.Module):
                         ctx=ctx_c,
                         regime_vec=reg_c,
                         detach_state=not use_grad,
+                        clock_a_t=eff_clock_c,
+                        row_mask=mask_c,
                         v15_coupling=v15_coupling,
                         v15_context=v15_context,
                     )
@@ -4724,6 +4977,24 @@ class MarsTitanThreeMemoryV3(nn.Module):
             else:
                 mem_3_st_u = st.get("mem_3_state")
                 mem_3_dict_u = mem_3_st_u if isinstance(mem_3_st_u, dict) else None
+                eff_clock_u: torch.Tensor | float | None = None
+                if self.config.use_f1_semigroup_clock:
+                    raw_clk_u = (
+                        clock_a_t
+                        if clock_a_t is not None
+                        else (
+                            self._resolve_f1_clock_at(
+                                matured_batch,
+                                n_assets=int(x_in.shape[0]),
+                                device=device,
+                                dtype=master_dt,
+                            )
+                            if matured_batch is not None
+                            else st.get("last_clock_a_t")
+                        )
+                    )
+                    if isinstance(raw_clk_u, (torch.Tensor, int, float)):
+                        eff_clock_u = raw_clk_u
                 new_mem, mem_upd_diag = self.memory_bank.update(
                     x_in,
                     mem_3_dict_u,
@@ -4739,6 +5010,7 @@ class MarsTitanThreeMemoryV3(nn.Module):
                     ctx=eff_ctx if isinstance(eff_ctx, torch.Tensor) else None,
                     regime_vec=eff_reg if isinstance(eff_reg, torch.Tensor) else None,
                     detach_state=not use_grad,
+                    clock_a_t=eff_clock_u,
                     v15_coupling=v15_coupling,
                     v15_context=v15_context,
                 )

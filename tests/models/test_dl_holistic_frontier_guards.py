@@ -391,9 +391,9 @@ def test_causal_factor_vol_residualizer_orthogonality_embargo_and_edge_cases() -
     emb = res.build_embargo_mask(n_sessions=30, horizons=(1, 5, 10, 21))
     assert emb.shape == (30, 4)
     assert bool(emb[29, 0].item()) is False  # 29 + 1 == 30 -> masked!
-    assert bool(emb[28, 0].item()) is True   # 28 + 1 == 29 < 30 -> allowed
-    assert bool(emb[9, 3].item()) is False   # 9 + 21 == 30 -> masked!
-    assert bool(emb[8, 3].item()) is True    # 8 + 21 == 29 < 30 -> allowed
+    assert bool(emb[28, 0].item()) is True  # 28 + 1 == 29 < 30 -> allowed
+    assert bool(emb[9, 3].item()) is False  # 9 + 21 == 30 -> masked!
+    assert bool(emb[8, 3].item()) is True  # 8 + 21 == 29 < 30 -> allowed
 
     # Edge cases: N=0, N=1, collinear singular factors, 100% NaN targets, embargo_allow=False
     for case_y, case_f, emb_ok in (

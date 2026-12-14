@@ -150,9 +150,7 @@ def test_k1_strict_causality_and_gradcheck_gradgradcheck() -> None:
     b64 = (0.2 + 0.6 * torch.rand(1, 4, 2, dtype=torch.float64)).requires_grad_(True)
 
     def _fn(q_i, k_i, v_i, a_i, b_i):  # type: ignore[no-untyped-def]
-        out_i, s_i = bkv2.fused_associative_delta_scan(
-            q_i, k_i, v_i, a_i, b_i, use_triton=False
-        )
+        out_i, s_i = bkv2.fused_associative_delta_scan(q_i, k_i, v_i, a_i, b_i, use_triton=False)
         return out_i.sum() + 0.5 * s_i.sum()
 
     assert gradcheck(_fn, (q64, k64, v64, a64, b64), eps=1e-6, atol=1e-4, rtol=1e-3)
@@ -1198,8 +1196,10 @@ def test_k5_birkhoff_attnres_mix_parity_gradcheck_syncs_and_n6000() -> None:
         p_raw = p_raw / p_raw.sum(dim=-1, keepdim=True)
         p_raw = p_raw / p_raw.sum(dim=-2, keepdim=True)
     p_mat = p_raw.detach().requires_grad_(True)
-    r_w = torch.softmax(torch.randn(n_streams, dtype=torch.float32), dim=0).detach().requires_grad_(
-        True
+    r_w = (
+        torch.softmax(torch.randn(n_streams, dtype=torch.float32), dim=0)
+        .detach()
+        .requires_grad_(True)
     )
     anchor = torch.randn(n_big, dim, dtype=torch.float32, requires_grad=True)
     s_gam = torch.randn(dim, dtype=torch.float32, requires_grad=True)
@@ -1257,8 +1257,10 @@ def test_k5_birkhoff_attnres_mix_parity_gradcheck_syncs_and_n6000() -> None:
 
     # FP64 1st- and 2nd-order gradcheck (all inputs + None optional inputs + shared P)
     st_gc = torch.randn(4, 3, 7, dtype=torch.float64, requires_grad=True)
-    p_gc = torch.softmax(torch.randn(4, 3, 3, dtype=torch.float64), dim=-1).detach().requires_grad_(
-        True
+    p_gc = (
+        torch.softmax(torch.randn(4, 3, 3, dtype=torch.float64), dim=-1)
+        .detach()
+        .requires_grad_(True)
     )
     r_gc = torch.softmax(torch.randn(3, dtype=torch.float64), dim=0).detach().requires_grad_(True)
     anc_gc = torch.randn(4, 7, dtype=torch.float64, requires_grad=True)
@@ -1362,9 +1364,7 @@ def test_wide_model_dispatcher_and_n0_n1_prime_non_contiguous_all_5_kernels() ->
     p5_0 = torch.empty((0, 4, 4), dtype=torch.float32, requires_grad=True)
     r5_0 = torch.full((4,), 0.25, dtype=torch.float32, requires_grad=True)
     anc5_0 = torch.empty((0, 16), dtype=torch.float32, requires_grad=True)
-    y5_0 = bkv2.k5_fused_birkhoff_attnres_mix(
-        s5_0, p5_0, r5_0, anchor=anc5_0, use_triton=False
-    )
+    y5_0 = bkv2.k5_fused_birkhoff_attnres_mix(s5_0, p5_0, r5_0, anchor=anc5_0, use_triton=False)
     assert y5_0.shape == (0, 16)
     y5_0.sum().backward()
     assert s5_0.grad is not None and r5_0.grad is not None
@@ -1378,9 +1378,7 @@ def test_wide_model_dispatcher_and_n0_n1_prime_non_contiguous_all_5_kernels() ->
         r_nc = torch.softmax(torch.randn(8)[::2], dim=0).detach().requires_grad_(True)
         anc_nc = torch.randn(n_sz, 2 * d_sz)[:, 1::2].requires_grad_(True)
         assert not s_nc.is_contiguous() and not anc_nc.is_contiguous()
-        y_nc = bkv2.k5_fused_birkhoff_attnres_mix(
-            s_nc, p_nc, r_nc, anchor=anc_nc, use_triton=False
-        )
+        y_nc = bkv2.k5_fused_birkhoff_attnres_mix(s_nc, p_nc, r_nc, anchor=anc_nc, use_triton=False)
         assert y_nc.shape == (n_sz, d_sz) and torch.isfinite(y_nc).all()
         y_nc.sum().backward()
         assert s_nc.grad is not None and torch.isfinite(s_nc.grad).all()
@@ -1414,13 +1412,9 @@ def test_cuda_strict_fp32_triton_vs_pytorch_parity() -> None:
     a1 = torch.sigmoid(torch.randn(4, 8, 8, device=dev, dtype=torch.float32)) * 0.9 + 0.05
     b1 = torch.sigmoid(torch.randn(4, 8, 8, device=dev, dtype=torch.float32)) * 0.2
     with ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True) as guard_k1:
-        y1_t, s1_t = bkv2.fused_associative_delta_scan(
-            q1, k1, v1, a1, b1, use_triton=True
-        )
+        y1_t, s1_t = bkv2.fused_associative_delta_scan(q1, k1, v1, a1, b1, use_triton=True)
     assert guard_k1.total_syncs == 0
-    y1_r, s1_r = bkv2.fused_associative_delta_scan(
-        q1, k1, v1, a1, b1, use_triton=False
-    )
+    y1_r, s1_r = bkv2.fused_associative_delta_scan(q1, k1, v1, a1, b1, use_triton=False)
     assert _rel_l2(y1_t, y1_r) <= 1e-6
     assert _rel_l2(s1_t, s1_r) <= 1e-6
 
@@ -1494,10 +1488,7 @@ def test_cuda_strict_fp32_triton_vs_pytorch_parity() -> None:
     dy5 = torch.randn(256, 1024, device=dev, dtype=torch.float32) / 16.0
 
     in_t = [t.clone().requires_grad_(True) for t in (s5, p5, r5, anc5, sg5, og5, gt5)]
-    in_r64 = [
-        t.detach().double().requires_grad_(True)
-        for t in (s5, p5, r5, anc5, sg5, og5, gt5)
-    ]
+    in_r64 = [t.detach().double().requires_grad_(True) for t in (s5, p5, r5, anc5, sg5, og5, gt5)]
     with ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True) as guard_k5:
         y5_t = bkv2.k5_fused_birkhoff_attnres_mix(
             in_t[0],

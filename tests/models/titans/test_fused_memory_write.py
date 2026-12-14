@@ -220,3 +220,77 @@ def test_mac_segments_match_the_closed_form_with_the_read_after_the_write():
     torch.testing.assert_close(outputs[1], outputs[0], rtol=1e-12, atol=1e-13)
     for a, b in zip(*grads, strict=True):
         torch.testing.assert_close(b, a, rtol=1e-10, atol=1e-12)
+
+
+def _write_probe_fp32(
+    h_val: float,
+    *,
+    b: float = 0.0,
+    y: float = -1.0,
+    theta: float = 1.0,
+    ln: bool = False,
+):
+    from mars_titan.models.titans.fused_memory_write import fused_associative_write
+
+    w1 = torch.zeros((1, D, D), device=CUDA, dtype=torch.float32)
+    w1[0, 0, 0] = h_val
+    w2 = torch.zeros((1, D, D), device=CUDA, dtype=torch.float32)
+    if ln:
+        w2[0, 0, 0] = b
+        w2[0, 1, 0] = -b
+    else:
+        w2[0, 1, 0] = b
+    w2.requires_grad_(True)
+    s1 = torch.zeros((1, D, D), device=CUDA, dtype=torch.float32)
+    s2 = torch.zeros((1, D, D), device=CUDA, dtype=torch.float32)
+    keys = torch.zeros((1, D), device=CUDA, dtype=torch.float32)
+    keys[0, 0] = 1.0
+    values = torch.zeros((1, D), device=CUDA, dtype=torch.float32)
+    if ln:
+        values[0, 0] = 1.0
+    else:
+        values[0, 0] = y
+    alpha = torch.zeros((1, D, 1), device=CUDA, dtype=torch.float32)
+    eta = torch.zeros((1, 1, 1), device=CUDA, dtype=torch.float32)
+    theta_t = torch.full((1, 1, 1), theta, device=CUDA, dtype=torch.float32, requires_grad=True)
+    _, (_, s2_out), elements = fused_associative_write(
+        (w1, w2),
+        (s1, s2),
+        keys,
+        values,
+        (alpha, eta, theta_t),
+        residual_layer_norm=ln,
+        eps=1e-5,
+    )
+    return s2_out[0, 0, 0], elements, theta_t, w2
+
+
+def test_audit13_fused_ln_large_finite_fp32_activation_no_overflow_or_nan_vjp():
+    """AUDIT-13: Large finite FP32 LN input (2^70 * GELU(1)) must not overflow var or VJP."""
+    _, elements, _, w2 = _write_probe_fp32(1.0, b=2.0**70, ln=True)
+    grad_w2 = torch.autograd.grad(elements.sum(), w2)[0]
+    assert elements.sum().item() == pytest.approx(64.0, rel=2e-6)
+    assert bool(torch.isfinite(grad_w2).all().item())
+
+
+def test_audit14_fused_gated_products_no_intermediate_overflow_before_gate_scale():
+    """AUDIT-14: Extreme outer product & cotangent contraction must not overflow before gate."""
+    s_fwd, _, _, _ = _write_probe_fp32(2.0**70, y=-(2.0**59), theta=2.0**-50, ln=False)
+    assert s_fwd.item() == pytest.approx(-(2.0**80), rel=1e-6)
+
+    s_bwd, _, theta_t, _ = _write_probe_fp32(2.0**70, y=0.0, theta=0.0, ln=False)
+    (grad_theta,) = torch.autograd.grad(s_bwd * (2.0**70), theta_t)
+    assert grad_theta.item() == 0.0
+    assert bool(torch.isfinite(grad_theta).all().item())
+
+
+def test_audit15_fused_gelu_negative_tail_preserves_normal_fp32_without_cancellation():
+    """AUDIT-15: Negative GELU tail at h=-9 must use erfc directly (no 1 + erf cancellation)."""
+    import math
+
+    s_tail, _, _, _ = _write_probe_fp32(-9.0, b=0.0, y=1.0, theta=1.0, ln=False)
+    expected = -9.0 * math.erfc(9.0 / math.sqrt(2.0))
+    assert s_tail.item() == pytest.approx(expected, rel=2e-6, abs=0.0)
+
+    _, elements, _, _ = _write_probe_fp32(-9.0, b=2.0**60, y=0.0, theta=1.0, ln=False)
+    assert elements[0, 1].item() > 1.0
