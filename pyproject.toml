@@ -70,6 +70,32 @@ reference = [
     "sb3-contrib==2.9.0",
     "stable-baselines3==2.9.0",
 ]
+# Grupos opcionales de herramientas Wave 5 (0.0 % carga en `make setup` de producción).
+# Herramientas CLI GPL-3.0 (`nvitop`, `cppcheck`) permanecen fuera de pyproject.toml (`uv tool`).
+dev-prof = [
+    { include-group = "dev" },
+    "psutil>=6,<8",
+    "py-spy>=0.4,<1",
+    "tritonparse>=0.7,<1 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+dev-monitor = [
+    "textual>=8,<9",
+    "rich>=15,<16",
+    "trackio>=0.46,<1",
+]
+dev-verify = [
+    { include-group = "dev" },
+    "z3-solver>=5.5,<6",
+    "clarabel>=0.11,<1",
+    "pandera[polars]>=0.36,<1",
+    "beartype>=0.23,<1",
+    "jaxtyping>=0.3.11,<1",
+    "ty>=1.3,<2",
+    "pip-audit>=2.10,<3",
+]
+dev-native = [
+    "nanobind>=2.4,<4",
+]
 
 [tool.uv]
 package = true
@@ -79,20 +105,64 @@ environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
 required-environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
 # Versiones mínimas corregidas según las revisiones de seguridad de #832, #838 y #841.
 constraint-dependencies = [
-    "certifi>=2026.10.18", "filelock>=4.2.1", "nbconvert>=7.17.2",
+    "certifi>=2026.10.18", "filelock>=4.3.0", "nbconvert>=7.17.2",
     "setuptools>=84.1.0", "tornado>=6.6.1",
-    "soupsieve>=4.0",
+    "soupsieve>=4.0", "msgpack>=1.2.3",
 ]
 
 # Solo estos paquetes admiten las correcciones posteriores al corte general.
 [tool.uv.exclude-newer-package]
 certifi = "2026-11-04T00:00:00Z"
-filelock = "2026-11-04T00:00:00Z"
+filelock = "2026-12-08T23:59:59Z"
 nbconvert = "2026-11-04T00:00:00Z"
 pillow = "2026-11-04T00:00:00Z"
 setuptools = "2026-11-04T00:00:00Z"
 soupsieve = "2026-11-04T00:00:00Z"
 tornado = "2026-11-14T00:00:00Z"
+beartype = "2026-12-08T23:59:59Z"
+clarabel = "2026-12-08T23:59:59Z"
+jaxtyping = "2026-12-08T23:59:59Z"
+msgpack = "2026-12-08T23:59:59Z"
+nanobind = "2026-12-08T23:59:59Z"
+pandera = "2026-12-08T23:59:59Z"
+pip-audit = "2026-12-08T23:59:59Z"
+psutil = "2026-12-08T23:59:59Z"
+py-spy = "2026-12-08T23:59:59Z"
+trackio = "2026-12-08T23:59:59Z"
+tritonparse = "2026-12-08T23:59:59Z"
+ty = "2026-12-08T23:59:59Z"
+z3-solver = "2026-12-08T23:59:59Z"
+annotated-types = "2026-12-08T23:59:59Z"
+boolean-py = "2026-12-08T23:59:59Z"
+brotli = "2026-12-08T23:59:59Z"
+cachecontrol = "2026-12-08T23:59:59Z"
+cyclonedx-python-lib = "2026-12-08T23:59:59Z"
+httpcore2 = "2026-12-08T23:59:59Z"
+httptools = "2026-12-08T23:59:59Z"
+httpx2 = "2026-12-08T23:59:59Z"
+license-expression = "2026-12-08T23:59:59Z"
+mypy-extensions = "2026-12-08T23:59:59Z"
+orjson = "2026-12-08T23:59:59Z"
+packageurl-python = "2026-12-08T23:59:59Z"
+pip-api = "2026-12-08T23:59:59Z"
+pip-requirements-parser = "2026-12-08T23:59:59Z"
+py-serializable = "2026-12-08T23:59:59Z"
+pydantic = "2026-12-08T23:59:59Z"
+pydantic-core = "2026-12-08T23:59:59Z"
+python-dotenv = "2026-12-08T23:59:59Z"
+python-multipart = "2026-12-08T23:59:59Z"
+starlette = "2026-12-08T23:59:59Z"
+toml = "2026-12-08T23:59:59Z"
+truststore = "2026-12-08T23:59:59Z"
+typeguard = "2026-12-08T23:59:59Z"
+typing-inspect = "2026-12-08T23:59:59Z"
+typing-inspection = "2026-12-08T23:59:59Z"
+uvicorn = "2026-12-08T23:59:59Z"
+uvloop = "2026-12-08T23:59:59Z"
+wadler-lindig = "2026-12-08T23:59:59Z"
+watchfiles = "2026-12-08T23:59:59Z"
+websockets = "2026-12-08T23:59:59Z"
+zstandard = "2026-12-08T23:59:59Z"
 
 [[tool.uv.index]]
 name = "pytorch-cu130"

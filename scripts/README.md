@@ -28,6 +28,7 @@ Este directorio reúne exclusivamente los puntos de entrada ejecutables (`uv run
 | [`check_repository.py`](check_repository.py) | Auditoría rápida de contratos de árbol, higiene de ficheros y políticas del repositorio (`make check`). | [`../CONTRIBUTING.md`](../CONTRIBUTING.md) |
 | [`serve_observatory.py`](serve_observatory.py) | Servidor HTTP local con cabeceras CSP estrictas `'self'` para inspeccionar [`../site/`](../site/README.md) exactamente igual que en GitHub Pages. | [`../site/README.md`](../site/README.md) |
 | [`reference_library.py`](reference_library.py) | Utilidad de consulta e inventario de referencias bibliográficas y controles registrados del proyecto. | [`../docs/research/library-review.md`](../docs/research/library-review.md) |
+| [`v15_live_tui_monitor.py`](v15_live_tui_monitor.py) | Monitor TUI local fuera de proceso (`0.0 %` sobrecarga GPU) para trazas JSONL y SQLite (`make monitor`). | [`../src/mars_titan/ops/v15_live_tui_monitor.py`](../src/mars_titan/ops/v15_live_tui_monitor.py) |
 
 ---
 
