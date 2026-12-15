@@ -32,7 +32,7 @@ setup: ## Crea el entorno bloqueado con todos los extras (uv sync --locked --all
 	$(UV) sync --locked --all-extras
 
 lint: ## Ruff (reglas canónicas V15 y formato en ficheros .py modificados)
-	$(RUN) ruff check src/mars_titan/v15 src/mars_titan/ops tests/v15 tests/ops scripts/v15_live_tui_monitor.py
+	$(RUN) ruff check src/mars_titan/v15 src/mars_titan/ops tests/v15 tests/ops scripts/v15_live_tui_monitor.py scripts/run_wave3c_5family_mastery_campaign.py scripts/run_wave3d_5family_mastery_campaign.py scripts/run_wave3e_wave4_wave4b_real_oos_eval.py scripts/run_wave3f_5family_predictive_breakthrough_campaign.py
 	@changed=$$(git diff --name-only --diff-filter=ACMR HEAD -- '*.py'); \
 	if test -n "$$changed"; then \
 		$(RUN) ruff format --check $$changed; \

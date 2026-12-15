@@ -164,6 +164,7 @@ def build_canonical_family_model(
     model = model.to(device=device, dtype=torch.float32)
     return model
 
+
 __all__ = [
     "CANONICAL_FAMILIES",
     "F4_VERIFIED_6_TOOL_INDICES",
