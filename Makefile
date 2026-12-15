@@ -15,7 +15,7 @@ DOCS_OUT ?= $(CURDIR)/build/docs
 # se declaran los que existen: una ruta declarada que no existe hace fallar la prueba.
 native_var = $(shell for artifact in "$(BUILD)"/$(2); do \
 	if test -f "$$artifact"; then printf '$(1)="%s"' "$$artifact"; break; fi; done)
-NATIVE_ENV := $(call native_var,MARS_TITAN_NATIVE_LIBRARY,v15-release/libmars_titan_simulation.so)
+NATIVE_ENV := $(call native_var,MARS_TITAN_NATIVE_LIBRARY,v15-release/libmars_titan_simulation.so) $(call native_var,MARS_TITAN_WAVE4_NATIVE_LIBRARY,v15-release/libv15_wave4_sim_upgrade.so)
 CPU_ENV := OMP_NUM_THREADS=$(THREADS) MKL_NUM_THREADS=$(THREADS) CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1
 CUDA_ENV := OMP_NUM_THREADS=$(THREADS) MKL_NUM_THREADS=$(THREADS) CUDA_VISIBLE_DEVICES=0 \
 	CUBLAS_WORKSPACE_CONFIG=:4096:8 MARS_TITAN_REQUIRE_CUDA=1 PYTHONDONTWRITEBYTECODE=1 $(NATIVE_ENV)

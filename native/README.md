@@ -17,16 +17,20 @@ Este árbol independiente de CMake ([`CMakeLists.txt`](CMakeLists.txt) y [`CMake
   - [`include/v15_rollout_soa.hpp`](include/v15_rollout_soa.hpp) — Interfaz C/C++20 `SoA` alineada (`alignas(128)`) para *rollouts* paralelos aislados por partición `FM-8` (`LUT` de `64` ranuras en $O(N)$).
   - [`include/v15_multiagent_sim.hpp`](include/v15_multiagent_sim.hpp) — Simulador multi-agente con impacto de mercado de Obizhaeva–Wang y leyes de ejecución verificables.
   - [`include/mars_titan/simulation.h`](include/mars_titan/simulation.h) — ABI C estable (`mars_titan_simulation`) para simulación de órdenes con comisiones, deslizamiento y préstamo.
+  - [`include/wave4_v15_sim_upgrade.hpp`](include/wave4_v15_sim_upgrade.hpp) — Extensión opcional Wave 4 (`V3Ex`, `OW2 Q32` sin arbitraje, `SInt256` $O(N)$ y `FillResult` exacto, paridad `0-bit` con `V3`).
 - **Implementaciones (`src/`):**
   - [`src/v15_world_sim_core.cpp`](src/v15_world_sim_core.cpp) — Motor `WorldStepperV3SoA` (`994×–2,551×` frente a bucle Python con `0` bits de deriva).
   - [`src/v15_multiagent_sim.cpp`](src/v15_multiagent_sim.cpp) — Motor `MultiAgent` `SoA` (`384×–441×` speedup verificado).
   - [`src/v15_rollout_soa.cpp`](src/v15_rollout_soa.cpp) — Motor de *rollout* multi-episodio con árbol `DD64` de `8` carriles y planificación OpenMP dinámica (`6.21×–7.83×` adicional en `20` núcleos).
+  - [`src/wave4_v15_sim_upgrade.cpp`](src/wave4_v15_sim_upgrade.cpp) — Biblioteca `libv15_wave4_sim_upgrade.so` (`1.457×–3.272×` en `SInt256`, `0` arbitraje en `1,6M` barras `OW2 Q32`).
   - [`src/accurate_sum.hpp`](src/accurate_sum.hpp) y [`src/simulation.cpp`](src/simulation.cpp) — Acumulador exacto de referencia y simulador base C++17.
   - *(Complementario en calibración Python/C++):* [`../src/mars_titan/calibration/native/pareto_aligner_omp.cpp`](../src/mars_titan/calibration/native/pareto_aligner_omp.cpp) implementa el alineador Pareto `Native-SoA9`, `K-REPRO-EFT` (`55.6×` frente a `AccurateSum`) y `DM-OCO-Q`.
 - **Suite nativa CTest (`tests/`):**
   - [`tests/test_v15_world_sim_core.cpp`](tests/test_v15_world_sim_core.cpp)
   - [`tests/test_v15_multiagent_sim.cpp`](tests/test_v15_multiagent_sim.cpp)
   - [`tests/test_v15_rollout_soa.cpp`](tests/test_v15_rollout_soa.cpp)
+  - [`tests/test_v15_baremetal_w3b.cpp`](tests/test_v15_baremetal_w3b.cpp)
+  - [`tests/test_wave4_cpp20_sim_upgrade.cpp`](tests/test_wave4_cpp20_sim_upgrade.cpp)
 
 ---
 
@@ -38,7 +42,7 @@ Desde la raíz del repositorio mediante el [`../Makefile`](../Makefile):
 # Compila todos los objetivos C++20/17 en build/native/v15-release
 make native-build
 
-# Ejecuta las 3 suites CTest nativas + las pruebas Python de enlace SoA/paridad
+# Ejecuta las 5 suites CTest nativas + las pruebas Python de enlace SoA/paridad
 CUDA_VISIBLE_DEVICES="" make test-native
 ```
 

@@ -2945,6 +2945,14 @@ class V15AdapterWrapperConfig:
     adapter_init_seed: int | None = None
     max_tracked_states: int | None = 4096
     enabled: bool = True
+    wave3c_enabled: bool = False
+    wave3d_enabled: bool = False
+    wave3e_sft_enabled: bool = False
+    wave3f_enabled: bool = False
+    wave3g_plasticity_enabled: bool = False
+    wave3h_heads_enabled: bool = False
+    wave4b_rl_head_enabled: bool = False
+    wave4c_cvar_iqn_enabled: bool = False
 
     def __post_init__(self) -> None:
         fid = resolve_family_id(self.family_id)

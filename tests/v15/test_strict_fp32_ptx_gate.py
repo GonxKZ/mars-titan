@@ -66,6 +66,7 @@ OWNED_TRITON_MODULES: tuple[Path, ...] = (
     REPO_ROOT / "src/mars_titan/v15/kernels/triton_v15_geometry_kernels.py",
     REPO_ROOT / "src/mars_titan/v15/kernels/triton_v15_ssa_kernels.py",
     REPO_ROOT / "src/mars_titan/v15/kernels/triton_v15_wave3_kernels.py",
+    REPO_ROOT / "src/mars_titan/v15/kernels/triton_v15_wave3c_fp32.py",
 )
 
 _FORBIDDEN_PTX_TC_RE = re.compile(r"\b(mma\.sync|wgmma|tcgen05|HMMA|QMMA|IMMA|BMMA|TCGEN05)\b")
@@ -141,11 +142,11 @@ def test_owned_triton_modules_exhaustive_repo_wide_discovery() -> None:
         f"OWNED_TRITON_MODULES drift! Uncovered: {sorted(discovered - expected)}, "
         f"Stale: {sorted(expected - discovered)}"
     )
-    assert len(expected) == 16
+    assert len(expected) == 17
 
 
 def test_ast_gate_100pct_reflect_ftz_false_ieee_dot_and_zero_tl_rsqrt() -> None:
-    """All 16/16 Triton modules pass enable_reflect_ftz=False, IEEE dot, and 0 FTZ/approx ops."""
+    """All 17/17 Triton modules pass enable_reflect_ftz=False, IEEE dot, and 0 FTZ/approx ops."""
     for mod_path in OWNED_TRITON_MODULES:
         src = mod_path.read_text(encoding="utf-8")
         tree = ast.parse(src, filename=str(mod_path))

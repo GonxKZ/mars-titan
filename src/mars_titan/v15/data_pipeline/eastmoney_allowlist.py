@@ -479,7 +479,7 @@ _NS_PER_SEC = 1_000_000_000
 
 
 def _iso_utc_to_ns(iso_date: str, *, hour: int = 0, minute: int = 0) -> int:
-    """Convert UTC ISO date (+ optional hour/minute) to exact integer nanoseconds (0 float drift)."""
+    """Convert UTC ISO date (+ optional hour/minute) to exact integer nanoseconds (0 drift)."""
     days = (dt.date.fromisoformat(iso_date) - _EPOCH_DATE).days
     return (days * 86_400 + hour * 3_600 + minute * 60) * _NS_PER_SEC
 

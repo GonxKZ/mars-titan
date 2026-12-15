@@ -1,4 +1,4 @@
-"""Portable state-root & sealed-corpus path resolution (zero hardcoded usernames, zero fabrication)."""
+"""Portable state-root & sealed-corpus path resolution (zero hardcoded users, zero fakes)."""
 
 from __future__ import annotations
 
