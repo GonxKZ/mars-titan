@@ -100,6 +100,10 @@ from mars_titan.v15.contracts.horizon_labels import (
     session_close_ts_ns,
     session_open_ts_ns,
 )
+from mars_titan.v15.contracts.paths import (
+    resolve_state_root,
+    resolve_sublayer_root,
+)
 from mars_titan.v15.contracts.types import (
     PADDING_ASSET_UID,
     PRE_2024_EPOCH_DAY,
@@ -163,10 +167,8 @@ __all__ = [
     "verify_bcast_chunks_against_session_store",
 ]
 
-DEFAULT_STATE_ROOT: Path = Path(
-    os.environ.get("MARS_TITAN_STATE_ROOT", str(Path.home() / ".local" / "state" / "mars-titan"))
-)
-DEFAULT_OVERLAY_ROOT: Path = DEFAULT_STATE_ROOT / "v15_clean_data_layer" / "full_dataset_overlays"
+DEFAULT_STATE_ROOT: Path = Path(os.environ.get("MARS_TITAN_STATE_ROOT", str(resolve_state_root())))
+DEFAULT_OVERLAY_ROOT: Path = resolve_sublayer_root("v15_clean_data_layer") / "full_dataset_overlays"
 DEFAULT_OVERLAY_BUDGET_BYTES: int = 300 * 1024 * 1024  # 300 MiB strict ceiling
 
 EPOCH_ORIGIN: dt.date = dt.date(1970, 1, 1)
@@ -1087,6 +1089,12 @@ def verify_bcast_chunks_against_session_store(
 ) -> dict[str, Any]:
     """Independently cross-verify broadcast chunk counts via ``SessionStore`` decoder."""
     sdir = v14_root / "store" / store_rel
+    if not (sdir / "manifest.json").is_file():
+        rel_parts = Path(store_rel).parts
+        if len(rel_parts) == 2 and rel_parts[1] == "century":
+            sealed_century = v14_root.parent / "century_purified" / rel_parts[0]
+            if (sealed_century / "manifest.json").is_file():
+                sdir = sealed_century
     man = json.loads(
         (sdir / "manifest.json").read_text(encoding="utf-8"), parse_constant=_reject_json_constant
     )

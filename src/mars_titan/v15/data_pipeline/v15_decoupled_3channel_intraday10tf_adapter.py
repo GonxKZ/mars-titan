@@ -45,13 +45,18 @@ import statistics
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
+
+
+def _reject_json_nonfinite(token: str) -> NoReturn:
+    raise ValueError(f"Non-RFC-8259 JSON constant forbidden: {token!r}")
+
 
 __all__ = [
     "CAL_END_DAY",
@@ -1135,7 +1140,10 @@ class RawIntraday10tfModeAExtractor:
             )
 
         manifest_p = self._guarded_path("manifest.json")
-        self.manifest: dict[str, Any] = json.loads(manifest_p.read_text(encoding="utf-8"))
+        self.manifest: dict[str, Any] = json.loads(
+            manifest_p.read_text(encoding="utf-8"),
+            parse_constant=_reject_json_nonfinite,
+        )
         self.market = str(self.manifest.get("market", "UNKNOWN"))
         self.bitpack_mask = bool(self.manifest.get("bitpack_mask", True))
         self.mask_width = int(self.manifest.get("mask_shape", [10])[0])

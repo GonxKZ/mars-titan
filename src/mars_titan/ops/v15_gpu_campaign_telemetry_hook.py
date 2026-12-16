@@ -41,9 +41,14 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Any, Literal, NoReturn, Self
 
 import numpy as np
+
+
+def _reject_json_nonfinite(token: str) -> NoReturn:
+    raise ValueError(f"Non-RFC-8259 JSON constant forbidden: {token!r}")
+
 
 LEGAL_STANDALONE_FAMILIES: frozenset[str] = frozenset({"F1", "F2", "F3", "F4", "F5"})
 MODE_A_MIN_EPOCH_DAY: int = -16071  # 1926-01-01
@@ -1037,7 +1042,7 @@ class V15CampaignTelemetryHook:
             storage = ts_mod.SQLiteStorage
             db_path = storage.init_db(self.config.trackio_project)
             for idx, ln in enumerate(pending, start=self._trackio_synced_lines):
-                rec = json.loads(ln)
+                rec = json.loads(ln, parse_constant=_reject_json_nonfinite)
                 if not isinstance(rec, Mapping):
                     raise TelemetryHookError(f"Malformed non-object JSONL record at line {idx}")
                 if mon._is_sealed_record(rec):

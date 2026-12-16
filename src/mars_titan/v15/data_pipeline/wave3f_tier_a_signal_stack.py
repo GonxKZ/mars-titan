@@ -2202,7 +2202,7 @@ def interleave_ds1_ds2_blocks_v3f(
     if not full_runs:
         full_runs = run_lens
     min_full_run = int(min(full_runs)) if full_runs else 0
-    sched_json = json.dumps(schedule, separators=(",", ":")).encode("utf-8")
+    sched_json = json.dumps(schedule, separators=(",", ":"), allow_nan=False).encode("utf-8")
     sched_sha = hashlib.sha256(sched_json).hexdigest()
 
     receipt = BlockInterleaveReceipt(

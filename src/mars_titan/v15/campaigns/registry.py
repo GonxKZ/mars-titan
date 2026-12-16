@@ -83,12 +83,24 @@ CANONICAL_V15_MODULE_MAP: dict[str, str] = {
     "wave3k_zero_gap_frontier_5families": _P_FAM + "wave3k_zero_gap_frontier_5families",
     "wave3l_cross_chart_dual_proto_jepa_5families": _P_FAM
     + "wave3l_cross_chart_dual_proto_jepa_5families",
+    "wave3m_logsig_engram_prior_jepa_5families": _P_FAM
+    + "wave3m_logsig_engram_prior_jepa_5families",
+    "wave3n_frontier_calibration_cautious_oplora_5families": _P_FAM
+    + "wave3n_frontier_calibration_cautious_oplora_5families",
     "wave4c_native_cpp20_bridge": _P_RL + "wave4c_native_cpp20_bridge",
     "wave4d_adaptive_deadzone_and_5family_rl_tuning": _P_RL
     + "wave4d_adaptive_deadzone_and_5family_rl_tuning",
     "wave4e_neural_cvar_calql_5family_rl": _P_RL + "wave4e_neural_cvar_calql_5family_rl",
+    "wave4f_multiagent_institutional_rl_arena_5families": _P_RL
+    + "wave4f_multiagent_institutional_rl_arena_5families",
     "wave5a_autonomous_scale_trainer_and_monitor": _P_OPS
     + "wave5a_autonomous_scale_trainer_and_monitor",
+    "wave5b_unified_4phase_5family_production_trainer": _P_OPS
+    + "wave5b_unified_4phase_5family_production_trainer",
+    "wave5c_gcp_credit_guard_and_fsdp2_sizer": _P_OPS + "wave5c_gcp_credit_guard_and_fsdp2_sizer",
+    "wave5d_blackwell_baremetal_zerocopy_and_profiler": _P_OPS
+    + "wave5d_blackwell_baremetal_zerocopy_and_profiler",
+    "wave5e_ds1_ds2_purifier_and_v15b_builder": _P_DP + "wave5e_ds1_ds2_purifier_and_v15b_builder",
 }
 
 

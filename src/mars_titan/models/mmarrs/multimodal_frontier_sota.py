@@ -2137,6 +2137,7 @@ class _ContextEngineerFrontierShim(nn.Module):
         high_snr_context: torch.Tensor,
         modality_age: torch.Tensor | None = None,
         prev_notes: torch.Tensor | None = None,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         ce = self.base_ce
         frontier = object.__getattribute__(self, "_frontier")
@@ -2154,13 +2155,77 @@ class _ContextEngineerFrontierShim(nn.Module):
             core_anchor,
             modality_age=modality_age,
             align_mod_tokens=pre_tok,
+            run_aligner=(False if fm8_partition_ids is not None else None),
         )
         self._last_diag = diag
 
         # Preserve Anthropic persistent + scratchpad working memory notes exactly
         init_n = ce.init_notes.to(device=device, dtype=dtype)
+        inv_sqrt_d = 1.0 / math.sqrt(float(ce.hidden_dim))
+        decay = torch.sigmoid(ce.notes_decay_logit).to(device=device, dtype=dtype)
+        gate = torch.sigmoid(ce.note_read_gate).to(device=device, dtype=dtype)
+        salience_weights = diag["attn_weights"][:, 1 : 1 + ce.n_modalities].to(dtype=dtype)
+        pruned_ratio = (salience_weights < ce.prune_threshold).to(dtype=dtype).mean()
+
+        if fm8_partition_ids is not None:
+            from .cognitive_core import _fm8_partitioned_cross_attn_pool
+            from .granular_heads import _FM8_NUM_BUCKETS, _prepare_fm8_buckets
+
+            n_rows = int(base_x.shape[0])
+            init_b = init_n.unsqueeze(0).expand(_FM8_NUM_BUCKETS, -1, -1)
+            if prev_notes is not None:
+                prev_t = prev_notes.to(device=device, dtype=dtype)
+                if prev_t.ndim == 3 and int(prev_t.shape[0]) == _FM8_NUM_BUCKETS:
+                    n_p = min(ce.n_persistent_notes, ce.n_notes, int(prev_t.shape[1]))
+                    prior_b = (
+                        prev_t[:, : ce.n_notes, :]
+                        if n_p >= ce.n_notes
+                        else torch.cat([prev_t[:, :n_p, :], init_b[:, n_p:, :]], dim=1)
+                    )
+                else:
+                    n_p = min(ce.n_persistent_notes, ce.n_notes, int(prev_t.shape[0]))
+                    pr_2d = (
+                        prev_t[: ce.n_notes]
+                        if n_p >= ce.n_notes
+                        else torch.cat([prev_t[:n_p], init_n[n_p:]], dim=0)
+                    )
+                    prior_b = pr_2d.unsqueeze(0).expand(_FM8_NUM_BUCKETS, -1, -1)
+            else:
+                prior_b = init_b
+            if n_rows == 0:
+                return base_x, salience_weights, pruned_ratio, prior_b
+
+            _, vp, p_safe = _prepare_fm8_buckets(fm8_partition_ids, n_rows, device)
+            q_notes_b = ce.note_q(
+                ce.note_queries.to(device=device, dtype=dtype).unsqueeze(0) + prior_b
+            )
+            k_assets = ce.note_k(base_x)
+            v_assets = ce.note_v(base_x)
+            q_row = q_notes_b[p_safe]
+            logits_nm = (q_row * k_assets.unsqueeze(1)).sum(dim=-1) * inv_sqrt_d
+            u_b = _fm8_partitioned_cross_attn_pool(
+                logits_nm, v_assets, p_safe=p_safe, vp=vp, num_buckets=_FM8_NUM_BUCKETS
+            )
+            fresh_b = ce.note_norm(u_b.to(dtype=dtype))
+            context_notes_b = decay * prior_b + (1.0 - decay) * fresh_b
+
+            cn_row = context_notes_b[p_safe]
+            q_read = ce.read_q(base_x)
+            k_read = ce.read_k(cn_row)
+            v_read = ce.read_v(cn_row)
+            read_attn = torch.softmax(
+                (q_read.unsqueeze(1) * k_read).sum(dim=-1) * inv_sqrt_d, dim=-1
+            )
+            note_ctx = ce.read_out((read_attn.unsqueeze(-1) * v_read).sum(dim=1))
+            compact_x = torch.where(
+                vp.unsqueeze(-1), base_x + gate * note_ctx, torch.zeros_like(base_x)
+            )
+            return compact_x, salience_weights, pruned_ratio, context_notes_b
+
         if prev_notes is not None:
             prev_t = prev_notes.to(device=device, dtype=dtype)
+            if prev_t.ndim == 3:
+                prev_t = prev_t[0]
             n_p = min(ce.n_persistent_notes, ce.n_notes, int(prev_t.shape[0]))
             if n_p >= ce.n_notes:
                 prior_notes = prev_t[: ce.n_notes]
@@ -2169,13 +2234,11 @@ class _ContextEngineerFrontierShim(nn.Module):
         else:
             prior_notes = init_n
 
-        inv_sqrt_d = 1.0 / math.sqrt(float(ce.hidden_dim))
         q_notes = ce.note_q(ce.note_queries.to(device=device, dtype=dtype) + prior_notes)
         k_assets = ce.note_k(base_x)
         v_assets = ce.note_v(base_x)
         note_attn = torch.softmax((q_notes @ k_assets.T) * inv_sqrt_d, dim=-1)
         fresh_notes = ce.note_norm(note_attn @ v_assets)
-        decay = torch.sigmoid(ce.notes_decay_logit).to(device=device, dtype=dtype)
         context_notes = decay * prior_notes + (1.0 - decay) * fresh_notes
 
         q_read = ce.read_q(base_x)
@@ -2183,11 +2246,7 @@ class _ContextEngineerFrontierShim(nn.Module):
         v_read = ce.read_v(context_notes)
         read_attn = torch.softmax((q_read @ k_read.T) * inv_sqrt_d, dim=-1)
         note_ctx = ce.read_out(read_attn @ v_read)
-        gate = torch.sigmoid(ce.note_read_gate).to(device=device, dtype=dtype)
         compact_x = base_x + gate * note_ctx
-
-        salience_weights = diag["attn_weights"][:, 1 : 1 + ce.n_modalities].to(dtype=dtype)
-        pruned_ratio = (salience_weights < ce.prune_threshold).to(dtype=dtype).mean()
         return compact_x, salience_weights, pruned_ratio, context_notes
 
 

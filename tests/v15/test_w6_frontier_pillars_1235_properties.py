@@ -38,6 +38,18 @@ from mars_titan.v15.tier_b.v15_frontier_integration import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+@pytest.fixture(autouse=True)
+def _restore_deterministic_flags() -> Any:
+    prev_det = bool(torch.are_deterministic_algorithms_enabled())
+    prev_warn = bool(torch.is_deterministic_algorithms_warn_only_enabled())
+    prev_fill = bool(torch.utils.deterministic.fill_uninitialized_memory)
+    try:
+        yield
+    finally:
+        torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn)
+        torch.utils.deterministic.fill_uninitialized_memory = prev_fill
+
+
 def _make_synthetic_sessions(
     n_sessions: int = 12,
     n_assets: int = 16,

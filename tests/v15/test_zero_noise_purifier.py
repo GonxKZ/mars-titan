@@ -24,8 +24,11 @@ Covers:
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
+import inspect
 import math
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -421,8 +424,32 @@ def test_ffd_weights_clean_room_adf_and_random_walk_min_d() -> None:
     corr_d1 = float(np.corrcoef(ffd_d1[ok1], train_eff[ok1])[0, 1])
     assert abs(corr_d1) < 0.10, f"Expected ~0.0 corr for d=1, got {corr_d1:.4f}"
 
-    # Verify ZERO statsmodels dependency was loaded by our clean-room ADF/KPSS!
-    assert "statsmodels" not in sys.modules
+    # Verify ZERO statsmodels/arch dependency (both static AST and fresh clean-room subprocess,
+    # immune to shared pytest-xdist worker sys.modules pollution from unrelated tests).
+    znp_path = Path(inspect.getfile(adf_test_fp64))
+    znp_mod = adf_test_fp64.__module__
+    znp_tree = ast.parse(znp_path.read_text(encoding="utf-8"), filename=str(znp_path))
+    for node in ast.walk(znp_tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".")[0] not in ("statsmodels", "arch")
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert node.module.split(".")[0] not in ("statsmodels", "arch")
+    probe = (
+        "import sys, numpy as np\n"
+        f"from {znp_mod} import (\n"
+        "    adf_test_fp64, kpss_test_fp64, find_min_d_purged_fp64,\n"
+        ")\n"
+        "rng = np.random.default_rng(7)\n"
+        "x = np.cumsum(rng.standard_normal(400) * 0.01) + 5.0\n"
+        "adf_test_fp64(x); kpss_test_fp64(x)\n"
+        "find_min_d_purged_fp64(x, train_end_idx=350, purge_gap=5, embargo=2, thresh=1e-4)\n"
+        "assert 'statsmodels' not in sys.modules and 'arch' not in sys.modules\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", probe], capture_output=True, text=True, check=False
+    )
+    assert proc.returncode == 0, f"Clean-room purifier check failed:\n{proc.stderr}"
 
     # Adversarial large-offset cancellation invariance (+1e8)
     offset = 1e8

@@ -1556,20 +1556,27 @@ def test_round5_astra_turn06c_p0_01_to_03_kills(tmp_path: Path) -> None:
     # 6) Live PyTorch verification of active CPU autocast & deterministic warn_only=True
     import torch as live_torch
 
-    v15b.enforce_strict_ieee_fp32_runtime(live_torch)
-    with live_torch.amp.autocast("cpu"):
-        r_live_ac = prof.audit_strict_ieee_fp32_runtime(torch_mod=live_torch)
-        assert r_live_ac["pass"] is False
-        assert r_live_ac["autocast_enabled"] is True
-
+    prev_det = bool(live_torch.are_deterministic_algorithms_enabled())
+    prev_warn = bool(live_torch.is_deterministic_algorithms_warn_only_enabled())
+    prev_fill = bool(live_torch.utils.deterministic.fill_uninitialized_memory)
     try:
-        live_torch.use_deterministic_algorithms(True, warn_only=True)
-        r_live_warn = prof.audit_strict_ieee_fp32_runtime(torch_mod=live_torch)
-        assert r_live_warn["pass"] is False
-        assert r_live_warn["deterministic_algorithms_warn_only"] is True
-    finally:
         v15b.enforce_strict_ieee_fp32_runtime(live_torch)
-    assert prof.audit_strict_ieee_fp32_runtime(torch_mod=live_torch)["pass"] is True
+        with live_torch.amp.autocast("cpu"):
+            r_live_ac = prof.audit_strict_ieee_fp32_runtime(torch_mod=live_torch)
+            assert r_live_ac["pass"] is False
+            assert r_live_ac["autocast_enabled"] is True
+
+        try:
+            live_torch.use_deterministic_algorithms(True, warn_only=True)
+            r_live_warn = prof.audit_strict_ieee_fp32_runtime(torch_mod=live_torch)
+            assert r_live_warn["pass"] is False
+            assert r_live_warn["deterministic_algorithms_warn_only"] is True
+        finally:
+            v15b.enforce_strict_ieee_fp32_runtime(live_torch)
+        assert prof.audit_strict_ieee_fp32_runtime(torch_mod=live_torch)["pass"] is True
+    finally:
+        live_torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn)
+        live_torch.utils.deterministic.fill_uninitialized_memory = prev_fill
 
 
 @settings(derandomize=True, database=None, max_examples=50)

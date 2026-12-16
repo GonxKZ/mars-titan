@@ -68,6 +68,19 @@ DEFAULT_SEALED_ROOT: Path = Path(
 )
 
 CANONICAL_FAMILIES: tuple[str, ...] = ("F1", "F2", "F3", "F4", "F5")
+CANONICAL_MARKETS: tuple[str, ...] = ("US", "CN", "CRYPTO")
+MARKET_DEFAULT_FM8: dict[str, int] = {"US": 17, "CN": 35, "CRYPTO": 52}
+MARKET_LEGAL_FM8_CODES: dict[str, frozenset[int]] = {
+    "US": frozenset((17, 18, 22, 23)),
+    "CN": frozenset((35, 38, 39)),
+    "CRYPTO": frozenset((52, 53)),
+}
+MARKET_UNIVERSE_CAP: dict[str, int] = {"US": 15300, "CN": 5318, "CRYPTO": 431}
+MARKET_DEFAULT_SOURCE_NAMES: dict[str, str] = {
+    "US": "sealed_v15_mode_a_us",
+    "CN": "sealed_v15_mode_a_cn",
+    "CRYPTO": "sealed_v15_mode_a_crypto",
+}
 FM8_LEGAL_CODES: tuple[int, ...] = (17, 18, 22, 23, 35, 38, 39, 52, 53)
 FM8_PADDING_CODE: int = -1
 ALLOWED_DM_HAC_LAGS: tuple[int, ...] = (2, 5, 10, 21)
@@ -84,7 +97,7 @@ MODE_B_START_DAY: int = 19723  # 2024-01-01Z
 # Permanently frozen certified upstream artifacts (NEVER mutated by Wave 3F!)
 WAVE3F_UPSTREAM_PINNED_SHA256: dict[str, str] = {
     "run_wave3d_5family_mastery_campaign.py": (
-        "e2dacf0c73cfd512fe7835312df26d8973de0d3866826ee8a3d96d17bbcc10d0"
+        "e12c7096e6ca09d7c68a103828d86e77e6f48ed020a5973f7800642ea1709539"
     ),
     "wave3c_reliability_ortho_and_fp.py": (
         "a139c8c245f1f8f456e253305b21ba389402e76f235b6dab50bce127d15bcb8f"
@@ -124,7 +137,7 @@ WAVE3F_PEER_PINNED_SHA256: dict[str, str | None] = {
         "d3fcba5424d3872b6f858ad0bf1b0a9643215a8a17f32432d40b47c345f2b14d"
     ),
     "wave3f_tier_a_signal_stack.py": (
-        "00272334090fb7e74347d9adc967e6eb809e5001b065c1b4a76206036e9ceb8b"
+        "d423edd2575ce52c2fbadc164ebc1c4619ed5940bf4a73c758e072fae121124d"
     ),
     "wave3f_f1_f2_standalone_upgrades.py": (
         "0949fc9bf4d604ab15c92015c9218b389c60a3e880d36885ca0206b7b0b04b9b"
@@ -600,6 +613,7 @@ class Wave3FCampaignConfig:
     sealed_root: Path = DEFAULT_SEALED_ROOT
     v15b_path: Path | None = None
     source_names: tuple[str, ...] = ("sealed_v15_mode_a_us",)
+    allow_universe_cap: bool = False
     max_train_sessions: int = 0
     max_dev_sessions: int = 0
     out_dir: Path = field(default_factory=lambda: DEFAULT_OUT_BASE / "wave3f_breakthrough_out")
@@ -609,6 +623,15 @@ class Wave3FCampaignConfig:
         if self.hardware_profile not in BLACKWELL_HARDWARE_PROFILES_V3F:
             raise Wave3FSealError(f"UNKNOWN_HARDWARE_PROFILE: {self.hardware_profile!r}")
         spec = BLACKWELL_HARDWARE_PROFILES_V3F[self.hardware_profile]
+        mkt_u = str(self.market).strip().upper()
+        if mkt_u not in CANONICAL_MARKETS:
+            raise Wave3FSealError(
+                f"UNSUPPORTED_MARKET: {self.market!r} (canonical={CANONICAL_MARKETS})"
+            )
+        if self.market != mkt_u:
+            object.__setattr__(self, "market", mkt_u)
+        if mkt_u != "US" and tuple(self.source_names) == ("sealed_v15_mode_a_us",):
+            object.__setattr__(self, "source_names", (MARKET_DEFAULT_SOURCE_NAMES[mkt_u],))
         if not self.families:
             raise Wave3FSealError("EMPTY_FAMILIES_LIST")
         seen_f: set[str] = set()
@@ -627,6 +650,16 @@ class Wave3FCampaignConfig:
             raise Wave3FSealError(
                 f"BREADTH_EXCEEDS_PROFILE_DISK_CAP: breadth={self.breadth} > "
                 f"{spec['max_disk_breadth']} for {self.hardware_profile}"
+            )
+        if (
+            self.data_source == "disk_panel"
+            and self.breadth > MARKET_UNIVERSE_CAP[mkt_u]
+            and not self.allow_universe_cap
+        ):
+            raise Wave3FSealError(
+                f"REQUESTED_BREADTH_EXCEEDS_MARKET_UNIVERSE: market={mkt_u}, "
+                f"breadth={self.breadth} > cap={MARKET_UNIVERSE_CAP[mkt_u]} "
+                "(pass allow_universe_cap=True to opt in)"
             )
         if self.hidden_dim < 16 or self.hidden_dim % 8 != 0:
             raise Wave3FSealError(f"INVALID_HIDDEN_DIM: {self.hidden_dim}")
@@ -726,6 +759,7 @@ class Wave3FCampaignConfig:
             sealed_root=self.sealed_root,
             v15b_path=self.v15b_path,
             source_names=self.source_names,
+            allow_universe_cap=self.allow_universe_cap,
             max_train_sessions=self.max_train_sessions,
             max_dev_sessions=self.max_dev_sessions,
             out_dir=self.out_dir,
@@ -1641,7 +1675,10 @@ class StreamingOOSValidationAccumulatorFP64:
         pids_list = w3d._extract_session_fm8_pids_cpu(
             sess, expected_len=n_a, label=f"stream[{session_idx}]"
         )
-        pids_np = np.asarray(pids_list if pids_list is not None else [17] * n_a, dtype=np.int64)
+        def_fm8_s = MARKET_DEFAULT_FM8.get(str(sess.get("market", "US")).strip().upper(), 17)
+        pids_np = np.asarray(
+            pids_list if pids_list is not None else [def_fm8_s] * n_a, dtype=np.int64
+        )
         aids_np = np.asarray(aids_list, dtype=np.int64)
 
         ex_idx = np.flatnonzero(ex_ante_ok)
@@ -2578,7 +2615,7 @@ def _enrich_splits_wave3f_tier_a(
         max(int(s["day_int"]) for s in splits["train"]),
     )
     mkt_u = str(cfg.market).strip().upper()
-    default_fm8 = {"US": 17, "CN": 35, "CRYPTO": 52}.get(mkt_u, 17)
+    default_fm8 = MARKET_DEFAULT_FM8.get(mkt_u, 17)
     has_direct_ohlc = all(
         all(k in s and s[k] is not None for k in ("open_adj", "high_adj", "low_adj", "close_adj"))
         for s in all_sess
@@ -2589,7 +2626,11 @@ def _enrich_splits_wave3f_tier_a(
         ep_arr: Any,
     ) -> tuple[dict[str, Any], dict[str, Any], int, str]:
         n_tr_ep = int(np.sum(ep_arr <= actual_train_cutoff))
-        eff_min_tr = 252 if cfg.data_source != "synthetic" else min(252, max(1, n_tr_ep))
+        eff_min_tr = (
+            252
+            if (cfg.data_source != "synthetic" and int(cfg.max_train_sessions) <= 0)
+            else min(252, max(1, n_tr_ep))
+        )
         p_1m = (
             Path(cfg.sealed_root)
             / "v15_clean_data_layer/intraday_1m_rescued/modeA_pre2024/"
@@ -2846,6 +2887,9 @@ def _enrich_splits_wave3f_tier_a(
         market=mkt_u,
         breadth=int(cfg.breadth),
         np_mod=np,
+        fail_closed_on_missing_disk_days=(
+            cfg.data_source == "disk_panel" and mkt_u in ("US", "CN")
+        ),
     )
     ep_panel = np.asarray(panel["full_days"], dtype=np.int64)
     uniq_uids = np.asarray(panel["uniq_uids"], dtype=np.int64)
@@ -3265,7 +3309,8 @@ def _extract_cpu_session_vol_inputs(
     if fm8_raw is not None:
         fm8 = _to_np(fm8_raw).astype(np_mod.int64, copy=False).reshape(-1)
     else:
-        fm8 = np_mod.full((n_a,), 17, dtype=np_mod.int64)
+        def_fm8_v = MARKET_DEFAULT_FM8.get(str(s_cpu.get("market", "US")).strip().upper(), 17)
+        fm8 = np_mod.full((n_a,), def_fm8_v, dtype=np_mod.int64)
 
     # Strictly intersect ALL validity signals (`active & valid & fm8 != -1 & asset_id >= 0`)
     vm = np_mod.ones((n_a,), dtype=bool)
@@ -5063,6 +5108,8 @@ def run_single_family_arm_wave3f(
 def evaluate_wave3f_campaign_integrity_failures(
     cfg: Wave3FCampaignConfig,
     runs_out: Sequence[Mapping[str, Any]],
+    *,
+    data_meta: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Exhaustive Wave 3F campaign integrity gate (`0` silent regressions or fake wins!)."""
     w3d = _load_frozen_wave3d_runner()
@@ -5312,6 +5359,29 @@ def evaluate_wave3f_campaign_integrity_failures(
         failures.append(f"{miss_f}/s{miss_s}:MISSING_REQUESTED_RUN")
     for extra_f, extra_s in sorted(seen_pairs - req_pairs):
         failures.append(f"{extra_f}/s{extra_s}:UNEXPECTED_RUN")
+
+    if isinstance(data_meta, Mapping):
+        prov = data_meta.get("load_provenance")
+        if prov is None and isinstance(data_meta.get("load_meta"), Mapping):
+            prov = data_meta["load_meta"].get("provenance_receipt")
+        if isinstance(prov, Mapping):
+            mkt_req = str(cfg.market).strip().upper()
+            loaded_mkt = str(prov.get("loaded_market", "")).strip().upper()
+            if loaded_mkt and loaded_mkt != mkt_req:
+                failures.append(f"CAMPAIGN_LOADED_MARKET_MISMATCH({loaded_mkt}!={mkt_req})")
+            legal_fm8 = MARKET_LEGAL_FM8_CODES.get(mkt_req, frozenset())
+            prov_fm8 = prov.get("active_fm8_codes")
+            if isinstance(prov_fm8, Sequence) and not isinstance(prov_fm8, (str, bytes)):
+                seen_fm8_p = {int(c) for c in prov_fm8 if w3d._is_strict_non_bool_int(c)}
+                if not seen_fm8_p or not seen_fm8_p.issubset(legal_fm8):
+                    failures.append(
+                        f"CAMPAIGN_MARKET_FM8_MISMATCH({sorted(seen_fm8_p)}!={sorted(legal_fm8)})"
+                    )
+            ds_eff = str(data_meta.get("data_source", cfg.data_source)).strip().lower()
+            if ds_eff == "disk_panel" and mkt_req in ("US", "CN") and int(cfg.breadth) > 256:
+                dv_max_p = prov.get("actual_dev_max_assets")
+                if not w3d._is_strict_non_bool_int(dv_max_p) or int(dv_max_p) <= 256:
+                    failures.append(f"CAMPAIGN_DISK_PANEL_SILENT_256_CAP_DETECTED(max={dv_max_p})")
     return failures
 
 
@@ -5418,7 +5488,9 @@ def _mps_worker_entrypoint_v3f(payload: dict[str, Any]) -> str:
     # `#1295`/`#1296`: Lock IEEE-754 FP32 + math-SDP on spawned worker BEFORE data/model boot!
     w3d.enforce_wave3d_strict_fp32_and_sdp_policy(torch, use_mps=(int(worker_cfg.mps_workers) > 1))
     splits, meta = w3d.load_mode_a_splits_for_wave3d(w3d_wcfg)
-    active_fm8 = w3d._extract_canonical_active_fm8_codes(splits["train"])
+    active_fm8 = w3d._extract_canonical_active_fm8_codes(
+        splits["train"], default_fm8=MARKET_DEFAULT_FM8[str(worker_cfg.market).strip().upper()]
+    )
     results = [
         _run_wave3f_family_seed_pair(
             fam,
@@ -5441,6 +5513,7 @@ def _mps_worker_entrypoint_v3f(payload: dict[str, Any]) -> str:
             r_fails = evaluate_wave3f_campaign_integrity_failures(
                 dataclasses.replace(worker_cfg, families=(fam,), seeds=r_seeds),
                 [r_item],
+                data_meta=meta,
             )
             for p_bad in w3d._find_non_finite_scalars_pre_json(r_item, path=f"{fam}/s{r_sd}"):
                 msg = f"{fam}/s{r_sd}:PRE_JSON_NON_FINITE_METRIC({p_bad})"
@@ -5548,7 +5621,9 @@ def run_wave3f_mastery_campaign(
     exec_waves = w3d.plan_wave3d_execution_waves(
         w3d_cfg, autosize_bundle, device=device, torch_mod=torch
     )
-    active_fm8 = w3d._extract_canonical_active_fm8_codes(splits["train"])
+    active_fm8 = w3d._extract_canonical_active_fm8_codes(
+        splits["train"], default_fm8=MARKET_DEFAULT_FM8[str(cfg.market).strip().upper()]
+    )
 
     runs_out: list[dict[str, Any]] = []
     use_mps_spawn = (
@@ -5621,7 +5696,9 @@ def run_wave3f_mastery_campaign(
     holm_mse = compute_holm_bonferroni_pvalues_fp64(mse_p_map)
     holm_crps = compute_holm_bonferroni_pvalues_fp64(crps_p_map)
 
-    integrity_failures = evaluate_wave3f_campaign_integrity_failures(cfg, runs_out)
+    integrity_failures = evaluate_wave3f_campaign_integrity_failures(
+        cfg, runs_out, data_meta=data_meta
+    )
     campaign_integrity_pass = len(integrity_failures) == 0
 
     mse_wins = sum(
@@ -5672,6 +5749,14 @@ def run_wave3f_mastery_campaign(
             "data_source": data_meta["data_source"],
             "seal_receipt": data_meta["seal_receipt"],
             "v15b_receipt": data_meta.get("v15b_receipt"),
+            "load_provenance": (
+                data_meta.get("load_provenance")
+                or (
+                    data_meta["load_meta"].get("provenance_receipt")
+                    if isinstance(data_meta.get("load_meta"), Mapping)
+                    else None
+                )
+            ),
         },
         "paired_summary": {
             "total_runs": len(runs_out),
@@ -5749,6 +5834,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--sealed-root", type=Path, default=DEFAULT_SEALED_ROOT)
     p.add_argument("--v15b-path", type=Path, default=None)
+    p.add_argument("--allow-universe-cap", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--max-train-sessions", type=int, default=0)
     p.add_argument("--max-dev-sessions", type=int, default=0)
     p.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_BASE / "wave3f_breakthrough_out")
@@ -5790,6 +5876,7 @@ def parse_wave3f_config(argv: Sequence[str] | None = None) -> tuple[Wave3FCampai
         data_source=ns.data_source,
         sealed_root=Path(ns.sealed_root),
         v15b_path=Path(ns.v15b_path) if ns.v15b_path is not None else None,
+        allow_universe_cap=bool(ns.allow_universe_cap),
         max_train_sessions=int(ns.max_train_sessions),
         max_dev_sessions=int(ns.max_dev_sessions),
         out_dir=Path(ns.out_dir),

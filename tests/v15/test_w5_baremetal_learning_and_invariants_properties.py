@@ -250,6 +250,8 @@ def test_w5_bug02_gb10_live_meminfo_vs_offline_default(
 def test_w5_bug03_enforce_strict_ieee_deterministic_option() -> None:
     """W5-BUG-03: enforce_deterministic=True keeps 9/9 IEEE knobs and deterministic mode."""
     prev_det = torch.are_deterministic_algorithms_enabled()
+    prev_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    prev_fill = bool(torch.utils.deterministic.fill_uninitialized_memory)
     try:
         knobs = enforce_strict_ieee_fp32_knobs(
             enforce_deterministic=True, fill_uninitialized_memory=True
@@ -258,7 +260,8 @@ def test_w5_bug03_enforce_strict_ieee_deterministic_option() -> None:
         assert torch.are_deterministic_algorithms_enabled() is True
         assert all(v == "ieee" for v in read_fp32_precision_knobs().values() if v is not None)
     finally:
-        torch.use_deterministic_algorithms(prev_det, warn_only=True)
+        torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn)
+        torch.utils.deterministic.fill_uninitialized_memory = prev_fill
 
 
 def test_w5_perf04_ns5_workspace_reuse_and_zero_leak() -> None:

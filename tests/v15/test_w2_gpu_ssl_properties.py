@@ -216,6 +216,7 @@ def test_triton_ast_zero_narrowed_literals_and_all_ieee_tl_dot() -> None:
         "triton_v15_geometry_kernels.py",
         "triton_v15_ssa_kernels.py",
         "triton_v15_wave3_kernels.py",
+        "triton_v15_wave3c_fp32.py",
     )
     assert tuple(p.name for p in files) == expected_names
     narrowed: list[str] = []

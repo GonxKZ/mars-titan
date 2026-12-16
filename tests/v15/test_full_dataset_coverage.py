@@ -46,6 +46,7 @@ from mars_titan.v15.contracts.horizon_labels import (
     session_close_ts_ns,
     session_open_ts_ns,
 )
+from mars_titan.v15.contracts.paths import resolve_sublayer_root
 from mars_titan.v15.contracts.types import (
     PADDING_ASSET_UID,
     PRE_2024_EPOCH_DAY,
@@ -107,7 +108,7 @@ from mars_titan.v15.data_pipeline.quantmind_causal_v15 import (
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REPORT_PATH = REPO_ROOT / "reports" / "v15_full_dataset_1926_2026_audit.md"
-V14_ROOT = DEFAULT_STATE_ROOT / "dataset_v14_complete"
+V14_ROOT = resolve_sublayer_root("dataset_v14_complete")
 
 FORBIDDEN_MODE_B_STAT_KEYS: frozenset[str] = frozenset(
     {
@@ -3158,8 +3159,27 @@ def test_pass4a_fda_all_p0_p1_p2_surgical_closures(tmp_path: Path) -> None:
     assert (sl_amb, u_amb, amb_gap) == (None, None, True)
 
     # 6. P1-4: Real US ETF catalog classifies 4,341 ETFs incl. SPY & 0 ETF ch18 stock-macro leaks!
-    us_etfs = _load_us_etf_symbols(DEFAULT_STATE_ROOT)
-    assert "SPY" in us_etfs
+    syn_csv = (
+        tmp_path / "external_v13" / "us_delisted" / "raw" / "dolt_stocks" / "symbol_sealed.csv"
+    )
+    syn_csv.parent.mkdir(parents=True, exist_ok=True)
+    syn_csv.write_text(
+        "act_symbol,is_etf\nSPY,1\nQQQ,true\nAAPL,0\nBAD,\n",
+        encoding="utf-8",
+    )
+    syn_etfs = _load_us_etf_symbols(tmp_path)
+    assert syn_etfs == {"SPY", "QQQ"}
+    live_dolt_csv = (
+        DEFAULT_STATE_ROOT
+        / "external_v13"
+        / "us_delisted"
+        / "raw"
+        / "dolt_stocks"
+        / "symbol_sealed.csv"
+    )
+    if live_dolt_csv.is_file():
+        us_etfs = _load_us_etf_symbols(DEFAULT_STATE_ROOT)
+        assert "SPY" in us_etfs
     us_qm_a = _load_json("quantmind_antiflood_overlay_audit.json")["US"]
     etf_aud = us_qm_a["us_etf_catalog_audit"]
     assert etf_aud["n_etf_slots_classified"] == 4341

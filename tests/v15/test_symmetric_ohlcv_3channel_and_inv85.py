@@ -447,9 +447,9 @@ def test_n15000_full_universe_scaling_benchmark() -> None:
     """Verify O(N) streaming extractor runs cleanly at FULL N = 15,000 stocks without OOM."""
     n_sess = 5
     panel_big = _make_synth_ohlcv(n_sess, 15_000, seed=15000)
-    t0 = time.perf_counter()
+    t0 = time.process_time()
     res_big = sym.extract_symmetric_ohlcv_3channel_panel(**panel_big)
-    dt_ms = (time.perf_counter() - t0) * 1000.0 / float(n_sess)
+    dt_ms = (time.process_time() - t0) * 1000.0 / float(n_sess)
     assert res_big.channel_a.shape == (n_sess, 15_000, 15)
     assert res_big.channel_b.shape == (n_sess, 15_000, 12)
     assert res_big.channel_c.shape == (n_sess, 15_000, 5)

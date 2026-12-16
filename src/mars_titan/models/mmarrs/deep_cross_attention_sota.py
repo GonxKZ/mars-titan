@@ -4096,7 +4096,7 @@ def _attach_dca_f4(
                     step_stack = [anchor_x, prev_tool_msg, h - anchor_x - prev_tool_msg]
                 else:
                     step_stack = [anchor_x, h - anchor_x]
-                h_step_in = dca_mod.inter_step_grn(step_stack)
+                h_step_in = dca_mod.inter_step_grn(step_stack, tip_anchor=h)
                 if not isinstance(h_step_in, torch.Tensor):
                     raise RuntimeError("Invariant violation: h_step_in must be a Tensor")
             else:
@@ -4339,7 +4339,7 @@ def _attach_dca_f4(
                     readout_deltas.append(step_hiddens[s_i] - step_hiddens[s_i - 1])
                 readout_deltas.append(h_acc - step_hiddens[-2])
 
-        h_acc_routed = dca_mod.readout_grn(readout_deltas)
+        h_acc_routed = dca_mod.readout_grn(readout_deltas, tip_anchor=h_acc)
         if not isinstance(h_acc_routed, torch.Tensor):
             raise RuntimeError("Invariant violation: h_acc_routed must be a Tensor")
 

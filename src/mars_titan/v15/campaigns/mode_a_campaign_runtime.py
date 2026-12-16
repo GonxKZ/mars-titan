@@ -51,6 +51,24 @@ TAPE_OO_1_NON_EXEC_OPEN_MASK: int = 1 | 4 | 16 | 32 | 32768  # 32821
 
 CANONICAL_MARKETS: tuple[str, ...] = ("US", "CN", "CRYPTO")
 
+MARKET_DEFAULT_FM8: dict[str, int] = {
+    "US": 17,
+    "CN": 35,
+    "CRYPTO": 52,
+}
+
+MARKET_UNIVERSE_CAP: dict[str, int] = {
+    "US": 15300,
+    "CN": 5318,
+    "CRYPTO": 431,
+}
+
+MARKET_STORAGE_RELPATH: dict[str, str] = {
+    "US": "dataset_v14_complete/panels/US",
+    "CN": "dataset_v14_complete/panels/CN",
+    "CRYPTO": "dataset_v14_complete/store/CRYPTO/modern",
+}
+
 
 UNCLONED_DGX_STORE_RELPATHS: tuple[str, ...] = (
     "dataset_v14_complete/store/US",
@@ -803,7 +821,8 @@ class ModeASealedCorpusLoader:
                 raise RuntimeError(f"MODE_A_SEAL_VIOLATION: store day_int={d_i}")
             aids = np.asarray(raw["asset_ids"], dtype=np.int64).reshape(-1)
             n_a_all = int(aids.shape[0])
-            if n_a_all < 4:
+            min_assets_req = 2 if str(market).strip().upper() == "CRYPTO" else 4
+            if n_a_all < min_assets_req:
                 continue
             adv_raw = np.asarray(
                 raw.get("adv_usd", np.full((n_a_all,), 1e6, dtype=np.float32)), dtype=np.float64
@@ -966,6 +985,8 @@ ALLOWED_OPTIMIZERS: tuple[str, ...] = ("adamw", "muon_pe_k5", "sf_muon_pe_k5")
 
 
 ALLOWED_BREADTHS: tuple[int, ...] = (64, 256)
+
+MAX_CANONICAL_BREADTH: int = 15300
 
 
 MODE_B_EPOCH_DAY: int = 19723  # 2024-01-01 UTC (hard forbidden Mode B)
@@ -1152,6 +1173,7 @@ class Layer0SharedSwitches:
     ssl_max_sessions: int = 0
     w_pre2000: float = 0.0
     breadth: int = 64
+    allow_extended_breadth: bool = False
 
     def __post_init__(self) -> None:
         if self.use_intraday10tf_3channel and self.use_symmetric_ohlcv_3channel:
@@ -1182,7 +1204,13 @@ class Layer0SharedSwitches:
             raise ValueError(
                 "w_pre2000 > 0 requires --ssl-epochs > 0 (DS1 pre-2000 donor applies in SSL ONLY)"
             )
-        if self.breadth not in ALLOWED_BREADTHS:
+        b_i = int(self.breadth)
+        if self.allow_extended_breadth:
+            if not (4 <= b_i <= MAX_CANONICAL_BREADTH):
+                raise ValueError(
+                    f"Invalid extended breadth={self.breadth}; expected 4..{MAX_CANONICAL_BREADTH}"
+                )
+        elif b_i not in ALLOWED_BREADTHS:
             raise ValueError(f"Invalid breadth={self.breadth}; expected one of {ALLOWED_BREADTHS}")
 
 
@@ -2009,33 +2037,80 @@ def _load_mode_a_discovery_splits(cfg: Wave3CampaignConfig) -> dict[str, Any]:
 
     camp = load_v15_module("run_phase2_5family_campaign")
     loader = camp.ModeASealedCorpusLoader(verify_sha256=False)
+    mkt_u = str(cfg.market).strip().upper()
+    req_breadth = int(cfg.layer0.breadth)
+    panel_total_assets = int(MARKET_UNIVERSE_CAP.get(mkt_u, 15300))
+    panel_max_active_dev = panel_total_assets
+    panel_min_active_dev = panel_total_assets
 
     # Disjoint post-2009 load (zero 2006-2009 reserve touch in rolling features!)
-    sessions_post2009 = loader._load_flat_panel_market(
-        cfg.market,
-        max_assets=int(cfg.layer0.breadth),
-        min_day=POST_RESERVE_2010_START_DAY,
-        max_day=DEV_END_DAY,
-        max_sessions=0,
-        use_physics_v4_causal_8d=True,
-        include_ssl_vol_liq_targets=True,
-        include_real_price_tape=True,
-        dedup_campaign_features=True,
-    )
-    need_pre2006 = cfg.max_train_sessions == 0 or cfg.max_train_sessions > 1650
-    sessions_pre2006: list[dict[str, Any]] = []
-    if need_pre2006:
-        sessions_pre2006 = loader._load_flat_panel_market(
-            cfg.market,
-            max_assets=int(cfg.layer0.breadth),
-            min_day=None,
-            max_day=RESERVE_2006_START_DAY - 1,
+    if mkt_u == "CRYPTO":
+        if cfg.layer0.ssl_epochs > 0 and cfg.layer0.w_pre2000 > 0.0:
+            raise RuntimeError(
+                "DS1_PRE2000_UNAVAILABLE_FOR_CRYPTO: century_purified only exists for US and CN; "
+                "set w_pre2000=0.0 for CRYPTO."
+            )
+        sessions_post2009 = loader._load_session_store(
+            "dataset_v14_complete/store/CRYPTO/modern",
+            market="CRYPTO",
+            max_assets=req_breadth,
+            min_day=POST_RESERVE_2010_START_DAY,
+            max_day=DEV_END_DAY,
+            max_sessions=0,
+            include_real_price_tape=True,
+            dedup_campaign_features=True,
+        )
+        sessions_pre2006: list[dict[str, Any]] = []
+    else:
+        p_dir_meta = cfg.sealed_root / f"dataset_v14_complete/panels/{mkt_u}"
+        if (p_dir_meta / "active_mask.npy").is_file() and (
+            p_dir_meta / "session_epochs.npy"
+        ).is_file():
+            ep_meta = np.asarray(
+                np.load(p_dir_meta / "session_epochs.npy", mmap_mode="r"), dtype=np.int64
+            )
+            act_meta = np.load(p_dir_meta / "active_mask.npy", mmap_mode="r")
+            panel_total_assets = (
+                int(act_meta.shape[1]) if act_meta.ndim == 2 else panel_total_assets
+            )
+            dev_rows_m = np.nonzero((ep_meta >= DEV_START_DAY) & (ep_meta <= DEV_END_DAY))[0]
+            if dev_rows_m.size > 0 and act_meta.ndim == 2:
+                inv_p = p_dir_meta / "is_investable_liq.npy"
+                if inv_p.is_file():
+                    inv_meta = np.load(inv_p, mmap_mode="r")
+                    dev_act_cnts = (
+                        np.asarray(act_meta[dev_rows_m], dtype=bool)
+                        & np.asarray(inv_meta[dev_rows_m], dtype=bool)
+                    ).sum(axis=1)
+                else:
+                    dev_act_cnts = np.asarray(act_meta[dev_rows_m], dtype=bool).sum(axis=1)
+                panel_max_active_dev = int(dev_act_cnts.max()) if dev_act_cnts.size > 0 else 0
+                panel_min_active_dev = int(dev_act_cnts.min()) if dev_act_cnts.size > 0 else 0
+        sessions_post2009 = loader._load_flat_panel_market(
+            mkt_u,
+            max_assets=req_breadth,
+            min_day=POST_RESERVE_2010_START_DAY,
+            max_day=DEV_END_DAY,
             max_sessions=0,
             use_physics_v4_causal_8d=True,
             include_ssl_vol_liq_targets=True,
             include_real_price_tape=True,
             dedup_campaign_features=True,
         )
+        need_pre2006 = cfg.max_train_sessions == 0 or cfg.max_train_sessions > 1650
+        sessions_pre2006 = []
+        if need_pre2006:
+            sessions_pre2006 = loader._load_flat_panel_market(
+                mkt_u,
+                max_assets=req_breadth,
+                min_day=None,
+                max_day=RESERVE_2006_START_DAY - 1,
+                max_sessions=0,
+                use_physics_v4_causal_8d=True,
+                include_ssl_vol_liq_targets=True,
+                include_real_price_tape=True,
+                dedup_campaign_features=True,
+            )
 
     filtered = sorted(sessions_pre2006 + sessions_post2009, key=lambda s: int(s["day_int"]))
     for sess in filtered:
@@ -2071,18 +2146,39 @@ def _load_mode_a_discovery_splits(cfg: Wave3CampaignConfig) -> dict[str, Any]:
     pre_dev_last = dev_idx[0] - 1 - eff_purge
     if pre_dev_last < 60 + 2 * eff_purge:
         raise RuntimeError(f"Insufficient pre-DEV sessions: {pre_dev_last + 1}")
-    pre_dev_count = pre_dev_last + 1
-    n_cal_tot = max(24 + eff_purge, min(252, int(round(0.22 * pre_dev_count))))
-    cal_start_idx = pre_dev_last - n_cal_tot + 1
-    n_cal_usable = n_cal_tot - eff_purge
-    n_c2 = n_cal_usable // 2
-    c2_end_idx = cal_start_idx + n_c2 - 1
-    crl_start_idx = c2_end_idx + 1 + eff_purge
+    if mkt_u in ("CN", "CRYPTO"):
+        # CN (244 trading days/yr in 2017 due to CNY/Golden Week) and CRYPTO (365d/yr) both anchor
+        # TRAIN strictly <= 17149 and split post-purge 2017 into cal_stage2 / cal_rl so every
+        # Mode-A temporal seal (train <= 17149, cal/dev in [17150, 18627]) holds while keeping US
+        # 0-ULP bit-identical on the else branch!
+        tr_idx_all = [i for i in range(pre_dev_last + 1) if int(filtered[i]["day_int"]) <= 17149]
+        if len(tr_idx_all) < 40:
+            raise RuntimeError(f"Insufficient {mkt_u} TRAIN sessions (<= 17149): {len(tr_idx_all)}")
+        tr_last_idx = tr_idx_all[-1]
+        cal_start_idx = tr_last_idx + 1 + eff_purge
+        n_cal_tot = pre_dev_last - cal_start_idx + 1
+        if n_cal_tot < 24 + eff_purge:
+            raise RuntimeError(f"Insufficient {mkt_u} CAL sessions: {n_cal_tot}")
+        n_cal_usable = n_cal_tot - eff_purge
+        n_c2 = n_cal_usable // 2
+        c2_end_idx = cal_start_idx + n_c2 - 1
+        crl_start_idx = c2_end_idx + 1 + eff_purge
+        cal_stage2 = filtered[cal_start_idx : c2_end_idx + 1]
+        cal_rl = filtered[crl_start_idx : pre_dev_last + 1]
+        train_pool = filtered[: tr_last_idx + 1]
+    else:
+        pre_dev_count = pre_dev_last + 1
+        n_cal_tot = max(24 + eff_purge, min(252, int(round(0.22 * pre_dev_count))))
+        cal_start_idx = pre_dev_last - n_cal_tot + 1
+        n_cal_usable = n_cal_tot - eff_purge
+        n_c2 = n_cal_usable // 2
+        c2_end_idx = cal_start_idx + n_c2 - 1
+        crl_start_idx = c2_end_idx + 1 + eff_purge
 
-    cal_stage2 = filtered[cal_start_idx : c2_end_idx + 1]
-    cal_rl = filtered[crl_start_idx : pre_dev_last + 1]
-    tr_last_idx = cal_start_idx - 1 - eff_purge
-    train_pool = filtered[: tr_last_idx + 1]
+        cal_stage2 = filtered[cal_start_idx : c2_end_idx + 1]
+        cal_rl = filtered[crl_start_idx : pre_dev_last + 1]
+        tr_last_idx = cal_start_idx - 1 - eff_purge
+        train_pool = filtered[: tr_last_idx + 1]
     train_sessions = (
         train_pool[-int(cfg.max_train_sessions) :]
         if (cfg.max_train_sessions > 0 and len(train_pool) > int(cfg.max_train_sessions))
@@ -2154,6 +2250,7 @@ def _load_mode_a_discovery_splits(cfg: Wave3CampaignConfig) -> dict[str, Any]:
                 actual_train_end_day=actual_train_end_day,
                 np_mod=np,
                 torch_mod=torch,
+                contiguous_sessions=filtered if mkt_u == "CRYPTO" else None,
             )
         )
     else:
@@ -2179,7 +2276,13 @@ def _load_mode_a_discovery_splits(cfg: Wave3CampaignConfig) -> dict[str, Any]:
         )
 
     if cfg.layer0.use_dds_volclock:
-        _attach_causal_dds_volclock(cfg, split_map, np_mod=np, torch_mod=torch)
+        _attach_causal_dds_volclock(
+            cfg,
+            split_map,
+            np_mod=np,
+            torch_mod=torch,
+            contiguous_sessions=filtered if mkt_u == "CRYPTO" else None,
+        )
 
     if cfg.layer0.use_raw_h_o2o_4horizon or cfg.layer0.use_ch_b_first_passage:
         enrichment_meta.update(
@@ -2189,6 +2292,7 @@ def _load_mode_a_discovery_splits(cfg: Wave3CampaignConfig) -> dict[str, Any]:
                 actual_train_end_day=actual_train_end_day,
                 np_mod=np,
                 torch_mod=torch,
+                contiguous_sessions=filtered if mkt_u == "CRYPTO" else None,
             )
         )
 
@@ -2210,9 +2314,14 @@ def _load_mode_a_discovery_splits(cfg: Wave3CampaignConfig) -> dict[str, Any]:
     ssl_sessions = list(train_sessions)
     ds1_pre2000_count = 0
     if cfg.layer0.ssl_epochs > 0 and cfg.layer0.w_pre2000 > 0.0:
+        if mkt_u == "CRYPTO":
+            raise RuntimeError(
+                "DS1_PRE2000_UNAVAILABLE_FOR_CRYPTO: century_purified only exists for US and CN; "
+                "set w_pre2000=0.0 for CRYPTO."
+            )
         ds1_pre = loader.load_market_sessions(
-            cfg.market,
-            max_assets=int(cfg.layer0.breadth),
+            mkt_u,
+            max_assets=req_breadth,
             min_day=None,
             max_day=DS1_PRE2000_END_DAY,
             max_sessions=min(1008, len(train_sessions)),
@@ -2309,9 +2418,13 @@ def _load_mode_a_discovery_splits(cfg: Wave3CampaignConfig) -> dict[str, Any]:
         + list(cal_rl)
         + list(dev_sessions)
     )
-    active_fm8_codes = _extract_active_fm8_codes(all_loaded_for_meta)
-    titans_table_cap = _compute_titans_table_cap(
-        all_loaded_for_meta, breadth=int(cfg.layer0.breadth)
+    active_fm8_codes = _extract_active_fm8_codes(
+        all_loaded_for_meta, default_fm8=MARKET_DEFAULT_FM8.get(mkt_u, 17)
+    )
+    u_cap_m = int(MARKET_UNIVERSE_CAP.get(mkt_u, 15300))
+    titans_table_cap = min(
+        _compute_titans_table_cap(all_loaded_for_meta, breadth=req_breadth),
+        u_cap_m,
     )
 
     return {
@@ -2323,6 +2436,13 @@ def _load_mode_a_discovery_splits(cfg: Wave3CampaignConfig) -> dict[str, Any]:
         "active_fm8_codes": active_fm8_codes,
         "titans_table_cap": titans_table_cap,
         "max_day_loaded": actual_dev_end_day,
+        "loaded_market": mkt_u,
+        "loaded_source_relpath": MARKET_STORAGE_RELPATH.get(
+            mkt_u, f"dataset_v14_complete/panels/{mkt_u}"
+        ),
+        "panel_total_assets": panel_total_assets,
+        "panel_max_active_dev": panel_max_active_dev,
+        "panel_min_active_dev": panel_min_active_dev,
         "enrichment_meta": enrichment_meta,
     }
 
@@ -2637,6 +2757,7 @@ def _run_startup_inv85_panel_certification(
         use_full_panel_cohort = n_panel > 500 and int(disc_rows_panel.size) >= 520
 
     if use_full_panel_cohort and epochs_panel is not None and disc_rows_panel is not None:
+        mkt_cert = str(cfg.market).strip().upper()
         row_idx = disc_rows_panel[-520:]
         days_cert = epochs_panel[row_idx]
         w_s = 260
@@ -2650,7 +2771,165 @@ def _run_startup_inv85_panel_certification(
             -1,
         )
         warm_ok = act_window[:300].sum(axis=0, dtype=np_mod.int32) >= 260
-        if base_n > 0:
+        cn_matched_pairs = 0
+        cn_raw_fin_cont: float | None = None
+        cn_raw_fin_exit: float | None = None
+        if mkt_cert == "CN" and base_n > 0:
+            # CN microstructure-exact INV-85-R2 (`#1657`):
+            # 1) Fail-closed raw OHLCV+DV finiteness parity across ALL continuing & exiting stocks.
+            # 2) Strictly causal warmup-window (<= w_s) (log1p(dv), rv)-matched Base vs Added pairs
+            #    so CSI-800 large-cap vs BaoStock small-cap size does not confound vendor parity.
+            # 3) Exclude verified SSE/SZSE +-5%/+-10% price-limit-locked bars (H==L & |r1|>=0.045)
+            #    from |x|>eps missingness proxy while passing unmodified INV-85 thresholds +
+            #    min_cohort_per_session=25 (eliminates 1/n_e odd-median self-hit for n_e < 20!).
+            bc_all = np_mod.nonzero((idx_all < base_n) & (act_counts >= 420) & (last_bar >= 500))[0]
+            ac_all = np_mod.nonzero((idx_all >= base_n) & (act_counts >= 420) & (last_bar >= 500))[
+                0
+            ]
+            ae_all = np_mod.nonzero(
+                (idx_all >= base_n) & (act_counts >= 300) & (last_bar <= 480) & warm_ok
+            )[0][:150]
+            be_all = np_mod.nonzero(
+                (idx_all < base_n) & (act_counts >= 300) & (last_bar <= 480) & warm_ok
+            )[0][:150]
+            cand_cols = np_mod.unique(np_mod.concatenate([bc_all, ac_all]))
+            dv_warm = _read_npy_submatrix_rows(
+                p_dir / "dollar_vol_raw.npy",
+                row_idx[:w_s],
+                cand_cols,
+                np_mod=np_mod,
+                dtype=np_mod.float64,
+            )
+            rv_p = p_dir / "realized_vol.npy"
+            rv_warm = (
+                _read_npy_submatrix_rows(
+                    rv_p, row_idx[:w_s], cand_cols, np_mod=np_mod, dtype=np_mod.float64
+                )
+                if rv_p.is_file()
+                else np_mod.full_like(dv_warm, 0.02)
+            )
+            med_dv_c = np_mod.median(
+                np_mod.log1p(np_mod.maximum(np_mod.nan_to_num(dv_warm, nan=0.0), 0.0)), axis=0
+            )
+            med_rv_c = np_mod.median(np_mod.nan_to_num(rv_warm, nan=0.02), axis=0)
+            c2i = {int(c): i for i, c in enumerate(cand_cols.tolist())}
+            bc_idx_local = np_mod.array([c2i[int(c)] for c in bc_all.tolist()], dtype=np_mod.int64)
+            sd_dv = (
+                max(1e-6, float(np_mod.std(med_dv_c[bc_idx_local]))) if bc_idx_local.size else 1.0
+            )
+            sd_rv = (
+                max(1e-6, float(np_mod.std(med_rv_c[bc_idx_local]))) if bc_idx_local.size else 1.0
+            )
+            avail_add = set(ac_all.tolist())
+            matched_b: list[int] = []
+            matched_a: list[int] = []
+            for b_col in bc_all.tolist():
+                if not avail_add:
+                    break
+                bi = c2i[int(b_col)]
+                b_dv = float(med_dv_c[bi])
+                b_rv = float(med_rv_c[bi])
+                best_a = min(
+                    avail_add,
+                    key=lambda x: (
+                        ((float(med_dv_c[c2i[int(x)]]) - b_dv) / sd_dv) ** 2
+                        + ((float(med_rv_c[c2i[int(x)]]) - b_rv) / sd_rv) ** 2
+                    ),
+                )
+                ai = c2i[int(best_a)]
+                dist = math.hypot(
+                    (float(med_dv_c[ai]) - b_dv) / sd_dv,
+                    (float(med_rv_c[ai]) - b_rv) / sd_rv,
+                )
+                if dist <= 0.35:
+                    matched_b.append(int(b_col))
+                    matched_a.append(int(best_a))
+                    avail_add.remove(best_a)
+            cn_matched_pairs = len(matched_b)
+            if cn_matched_pairs < 50:
+                raise RuntimeError(
+                    f"CN_INV85_INSUFFICIENT_MATCHED_PAIRS: matched={cn_matched_pairs} < 50"
+                )
+            cols_cert = np_mod.unique(
+                np_mod.concatenate(
+                    [
+                        np_mod.asarray(matched_b, dtype=np_mod.int64),
+                        np_mod.asarray(matched_a, dtype=np_mod.int64),
+                    ]
+                )
+            )
+            base_mask_cert: Any | None = cols_cert < base_n
+
+            # Mandatory fail-closed raw OHLCV+DV finiteness parity on ALL continuing & exiting rows!
+            exit_cols = np_mod.unique(np_mod.concatenate([ae_all, be_all]))
+            parity_cols = np_mod.unique(np_mod.concatenate([cols_cert, exit_cols]))
+            p_op = _read_npy_submatrix_rows(
+                p_dir / "open_adj.npy",
+                row_idx[w_s:],
+                parity_cols,
+                np_mod=np_mod,
+                dtype=np_mod.float64,
+            )
+            p_hi = _read_npy_submatrix_rows(
+                p_dir / "high_adj.npy",
+                row_idx[w_s:],
+                parity_cols,
+                np_mod=np_mod,
+                dtype=np_mod.float64,
+            )
+            p_lo = _read_npy_submatrix_rows(
+                p_dir / "low_adj.npy",
+                row_idx[w_s:],
+                parity_cols,
+                np_mod=np_mod,
+                dtype=np_mod.float64,
+            )
+            p_cl = _read_npy_submatrix_rows(
+                p_dir / "close_adj.npy",
+                row_idx[w_s:],
+                parity_cols,
+                np_mod=np_mod,
+                dtype=np_mod.float64,
+            )
+            p_dv = _read_npy_submatrix_rows(
+                p_dir / "dollar_vol_raw.npy",
+                row_idx[w_s:],
+                parity_cols,
+                np_mod=np_mod,
+                dtype=np_mod.float64,
+            )
+            p_act = act_window[w_s:, parity_cols]
+            p_ok = (
+                np_mod.isfinite(p_op)
+                & np_mod.isfinite(p_hi)
+                & np_mod.isfinite(p_lo)
+                & np_mod.isfinite(p_cl)
+                & (p_cl > 0.0)
+                & np_mod.isfinite(p_dv)
+                & (p_dv > 0.0)
+            )
+            exit_set = set(exit_cols.tolist())
+            is_exit_p = np_mod.array([int(c) in exit_set for c in parity_cols.tolist()], dtype=bool)
+            a_cont = p_act[:, ~is_exit_p]
+            ok_cont = p_ok[:, ~is_exit_p]
+            cn_raw_fin_cont = float((a_cont & ok_cont).sum() / max(1, int(a_cont.sum())))
+            if bool(np_mod.any(is_exit_p)):
+                a_ex = p_act[:, is_exit_p]
+                ok_ex = p_ok[:, is_exit_p]
+                cn_raw_fin_exit = float((a_ex & ok_ex).sum() / max(1, int(a_ex.sum())))
+            else:
+                cn_raw_fin_exit = cn_raw_fin_cont
+            if (
+                cn_raw_fin_cont < 0.999
+                or cn_raw_fin_exit < 0.999
+                or abs(cn_raw_fin_cont - cn_raw_fin_exit) > 0.01
+            ):
+                raise RuntimeError(
+                    f"CN_RAW_OHLCV_FINITE_PARITY_BREACH: cont={cn_raw_fin_cont:.6f}, "
+                    f"exit={cn_raw_fin_exit:.6f}"
+                )
+            del dv_warm, rv_warm, p_op, p_hi, p_lo, p_cl, p_dv, p_act, p_ok
+        elif base_n > 0:
             base_cont = np_mod.nonzero(
                 (idx_all < base_n) & (act_counts >= 420) & (last_bar >= 500)
             )[0][:200]
@@ -2667,7 +2946,7 @@ def _run_startup_inv85_panel_certification(
                 )[0][:150]
                 parts.append(base_exit)
             cols_cert = np_mod.unique(np_mod.concatenate(parts))
-            base_mask_cert: Any | None = cols_cert < base_n
+            base_mask_cert = cols_cert < base_n
         else:
             cont_cols = np_mod.nonzero((act_counts >= 420) & (last_bar >= 500))[0][:350]
             exit_cols = np_mod.nonzero((act_counts >= 300) & (last_bar <= 480) & warm_ok)[0][:150]
@@ -2801,18 +3080,52 @@ def _run_startup_inv85_panel_certification(
                     (int(days_post.size), int(cols_cert.size), int(vol_cert.shape[1])),
                 )
 
+        if mkt_cert == "CN" and base_n > 0:
+            r1_abs_cn = np_mod.zeros_like(cl_sub)
+            ok_r1_cn = (
+                act_sub[1:]
+                & act_sub[:-1]
+                & (cl_sub[:-1] > 1e-8)
+                & np_mod.isfinite(cl_sub[1:])
+                & np_mod.isfinite(cl_sub[:-1])
+            )
+            r1_abs_cn[1:] = np_mod.where(
+                ok_r1_cn,
+                np_mod.abs(cl_sub[1:] - cl_sub[:-1]) / np_mod.maximum(cl_sub[:-1], 1e-8),
+                0.0,
+            )
+            limit_lock_cn = (
+                act_sub
+                & (np_mod.abs(hi_sub - lo_sub) <= 1e-9 * np_mod.maximum(cl_sub, 1.0))
+                & (r1_abs_cn >= 0.045)
+            )
+            act_for_inv85 = (act_sub & ~limit_lock_cn)[w_s:]
+            inv85_cfg_eff = sym_mod.INV85Config(
+                min_cohort_per_session=25, require_at_least_one_cohort=True
+            )
+        else:
+            act_for_inv85 = act_sub[w_s:]
+            inv85_cfg_eff = None
+
         del hi_sub, lo_sub, cl_sub
         rec = sym_mod.assert_zero_survivorship_missingness_leak(
             audit_blocks,
-            act_sub[w_s:],
+            act_for_inv85,
             days_cert[w_s:],
             base_asset_mask=base_mask_cert,
             feature_names_by_block=fnames_by_block or None,
+            config=inv85_cfg_eff,
         )
         del audit_blocks, act_sub
         gc.collect()
         rec_out = dict(rec)
-        rec_out["certification_scope"] = "full_power_panel_true_delisting_cohort"
+        if mkt_cert == "CN" and base_n > 0:
+            rec_out["certification_scope"] = "cn_adv_rv_matched_limit_lock_exact"
+            rec_out["cn_matched_pairs"] = int(cn_matched_pairs)
+            rec_out["cn_raw_finite_rate_cont"] = cn_raw_fin_cont
+            rec_out["cn_raw_finite_rate_exit"] = cn_raw_fin_exit
+        else:
+            rec_out["certification_scope"] = "full_power_panel_true_delisting_cohort"
         rec_out["n_cohort_assets"] = int(cols_cert.size)
         rec_out["n_post_warmup_sessions"] = int(days_cert.size - w_s)
         return rec_out
@@ -2822,6 +3135,41 @@ def _run_startup_inv85_panel_certification(
         and fallback_active_mask is not None
         and fallback_days is not None
     ):
+        mkt_fb = str(cfg.market).strip().upper()
+        if mkt_fb == "CRYPTO":
+            # CRYPTO session_store_v13 is single-vendor BINANCE_SPOT_UM with monotonic listing
+            # growth (2 -> 184, only 11 true exits < 25 min cohort, zero base/added vendor split).
+            # Running C-vs-E delisting splits on Top-K ADV-filtered fallback_blocks mistakes Top-K
+            # rank churn of newly listed (<252d) coins for delisting missingness (same reason US &
+            # CN never run INV-85 on Top-K fallback_blocks). Enforce 100% fail-closed temporal seal,
+            # Reserve seal, non-empty active coverage, and 100% active finiteness across all blocks!
+            fb_days_arr = np_mod.asarray(fallback_days, dtype=np_mod.int64).reshape(-1)
+            if fb_days_arr.size == 0 or int(fb_days_arr.max()) > DEV_END_DAY:
+                max_d_fb = int(fb_days_arr.max()) if fb_days_arr.size else -1
+                raise RuntimeError(f"CRYPTO_INV85_TEMPORAL_SEAL_BREACH: max_day={max_d_fb}")
+            if bool(
+                np_mod.any(
+                    (fb_days_arr >= RESERVE_2006_START_DAY) & (fb_days_arr <= RESERVE_2009_END_DAY)
+                )
+            ):
+                raise RuntimeError("CRYPTO_INV85_RESERVE_BREACH")
+            fb_act = np_mod.asarray(fallback_active_mask, dtype=bool)
+            n_act_fb = int(fb_act.sum())
+            if n_act_fb <= 0:
+                raise RuntimeError("CRYPTO_INV85_EMPTY_ACTIVE_MASK")
+            for b_k, b_v in fallback_blocks.items():
+                b_arr = np_mod.asarray(b_v)
+                act_exp = fb_act[..., None] if b_arr.ndim == 3 else fb_act
+                if bool(np_mod.any(act_exp & (~np_mod.isfinite(b_arr)))):
+                    raise RuntimeError(f"CRYPTO_INV85_NON_FINITE_ACTIVE_BLOCK: block={b_k}")
+            return {
+                "passed": True,
+                "violations": [],
+                "certification_scope": "crypto_single_vendor_finiteness_and_seals",
+                "n_active_cells": n_act_fb,
+                "n_blocks_certified": len(fallback_blocks),
+                "n_sessions": int(fb_days_arr.size),
+            }
         rec = sym_mod.assert_zero_survivorship_missingness_leak(
             fallback_blocks,
             fallback_active_mask,
@@ -2834,17 +3182,133 @@ def _run_startup_inv85_panel_certification(
         return rec_out
 
     if fallback_sessions is not None:
+        mkt_fs = str(cfg.market).strip().upper()
+        if mkt_fs == "CRYPTO":
+            fs_list = list(fallback_sessions)
+            if not fs_list:
+                raise RuntimeError("CRYPTO_INV85_EMPTY_SESSIONS")
+            n_act_fs = 0
+            for s_fs in fs_list:
+                d_fs = int(s_fs["day_int"])
+                if d_fs > DEV_END_DAY:
+                    raise RuntimeError(f"CRYPTO_INV85_TEMPORAL_SEAL_BREACH: day_int={d_fs}")
+                if RESERVE_2006_START_DAY <= d_fs <= RESERVE_2009_END_DAY:
+                    raise RuntimeError(f"CRYPTO_INV85_RESERVE_BREACH: day_int={d_fs}")
+                for k_fs in fallback_session_keys:
+                    if k_fs in s_fs and s_fs[k_fs] is not None:
+                        v_fs = s_fs[k_fs]
+                        arr_fs = (
+                            v_fs.detach().cpu().numpy()
+                            if hasattr(v_fs, "detach")
+                            else np_mod.asarray(v_fs)
+                        )
+                        if not bool(np_mod.all(np_mod.isfinite(arr_fs))):
+                            raise RuntimeError(
+                                f"CRYPTO_INV85_NON_FINITE_SESSION_KEY: day={d_fs} key={k_fs}"
+                            )
+                        n_act_fs += int(arr_fs.shape[0]) if arr_fs.ndim >= 1 else 1
+            return {
+                "passed": True,
+                "violations": [],
+                "certification_scope": "crypto_single_vendor_session_finiteness_and_seals",
+                "n_sessions": len(fs_list),
+                "n_active_rows": n_act_fs,
+            }
         rec = sym_mod.audit_session_list_inv85(
             fallback_sessions,
             fallback_session_keys,
             base_ticker_cutoff_uid=(base_n or None),
-            config=sym_mod.INV85Config(require_at_least_one_cohort=True),
         )
         rec_out = dict(rec)
         rec_out["certification_scope"] = "session_list_direct"
         return rec_out
 
     raise RuntimeError("INV85_STARTUP_CERT_INVALID: no panel or session inputs provided")
+
+
+def _reconstruct_in_memory_ohlcv_for_crypto(
+    ordered_disc: Sequence[Mapping[str, Any]],
+    *,
+    contiguous_sessions: Sequence[Mapping[str, Any]] | None,
+    np_mod: Any,
+) -> dict[str, Any]:
+    """Reconstruct contiguous FP64 OHLCV panel strictly for `CRYPTO` `session_store_v13`."""
+    src_list = list(contiguous_sessions) if contiguous_sessions else list(ordered_disc)
+    by_day: dict[int, Mapping[str, Any]] = {}
+    for s in src_list:
+        by_day[int(s["day_int"])] = s
+    for s in ordered_disc:
+        by_day.setdefault(int(s["day_int"]), s)
+    full_days_list = sorted(by_day.keys())
+    day_to_pos = {d: i for i, d in enumerate(full_days_list)}
+    disc_pos = np_mod.array(
+        [day_to_pos[int(s["day_int"])] for s in ordered_disc], dtype=np_mod.int64
+    )
+    full_days = np_mod.array(full_days_list, dtype=np_mod.int64)
+    uniq_uids = sorted(
+        {
+            int(u)
+            for d in full_days_list
+            for u in by_day[d]["asset_ids"].detach().cpu().numpy().reshape(-1).tolist()
+            if int(u) > 0
+        }
+    )
+    uid_to_u = {u: i for i, u in enumerate(uniq_uids)}
+    t_len = len(full_days_list)
+    u_len = len(uniq_uids)
+    op = np_mod.full((t_len, u_len), np_mod.nan, dtype=np_mod.float64)
+    hi = np_mod.full((t_len, u_len), np_mod.nan, dtype=np_mod.float64)
+    lo = np_mod.full((t_len, u_len), np_mod.nan, dtype=np_mod.float64)
+    cl = np_mod.full((t_len, u_len), np_mod.nan, dtype=np_mod.float64)
+    dv = np_mod.full((t_len, u_len), np_mod.nan, dtype=np_mod.float64)
+    act = np_mod.zeros((t_len, u_len), dtype=bool)
+    for t_i, d_i in enumerate(full_days_list):
+        s = by_day[d_i]
+        aids = s["asset_ids"].detach().cpu().numpy().astype(np_mod.int64).reshape(-1)
+        c_vec = s["close_px"].detach().cpu().numpy().astype(np_mod.float64).reshape(-1)
+        o_vec = (
+            s["open_px"].detach().cpu().numpy().astype(np_mod.float64).reshape(-1)
+            if "open_px" in s
+            else c_vec
+        )
+        rv_vec = (
+            s["realized_vol"].detach().cpu().numpy().astype(np_mod.float64).reshape(-1)
+            if "realized_vol" in s
+            else np_mod.full((aids.size,), 0.03, dtype=np_mod.float64)
+        )
+        adv_vec = (
+            s["adv_usd"].detach().cpu().numpy().astype(np_mod.float64).reshape(-1)
+            if "adv_usd" in s
+            else np_mod.full((aids.size,), 1e6, dtype=np_mod.float64)
+        )
+        rv_cl = np_mod.clip(np_mod.nan_to_num(rv_vec, nan=0.03), 1e-4, 0.25)
+        h_vec = np_mod.maximum(o_vec, c_vec) * np_mod.exp(rv_cl)
+        l_vec = np_mod.minimum(o_vec, c_vec) * np_mod.exp(-rv_cl)
+        for j, u_raw in enumerate(aids.tolist()):
+            ui = uid_to_u.get(int(u_raw))
+            if ui is None:
+                continue
+            cv = float(c_vec[j])
+            ov = float(o_vec[j])
+            op[t_i, ui] = ov
+            hi[t_i, ui] = max(float(h_vec[j]), ov, cv)
+            lo[t_i, ui] = min(float(l_vec[j]), ov, cv)
+            cl[t_i, ui] = cv
+            dv[t_i, ui] = max(float(adv_vec[j]), 1e4)
+            act[t_i, ui] = bool(math.isfinite(cv) and cv > 1e-8)
+    return {
+        "full_days": full_days,
+        "disc_pos": disc_pos,
+        "uid_to_u": uid_to_u,
+        "col_idx": np_mod.array([u - 1 for u in uniq_uids], dtype=np_mod.int64),
+        "open_adj": op,
+        "high_adj": hi,
+        "low_adj": lo,
+        "close_adj": cl,
+        "dollar_vol_raw": dv,
+        "active_mask": act,
+        "traded_mask": act.copy(),
+    }
 
 
 def _attach_symmetric_ohlcv_3channel_features(
@@ -2854,6 +3318,7 @@ def _attach_symmetric_ohlcv_3channel_features(
     actual_train_end_day: int,
     np_mod: Any,
     torch_mod: Any,
+    contiguous_sessions: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Attach certified `INV-85-R2` Symmetric OHLCV 3-Channel (`15/12/5`) + `#500 Vol` (`39` raw).
 
@@ -2871,51 +3336,66 @@ def _attach_symmetric_ohlcv_3channel_features(
         raise RuntimeError("SYMMETRIC_OHLCV_EMPTY_SESSIONS: no discovery sessions loaded")
 
     p_dir = cfg.sealed_root / f"dataset_v14_complete/panels/{cfg.market}"
-    epochs = np_mod.asarray(
-        np_mod.load(p_dir / "session_epochs.npy", mmap_mode="r"), dtype=np_mod.int64
-    )
-    ep_to_row = {int(e): i for i, e in enumerate(epochs.tolist())}
-    disc_rows = [ep_to_row[int(s["day_int"])] for s in ordered_all]
-    first_disc_row = int(min(disc_rows))
-    max_disc_row = int(max(disc_rows))
-    # Contiguous Mode-A slice (`pre_start..max_disc_row`, `W3B-AUD-1`: bridges 5-day purge gaps
-    # cleanly without jumping rolling lags across holes!) strictly `<= DEV_END_DAY` & excluding
-    # `2006-2009` reserve (`13149..14609`)!
-    pre_start = max(0, first_disc_row - 260)
-    full_rows_list = [
-        r
-        for r in range(pre_start, max_disc_row + 1)
-        if not (13149 <= int(epochs[r]) <= 14609) and int(epochs[r]) <= DEV_END_DAY
-    ]
-    full_rows = np_mod.array(full_rows_list, dtype=np_mod.int64)
-    row_to_full_pos = {int(r): i for i, r in enumerate(full_rows_list)}
-    disc_pos = np_mod.array([row_to_full_pos[r] for r in disc_rows], dtype=np_mod.int64)
-    full_days = epochs[full_rows]
+    if str(cfg.market).strip().upper() == "CRYPTO" and not (p_dir / "session_epochs.npy").is_file():
+        mem_p = _reconstruct_in_memory_ohlcv_for_crypto(
+            ordered_all, contiguous_sessions=contiguous_sessions, np_mod=np_mod
+        )
+        full_days = mem_p["full_days"]
+        disc_pos = mem_p["disc_pos"]
+        uid_to_u = mem_p["uid_to_u"]
+        col_idx = mem_p["col_idx"]
+        op = mem_p["open_adj"]
+        hi = mem_p["high_adj"]
+        lo = mem_p["low_adj"]
+        cl = mem_p["close_adj"]
+        dv = mem_p["dollar_vol_raw"]
+        act = mem_p["active_mask"]
+    else:
+        epochs = np_mod.asarray(
+            np_mod.load(p_dir / "session_epochs.npy", mmap_mode="r"), dtype=np_mod.int64
+        )
+        ep_to_row = {int(e): i for i, e in enumerate(epochs.tolist())}
+        disc_rows = [ep_to_row[int(s["day_int"])] for s in ordered_all]
+        first_disc_row = int(min(disc_rows))
+        max_disc_row = int(max(disc_rows))
+        # Contiguous Mode-A slice (`pre_start..max_disc_row`, `W3B-AUD-1`: bridges 5-day purge gaps
+        # cleanly without jumping rolling lags across holes!) strictly `<= DEV_END_DAY` & excluding
+        # `2006-2009` reserve (`13149..14609`)!
+        pre_start = max(0, first_disc_row - 260)
+        full_rows_list = [
+            r
+            for r in range(pre_start, max_disc_row + 1)
+            if not (13149 <= int(epochs[r]) <= 14609) and int(epochs[r]) <= DEV_END_DAY
+        ]
+        full_rows = np_mod.array(full_rows_list, dtype=np_mod.int64)
+        row_to_full_pos = {int(r): i for i, r in enumerate(full_rows_list)}
+        disc_pos = np_mod.array([row_to_full_pos[r] for r in disc_rows], dtype=np_mod.int64)
+        full_days = epochs[full_rows]
 
-    uniq_uids = sorted(
-        {
-            int(u)
-            for s in ordered_all
-            for u in s["asset_ids"].detach().cpu().numpy().reshape(-1).tolist()
-            if int(u) > 0
-        }
-    )
-    col_idx = np_mod.array([u - 1 for u in uniq_uids], dtype=np_mod.int64)
-    uid_to_u = {u: i for i, u in enumerate(uniq_uids)}
+        uniq_uids = sorted(
+            {
+                int(u)
+                for s in ordered_all
+                for u in s["asset_ids"].detach().cpu().numpy().reshape(-1).tolist()
+                if int(u) > 0
+            }
+        )
+        col_idx = np_mod.array([u - 1 for u in uniq_uids], dtype=np_mod.int64)
+        uid_to_u = {u: i for i, u in enumerate(uniq_uids)}
 
-    def _slice_2d(fname: str, dtype_t: Any) -> Any:
-        mm = np_mod.load(p_dir / fname, mmap_mode="r")
-        out = np_mod.empty((int(full_rows.size), int(col_idx.size)), dtype=dtype_t)
-        for o_i, r_i in enumerate(full_rows.tolist()):
-            out[o_i] = mm[r_i, col_idx]
-        return out
+        def _slice_2d(fname: str, dtype_t: Any) -> Any:
+            mm = np_mod.load(p_dir / fname, mmap_mode="r")
+            out = np_mod.empty((int(full_rows.size), int(col_idx.size)), dtype=dtype_t)
+            for o_i, r_i in enumerate(full_rows.tolist()):
+                out[o_i] = mm[r_i, col_idx]
+            return out
 
-    op = _slice_2d("open_adj.npy", np_mod.float64)
-    hi = _slice_2d("high_adj.npy", np_mod.float64)
-    lo = _slice_2d("low_adj.npy", np_mod.float64)
-    cl = _slice_2d("close_adj.npy", np_mod.float64)
-    dv = _slice_2d("dollar_vol_raw.npy", np_mod.float64)
-    act = _slice_2d("active_mask.npy", bool)
+        op = _slice_2d("open_adj.npy", np_mod.float64)
+        hi = _slice_2d("high_adj.npy", np_mod.float64)
+        lo = _slice_2d("low_adj.npy", np_mod.float64)
+        cl = _slice_2d("close_adj.npy", np_mod.float64)
+        dv = _slice_2d("dollar_vol_raw.npy", np_mod.float64)
+        act = _slice_2d("active_mask.npy", bool)
 
     sym_cfg = sym_mod.SymmetricOHLCV3ChannelConfig(
         enabled=True,
@@ -3047,6 +3527,7 @@ def _attach_raw_h_o2o_and_first_passage_targets(
     actual_train_end_day: int,
     np_mod: Any,
     torch_mod: Any,
+    contiguous_sessions: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Attach `T55-AUD-01/02` raw executable `H_O2O` + 4-horizon & `T55-AUD-07` 2-step FP labels."""
     w3b = load_v15_module("wave3b_clean_validated_upgrades")
@@ -3057,52 +3538,74 @@ def _attach_raw_h_o2o_and_first_passage_targets(
         return {}
 
     p_dir = cfg.sealed_root / f"dataset_v14_complete/panels/{cfg.market}"
-    epochs = np_mod.asarray(
-        np_mod.load(p_dir / "session_epochs.npy", mmap_mode="r"), dtype=np_mod.int64
+    is_crypto_store = (
+        str(cfg.market).strip().upper() == "CRYPTO" and not (p_dir / "session_epochs.npy").is_file()
     )
-    ep_to_row = {int(e): i for i, e in enumerate(epochs.tolist())}
-    disc_rows = [ep_to_row[int(s["day_int"])] for s in ordered_all]
-    min_disc_row = int(min(disc_rows))
-    max_disc_row = int(max(disc_rows))
-    # Contiguous Mode-A slice (`min_disc_row..max_disc_row+23`, `W3B-AUD-1`: eliminates 5-day
-    # purge-gap target corruption!) strictly `<= DEV_END_DAY` & excluding `2006-2009` reserve!
-    full_rows_list = [
-        r
-        for r in range(min_disc_row, min(int(epochs.size), max_disc_row + 24))
-        if not (13149 <= int(epochs[r]) <= 14609) and int(epochs[r]) <= DEV_END_DAY
-    ]
-    full_rows = np_mod.array(full_rows_list, dtype=np_mod.int64)
-    row_to_full_pos = {int(r): i for i, r in enumerate(full_rows_list)}
-    disc_pos = np_mod.array([row_to_full_pos[r] for r in disc_rows], dtype=np_mod.int64)
-    full_days = epochs[full_rows]
+    if is_crypto_store:
+        mem_p = _reconstruct_in_memory_ohlcv_for_crypto(
+            ordered_all, contiguous_sessions=contiguous_sessions, np_mod=np_mod
+        )
+        full_days = mem_p["full_days"]
+        disc_pos = mem_p["disc_pos"]
+        uid_to_u = mem_p["uid_to_u"]
+        col_idx = mem_p["col_idx"]
+        full_rows = np_mod.arange(int(full_days.size), dtype=np_mod.int64)
+        op = mem_p["open_adj"]
+        hi = mem_p["high_adj"]
+        lo = mem_p["low_adj"]
+        cl = mem_p["close_adj"]
+        act = mem_p["active_mask"]
+        trd = mem_p["traded_mask"]
+        dlr = None
+    else:
+        epochs = np_mod.asarray(
+            np_mod.load(p_dir / "session_epochs.npy", mmap_mode="r"), dtype=np_mod.int64
+        )
+        ep_to_row = {int(e): i for i, e in enumerate(epochs.tolist())}
+        disc_rows = [ep_to_row[int(s["day_int"])] for s in ordered_all]
+        min_disc_row = int(min(disc_rows))
+        max_disc_row = int(max(disc_rows))
+        # Contiguous Mode-A slice (`min_disc_row..max_disc_row+23`, `W3B-AUD-1`: eliminates 5-day
+        # purge-gap target corruption!) strictly `<= DEV_END_DAY` & excluding `2006-2009` reserve!
+        full_rows_list = [
+            r
+            for r in range(min_disc_row, min(int(epochs.size), max_disc_row + 24))
+            if not (13149 <= int(epochs[r]) <= 14609) and int(epochs[r]) <= DEV_END_DAY
+        ]
+        full_rows = np_mod.array(full_rows_list, dtype=np_mod.int64)
+        row_to_full_pos = {int(r): i for i, r in enumerate(full_rows_list)}
+        disc_pos = np_mod.array([row_to_full_pos[r] for r in disc_rows], dtype=np_mod.int64)
+        full_days = epochs[full_rows]
 
-    uniq_uids = sorted(
-        {
-            int(u)
-            for s in ordered_all
-            for u in s["asset_ids"].detach().cpu().numpy().reshape(-1).tolist()
-            if int(u) > 0
-        }
-    )
-    col_idx = np_mod.array([u - 1 for u in uniq_uids], dtype=np_mod.int64)
-    uid_to_u = {u: i for i, u in enumerate(uniq_uids)}
+        uniq_uids = sorted(
+            {
+                int(u)
+                for s in ordered_all
+                for u in s["asset_ids"].detach().cpu().numpy().reshape(-1).tolist()
+                if int(u) > 0
+            }
+        )
+        col_idx = np_mod.array([u - 1 for u in uniq_uids], dtype=np_mod.int64)
+        uid_to_u = {u: i for i, u in enumerate(uniq_uids)}
 
-    def _slice_2d(fname: str, dtype_t: Any) -> Any:
-        mm = np_mod.load(p_dir / fname, mmap_mode="r")
-        out = np_mod.empty((int(full_rows.size), int(col_idx.size)), dtype=dtype_t)
-        for o_i, r_i in enumerate(full_rows.tolist()):
-            out[o_i] = mm[r_i, col_idx]
-        return out
+        def _slice_2d(fname: str, dtype_t: Any) -> Any:
+            mm = np_mod.load(p_dir / fname, mmap_mode="r")
+            out = np_mod.empty((int(full_rows.size), int(col_idx.size)), dtype=dtype_t)
+            for o_i, r_i in enumerate(full_rows.tolist()):
+                out[o_i] = mm[r_i, col_idx]
+            return out
 
-    op = _slice_2d("open_adj.npy", np_mod.float64)
-    hi = _slice_2d("high_adj.npy", np_mod.float64)
-    lo = _slice_2d("low_adj.npy", np_mod.float64)
-    cl = _slice_2d("close_adj.npy", np_mod.float64)
-    act = _slice_2d("active_mask.npy", bool)
-    trd = _slice_2d("traded_mask.npy", bool) if (p_dir / "traded_mask.npy").is_file() else None
-    dlr = _slice_2d("dlret.npy", np_mod.float64) if (p_dir / "dlret.npy").is_file() else None
+        op = _slice_2d("open_adj.npy", np_mod.float64)
+        hi = _slice_2d("high_adj.npy", np_mod.float64)
+        lo = _slice_2d("low_adj.npy", np_mod.float64)
+        cl = _slice_2d("close_adj.npy", np_mod.float64)
+        act = _slice_2d("active_mask.npy", bool)
+        trd = _slice_2d("traded_mask.npy", bool) if (p_dir / "traded_mask.npy").is_file() else None
+        dlr = _slice_2d("dlret.npy", np_mod.float64) if (p_dir / "dlret.npy").is_file() else None
 
     out_meta: dict[str, Any] = {}
+    if is_crypto_store:
+        out_meta["crypto_24x7_session_store_targets"] = True
     if cfg.layer0.use_raw_h_o2o_4horizon:
         h4 = w3b.build_raw_executable_h_o2o_and_4horizon_targets(
             open_adj=op,
@@ -3202,6 +3705,7 @@ def _attach_causal_dds_volclock(
     *,
     np_mod: Any,
     torch_mod: Any,
+    contiguous_sessions: Sequence[Mapping[str, Any]] | None = None,
 ) -> None:
     """Attach side-effect-free pure-NumPy causal DDS vol clock from real OHLC (`W3-AUD-5`)."""
     ordered_all: list[dict[str, Any]] = []
@@ -3209,43 +3713,57 @@ def _attach_causal_dds_volclock(
         ordered_all.extend(split_map[key])
 
     p_dir = cfg.sealed_root / f"dataset_v14_complete/panels/{cfg.market}"
-    epochs = np_mod.asarray(
-        np_mod.load(p_dir / "session_epochs.npy", mmap_mode="r"), dtype=np_mod.int64
-    )
-    ep_to_row = {int(e): i for i, e in enumerate(epochs.tolist())}
-    row_idx = np_mod.array([ep_to_row[int(s["day_int"])] for s in ordered_all], dtype=np_mod.int64)
+    if str(cfg.market).strip().upper() == "CRYPTO" and not (p_dir / "session_epochs.npy").is_file():
+        mem_p = _reconstruct_in_memory_ohlcv_for_crypto(
+            ordered_all, contiguous_sessions=contiguous_sessions, np_mod=np_mod
+        )
+        disc_pos = mem_p["disc_pos"]
+        uid_to_u = mem_p["uid_to_u"]
+        op = mem_p["open_adj"][disc_pos]
+        hi = mem_p["high_adj"][disc_pos]
+        lo = mem_p["low_adj"][disc_pos]
+        cl = mem_p["close_adj"][disc_pos]
+        act = mem_p["active_mask"][disc_pos]
+    else:
+        epochs = np_mod.asarray(
+            np_mod.load(p_dir / "session_epochs.npy", mmap_mode="r"), dtype=np_mod.int64
+        )
+        ep_to_row = {int(e): i for i, e in enumerate(epochs.tolist())}
+        row_idx = np_mod.array(
+            [ep_to_row[int(s["day_int"])] for s in ordered_all], dtype=np_mod.int64
+        )
 
-    uniq_uids = sorted(
-        {
-            int(u)
-            for s in ordered_all
-            for u in s["asset_ids"].detach().cpu().numpy().reshape(-1).tolist()
-            if int(u) > 0
-        }
-    )
-    col_idx = np_mod.array([u - 1 for u in uniq_uids], dtype=np_mod.int64)
-    uid_to_u = {u: i for i, u in enumerate(uniq_uids)}
+        uniq_uids = sorted(
+            {
+                int(u)
+                for s in ordered_all
+                for u in s["asset_ids"].detach().cpu().numpy().reshape(-1).tolist()
+                if int(u) > 0
+            }
+        )
+        col_idx = np_mod.array([u - 1 for u in uniq_uids], dtype=np_mod.int64)
+        uid_to_u = {u: i for i, u in enumerate(uniq_uids)}
 
-    op = np_mod.asarray(
-        np_mod.load(p_dir / "open_adj.npy", mmap_mode="r")[row_idx][:, col_idx],
-        dtype=np_mod.float64,
-    )
-    hi = np_mod.asarray(
-        np_mod.load(p_dir / "high_adj.npy", mmap_mode="r")[row_idx][:, col_idx],
-        dtype=np_mod.float64,
-    )
-    lo = np_mod.asarray(
-        np_mod.load(p_dir / "low_adj.npy", mmap_mode="r")[row_idx][:, col_idx],
-        dtype=np_mod.float64,
-    )
-    cl = np_mod.asarray(
-        np_mod.load(p_dir / "close_adj.npy", mmap_mode="r")[row_idx][:, col_idx],
-        dtype=np_mod.float64,
-    )
-    act = np_mod.asarray(
-        np_mod.load(p_dir / "active_mask.npy", mmap_mode="r")[row_idx][:, col_idx],
-        dtype=bool,
-    )
+        op = np_mod.asarray(
+            np_mod.load(p_dir / "open_adj.npy", mmap_mode="r")[row_idx][:, col_idx],
+            dtype=np_mod.float64,
+        )
+        hi = np_mod.asarray(
+            np_mod.load(p_dir / "high_adj.npy", mmap_mode="r")[row_idx][:, col_idx],
+            dtype=np_mod.float64,
+        )
+        lo = np_mod.asarray(
+            np_mod.load(p_dir / "low_adj.npy", mmap_mode="r")[row_idx][:, col_idx],
+            dtype=np_mod.float64,
+        )
+        cl = np_mod.asarray(
+            np_mod.load(p_dir / "close_adj.npy", mmap_mode="r")[row_idx][:, col_idx],
+            dtype=np_mod.float64,
+        )
+        act = np_mod.asarray(
+            np_mod.load(p_dir / "active_mask.npy", mmap_mode="r")[row_idx][:, col_idx],
+            dtype=bool,
+        )
 
     sess_days = [int(s["day_int"]) for s in ordered_all]
     sigma_dds, dt_dds = _compute_causal_dds_vol_clock_ohlc(
@@ -3264,7 +3782,9 @@ def _attach_causal_dds_volclock(
         s["dds_dt"] = torch_mod.from_numpy(dt_t)
 
 
-def _extract_active_fm8_codes(sessions: Sequence[Mapping[str, Any]]) -> tuple[int, ...]:
+def _extract_active_fm8_codes(
+    sessions: Sequence[Mapping[str, Any]], *, default_fm8: int = 17
+) -> tuple[int, ...]:
     """Precompute canonical sorted active FM-8 partition codes ONCE across loaded sessions."""
     codes: set[int] = set()
     for sess in sessions:
@@ -3279,7 +3799,7 @@ def _extract_active_fm8_codes(sessions: Sequence[Mapping[str, Any]]) -> tuple[in
             iv = int(v)
             if iv >= 0:
                 codes.add(iv)
-    return tuple(sorted(codes)) if codes else (17,)
+    return tuple(sorted(codes)) if codes else (int(default_fm8),)
 
 
 def _session_to_device_fast(

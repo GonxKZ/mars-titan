@@ -48,7 +48,7 @@ Architectural & Astra-Max Hard Invariants:
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from dataclasses import replace as dataclass_replace
 from enum import Enum
@@ -3287,6 +3287,36 @@ class _FP64SafeRMSNormFn(torch.autograd.Function):
             grad_w = gw64.to(device=ctx.w_device, dtype=ctx.w_dtype)
 
         return grad_x, grad_w, None
+
+
+def _cpu_tail_free_unary(fn: Callable[[Tensor], Tensor], x: Tensor) -> Tensor:
+    """Apply elementwise `fn` with 0-ULP CPU AVX-512 tail invariance (0 CUDA cost)."""
+    if x.device.type != "cpu":
+        return fn(x)
+    n = int(x.numel())
+    if n == 0:
+        return fn(x)
+    flat = x.reshape(-1)
+    rem = n & 31
+    if rem != 0:
+        flat = F.pad(flat, (0, 32 - rem))
+    return fn(flat)[:n].reshape_as(x)
+
+
+def _cpu_tail_free_linear(layer: nn.Linear, x: Tensor) -> Tensor:
+    """Apply `nn.Linear` with 0-ULP CPU BLAS M-tail invariance (0 CUDA cost)."""
+    if x.device.type != "cpu" or x.ndim < 2:
+        return layer(x)
+    in_dim = int(x.shape[-1])
+    if in_dim <= 0 or x.numel() == 0:
+        return layer(x)
+    lead = int(x.numel()) // in_dim
+    rem = lead & 15
+    if rem == 0:
+        return layer(x)
+    x_2d = x.reshape(lead, in_dim)
+    y_pad = layer(F.pad(x_2d, (0, 0, 0, 16 - rem)))
+    return y_pad[:lead].reshape(*x.shape[:-1], int(y_pad.shape[-1]))
 
 
 def fp64_safe_rmsnorm(
@@ -7050,7 +7080,10 @@ class _OrthogonalSpecialistFFN(nn.Module):
         )
 
     def forward(self, x_norm: Tensor) -> Tensor:
-        return self.w_down(F.silu(self.w_up(x_norm)))
+        return _cpu_tail_free_linear(
+            self.w_down,
+            _cpu_tail_free_unary(F.silu, _cpu_tail_free_linear(self.w_up, x_norm)),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -7465,17 +7498,19 @@ class V15IntraFamilyCoupling(nn.Module):
         g_norm = fp64_safe_rmsnorm(g_64, self.trunk_gbdt_norm_w).to(dtype=param_dtype)
 
         fused_in = torch.cat([h_norm, e_norm, u_norm, g_norm], dim=-1)
-        val = F.silu(self.trunk_val_proj(fused_in))
-        gate = torch.sigmoid(self.trunk_gate_proj(fused_in))
+        val = _cpu_tail_free_unary(F.silu, _cpu_tail_free_linear(self.trunk_val_proj, fused_in))
+        gate = _cpu_tail_free_unary(
+            torch.sigmoid, _cpu_tail_free_linear(self.trunk_gate_proj, fused_in)
+        )
         feat = val * gate
 
         # Point-wise FM-8 partition conditioning (0.000e+00 cross-market bleed!)
         if p_codes is not None:
             p_emb = self.trunk_partition_embed(p_codes).to(dtype=param_dtype)
-            feat = feat * (1.0 + 0.25 * torch.tanh(p_emb))
+            feat = feat * (1.0 + 0.25 * _cpu_tail_free_unary(torch.tanh, p_emb))
 
         feat_norm = fp64_safe_rmsnorm(feat, self.trunk_out_norm_w).to(dtype=param_dtype)
-        delta = self.trunk_w_out(feat_norm).to(dtype=orig_dtype)
+        delta = _cpu_tail_free_linear(self.trunk_w_out, feat_norm).to(dtype=orig_dtype)
         return self._apply_residual(h, delta)
 
     # -----------------------------------------------------------------------
@@ -7892,15 +7927,19 @@ class V15IntraFamilyCoupling(nn.Module):
 
         h_norm = fp64_safe_rmsnorm(h, self.jepa_h_norm_w).to(dtype=param_dtype)
         p_norm = fp64_safe_rmsnorm(p_safe64, self.jepa_p_norm_w).to(dtype=param_dtype)
-        fused = F.silu(self.jepa_fuse_proj(torch.cat([h_norm, p_norm], dim=-1)))
-        film = torch.sigmoid(self.jepa_film_gate(p_norm))
+        fused = _cpu_tail_free_unary(
+            F.silu, _cpu_tail_free_linear(self.jepa_fuse_proj, torch.cat([h_norm, p_norm], dim=-1))
+        )
+        film = _cpu_tail_free_unary(
+            torch.sigmoid, _cpu_tail_free_linear(self.jepa_film_gate, p_norm)
+        )
         # F-10 fix: apply fresh_scale AFTER fp64_safe_rmsnorm so RMSNorm invariance never erases
         # STALE_PIT (0.5) attenuation back to ~1.0!
         feat = fused * film
         feat_norm = (
             fp64_safe_rmsnorm(feat, self.jepa_out_norm_w).to(dtype=param_dtype) * fresh_scale
         )
-        delta = self.jepa_w_out(feat_norm).to(dtype=orig_dtype)
+        delta = _cpu_tail_free_linear(self.jepa_w_out, feat_norm).to(dtype=orig_dtype)
 
         # Exact zero delta on ERA_ABSENT entries
         delta = torch.where(active_mask.unsqueeze(-1), delta, torch.zeros_like(delta))
@@ -8523,7 +8562,9 @@ class V15IntraFamilyCoupling(nn.Module):
         h_norm = fp64_safe_rmsnorm(h, self.moe_in_norm_w, require_finite=eff_fin).to(
             dtype=param_dtype
         )
-        raw_logits_64 = self.router_regime_hidden(h_norm).to(dtype=torch.float64)
+        raw_logits_64 = _cpu_tail_free_linear(self.router_regime_hidden, h_norm).to(
+            dtype=torch.float64
+        )
         if macro_state is not None:
             m_64 = self._align_optional_stream_fp64(
                 macro_state,
@@ -8536,7 +8577,9 @@ class V15IntraFamilyCoupling(nn.Module):
             m_norm = fp64_safe_rmsnorm(m_64, self.moe_macro_norm_w, require_finite=eff_fin).to(
                 dtype=param_dtype
             )
-            raw_logits_64 = raw_logits_64 + self.router_regime_macro(m_norm).to(dtype=torch.float64)
+            raw_logits_64 = raw_logits_64 + _cpu_tail_free_linear(
+                self.router_regime_macro, m_norm
+            ).to(dtype=torch.float64)
 
         # 2) FM-8 partition historical causal bias & load target (strictly < token as_of_ts_ns)
         hist_load_targets = torch.full(
@@ -8559,7 +8602,7 @@ class V15IntraFamilyCoupling(nn.Module):
         #    - Unbiased softcap & temperature-scaled logits -> full_probs_64 & entropy
         #    - Strictly prior hist_bias applied ONLY to Top-K selection!
         cap = float(cfg.moe_router_softcap)
-        logits_cap = cap * torch.tanh(raw_logits_64 / cap)
+        logits_cap = cap * _cpu_tail_free_unary(torch.tanh, raw_logits_64 / cap)
         scaled = logits_cap / float(cfg.moe_router_temperature)
         full_probs_64 = torch.softmax(scaled, dim=-1)
 
@@ -8592,7 +8635,7 @@ class V15IntraFamilyCoupling(nn.Module):
         mix_norm = fp64_safe_rmsnorm(mix_64, self.moe_out_norm_w, require_finite=eff_fin).to(
             dtype=param_dtype
         )
-        h_delta = self.moe_w_out(mix_norm).to(dtype=orig_dtype)
+        h_delta = _cpu_tail_free_linear(self.moe_w_out, mix_norm).to(dtype=orig_dtype)
         h_out = self._apply_residual(h, h_delta)
 
         # 5) Couple external model router_logits via live Single-Zero W_out=0 bridge!
@@ -8820,7 +8863,9 @@ class V15IntraFamilyCoupling(nn.Module):
             if bool((gm_mask & ~torch.isfinite(gm_safe64)).any().item()):
                 raise ValueError("NON-FINITE values in active graph_messages entries")
             gm_norm = fp64_safe_rmsnorm(gm_safe64, self.gn_graph_norm_w).to(dtype=param_dtype)
-            comb_signal = comb_signal + F.silu(self.gn_graph_proj(gm_norm))
+            comb_signal = comb_signal + _cpu_tail_free_unary(
+                F.silu, _cpu_tail_free_linear(self.gn_graph_proj, gm_norm)
+            )
 
         if narrative_surprise is not None:
             _assert_ieee_float_tensor(
@@ -8837,7 +8882,9 @@ class V15IntraFamilyCoupling(nn.Module):
             if bool((ns_mask & ~torch.isfinite(ns_safe64)).any().item()):
                 raise ValueError("NON-FINITE values in active narrative_surprise entries")
             ns_norm = fp64_safe_rmsnorm(ns_safe64, self.gn_narr_norm_w).to(dtype=param_dtype)
-            comb_signal = comb_signal + F.silu(self.gn_narr_proj(ns_norm))
+            comb_signal = comb_signal + _cpu_tail_free_unary(
+                F.silu, _cpu_tail_free_linear(self.gn_narr_proj, ns_norm)
+            )
 
         h_norm = fp64_safe_rmsnorm(h, self.gn_h_norm_w).to(dtype=param_dtype)
 
@@ -8856,7 +8903,7 @@ class V15IntraFamilyCoupling(nn.Module):
                 * scale
             )
             cap = float(self.config.attn_softcap)
-            scores_64 = cap * torch.tanh(scores_64 / cap)
+            scores_64 = cap * _cpu_tail_free_unary(torch.tanh, scores_64 / cap)
             pm_h = pair_mask.unsqueeze(-3).expand(*prefix[:-1], n_heads, seq_len, seq_len)
             attn_w = _safe_masked_softmax_fp64(scores_64, pm_h, dim=-1)
             ctx_64 = torch.matmul(attn_w, v.to(dtype=torch.float64))
@@ -8869,11 +8916,14 @@ class V15IntraFamilyCoupling(nn.Module):
         else:
             q = self.gn_w_q(h_norm)
             v = self.gn_w_v(comb_signal)
-            ctx = v * torch.sigmoid(q)
+            ctx = v * _cpu_tail_free_unary(torch.sigmoid, q)
 
-        gate = torch.sigmoid(self.gn_gate_proj(torch.cat([h_norm, ctx], dim=-1)))
+        gate = _cpu_tail_free_unary(
+            torch.sigmoid,
+            _cpu_tail_free_linear(self.gn_gate_proj, torch.cat([h_norm, ctx], dim=-1)),
+        )
         gated_norm = fp64_safe_rmsnorm(gate * ctx, self.gn_out_norm_w).to(dtype=param_dtype)
-        delta = self.gn_w_out(gated_norm).to(dtype=orig_dtype)
+        delta = _cpu_tail_free_linear(self.gn_w_out, gated_norm).to(dtype=orig_dtype)
         delta = torch.where(query_valid.unsqueeze(-1), delta, torch.zeros_like(delta))
         return self._apply_residual(h, delta)
 
@@ -9008,7 +9058,9 @@ class V15IntraFamilyCoupling(nn.Module):
         tau_k = 1e-3
         r_dro = 0.25
         mag = torch.hypot(mu, torch.full_like(mu, eps_k))
-        shrunk = torch.tanh(mu / 1e-2) * _overflow_safe_softplus_tau_fp64(mag - r_dro * iqr, tau_k)
+        shrunk = _cpu_tail_free_unary(torch.tanh, mu / 1e-2) * _overflow_safe_softplus_tau_fp64(
+            mag - r_dro * iqr, tau_k
+        )
         srm_pos = _overflow_safe_softplus_tau_fp64(srm, tau_k)
         # Overflow-free, untaken-branch-free Fractional Kelly in positive-wealth domain (P0-B6-9):
         # 1) Select ONE active f_cap BEFORE dividing (zero untaken f_raw/f_cap_neg^2 DivBackward0!)
@@ -9076,19 +9128,19 @@ class V15IntraFamilyCoupling(nn.Module):
         f_bound = torch.where(
             is_sat,
             sat_sign * f_cap,
-            f_cap * torch.tanh(ratio_unsat.clamp(-40.0, 40.0)),
+            f_cap * _cpu_tail_free_unary(torch.tanh, ratio_unsat.clamp(-40.0, 40.0)),
         )
         kelly = f_bound * confidence
 
         ruin_logit = torch.log((p_ruin + 1e-6) / (1.0 - p_ruin + 1e-6))
         feats = torch.stack(
             [
-                torch.tanh(kelly),
-                torch.tanh(srm),
-                torch.tanh(mu),
+                _cpu_tail_free_unary(torch.tanh, kelly),
+                _cpu_tail_free_unary(torch.tanh, srm),
+                _cpu_tail_free_unary(torch.tanh, mu),
                 skew * 0.1,
-                torch.tanh(tail_spread),
-                torch.tanh(ruin_logit * 0.25),
+                _cpu_tail_free_unary(torch.tanh, tail_spread),
+                _cpu_tail_free_unary(torch.tanh, ruin_logit * 0.25),
             ],
             dim=-1,
         )
@@ -10012,9 +10064,12 @@ class V15IntraFamilyCoupling(nn.Module):
         h_norm = fp64_safe_rmsnorm(h_safe64, self.decision_h_norm_w, require_finite=eff_fin).to(
             dtype=param_dtype
         )
-        h_hid = F.silu(self.decision_score_mlp(h_norm))
+        h_hid = _cpu_tail_free_unary(F.silu, _cpu_tail_free_linear(self.decision_score_mlp, h_norm))
         h_score_delta = (
-            self.decision_score_w_out(h_hid).squeeze(-1).to(dtype=torch.float64) * conf_64
+            _cpu_tail_free_linear(self.decision_score_w_out, h_hid)
+            .squeeze(-1)
+            .to(dtype=torch.float64)
+            * conf_64
         )
         scores_64 = scores_64 + torch.where(
             tradable, h_score_delta, torch.zeros_like(h_score_delta)
@@ -10037,8 +10092,16 @@ class V15IntraFamilyCoupling(nn.Module):
                 expm1_log_clamp=eff_expm1_clamp,
                 require_finite=eff_fin,
             )
-            q_hid = F.silu(self.decision_q19_mlp(q_feats_64.to(dtype=param_dtype)))
-            q_delta = self.decision_q19_w_out(q_hid).squeeze(-1).to(dtype=torch.float64) * conf_64
+            q_hid = _cpu_tail_free_unary(
+                F.silu,
+                _cpu_tail_free_linear(self.decision_q19_mlp, q_feats_64.to(dtype=param_dtype)),
+            )
+            q_delta = (
+                _cpu_tail_free_linear(self.decision_q19_w_out, q_hid)
+                .squeeze(-1)
+                .to(dtype=torch.float64)
+                * conf_64
+            )
             scores_64 = scores_64 + torch.where(tradable, q_delta, torch.zeros_like(q_delta))
             srm_out = srm_64.to(dtype=orig_dtype)
             kelly_out = kelly_64.to(dtype=orig_dtype)
@@ -10061,9 +10124,14 @@ class V15IntraFamilyCoupling(nn.Module):
             adv_norm = fp64_safe_rmsnorm(
                 adv_safe64, self.decision_adv_norm_w, require_finite=eff_fin
             ).to(dtype=param_dtype)
-            adv_hid = F.silu(self.decision_adv_mlp(adv_norm))
+            adv_hid = _cpu_tail_free_unary(
+                F.silu, _cpu_tail_free_linear(self.decision_adv_mlp, adv_norm)
+            )
             adv_delta = (
-                self.decision_adv_w_out(adv_hid).squeeze(-1).to(dtype=torch.float64) * conf_64
+                _cpu_tail_free_linear(self.decision_adv_w_out, adv_hid)
+                .squeeze(-1)
+                .to(dtype=torch.float64)
+                * conf_64
             )
             adv_delta = torch.where(tradable, adv_delta, torch.zeros_like(adv_delta))
             eta_eff = eta_eff * torch.exp(adv_delta.clamp(-2.0, 2.0))

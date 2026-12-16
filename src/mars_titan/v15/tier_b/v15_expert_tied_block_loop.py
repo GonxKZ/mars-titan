@@ -180,7 +180,8 @@ class _FM8IsolatedLandmarkCrossAttn(nn.Module):
     def _proj(self) -> _SharedAttnProjBank:
         if self._shared_proj_ref:
             return self._shared_proj_ref[0]
-        assert self._own_proj is not None
+        if self._own_proj is None:
+            raise RuntimeError("Invariant violation: _own_proj is None without shared_proj_bank")
         return self._own_proj
 
     def _run_bucket_fp64(self, x_sub: Tensor) -> tuple[Tensor, Tensor]:
@@ -767,8 +768,10 @@ class ExpertTiedBlockLoopOrgan(nn.Module):
         for p_idx, pass_units in enumerate(self.control_units):
             for l_idx, ctrl in enumerate(pass_units):
                 bank = self.routed_banks[l_idx]
-                assert isinstance(ctrl, _PerPassControlUnit)
-                assert isinstance(bank, _SharedRoutedExpertBank)
+                if not isinstance(ctrl, _PerPassControlUnit):
+                    raise TypeError(f"Expected _PerPassControlUnit, got {type(ctrl).__name__}")
+                if not isinstance(bank, _SharedRoutedExpertBank):
+                    raise TypeError(f"Expected _SharedRoutedExpertBank, got {type(bank).__name__}")
 
                 # Re-anchor original cross-sectional features on extra passes (0 dead DDP params!)
                 if p_idx > 0 and l_idx == 0 and self.pass_input_anchor_gates is not None:

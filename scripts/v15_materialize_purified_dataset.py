@@ -61,6 +61,10 @@ _SRC_ROOT = _REPO_ROOT / "src"
 if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
+from mars_titan.v15.contracts.paths import (  # noqa: E402
+    resolve_sealed_dataset_root,
+    resolve_state_root,
+)
 from mars_titan.v15.contracts.types import (  # noqa: E402
     INT64_MIN,
     SEAL_CUTOFF_TS_NS,
@@ -73,11 +77,11 @@ from mars_titan.v15.tier_b.all_sources_signal_purifier import (  # noqa: E402
 )
 
 SCHEMA_VERSION = "v15.purified_sealed.1.0"
-DEFAULT_BASE_DIR = Path("/home/gpic/.local/state/mars-titan")
+DEFAULT_BASE_DIR = resolve_state_root()
 DEFAULT_V14_DIR = DEFAULT_BASE_DIR / "dataset_v14_complete"
 DEFAULT_CLEAN_DIR = DEFAULT_BASE_DIR / "v15_clean_data_layer"
 DEFAULT_HD_DIR = DEFAULT_BASE_DIR / "v15_high_density_sources"
-DEFAULT_OUTPUT_DIR = DEFAULT_BASE_DIR / "dataset_v15_purified_sealed"
+DEFAULT_OUTPUT_DIR = resolve_sealed_dataset_root()
 
 HARD_DISK_BUDGET_BYTES = 12 * 1024 * 1024 * 1024  # 12 GiB hard ceiling
 MIN_FREE_DISK_BYTES = 135 * 1024 * 1024 * 1024  # keep >= 135 GiB free on /

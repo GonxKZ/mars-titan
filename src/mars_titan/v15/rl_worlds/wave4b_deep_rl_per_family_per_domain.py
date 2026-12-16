@@ -1515,7 +1515,9 @@ class Wave4BExecutionSpec:
             "dollar_neutral": self.dollar_neutral,
             "long_only": self.long_only,
         }
-        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True, allow_nan=False).encode()
+        ).hexdigest()
 
 
 def _effective_ow2_lambdas_q32(spec: Wave4BExecutionSpec) -> tuple[int, int]:

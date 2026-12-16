@@ -6331,18 +6331,43 @@ def _parquet_max_iso_date(pq_path: Path, date_col: str = "date") -> str:
                     if max_s is None or ds > max_s:
                         max_s = ds
         else:
-            if pa.types.is_timestamp(ft) and ft.tz is not None:
-                nn = pc.cast(nn, pa.timestamp(ft.unit, tz="UTC"))
-            b_max = pc.max(nn).as_py()
-            if b_max is not None:
-                ds = (
-                    b_max.date().isoformat()
-                    if isinstance(b_max, dt.datetime)
-                    else b_max.isoformat()
-                )
-                _ = iso_date_to_epoch_day(ds)
-                if max_s is None or ds > max_s:
-                    max_s = ds
+            arr_t = nn.type
+            if pa.types.is_timestamp(arr_t):
+                ticks_per_day = {
+                    "s": 86_400,
+                    "ms": 86_400_000,
+                    "us": 86_400_000_000,
+                    "ns": 86_400_000_000_000,
+                }[arr_t.unit]
+                raw_max = pc.max(nn.cast(pa.int64())).as_py()
+                if raw_max is not None:
+                    epoch_day = int(raw_max) // ticks_per_day
+                    ds = (dt.date(1970, 1, 1) + dt.timedelta(days=epoch_day)).isoformat()
+                    _ = iso_date_to_epoch_day(ds)
+                    if max_s is None or ds > max_s:
+                        max_s = ds
+            elif pa.types.is_date32(arr_t):
+                raw_max = pc.max(nn.cast(pa.int32())).as_py()
+                if raw_max is not None:
+                    ds = (dt.date(1970, 1, 1) + dt.timedelta(days=int(raw_max))).isoformat()
+                    _ = iso_date_to_epoch_day(ds)
+                    if max_s is None or ds > max_s:
+                        max_s = ds
+            elif pa.types.is_date64(arr_t):
+                raw_max = pc.max(nn.cast(pa.int64())).as_py()
+                if raw_max is not None:
+                    epoch_day = int(raw_max) // 86_400_000
+                    ds = (dt.date(1970, 1, 1) + dt.timedelta(days=epoch_day)).isoformat()
+                    _ = iso_date_to_epoch_day(ds)
+                    if max_s is None or ds > max_s:
+                        max_s = ds
+            else:
+                b_max = pc.max(nn).as_py()
+                if b_max is not None:
+                    ds = b_max.isoformat()
+                    _ = iso_date_to_epoch_day(ds)
+                    if max_s is None or ds > max_s:
+                        max_s = ds
     if max_s is None:
         raise ValueError(f"All-null date column {date_col!r} in warmup archive: {pq_path}")
     return max_s

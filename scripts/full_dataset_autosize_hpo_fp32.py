@@ -2738,6 +2738,7 @@ def _eval_candidate_val_only(
             "completedp_depth_alpha": float(completedp_depth_alpha),
             "enable_10tf_fusion": bool(eff_10tf),
             "enable_obsessive_quant_toolkit": bool(eff_obs),
+            "val_only_eval": True,
         }
         sig = inspect.signature(tc.run_super_champion_trial)
         accepts_var_kw = any(

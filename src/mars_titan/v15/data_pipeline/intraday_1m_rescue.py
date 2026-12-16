@@ -77,6 +77,10 @@ from mars_titan.v15.contracts.asset_uid import (
     build_equity_asset_descriptor,
     discover_binance_um_perp_only_symbols,
 )
+from mars_titan.v15.contracts.paths import (
+    resolve_state_root,
+    resolve_sublayer_root,
+)
 from mars_titan.v15.contracts.types import (
     EARLIEST_VALID_TS_NS,
     ERA_ABSENT,
@@ -197,13 +201,13 @@ _HALF_PI: float = 0.5 * math.pi  # (E[|Z|])^-2 = pi/2 for Bipower Variation
 _PK_INV_DENOM: float = 1.0 / (4.0 * math.log(2.0))
 _GK_COEFF: float = 2.0 * math.log(2.0) - 1.0
 
-DEFAULT_STATE_ROOT: Path = Path(
-    os.environ.get("MARS_TITAN_STATE_ROOT", str(Path.home() / ".local" / "state" / "mars-titan"))
-)
+DEFAULT_STATE_ROOT: Path = Path(os.environ.get("MARS_TITAN_STATE_ROOT", str(resolve_state_root())))
 DEFAULT_WORKSPACE_ROOT: Path = Path(
     os.environ.get("MARS_TITAN_WORKSPACE_ROOT", str(Path.home() / "TITANS-IA"))
 )
-DEFAULT_RESCUE_OUT_ROOT: Path = DEFAULT_STATE_ROOT / "v15_clean_data_layer" / "intraday_1m_rescued"
+DEFAULT_RESCUE_OUT_ROOT: Path = (
+    resolve_sublayer_root("v15_clean_data_layer") / "intraday_1m_rescued"
+)
 
 # Hard disk-protection invariants (live DGX campaign shares /)
 HARD_MAX_WRITTEN_BYTES: int = 450 * 1024 * 1024  # strict < 450 MiB ceiling
@@ -1053,8 +1057,7 @@ def filter_mode_a_boundary_bars(
 # ---------------------------------------------------------------------------
 
 DEFAULT_MASTER_UID_MAP_PATH: Path = (
-    DEFAULT_STATE_ROOT
-    / "v15_clean_data_layer"
+    resolve_sublayer_root("v15_clean_data_layer")
     / "full_dataset_overlays"
     / "asset_uid_master_map.parquet"
 )
@@ -7096,6 +7099,20 @@ class V15Intraday1mPretrainFeeder:
         """
         _ = batch_rows  # kept for signature backwards compatibility
         asset_dir = self.mode_dir / "per_asset_session_rescued"
+        if not asset_dir.is_dir():
+            if (
+                self.rescued_root.name == "intraday_1m_rescued"
+                and len(self.rescued_root.parents) >= 2
+                and self.rescued_root.parent.name == "v15_clean_data_layer"
+            ):
+                sealed_extra_dir = (
+                    self.rescued_root.parents[1]
+                    / "intraday_1m_extra"
+                    / self.mode_dir.name
+                    / "per_asset_session_rescued"
+                )
+                if sealed_extra_dir.is_dir():
+                    asset_dir = sealed_extra_dir
         if not asset_dir.is_dir():
             return
 

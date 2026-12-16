@@ -113,7 +113,7 @@ PINNED_CERTIFIED_ARTIFACTS: dict[str, tuple[str, str]] = {
     ),
     "wave4b_deep_rl_per_family_per_domain": (
         "src/mars_titan/v15/rl_worlds/wave4b_deep_rl_per_family_per_domain.py",
-        "7471f63ac9ca5a5811060ea44cd93bb0c5774b68ed230b59e71e24acb2ad8d55",
+        "79c49ae49b48bb432d5e3cdde2dd45752d848d3df41015210447c246f4ce1a89",
     ),
     "wave4_v15_sim_upgrade_hpp": (
         "native/include/wave4_v15_sim_upgrade.hpp",

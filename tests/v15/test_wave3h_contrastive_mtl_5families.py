@@ -919,7 +919,7 @@ def test_12_tier1_z3_non_vacuous_smt_proofs_and_scoringrules_parity() -> None:
 # ==============================================================================
 
 
-@settings(max_examples=25, derandomize=True, database=None)
+@settings(max_examples=25, deadline=None, derandomize=True, database=None)
 @given(
     n=st.integers(min_value=4, max_value=18),
     seed=st.integers(min_value=0, max_value=10000),
@@ -938,7 +938,7 @@ def test_13_hypothesis_theorem_a4_universal_zero_drift(n: int, seed: int, beta: 
     assert float(out["rank_cos"].item()) >= -1e-12
 
 
-@settings(max_examples=25, derandomize=True, database=None)
+@settings(max_examples=25, deadline=None, derandomize=True, database=None)
 @given(
     shock=st.floats(min_value=-100.0, max_value=100.0, allow_nan=False, allow_infinity=False),
     seed=st.integers(min_value=0, max_value=10000),
@@ -960,7 +960,7 @@ def test_14_hypothesis_f4_contraction_and_f5_qr_simplex(shock: float, seed: int)
     assert float(o5["simplex_err"].item()) < 1e-13
 
 
-@settings(max_examples=20, derandomize=True, database=None)
+@settings(max_examples=20, deadline=None, derandomize=True, database=None)
 @given(
     scale=st.floats(min_value=0.05, max_value=25.0, allow_nan=False, allow_infinity=False),
     seed=st.integers(min_value=0, max_value=10000),

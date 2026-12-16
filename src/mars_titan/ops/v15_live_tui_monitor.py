@@ -33,7 +33,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NoReturn
 
 from rich.console import Console
 from rich.panel import Panel
@@ -41,6 +41,11 @@ from rich.table import Table
 from textual.app import App, ComposeResult
 from textual.containers import Vertical
 from textual.widgets import DataTable, Footer, Header, Static
+
+
+def _reject_json_nonfinite(token: str) -> NoReturn:
+    raise ValueError(f"Non-RFC-8259 JSON constant forbidden: {token!r}")
+
 
 # ---------------------------------------------------------------------------
 # Governance Seals & Exceptions
@@ -483,8 +488,8 @@ class TelemetryLogTailer:
             if not stripped:
                 continue
             try:
-                parsed = json.loads(stripped.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
+                parsed = json.loads(stripped.decode("utf-8"), parse_constant=_reject_json_nonfinite)
+            except (UnicodeDecodeError, ValueError):
                 self._malformed_lines_skipped += 1
                 continue
             if isinstance(parsed, Mapping):
@@ -496,8 +501,10 @@ class TelemetryLogTailer:
             return
         self._json_mtimes[path] = mtime_ns
         try:
-            doc = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            doc = json.loads(
+                path.read_text(encoding="utf-8"), parse_constant=_reject_json_nonfinite
+            )
+        except (OSError, UnicodeDecodeError, ValueError):
             self._malformed_lines_skipped += 1
             return
         if not isinstance(doc, Mapping):

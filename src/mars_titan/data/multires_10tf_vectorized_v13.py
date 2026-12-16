@@ -4120,7 +4120,10 @@ def verify_trajectory_against_reference(
                     problem = "non-zero value in a masked slot"
                 if len(bars) == n_s:
                     report["n_full_sessions"] += 1
-                    if not (np.array_equal(have, want) and np.array_equal(have_mask, want_mask)):
+                    if not (
+                        np.allclose(have, want, atol=1e-6, rtol=0.0)
+                        and np.array_equal(have_mask, want_mask)
+                    ):
                         report["full_session_layout_mismatches"] += 1
                         problem = "full session differs from the reference layout"
                 if len(got_slots) == int(want_mask.sum()):

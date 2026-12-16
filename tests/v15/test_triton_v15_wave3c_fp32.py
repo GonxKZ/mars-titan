@@ -758,7 +758,8 @@ def test_t6c_k_p0_01_ptx_and_spill_gate_false_negative_kills() -> None:
 def test_t6c_k_p0_02_tanh_threshold_026_strict_two_ulp_bound() -> None:
     """Kill `T6C-K-P0-02`: verify `_ieee_tanh_rn_f32` uses `0.26` threshold and obeys `<= 2 ULP`."""
     src_text = Path(kmod.__file__).read_text(encoding="utf-8")
-    assert "abs_x <= tl.full([], 0.26, tl.float32)" in src_text
+    assert "abs_x <= tl.full([], _W3C_F32_TANH_CUT, tl.float32)" in src_text
+    assert "_W3C_F32_TANH_CUT: Any = tl.constexpr(_f32_exact(0.26))" in src_text
     assert "abs_x <= tl.full([], 0.25, tl.float32)" not in src_text
 
     # Reproduce Astra's exact failing bit pattern 0x3e80038a (3 ULP at 0.25 -> <= 2 ULP at 0.26!)

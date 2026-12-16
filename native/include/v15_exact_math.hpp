@@ -1706,9 +1706,17 @@ inline void native_soa9_tile_simd(std::size_t lo, std::size_t hi, std::size_t st
         v = _mm512_mask_mov_pd(v, is_ninf, v_n025);
         return _mm512_add_pd(v, v_zero);
     };
-    auto cswap8 = [](__m512d &a, __m512d &b) noexcept {
-        const __m512d mn = _mm512_min_pd(a, b);
-        const __m512d mx = _mm512_max_pd(a, b);
+    // Avoid GCC-12 <avx512fintrin.h> _mm512_undefined_pd() (-Werror=maybe-uninitialized, PR 105593);
+    // mask=0xFF lowers to identical unmasked EVEX vminpd/vmaxpd %zmm,%zmm,%zmm.
+    auto min8 = [](__m512d a, __m512d b) noexcept -> __m512d {
+        return _mm512_mask_min_pd(a, static_cast<__mmask8>(0xFFU), a, b);
+    };
+    auto max8 = [](__m512d a, __m512d b) noexcept -> __m512d {
+        return _mm512_mask_max_pd(a, static_cast<__mmask8>(0xFFU), a, b);
+    };
+    auto cswap8 = [&](__m512d &a, __m512d &b) noexcept {
+        const __m512d mn = min8(a, b);
+        const __m512d mx = max8(a, b);
         a = mn;
         b = mx;
     };
@@ -1723,14 +1731,14 @@ inline void native_soa9_tile_simd(std::size_t lo, std::size_t hi, std::size_t st
         __m512d q7 = sanitize8(_mm512_loadu_pd(in7 + i));
         __m512d q8 = sanitize8(_mm512_loadu_pd(in8 + i));
         if (fixed_q50) {
-            q0 = _mm512_min_pd(q0, q4);
-            q1 = _mm512_min_pd(q1, q4);
-            q2 = _mm512_min_pd(q2, q4);
-            q3 = _mm512_min_pd(q3, q4);
-            q5 = _mm512_max_pd(q5, q4);
-            q6 = _mm512_max_pd(q6, q4);
-            q7 = _mm512_max_pd(q7, q4);
-            q8 = _mm512_max_pd(q8, q4);
+            q0 = min8(q0, q4);
+            q1 = min8(q1, q4);
+            q2 = min8(q2, q4);
+            q3 = min8(q3, q4);
+            q5 = max8(q5, q4);
+            q6 = max8(q6, q4);
+            q7 = max8(q7, q4);
+            q8 = max8(q8, q4);
             cswap8(q0, q1);
             cswap8(q2, q3);
             cswap8(q0, q2);

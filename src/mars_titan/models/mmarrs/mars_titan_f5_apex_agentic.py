@@ -890,7 +890,7 @@ class _F5PhaseDemodHead(nn.Module):
             else:
                 scope_upd = True if scope is None else bool(scope.get("update_buffers", True))
                 h_eff, h_diag = self.holonic_tower(
-                    h, modality_mask=mm_val, update_persistence=bool(self.training and scope_upd)
+                    h, modality_mask=mm_val, update_persistence=bool(scope_upd)
                 )
             if scope is not None and not is_recomp:
                 scope["holonic_diags"].append(h_diag)
@@ -2871,7 +2871,10 @@ class MarsTitanF5ApexAgentic(nn.Module):
                     )
                     for b_ref, b_pre in upd_bufs:
                         b_ref.copy_(torch.where(has_any, b_ref, b_pre))
-                if self.f5_head.holonic_tower is not None:
+                if (
+                    self.f5_head.holonic_tower is not None
+                    and self.f5_head.holonic_tower.use_phase_persistence
+                ):
                     ht_snaps = [
                         (b, b.detach().clone())
                         for _, b in self.f5_head.holonic_tower.named_buffers()

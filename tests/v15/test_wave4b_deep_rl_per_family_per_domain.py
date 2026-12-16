@@ -6077,7 +6077,7 @@ def test_34_w4b_r12_astra_team6_turn09_final_go_closures() -> None:
         high_px_i64=px_asc,
     )
     sp_asc = W4B.Wave4BExecutionSpec(family="F1", domain="US", gross_cap=1.0, dollar_neutral=True)
-    t0_asc = time.perf_counter()
+    t0_asc = time.process_time()
     r_asc = W4B.step_domain_branch_0femto_v4b(
         st_asc,
         dq_asc,
@@ -6088,7 +6088,7 @@ def test_34_w4b_r12_astra_team6_turn09_final_go_closures() -> None:
         spec=sp_asc,
         fee_ppb=0,
     )
-    dt_asc = time.perf_counter() - t0_asc
+    dt_asc = time.process_time() - t0_asc
     assert int(r_asc["exec_post_open_net_femto"]) == 0
     assert int(r_asc["exec_post_open_gross_femto"]) <= int(r_asc["exec_gross_cap_femto"])
     assert int(r_asc["dual_ledger_residual_femto"]) == 0

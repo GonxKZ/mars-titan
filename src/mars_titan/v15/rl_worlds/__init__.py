@@ -19,6 +19,7 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
         "wave4c_native_cpp20_bridge",
         "wave4d_adaptive_deadzone_and_5family_rl_tuning",
         "wave4e_neural_cvar_calql_5family_rl",
+        "wave4f_multiagent_institutional_rl_arena_5families",
         "world_stepper_v3",
     }
 )

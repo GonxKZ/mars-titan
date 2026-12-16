@@ -1343,7 +1343,13 @@ def _assert_pre2024_and_fm8(
     expected_market: str,
     *,
     label_horizon_days: int = 0,
+    allow_val_only_aliases: bool = False,
 ) -> int:
+    if type(allow_val_only_aliases) is not bool:
+        raise TypeError(
+            "allow_val_only_aliases must be strict bool, "
+            f"got {type(allow_val_only_aliases).__name__}"
+        )
     if expected_market not in VALID_MARKETS:
         raise ValueError(f"FM-8 violation: invalid market {expected_market!r}")
     if str(splits.get("market", "")).upper() != expected_market:
@@ -1364,7 +1370,17 @@ def _assert_pre2024_and_fm8(
     )
     max_day = 0
     split_windows: list[tuple[str, int, int, int, int | None, int | None]] = []
-    for split_name in ("train", "val", "cal", "eval"):
+    if allow_val_only_aliases:
+        val_ref = splits.get("val")
+        if splits.get("cal") is not val_ref or splits.get("eval") is not val_ref:
+            raise RuntimeError(
+                "VAL_ONLY_ALIAS_CONTRACT_VIOLATION: allow_val_only_aliases=True requires "
+                "splits['cal'] is splits['val'] and splits['eval'] is splits['val']"
+            )
+        checked_splits: tuple[str, ...] = ("train", "val")
+    else:
+        checked_splits = ("train", "val", "cal", "eval")
+    for split_name in checked_splits:
         sp_min_day: int | None = None
         sp_max_day: int | None = None
         sp_max_mat_day: int | None = None
@@ -6929,6 +6945,7 @@ def run_super_champion_trial(
     v15_dataset_world: Literal["ds1", "ds2", "dual"] = "ds2",
     v15_expert_tied_loop: bool = False,
     v15_etblom_passes: int = 2,
+    val_only_eval: bool = False,
 ) -> dict[str, Any]:
     """Train, validate, soup-select, evaluate, and emit canonical 20-key `.npz` for one champion."""
     if type(v15_tierb_intelligence) is not bool:
@@ -6973,6 +6990,8 @@ def run_super_champion_trial(
             f"v15_trace_observability must be strict bool, "
             f"got {type(v15_trace_observability).__name__}"
         )
+    if type(val_only_eval) is not bool:
+        raise TypeError(f"val_only_eval must be strict bool, got {type(val_only_eval).__name__}")
     if optimizer_mode not in ("legacy", "muon_fp32_cwd"):
         raise ValueError(
             f"Invalid optimizer_mode={optimizer_mode!r}; expected 'legacy' or 'muon_fp32_cwd'"
@@ -7025,7 +7044,7 @@ def run_super_champion_trial(
     from mars_titan.models.mmarrs.granular_heads import MMARRSMultiTaskLoss
 
     market = str(splits["market"])
-    max_day = _assert_pre2024_and_fm8(splits, market)
+    max_day = _assert_pre2024_and_fm8(splits, market, allow_val_only_aliases=val_only_eval)
     eff_innov_off = bool(
         innovations_off
         or os.environ.get("MARS_TITAN_INNOVATIONS_MODE", "on").strip().lower() == "off"

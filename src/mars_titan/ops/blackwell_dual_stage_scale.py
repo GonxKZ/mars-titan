@@ -47,7 +47,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
 
 import torch
 
@@ -1439,8 +1439,12 @@ def _atomic_write_text(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+def _reject_json_nonfinite(token: str) -> NoReturn:
+    raise ValueError(f"Non-RFC-8259 JSON constant forbidden: {token!r}")
+
+
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    _atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    _atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n")
 
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -1641,8 +1645,11 @@ def inspect_job_resume_state(job_dir: str | Path) -> JobResumeInspection:
         exp = _read_sha256_sidecar(sidecar)
         if exp is not None and _sha256_file(cert_summary) == exp:
             try:
-                payload = json.loads(cert_summary.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                payload = json.loads(
+                    cert_summary.read_text(encoding="utf-8"),
+                    parse_constant=_reject_json_nonfinite,
+                )
+            except (OSError, UnicodeDecodeError, ValueError):
                 payload = None
             cert_ok = _cert_summary_payload_passed(payload)
 
@@ -1805,8 +1812,11 @@ def verify_resume_manifest(
         )
 
     try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        data = json.loads(
+            manifest_path.read_text(encoding="utf-8"),
+            parse_constant=_reject_json_nonfinite,
+        )
+    except (OSError, UnicodeDecodeError, ValueError):
         return ResumeManifestVerification(
             valid=False,
             manifest_sha256=actual_root,
@@ -1918,8 +1928,11 @@ def can_safely_unassign_runtime(run_dir: str | Path) -> tuple[bool, str]:
     if exp is None or _sha256_file(marker) != exp:
         return False, "SYNC_OK_SHA256_MISMATCH"
     try:
-        data = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        data = json.loads(
+            marker.read_text(encoding="utf-8"),
+            parse_constant=_reject_json_nonfinite,
+        )
+    except (OSError, UnicodeDecodeError, ValueError):
         return False, "SYNC_OK_JSON_CORRUPTED"
     if not isinstance(data, dict) or data.get("manifest_sha256") != ver.manifest_sha256:
         return False, "SYNC_OK_MANIFEST_STALE"

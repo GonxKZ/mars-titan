@@ -51,6 +51,17 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SEALED_ROOT = Path("/home/gonzalo/.local/state/mars-titan/dataset_v15_purified_sealed")
 
 CANONICAL_FAMILIES: tuple[str, ...] = ("F1", "F2", "F3", "F4", "F5")
+CANONICAL_MARKETS: tuple[str, ...] = ("US", "CN", "CRYPTO")
+MARKET_STORAGE_RELPATH: dict[str, str] = {
+    "US": "dataset_v14_complete/panels/US",
+    "CN": "dataset_v14_complete/panels/CN",
+    "CRYPTO": "dataset_v14_complete/store/CRYPTO/modern",
+}
+MARKET_EXCHANGE_VALUES: dict[str, tuple[str, ...]] = {
+    "US": ("NYSE", "NASDAQ"),
+    "CN": ("SSE", "SZSE"),
+    "CRYPTO": ("BINANCE_SPOT_UM",),
+}
 FM8_LEGAL_CODES: tuple[int, ...] = (17, 18, 22, 23, 35, 38, 39, 52, 53)
 _FM8_LEGAL_SET: frozenset[int] = frozenset(FM8_LEGAL_CODES)
 MAX_PRO_6000_VRAM_MIB: float = 86016.0
@@ -173,13 +184,16 @@ def validate_standalone_family(family: str) -> str:
     return fam
 
 
-def validate_discovery_market(market: str) -> str:
+def validate_discovery_market(market: str, *, allow_confirmation_reserve: bool = False) -> str:
     mkt = str(market).strip().upper()
-    if mkt != "US":
-        raise ValueError(
-            f"DISCOVERY_MARKET_SEAL_BREACH: market={mkt!r} forbidden in US discovery campaign"
-        )
-    return mkt
+    if mkt == "US":
+        return mkt
+    if mkt in ("CN", "CRYPTO") and allow_confirmation_reserve:
+        return mkt
+    raise ValueError(
+        f"DISCOVERY_MARKET_SEAL_BREACH: market={mkt!r} forbidden in US discovery campaign "
+        "(pass allow_confirmation_reserve=True / --allow-confirmation-reserve for CN/CRYPTO)"
+    )
 
 
 def assert_no_banned_sources_static(
@@ -336,6 +350,7 @@ class Wave3CMasteryConfig:
     mode: str = "full_train"  # "full_train" | "zero_retrain_3c0"
     source_dir: Path | None = None
     market: str = "US"
+    allow_confirmation_reserve: bool = False
     families: tuple[str, ...] = CANONICAL_FAMILIES
     seeds: tuple[int, ...] = (42,)
     breadth: int = 64
@@ -367,7 +382,9 @@ class Wave3CMasteryConfig:
     def __post_init__(self) -> None:
         if self.mode not in ("full_train", "zero_retrain_3c0"):
             raise ValueError(f"Unsupported mode={self.mode!r}")
-        validate_discovery_market(self.market)
+        validate_discovery_market(
+            self.market, allow_confirmation_reserve=bool(self.allow_confirmation_reserve)
+        )
         for fam in self.families:
             validate_standalone_family(fam)
         if not self.seeds:
@@ -442,6 +459,8 @@ class Wave3CMasteryConfig:
             "device": str(self.device),
             "switches": asdict(self.effective_switches()),
         }
+        if self.allow_confirmation_reserve:
+            payload["allow_confirmation_reserve"] = True
         raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
 
@@ -477,15 +496,16 @@ def build_dry_run_manifest(cfg: Wave3CMasteryConfig) -> dict[str, Any]:
     """Pure-stdlib static dry-run manifest (`< 45 MiB` RSS, ZERO `torch`/`numpy` imports!)."""
     sw = cfg.effective_switches()
     hspec = cfg.history_spec()
+    mkt_u = str(cfg.market).strip().upper()
     assert_no_banned_sources_static(
         source_names=(
-            "dataset_v14_complete/panels/US",
+            MARKET_STORAGE_RELPATH.get(mkt_u, f"dataset_v14_complete/panels/{mkt_u}"),
             "symmetric_ohlcv_3channel_and_inv85",
             "wave3c_symmetric_sector_and_signals",
             "wave3c_reliability_ortho_and_fp",
             "wave3c_standalone_5family_upgrades",
         ),
-        exchange_values=("NYSE", "NASDAQ"),
+        exchange_values=MARKET_EXCHANGE_VALUES.get(mkt_u, ("NYSE", "NASDAQ")),
     )
     source_dir_exists = bool(cfg.source_dir.is_dir()) if cfg.source_dir is not None else False
     waves = build_homogeneous_wave_schedule_stdlib(
@@ -619,6 +639,7 @@ def _build_base_w3_config(
     max_train_sessions_override: int | None = None,
     use_ch_b_first_passage_legacy: bool | None = None,
     allow_synthetic_breadth: bool = False,
+    allow_extended_breadth: bool = False,
 ) -> Any:
     """Build a locked `Wave3CampaignConfig` cleanly without mutating Wave 3B code."""
     sw = cfg.effective_switches()
@@ -648,10 +669,15 @@ def _build_base_w3_config(
         if (override_layer0 is not None and "breadth" in override_layer0)
         else int(cfg.breadth)
     )
+    mkt_u = str(cfg.market).strip().upper()
     if not _is_disk_breadth_supported(eff_breadth, max_vram_mib=float(cfg.max_vram_mib)):
         has_disk_panel = (
-            cfg.sealed_root / f"dataset_v14_complete/panels/{cfg.market}/session_epochs.npy"
-        ).is_file()
+            (cfg.sealed_root / "dataset_v14_complete/store/CRYPTO/modern/manifest.json").is_file()
+            if mkt_u == "CRYPTO"
+            else (
+                cfg.sealed_root / f"dataset_v14_complete/panels/{mkt_u}/session_epochs.npy"
+            ).is_file()
+        )
         if not allow_synthetic_breadth and (
             eff_breadth > 256 or has_disk_panel or cfg.sealed_root == DEFAULT_SEALED_ROOT
         ):
@@ -661,11 +687,26 @@ def _build_base_w3_config(
                 "or max_vram_mib > 5400.0 on RTX PRO 6000"
             )
 
-    l0_breadth = 256 if eff_breadth > 256 else (eff_breadth if eff_breadth in (64, 256) else 64)
+    supports_ext_field = "allow_extended_breadth" in l0_fields
+    use_ext_breadth = bool(
+        allow_extended_breadth
+        and supports_ext_field
+        and eff_breadth not in (64, 256)
+        and _is_disk_breadth_supported(eff_breadth, max_vram_mib=float(cfg.max_vram_mib))
+    )
+    l0_breadth = (
+        eff_breadth
+        if use_ext_breadth
+        else (256 if eff_breadth > 256 else (eff_breadth if eff_breadth in (64, 256) else 64))
+    )
     if override_layer0 is not None:
         l0_kw = {k: v for k, v in override_layer0.items() if k in l0_fields}
-        if "breadth" in l0_kw and int(l0_kw["breadth"]) not in (64, 256):
-            l0_kw["breadth"] = l0_breadth
+        if "breadth" in l0_kw:
+            if use_ext_breadth:
+                l0_kw["breadth"] = eff_breadth
+                l0_kw["allow_extended_breadth"] = True
+            elif int(l0_kw["breadth"]) not in (64, 256):
+                l0_kw["breadth"] = l0_breadth
         l0 = w3.Layer0SharedSwitches(**l0_kw)
     else:
         # In full_train: disable legacy 3B FP head when FP-CAL-V2 owns Channel-B FP!
@@ -674,23 +715,26 @@ def _build_base_w3_config(
             if use_ch_b_first_passage_legacy is not None
             else (not sw.use_fp_cal_v2)
         )
-        l0 = w3.Layer0SharedSwitches(
-            breadth=l0_breadth,
-            optimizer=cfg.optimizer,
-            muon_lr_scale=float(cfg.muon_lr_scale),
-            ssl_epochs=int(cfg.ssl_epochs),
-            ssl_max_sessions=int(cfg.ssl_max_sessions),
-            w_pre2000=float(cfg.w_pre2000) if int(cfg.ssl_epochs) > 0 else 0.0,
-            use_intraday10tf_3channel=False,
-            use_symmetric_ohlcv_3channel=True,
-            use_ch_a_trunk_adapter=True,
-            use_raw_h_o2o_4horizon=True,
-            use_csmfr_ssl=True,
-            use_kish_stratum_weights=True,
-            use_ch_b_first_passage=use_legacy_fp,
-            use_decoupled_3channel_head=True,
-            use_dds_volclock=True,
-        )
+        l0_init_kw: dict[str, Any] = {
+            "breadth": l0_breadth,
+            "optimizer": cfg.optimizer,
+            "muon_lr_scale": float(cfg.muon_lr_scale),
+            "ssl_epochs": int(cfg.ssl_epochs),
+            "ssl_max_sessions": int(cfg.ssl_max_sessions),
+            "w_pre2000": float(cfg.w_pre2000) if int(cfg.ssl_epochs) > 0 else 0.0,
+            "use_intraday10tf_3channel": False,
+            "use_symmetric_ohlcv_3channel": True,
+            "use_ch_a_trunk_adapter": True,
+            "use_raw_h_o2o_4horizon": True,
+            "use_csmfr_ssl": True,
+            "use_kish_stratum_weights": True,
+            "use_ch_b_first_passage": use_legacy_fp,
+            "use_decoupled_3channel_head": True,
+            "use_dds_volclock": True,
+        }
+        if supports_ext_field and use_ext_breadth:
+            l0_init_kw["allow_extended_breadth"] = True
+        l0 = w3.Layer0SharedSwitches(**l0_init_kw)
 
     if override_layer1 is not None:
         l1_kw = {k: v for k, v in override_layer1.items() if k in l1_fields}
@@ -730,6 +774,7 @@ def _build_base_w3_config(
     base_vram_mib = min(float(cfg.max_vram_mib), 5400.0)
     return w3.Wave3CampaignConfig(
         market=cfg.market,
+        allow_confirmation_reserve=bool(cfg.allow_confirmation_reserve),
         families=cfg.families,
         seeds=cfg.seeds,
         epochs=int(cfg.epochs),
@@ -803,6 +848,7 @@ def _install_physical_mode_a_slice_guard(
     """Wrap `loader._load_npy` & `_load_flat_panel_market` to physically seal forbidden rows."""
     orig_load_npy = loader._load_npy
     orig_load_flat = loader._load_flat_panel_market
+    orig_load_store = getattr(loader, "_load_session_store", None)
     active_guard: dict[str, Any] = {"prefix": None, "row_sel": None, "t_raw": None}
 
     def _sealed_load_npy(relpath: str, *, mmap_mode: str | None = "r") -> Any:
@@ -876,6 +922,33 @@ def _install_physical_mode_a_slice_guard(
 
     loader._load_npy = _sealed_load_npy
     loader._load_flat_panel_market = _sealed_load_flat_panel_market
+    if orig_load_store is not None:
+
+        def _sealed_load_session_store(
+            rel_dir: str,
+            *,
+            market: str,
+            max_assets: int,
+            min_day: int | None,
+            max_day: int,
+            max_sessions: int,
+            include_real_price_tape: bool = False,
+            dedup_campaign_features: bool = False,
+        ) -> list[dict[str, Any]]:
+            eff_max = min(int(max_day), DEV_END_DAY)
+            eff_assets = int(target_breadth) if target_breadth is not None else int(max_assets)
+            return orig_load_store(
+                rel_dir,
+                market=market,
+                max_assets=eff_assets,
+                min_day=min_day,
+                max_day=eff_max,
+                max_sessions=max_sessions,
+                include_real_price_tape=include_real_price_tape,
+                dedup_campaign_features=dedup_campaign_features,
+            )
+
+        loader._load_session_store = _sealed_load_session_store
     return loader
 
 
@@ -945,6 +1018,7 @@ def _build_panel_arrays_for_sessions(
     market: str,
     breadth: int = 64,
     np_mod: Any,
+    fail_closed_on_missing_disk_days: bool = False,
 ) -> dict[str, Any]:
     """Load contiguous pre-warmed Mode-A OHLCV arrays with causal PIT `active_mask` (`P0-03`)."""
     days_disc = np_mod.array([int(s["day_int"]) for s in ordered_sessions], dtype=np_mod.int64)
@@ -1066,6 +1140,15 @@ def _build_panel_arrays_for_sessions(
                 "active_mask": causal_act,
                 "traded_mask": trd,
             }
+
+        else:
+            if fail_closed_on_missing_disk_days:
+                missing_days = [int(d) for d in days_disc.tolist() if int(d) not in ep_to_row]
+                raise RuntimeError(
+                    f"PANEL_CALENDAR_MISMATCH: {len(missing_days)} session day(s) missing from "
+                    f"{p_dir}/session_epochs.npy (first_missing={missing_days[:5]}; "
+                    f"market={market!r} mismatch!)"
+                )
 
     # Synthetic/in-memory session fallback (exact deterministic FP64 panel reconstruction!)
     t_len = len(ordered_sessions)
@@ -1198,9 +1281,13 @@ def attach_wave3c_signals_and_fp_v2(
     hspec = cfg.history_spec()
 
     # `T59-P0-02`: Audit REAL resolved filesystem roots & source dirs (not hardcoded literals!)
+    mkt_u = str(cfg.market).strip().upper()
     audit_sources: list[str] = [
         str(cfg.sealed_root),
-        str(cfg.sealed_root / f"dataset_v14_complete/panels/{cfg.market}"),
+        str(
+            cfg.sealed_root
+            / MARKET_STORAGE_RELPATH.get(mkt_u, f"dataset_v14_complete/panels/{mkt_u}")
+        ),
         "wave3c_symmetric_sector_and_signals",
         "wave3c_reliability_ortho_and_fp",
     ]
@@ -1208,7 +1295,7 @@ def attach_wave3c_signals_and_fp_v2(
         audit_sources.append(str(cfg.source_dir))
     w3c_sig.assert_no_banned_survivorship_sources(
         source_names=tuple(audit_sources),
-        exchange_values=("NYSE", "NASDAQ"),
+        exchange_values=MARKET_EXCHANGE_VALUES.get(mkt_u, ("NYSE", "NASDAQ")),
     )
 
     ordered_all: list[dict[str, Any]] = []
@@ -6232,6 +6319,7 @@ def run_zero_retrain_3c0(
         if (first_meta_ckpt is None and has_injected_fp)
         else None,
         allow_synthetic_breadth=(injected_splits is not None),
+        allow_extended_breadth=True,
     )
 
     if injected_splits is not None:
@@ -6406,7 +6494,10 @@ def run_full_train_wave3c(
     t_start = time.perf_counter()
     sw = cfg.effective_switches()
     base_w3_cfg = _build_base_w3_config(
-        cfg, w3=w3, allow_synthetic_breadth=(injected_splits is not None)
+        cfg,
+        w3=w3,
+        allow_synthetic_breadth=(injected_splits is not None),
+        allow_extended_breadth=True,
     )
 
     if injected_splits is not None:
@@ -6640,7 +6731,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Frozen Wave 3B-1/3B-2 output directory (required for --mode zero_retrain_3c0).",
     )
-    p.add_argument("--market", default="US", help="Strictly US discovery market.")
+    p.add_argument(
+        "--market",
+        default="US",
+        help="Canonical market (US by default; CN/CRYPTO require --allow-confirmation-reserve).",
+    )
+    p.add_argument(
+        "--allow-confirmation-reserve",
+        action="store_true",
+        default=False,
+        help="Explicitly authorize CN or CRYPTO confirmation-reserve market loading.",
+    )
     p.add_argument("--families", default="F1,F2,F3,F4,F5")
     p.add_argument("--seeds", default="42")
     p.add_argument("--breadth", type=int, default=64)
@@ -6723,7 +6824,10 @@ def parse_wave3c_config(argv: Sequence[str] | None = None) -> Wave3CMasteryConfi
     return Wave3CMasteryConfig(
         mode=str(ns.mode),
         source_dir=ns.source_dir,
-        market=validate_discovery_market(ns.market),
+        market=validate_discovery_market(
+            ns.market, allow_confirmation_reserve=bool(ns.allow_confirmation_reserve)
+        ),
+        allow_confirmation_reserve=bool(ns.allow_confirmation_reserve),
         families=_parse_csv_families(ns.families),
         seeds=_parse_csv_ints(ns.seeds),
         breadth=int(ns.breadth),

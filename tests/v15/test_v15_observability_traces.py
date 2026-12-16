@@ -1891,7 +1891,10 @@ def test_p0_4_fp8_fp4_forensic_digest_and_breaker_no_crash(tmp_path: Path) -> No
             continue
         tested += 1
         m = nn.Module()
-        m.p = nn.Parameter(torch.zeros(4, dtype=dt_obj), requires_grad=False)
+        # Allocate via uint8.view(dt_obj): safe under use_deterministic_algorithms(True)
+        # (PyTorch 2.14 lacks fill_empty_deterministic_ for Float4_e2m1fn_x2).
+        raw_p = torch.zeros((4 * dt_obj.itemsize,), dtype=torch.uint8).view(dt_obj)
+        m.p = nn.Parameter(raw_p, requires_grad=False)
         dig = compute_param_grad_digest(m)
         assert dig["present"] is True
         assert any(dname in v for v in dig["dtype_violations"])
@@ -1933,7 +1936,7 @@ def test_p0_5_all_1934_guard_bypasses_closed() -> None:
             continue
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
-            buf = torch.zeros(2, dtype=dt_obj)
+            buf = torch.zeros((2 * dt_obj.itemsize,), dtype=torch.uint8).view(dt_obj)
         m = nn.Module()
         m.register_buffer("bad", buf)
         with pytest.raises(PrecisionBreach1934Error):

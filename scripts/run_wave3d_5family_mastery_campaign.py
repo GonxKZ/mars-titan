@@ -65,6 +65,32 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SEALED_ROOT = Path("/home/gonzalo/.local/state/mars-titan/dataset_v15_purified_sealed")
 
 CANONICAL_FAMILIES: tuple[str, ...] = ("F1", "F2", "F3", "F4", "F5")
+CANONICAL_MARKETS: tuple[str, ...] = ("US", "CN", "CRYPTO")
+MARKET_DEFAULT_FM8: dict[str, int] = {
+    "US": 17,
+    "CN": 35,
+    "CRYPTO": 52,
+}
+MARKET_LEGAL_FM8_CODES: dict[str, frozenset[int]] = {
+    "US": frozenset({17, 18, 22, 23}),
+    "CN": frozenset({35, 38, 39}),
+    "CRYPTO": frozenset({52, 53}),
+}
+MARKET_UNIVERSE_CAP: dict[str, int] = {
+    "US": 15300,
+    "CN": 5318,
+    "CRYPTO": 431,
+}
+MARKET_STORAGE_RELPATH: dict[str, str] = {
+    "US": "dataset_v14_complete/panels/US",
+    "CN": "dataset_v14_complete/panels/CN",
+    "CRYPTO": "dataset_v14_complete/store/CRYPTO/modern",
+}
+MARKET_DEFAULT_SOURCE_NAMES: dict[str, tuple[str, ...]] = {
+    "US": ("sealed_v15_mode_a_us",),
+    "CN": ("sealed_v15_mode_a_cn",),
+    "CRYPTO": ("sealed_v15_mode_a_crypto",),
+}
 FM8_LEGAL_CODES: tuple[int, ...] = (17, 18, 22, 23, 35, 38, 39, 52, 53)
 
 WAVE3D_FAMILY_MODULE_MAP: dict[str, str] = {
@@ -918,11 +944,17 @@ class Wave3DCampaignConfig:
     max_dev_sessions: int = 0
     out_dir: Path = DEFAULT_OUT_BASE / "wave3d_mastery_out"
     source_names: tuple[str, ...] = field(default_factory=lambda: ("sealed_v15_mode_a_us",))
+    allow_universe_cap: bool = False
 
     def __post_init__(self) -> None:
         hw = validate_hardware_profile(self.hardware_profile)
-        if str(self.market).strip().upper() not in ("US", "CN"):
-            raise Wave3DSealError(f"ONLY_US_OR_CN_DISCOVERY_SUPPORTED: got market={self.market!r}")
+        mkt_u = str(self.market).strip().upper()
+        if mkt_u not in CANONICAL_MARKETS:
+            raise Wave3DSealError(
+                f"UNSUPPORTED_MARKET: got market={self.market!r}; expected {CANONICAL_MARKETS}"
+            )
+        if self.source_names == ("sealed_v15_mode_a_us",) and mkt_u != "US":
+            object.__setattr__(self, "source_names", MARKET_DEFAULT_SOURCE_NAMES[mkt_u])
         if not self.families:
             raise ValueError("families must be non-empty")
         seen: set[str] = set()
@@ -948,6 +980,16 @@ class Wave3DCampaignConfig:
             if int(self.breadth) > max_b:
                 raise Wave3DSealError(
                     f"DISK_BREADTH_EXCEEDS_HARDWARE: breadth={self.breadth} > max {max_b}"
+                )
+            if (
+                self.data_source == "disk_panel"
+                and int(self.breadth) > MARKET_UNIVERSE_CAP[mkt_u]
+                and not bool(self.allow_universe_cap)
+            ):
+                raise Wave3DSealError(
+                    f"REQUESTED_BREADTH_EXCEEDS_MARKET_UNIVERSE: market={mkt_u} "
+                    f"breadth={self.breadth} > universe_cap={MARKET_UNIVERSE_CAP[mkt_u]} "
+                    "(pass --allow-universe-cap to cap to available universe)"
                 )
         if self.data_source == "v15b_slab" and self.v15b_path is None:
             raise Wave3DSealError(
@@ -3017,7 +3059,10 @@ def evaluate_oos_validation_metrics_fp64(
         # `P0-04`/`P0-05`/`P0-06`: Single causal ex-ante eligibility mask BEFORE reading `y_t`/`v_t`
         ex_ante_ok = _extract_causal_eligibility_1d_np(sess, expected_len=n_a, np_mod=np)
         pids_list = _extract_session_fm8_pids_cpu(sess, expected_len=n_a, label=f"oos[{t}]")
-        pids_np = np.asarray(pids_list if pids_list is not None else [17] * n_a, dtype=np.int64)
+        default_pid = MARKET_DEFAULT_FM8.get(str(sess.get("market", "US")).strip().upper(), 17)
+        pids_np = np.asarray(
+            pids_list if pids_list is not None else [default_pid] * n_a, dtype=np.int64
+        )
         aids_np = np.asarray(aids_list, dtype=np.int64)
 
         # `T08-P0-05`: Enforce strict uniqueness of eligible `(day, PID, UID)` observation identity!
@@ -3607,8 +3652,11 @@ def _build_base_family_bundle_for_wave3d(
         int(hidden_dim_override) if hidden_dim_override is not None else int(cfg.hidden_dim)
     )
 
+    mkt_u = str(cfg.market).strip().upper()
     w3c_cfg = w3c_run.Wave3CMasteryConfig(
         mode="full_train",
+        market=mkt_u,
+        allow_confirmation_reserve=(mkt_u != "US"),
         families=(fam,),
         seeds=(int(seed),),
         breadth=int(cfg.breadth),
@@ -3628,6 +3676,7 @@ def _build_base_family_bundle_for_wave3d(
         w3=w3,
         use_ch_b_first_passage_legacy=False,
         allow_synthetic_breadth=(cfg.data_source == "synthetic"),
+        allow_extended_breadth=True,
     )
     bundle = w3.build_standalone_family_bundle(
         fam,
@@ -4705,6 +4754,8 @@ def _build_deterministic_synthetic_mode_a_splits(
     import torch
 
     n_assets = int(cfg.breadth)
+    mkt_u = str(cfg.market).strip().upper()
+    syn_fm8 = MARKET_DEFAULT_FM8.get(mkt_u, 17)
     n_train = max(8, int(cfg.max_train_sessions) if int(cfg.max_train_sessions) > 0 else 10)
     n_dev = max(6, int(cfg.max_dev_sessions) if int(cfg.max_dev_sessions) > 0 else 8)
     rng = np.random.default_rng(int(cfg.seeds[0]) + 1337)
@@ -4726,9 +4777,10 @@ def _build_deterministic_synthetic_mode_a_splits(
             mat1 = d + 6 if (d + 6 <= split_max) else MODE_B_START_DAY
             out.append(
                 {
+                    "market": mkt_u,
                     "day_int": int(d),
                     "asset_ids": torch.arange(1, n_assets + 1, dtype=torch.int64),
-                    "fm8_partition_ids": torch.full((n_assets,), 17, dtype=torch.int64),
+                    "fm8_partition_ids": torch.full((n_assets,), syn_fm8, dtype=torch.int64),
                     "valid_mask": torch.ones((n_assets,), dtype=torch.bool),
                     "active_mask": torch.ones((n_assets,), dtype=torch.bool),
                     "modality_mask": torch.ones((n_assets, 5), dtype=torch.float32),
@@ -4945,10 +4997,13 @@ def _materialize_mode_a_splits_from_v15b_slab(
     train_list: list[dict[str, Any]] = []
     dev_list: list[dict[str, Any]] = []
     fm8_seen: set[int] = set()
+    uniq_uids_seen: set[int] = set()
+    mkt_u = str(cfg.market).strip().upper()
+    default_fm8 = MARKET_DEFAULT_FM8.get(mkt_u, 17)
 
     for t in range(n_sess):
         cur_d = validate_epoch_day_sealed(days_list[t], role="any_mode_a")
-        sess: dict[str, Any] = {"day_int": cur_d, "session_idx_local": t}
+        sess: dict[str, Any] = {"market": mkt_u, "day_int": cur_d, "session_idx_local": t}
         lo = row_ptr[t] if row_ptr is not None else 0
         hi = row_ptr[t + 1] if row_ptr is not None else 0
         for name in payload_keys:
@@ -5004,8 +5059,9 @@ def _materialize_mode_a_splits_from_v15b_slab(
                 sess["asset_ids"] = sess["col_idx"].to(dtype=torch_mod.int64) + 1
             else:
                 sess["asset_ids"] = torch_mod.arange(1, n_a + 1, dtype=torch_mod.int64)
+        uniq_uids_seen.update(int(u) for u in sess["asset_ids"].reshape(-1).tolist() if int(u) > 0)
         if sess.get("fm8_partition_ids") is None and sess.get("fm8_partition_id") is None:
-            sess["fm8_partition_ids"] = torch_mod.full((n_a,), 17, dtype=torch_mod.int64)
+            sess["fm8_partition_ids"] = torch_mod.full((n_a,), default_fm8, dtype=torch_mod.int64)
         fm8_raw = sess.get("fm8_partition_ids")
         if fm8_raw is None:
             fm8_raw = sess.get("fm8_partition_id")
@@ -5064,15 +5120,37 @@ def _materialize_mode_a_splits_from_v15b_slab(
     ch_a_d = int(train_list[0]["channel_a_features"].shape[-1])
     ch_b_d = int(train_list[0]["channel_b_features"].shape[-1])
     ch_c_d = int(train_list[0]["channel_c_features"].shape[-1])
-    tcap = max(64, int(cfg.breadth) * 4)
+    u_cap = int(MARKET_UNIVERSE_CAP.get(mkt_u, 15300))
+    tcap = min(max(64, int(cfg.breadth) * 4, len(uniq_uids_seen)), u_cap)
+    active_fm8_list = sorted(fm8_seen) if fm8_seen else [default_fm8]
+    if not set(active_fm8_list).issubset(MARKET_LEGAL_FM8_CODES[mkt_u]):
+        raise Wave3DSealError(
+            f"V15B_MARKET_FM8_MISMATCH: market={mkt_u!r} expects subset of "
+            f"{sorted(MARKET_LEGAL_FM8_CODES[mkt_u])}, got {active_fm8_list}"
+        )
+    prov_rec = _verify_loaded_market_and_breadth_fail_closed(
+        splits_out,
+        cfg=cfg,
+        loaded_meta={
+            "loaded_market": mkt_u,
+            "loaded_source_relpath": str(cfg.v15b_path),
+            "panel_total_assets": breadth_prov,
+            "panel_min_active_dev": (
+                min((int(s["asset_ids"].numel()) for s in dev_list), default=breadth_prov)
+                if is_csr
+                else breadth_prov
+            ),
+        },
+    )
     meta = {
         "data_source": "v15b_slab",
         "seal_receipt": seal_receipt,
         "load_meta": {
             "s_train": float(s_train),
             "titans_table_cap": int(tcap),
-            "active_fm8_codes": sorted(fm8_seen) if fm8_seen else [17],
+            "active_fm8_codes": active_fm8_list,
             "materialized_from_v15b_slab": True,
+            "provenance_receipt": prov_rec,
         },
         "v15b_receipt": v15b_receipt,
         "enrichment_meta": {
@@ -5084,6 +5162,89 @@ def _materialize_mode_a_splits_from_v15b_slab(
         },
     }
     return splits_out, meta
+
+
+def _verify_loaded_market_and_breadth_fail_closed(
+    splits_out: Mapping[str, Sequence[Mapping[str, Any]]],
+    *,
+    cfg: Wave3DCampaignConfig,
+    loaded_meta: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Fail-closed post-load check of market identity, FM-8 partitions & breadth (`#1657`)."""
+    mkt_u = str(cfg.market).strip().upper()
+    legal_fm8 = MARKET_LEGAL_FM8_CODES[mkt_u]
+    default_fm8 = MARKET_DEFAULT_FM8[mkt_u]
+    tr_s = list(splits_out.get("train", ()))
+    dv_s = list(splits_out.get("dev", ()))
+    all_s = tr_s + dv_s
+
+    sess_markets = {str(s["market"]).strip().upper() for s in all_s if s.get("market") is not None}
+    if sess_markets and sess_markets != {mkt_u}:
+        raise Wave3DSealError(
+            f"MARKET_PROVENANCE_MISMATCH: requested={mkt_u!r}, "
+            f"loaded_sessions={sorted(sess_markets)}"
+        )
+    loaded_mkt_meta = str(loaded_meta.get("loaded_market", mkt_u)).strip().upper()
+    if loaded_mkt_meta != mkt_u:
+        raise Wave3DSealError(
+            f"LOADER_MARKET_MISMATCH: requested={mkt_u!r}, loader_reported={loaded_mkt_meta!r}"
+        )
+
+    seen_fm8 = set(_extract_canonical_active_fm8_codes(all_s, default_fm8=default_fm8))
+    if not seen_fm8 or not seen_fm8.issubset(legal_fm8):
+        raise Wave3DSealError(
+            f"MARKET_FM8_MISMATCH: market={mkt_u!r} expects subset of {sorted(legal_fm8)}, "
+            f"got {sorted(seen_fm8)}"
+        )
+
+    def _sess_n(s: Mapping[str, Any]) -> int:
+        aids = s.get("asset_ids")
+        if hasattr(aids, "numel"):
+            return int(aids.numel())
+        return int(len(aids)) if aids is not None else 0
+
+    tr_na = sorted(_sess_n(s) for s in tr_s)
+    dv_na = sorted(_sess_n(s) for s in dv_s)
+    dv_max = dv_na[-1] if dv_na else 0
+    dv_med = dv_na[len(dv_na) // 2] if dv_na else 0
+    tr_med = tr_na[len(tr_na) // 2] if tr_na else 0
+    u_cap = int(MARKET_UNIVERSE_CAP[mkt_u])
+    req_b = int(cfg.breadth)
+
+    if cfg.data_source == "disk_panel":
+        if req_b > u_cap and not bool(cfg.allow_universe_cap):
+            raise Wave3DSealError(
+                f"REQUESTED_BREADTH_EXCEEDS_MARKET_UNIVERSE: market={mkt_u} breadth={req_b} > "
+                f"universe_cap={u_cap} (pass --allow-universe-cap to cap to available universe)"
+            )
+        if mkt_u in ("US", "CN") and req_b > 256 and dv_max <= 256:
+            raise Wave3DSealError(
+                f"DISK_PANEL_SILENT_256_CAP_DETECTED: market={mkt_u}, requested_breadth={req_b}, "
+                f"actual_dev_max_assets={dv_max}"
+            )
+        if mkt_u in ("US", "CN"):
+            panel_min_act = int(loaded_meta.get("panel_min_active_dev", u_cap))
+            expected_achievable = min(req_b, panel_min_act)
+            if expected_achievable > 0 and dv_max < int(0.95 * expected_achievable):
+                raise Wave3DSealError(
+                    f"LOADER_SILENT_BREADTH_TRUNCATION: market={mkt_u}, requested={req_b}, "
+                    f"achievable={expected_achievable}, actual_dev_max={dv_max}"
+                )
+
+    return {
+        "requested_market": mkt_u,
+        "loaded_market": mkt_u,
+        "loaded_source_relpath": str(
+            loaded_meta.get("loaded_source_relpath", MARKET_STORAGE_RELPATH[mkt_u])
+        ),
+        "active_fm8_codes": sorted(seen_fm8),
+        "requested_breadth": req_b,
+        "market_universe_cap": u_cap,
+        "actual_train_median_assets": tr_med,
+        "actual_dev_median_assets": dv_med,
+        "actual_dev_max_assets": dv_max,
+        "universe_capped_to_market_max": bool(req_b > dv_max),
+    }
 
 
 def load_mode_a_splits_for_wave3d(
@@ -5141,8 +5302,11 @@ def load_mode_a_splits_for_wave3d(
 
     w3 = _load_v15_module("run_wave3_5family_breakthrough_campaign")
     camp = _load_v15_module("run_phase2_5family_campaign")
+    mkt_u = str(cfg.market).strip().upper()
     w3c_cfg = w3c_run.Wave3CMasteryConfig(
         mode="full_train",
+        market=mkt_u,
+        allow_confirmation_reserve=(mkt_u != "US"),
         families=cfg.families,
         seeds=cfg.seeds,
         breadth=int(cfg.breadth),
@@ -5157,7 +5321,9 @@ def load_mode_a_splits_for_wave3d(
         sealed_root=cfg.sealed_root,
         out_dir=cfg.out_dir,
     )
-    base_w3_cfg = w3c_run._build_base_w3_config(w3c_cfg, w3=w3, allow_synthetic_breadth=False)
+    base_w3_cfg = w3c_run._build_base_w3_config(
+        w3c_cfg, w3=w3, allow_synthetic_breadth=False, allow_extended_breadth=True
+    )
     orig_loader_cls = camp.ModeASealedCorpusLoader
     prev_env_root = os.environ.get("MARS_TITAN_SEALED_DATASET_ROOT")
     os.environ["MARS_TITAN_SEALED_DATASET_ROOT"] = str(cfg.sealed_root)
@@ -5208,6 +5374,10 @@ def load_mode_a_splits_for_wave3d(
         "dev": dev_list,
     }
     seal_receipt = validate_wave3d_mode_a_splits(splits_out, source_names=cfg.source_names)
+    prov_rec = _verify_loaded_market_and_breadth_fail_closed(
+        splits_out, cfg=cfg, loaded_meta=loaded
+    )
+    load_meta["provenance_receipt"] = prov_rec
     enrich_w3c = w3c_run.attach_wave3c_signals_and_fp_v2(
         splits_out,
         cfg=w3c_cfg,
@@ -5652,6 +5822,8 @@ def _run_family_seed_pair(
 
 def _extract_canonical_active_fm8_codes(
     sessions: Sequence[Mapping[str, Any]],
+    *,
+    default_fm8: int = 17,
 ) -> tuple[int, ...]:
     """Extract sorted legal active FM-8 partition codes from either plural or singular keys."""
     codes: set[int] = set()
@@ -5659,7 +5831,7 @@ def _extract_canonical_active_fm8_codes(
         pids = _extract_session_fm8_pids_cpu(sess, expected_len=None, label="active_fm8")
         if pids is not None:
             codes.update(p for p in pids if p in _FM8_LEGAL_CODE_SET)
-    return tuple(sorted(codes)) if codes else (17,)
+    return tuple(sorted(codes)) if codes else (int(default_fm8),)
 
 
 def _mps_worker_entrypoint(payload: dict[str, Any]) -> str:
@@ -5674,7 +5846,10 @@ def _mps_worker_entrypoint(payload: dict[str, Any]) -> str:
     dev = resolve_wave3d_device(worker_cfg, torch)
     enforce_wave3d_strict_fp32_and_sdp_policy(torch, use_mps=(int(worker_cfg.mps_workers) > 1))
     splits, meta = load_mode_a_splits_for_wave3d(worker_cfg)
-    active_fm8 = _extract_canonical_active_fm8_codes(splits["train"])
+    active_fm8 = _extract_canonical_active_fm8_codes(
+        splits["train"],
+        default_fm8=MARKET_DEFAULT_FM8.get(str(worker_cfg.market).strip().upper(), 17),
+    )
     results = [
         _run_family_seed_pair(
             fam,
@@ -6101,7 +6276,10 @@ def run_wave3d_mastery_campaign(
     autosize_bundle = build_wave3d_autosize_plans(cfg, splits, d_in=d_in)
     # `P0-09`: Enforce AutoSize feasibility & build exact per-wave multi-GPU dispatch plan!
     exec_waves = plan_wave3d_execution_waves(cfg, autosize_bundle, device=device, torch_mod=torch)
-    active_fm8 = _extract_canonical_active_fm8_codes(splits["train"])
+    active_fm8 = _extract_canonical_active_fm8_codes(
+        splits["train"],
+        default_fm8=MARKET_DEFAULT_FM8.get(str(cfg.market).strip().upper(), 17),
+    )
 
     runs_out: list[dict[str, Any]] = []
     use_mps_spawn = (
@@ -6224,6 +6402,7 @@ def run_wave3d_mastery_campaign(
             "data_source": data_meta["data_source"],
             "seal_receipt": data_meta["seal_receipt"],
             "v15b_receipt": data_meta.get("v15b_receipt"),
+            "load_provenance": (data_meta.get("load_meta") or {}).get("provenance_receipt"),
         },
         "autosize_bundle": autosize_bundle,
         "paired_summary": {
@@ -6295,6 +6474,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--sealed-root", type=Path, default=DEFAULT_SEALED_ROOT)
     p.add_argument("--v15b-path", type=Path, default=None)
+    p.add_argument("--allow-universe-cap", action="store_true", default=False)
     p.add_argument("--max-train-sessions", type=int, default=0)
     p.add_argument("--max-dev-sessions", type=int, default=0)
     p.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_BASE / "wave3d_mastery_out")
@@ -6332,6 +6512,7 @@ def parse_wave3d_config(argv: Sequence[str] | None = None) -> tuple[Wave3DCampai
         data_source=ns.data_source,
         sealed_root=Path(ns.sealed_root),
         v15b_path=Path(ns.v15b_path) if ns.v15b_path is not None else None,
+        allow_universe_cap=bool(ns.allow_universe_cap),
         max_train_sessions=int(ns.max_train_sessions),
         max_dev_sessions=int(ns.max_dev_sessions),
         out_dir=Path(ns.out_dir),

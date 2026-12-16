@@ -613,7 +613,105 @@ def _can_use_triton(device: torch.device, dtype: torch.dtype) -> bool:
 # Strict IEEE-754 Triton Device Primitives (`0` `.ftz`, `0` `.approx`, `0` `atom.f32`)
 # ---------------------------------------------------------------------------
 
+
+def _f32_exact(val: float) -> float:
+    """Round a Python float to exact IEEE-754 binary32 (`0` narrowed Triton literals)."""
+    return float(struct.unpack("<f", struct.pack("<f", float(val)))[0])
+
+
+def _f64_to_i64_bits(val: float) -> int:
+    """Pack IEEE-754 binary64 bits into signed int64 for lossless `tl.float64` bitcast."""
+    return int(struct.unpack("<q", struct.pack("<d", float(val)))[0])
+
+
 if _HAS_TRITON:  # pragma: no cover - GPU/Triton code
+    _W3C_F64_BITS_1E300: Any = tl.constexpr(_f64_to_i64_bits(1e-300))
+    _W3C_F64_BITS_1P01: Any = tl.constexpr(_f64_to_i64_bits(1.01))
+    _W3C_F32_LOG2E: Any = tl.constexpr(_f32_exact(1.4426950408889634))
+    _W3C_F32_EXP_C7: Any = tl.constexpr(_f32_exact(0.0001984126984126984))
+    _W3C_F32_EXP_C6: Any = tl.constexpr(_f32_exact(0.001388888888888889))
+    _W3C_F32_EXP_C5: Any = tl.constexpr(_f32_exact(0.008333333333333333))
+    _W3C_F32_EXP_C4: Any = tl.constexpr(_f32_exact(0.041666666666666664))
+    _W3C_F32_EXP_C3: Any = tl.constexpr(_f32_exact(0.16666666666666666))
+    _W3C_F32_ETD_01: Any = tl.constexpr(_f32_exact(1.135228118e-07))
+    _W3C_F32_ETD_02: Any = tl.constexpr(_f32_exact(1.150582044e-06))
+    _W3C_F32_ETD_03: Any = tl.constexpr(_f32_exact(1.024735654e-05))
+    _W3C_F32_ETD_04: Any = tl.constexpr(_f32_exact(8.321886952e-05))
+    _W3C_F32_ETD_05: Any = tl.constexpr(_f32_exact(0.0005941854755))
+    _W3C_F32_ETD_06: Any = tl.constexpr(_f32_exact(0.003659854796))
+    _W3C_F32_ETD_07: Any = tl.constexpr(_f32_exact(0.01898815679))
+    _W3C_F32_ETD_08: Any = tl.constexpr(_f32_exact(0.08030139607))
+    _W3C_F32_ETD_09: Any = tl.constexpr(_f32_exact(0.2642411177))
+    _W3C_F32_ETD_10: Any = tl.constexpr(_f32_exact(0.6321205588))
+    _W3C_F32_ETD_11: Any = tl.constexpr(_f32_exact(1.018717941e-08))
+    _W3C_F32_ETD_12: Any = tl.constexpr(_f32_exact(1.076681178e-07))
+    _W3C_F32_ETD_13: Any = tl.constexpr(_f32_exact(9.605701013e-07))
+    _W3C_F32_ETD_14: Any = tl.constexpr(_f32_exact(8.2557499e-06))
+    _W3C_F32_ETD_15: Any = tl.constexpr(_f32_exact(6.369185818e-05))
+    _W3C_F32_ETD_16: Any = tl.constexpr(_f32_exact(0.0004348395353))
+    _W3C_F32_ETD_17: Any = tl.constexpr(_f32_exact(0.002610479396))
+    _W3C_F32_ETD_18: Any = tl.constexpr(_f32_exact(0.01370891673))
+    _W3C_F32_ETD_19: Any = tl.constexpr(_f32_exact(0.06316733921))
+    _W3C_F32_ETD_20: Any = tl.constexpr(_f32_exact(0.2603952682))
+    _W3C_F32_ETD_21: Any = tl.constexpr(_f32_exact(1.02402675e-07))
+    _W3C_F32_ETD_22: Any = tl.constexpr(_f32_exact(1.025938853e-06))
+    _W3C_F32_ETD_23: Any = tl.constexpr(_f32_exact(8.999931704e-06))
+    _W3C_F32_ETD_24: Any = tl.constexpr(_f32_exact(7.172408866e-05))
+    _W3C_F32_ETD_25: Any = tl.constexpr(_f32_exact(0.0004994474997))
+    _W3C_F32_ETD_26: Any = tl.constexpr(_f32_exact(0.002970931344))
+    _W3C_F32_ETD_27: Any = tl.constexpr(_f32_exact(0.01463938723))
+    _W3C_F32_ETD_28: Any = tl.constexpr(_f32_exact(0.05696446972))
+    _W3C_F32_ETD_29: Any = tl.constexpr(_f32_exact(0.1606027941))
+    _W3C_F32_ETD_30: Any = tl.constexpr(_f32_exact(9.325589616e-08))
+    _W3C_F32_ETD_31: Any = tl.constexpr(_f32_exact(9.255094992e-07))
+    _W3C_F32_ETD_32: Any = tl.constexpr(_f32_exact(8.021073652e-06))
+    _W3C_F32_ETD_33: Any = tl.constexpr(_f32_exact(6.299272382e-05))
+    _W3C_F32_ETD_34: Any = tl.constexpr(_f32_exact(0.0004304668184))
+    _W3C_F32_ETD_35: Any = tl.constexpr(_f32_exact(0.002497241139))
+    _W3C_F32_ETD_36: Any = tl.constexpr(_f32_exact(0.01188369628))
+    _W3C_F32_ETD_37: Any = tl.constexpr(_f32_exact(0.04391816109))
+    _W3C_F32_ETD_38: Any = tl.constexpr(_f32_exact(0.1139289413))
+    _W3C_F32_ETD_39: Any = tl.constexpr(_f32_exact(0.1606027942))
+    _W3C_F32_ETD_40: Any = tl.constexpr(_f32_exact(8.560205806e-08))
+    _W3C_F32_ETD_41: Any = tl.constexpr(_f32_exact(8.42893311e-07))
+    _W3C_F32_ETD_42: Any = tl.constexpr(_f32_exact(7.232941266e-06))
+    _W3C_F32_ETD_43: Any = tl.constexpr(_f32_exact(5.614123391e-05))
+    _W3C_F32_ETD_44: Any = tl.constexpr(_f32_exact(0.0003780685916))
+    _W3C_F32_ETD_45: Any = tl.constexpr(_f32_exact(0.002152337456))
+    _W3C_F32_ETD_46: Any = tl.constexpr(_f32_exact(0.00998893785))
+    _W3C_F32_ETD_47: Any = tl.constexpr(_f32_exact(0.03565108829))
+    _W3C_F32_ETD_48: Any = tl.constexpr(_f32_exact(0.08783632386))
+    _W3C_F32_ETD_49: Any = tl.constexpr(_f32_exact(8.935222014e-09))
+    _W3C_F32_ETD_50: Any = tl.constexpr(_f32_exact(9.278609636e-08))
+    _W3C_F32_ETD_51: Any = tl.constexpr(_f32_exact(8.066797028e-07))
+    _W3C_F32_ETD_52: Any = tl.constexpr(_f32_exact(6.718090816e-06))
+    _W3C_F32_ETD_53: Any = tl.constexpr(_f32_exact(4.964420111e-05))
+    _W3C_F32_ETD_54: Any = tl.constexpr(_f32_exact(0.0003184689631))
+    _W3C_F32_ETD_55: Any = tl.constexpr(_f32_exact(0.001739278308))
+    _W3C_F32_ETD_56: Any = tl.constexpr(_f32_exact(0.007831433256))
+    _W3C_F32_ETD_57: Any = tl.constexpr(_f32_exact(0.0274178487))
+    _W3C_F32_ETD_58: Any = tl.constexpr(_f32_exact(0.06316733959))
+    _W3C_F32_ETD_59: Any = tl.constexpr(_f32_exact(7.950036483e-09))
+    _W3C_F32_ETD_60: Any = tl.constexpr(_f32_exact(8.140838585e-08))
+    _W3C_F32_ETD_61: Any = tl.constexpr(_f32_exact(6.936520402e-07))
+    _W3C_F32_ETD_62: Any = tl.constexpr(_f32_exact(5.641447778e-06))
+    _W3C_F32_ETD_63: Any = tl.constexpr(_f32_exact(4.040614557e-05))
+    _W3C_F32_ETD_64: Any = tl.constexpr(_f32_exact(0.0002482297108))
+    _W3C_F32_ETD_65: Any = tl.constexpr(_f32_exact(0.001273804829))
+    _W3C_F32_ETD_66: Any = tl.constexpr(_f32_exact(0.005217830487))
+    _W3C_F32_ETD_67: Any = tl.constexpr(_f32_exact(0.01566288007))
+    _W3C_F32_ETD_68: Any = tl.constexpr(_f32_exact(0.02741784904))
+    _W3C_F32_ETD_69: Any = tl.constexpr(_f32_exact(7.15603898e-09))
+    _W3C_F32_ETD_70: Any = tl.constexpr(_f32_exact(7.245122978e-08))
+    _W3C_F32_ETD_71: Any = tl.constexpr(_f32_exact(6.074887835e-07))
+    _W3C_F32_ETD_72: Any = tl.constexpr(_f32_exact(4.850738851e-06))
+    _W3C_F32_ETD_73: Any = tl.constexpr(_f32_exact(3.393653545e-05))
+    _W3C_F32_ETD_74: Any = tl.constexpr(_f32_exact(0.0002020386384))
+    _W3C_F32_ETD_75: Any = tl.constexpr(_f32_exact(0.0009928549181))
+    _W3C_F32_ETD_76: Any = tl.constexpr(_f32_exact(0.003821410453))
+    _W3C_F32_ETD_77: Any = tl.constexpr(_f32_exact(0.01043567317))
+    _W3C_F32_ETD_78: Any = tl.constexpr(_f32_exact(0.01566288038))
+    _W3C_F32_TANH_CUT: Any = tl.constexpr(_f32_exact(0.26))
 
     @triton.jit
     def _ieee_f64_sqrt_rn(x):
@@ -677,7 +775,7 @@ if _HAS_TRITON:  # pragma: no cover - GPU/Triton code
         to `2^-149` (~1.4e-45).
         """
         x_f32 = x.to(tl.float32)
-        c_log2e = tl.full([], 1.4426950408889634, tl.float32)
+        c_log2e = tl.full([], _W3C_F32_LOG2E, tl.float32)
         u = _ieee_f32_mul_rn(x_f32, c_log2e)
         u_c = tl.minimum(
             tl.maximum(u, tl.full([], -150.0, tl.float32)), tl.full([], 128.0, tl.float32)
@@ -689,13 +787,13 @@ if _HAS_TRITON:  # pragma: no cover - GPU/Triton code
         f = tl.where(oob, tl.full([], 0.0, tl.float32), f)
 
         p = _ieee_f32_fma_rn(
-            tl.full([], 1.984126984126984e-04, tl.float32),
+            tl.full([], _W3C_F32_EXP_C7, tl.float32),
             f,
-            tl.full([], 1.388888888888889e-03, tl.float32),
+            tl.full([], _W3C_F32_EXP_C6, tl.float32),
         )
-        p = _ieee_f32_fma_rn(p, f, tl.full([], 8.333333333333333e-03, tl.float32))
-        p = _ieee_f32_fma_rn(p, f, tl.full([], 4.1666666666666664e-02, tl.float32))
-        p = _ieee_f32_fma_rn(p, f, tl.full([], 1.6666666666666666e-01, tl.float32))
+        p = _ieee_f32_fma_rn(p, f, tl.full([], _W3C_F32_EXP_C5, tl.float32))
+        p = _ieee_f32_fma_rn(p, f, tl.full([], _W3C_F32_EXP_C4, tl.float32))
+        p = _ieee_f32_fma_rn(p, f, tl.full([], _W3C_F32_EXP_C3, tl.float32))
         p = _ieee_f32_fma_rn(p, f, tl.full([], 0.5, tl.float32))
         p = _ieee_f32_fma_rn(p, f, tl.full([], 1.0, tl.float32))
         p = _ieee_f32_fma_rn(p, f, tl.full([], 1.0, tl.float32))
@@ -784,29 +882,29 @@ if _HAS_TRITON:  # pragma: no cover - GPU/Triton code
         uh2 = _ieee_f32_add_rn(zh, -c_mid2)
         p1h_i1 = _ieee_horner9_f32(
             uh1,
-            -1.135228118e-07,
-            1.150582044e-06,
-            -1.024735654e-05,
-            8.321886952e-05,
-            -0.0005941854755,
-            0.003659854796,
-            -0.01898815679,
-            0.08030139607,
-            -0.2642411177,
-            0.6321205588,
+            -_W3C_F32_ETD_01,
+            _W3C_F32_ETD_02,
+            -_W3C_F32_ETD_03,
+            _W3C_F32_ETD_04,
+            -_W3C_F32_ETD_05,
+            _W3C_F32_ETD_06,
+            -_W3C_F32_ETD_07,
+            _W3C_F32_ETD_08,
+            -_W3C_F32_ETD_09,
+            _W3C_F32_ETD_10,
         )
         p1h_i2 = _ieee_horner9_f32(
             uh2,
-            -1.018717941e-08,
-            1.076681178e-07,
-            -9.605701013e-07,
-            8.2557499e-06,
-            -6.369185818e-05,
-            0.0004348395353,
-            -0.002610479396,
-            0.01370891673,
-            -0.06316733921,
-            0.2603952682,
+            -_W3C_F32_ETD_11,
+            _W3C_F32_ETD_12,
+            -_W3C_F32_ETD_13,
+            _W3C_F32_ETD_14,
+            -_W3C_F32_ETD_15,
+            _W3C_F32_ETD_16,
+            -_W3C_F32_ETD_17,
+            _W3C_F32_ETD_18,
+            -_W3C_F32_ETD_19,
+            _W3C_F32_ETD_20,
         )
         phi1_h = tl.where(zh_int1, p1h_i1, tl.where(zh_int2, p1h_i2, p1h_ex))
 
@@ -825,108 +923,108 @@ if _HAS_TRITON:  # pragma: no cover - GPU/Triton code
 
         p1_i1 = _ieee_horner9_f32(
             u1,
-            -1.135228118e-07,
-            1.150582044e-06,
-            -1.024735654e-05,
-            8.321886952e-05,
-            -0.0005941854755,
-            0.003659854796,
-            -0.01898815679,
-            0.08030139607,
-            -0.2642411177,
-            0.6321205588,
+            -_W3C_F32_ETD_01,
+            _W3C_F32_ETD_02,
+            -_W3C_F32_ETD_03,
+            _W3C_F32_ETD_04,
+            -_W3C_F32_ETD_05,
+            _W3C_F32_ETD_06,
+            -_W3C_F32_ETD_07,
+            _W3C_F32_ETD_08,
+            -_W3C_F32_ETD_09,
+            _W3C_F32_ETD_10,
         )
         p2_i1 = _ieee_horner9_f32(
             u1,
-            -1.02402675e-07,
-            1.025938853e-06,
-            -8.999931704e-06,
-            7.172408866e-05,
-            -0.0004994474997,
-            0.002970931344,
-            -0.01463938723,
-            0.05696446972,
-            -0.1606027941,
-            0.2642411177,
+            -_W3C_F32_ETD_21,
+            _W3C_F32_ETD_22,
+            -_W3C_F32_ETD_23,
+            _W3C_F32_ETD_24,
+            -_W3C_F32_ETD_25,
+            _W3C_F32_ETD_26,
+            -_W3C_F32_ETD_27,
+            _W3C_F32_ETD_28,
+            -_W3C_F32_ETD_29,
+            _W3C_F32_ETD_09,
         )
         p3_i1 = _ieee_horner9_f32(
             u1,
-            -9.325589616e-08,
-            9.255094992e-07,
-            -8.021073652e-06,
-            6.299272382e-05,
-            -0.0004304668184,
-            0.002497241139,
-            -0.01188369628,
-            0.04391816109,
-            -0.1139289413,
-            0.1606027942,
+            -_W3C_F32_ETD_30,
+            _W3C_F32_ETD_31,
+            -_W3C_F32_ETD_32,
+            _W3C_F32_ETD_33,
+            -_W3C_F32_ETD_34,
+            _W3C_F32_ETD_35,
+            -_W3C_F32_ETD_36,
+            _W3C_F32_ETD_37,
+            -_W3C_F32_ETD_38,
+            _W3C_F32_ETD_39,
         )
         p4_i1 = _ieee_horner9_f32(
             u1,
-            -8.560205806e-08,
-            8.42893311e-07,
-            -7.232941266e-06,
-            5.614123391e-05,
-            -0.0003780685916,
-            0.002152337456,
-            -0.00998893785,
-            0.03565108829,
-            -0.08783632386,
-            0.1139289413,
+            -_W3C_F32_ETD_40,
+            _W3C_F32_ETD_41,
+            -_W3C_F32_ETD_42,
+            _W3C_F32_ETD_43,
+            -_W3C_F32_ETD_44,
+            _W3C_F32_ETD_45,
+            -_W3C_F32_ETD_46,
+            _W3C_F32_ETD_47,
+            -_W3C_F32_ETD_48,
+            _W3C_F32_ETD_38,
         )
 
         p1_i2 = _ieee_horner9_f32(
             u2,
-            -1.018717941e-08,
-            1.076681178e-07,
-            -9.605701013e-07,
-            8.2557499e-06,
-            -6.369185818e-05,
-            0.0004348395353,
-            -0.002610479396,
-            0.01370891673,
-            -0.06316733921,
-            0.2603952682,
+            -_W3C_F32_ETD_11,
+            _W3C_F32_ETD_12,
+            -_W3C_F32_ETD_13,
+            _W3C_F32_ETD_14,
+            -_W3C_F32_ETD_15,
+            _W3C_F32_ETD_16,
+            -_W3C_F32_ETD_17,
+            _W3C_F32_ETD_18,
+            -_W3C_F32_ETD_19,
+            _W3C_F32_ETD_20,
         )
         p2_i2 = _ieee_horner9_f32(
             u2,
-            -8.935222014e-09,
-            9.278609636e-08,
-            -8.066797028e-07,
-            6.718090816e-06,
-            -4.964420111e-05,
-            0.0003184689631,
-            -0.001739278308,
-            0.007831433256,
-            -0.0274178487,
-            0.06316733959,
+            -_W3C_F32_ETD_49,
+            _W3C_F32_ETD_50,
+            -_W3C_F32_ETD_51,
+            _W3C_F32_ETD_52,
+            -_W3C_F32_ETD_53,
+            _W3C_F32_ETD_54,
+            -_W3C_F32_ETD_55,
+            _W3C_F32_ETD_56,
+            -_W3C_F32_ETD_57,
+            _W3C_F32_ETD_58,
         )
         p3_i2 = _ieee_horner9_f32(
             u2,
-            -7.950036483e-09,
-            8.140838585e-08,
-            -6.936520402e-07,
-            5.641447778e-06,
-            -4.040614557e-05,
-            0.0002482297108,
-            -0.001273804829,
-            0.005217830487,
-            -0.01566288007,
-            0.02741784904,
+            -_W3C_F32_ETD_59,
+            _W3C_F32_ETD_60,
+            -_W3C_F32_ETD_61,
+            _W3C_F32_ETD_62,
+            -_W3C_F32_ETD_63,
+            _W3C_F32_ETD_64,
+            -_W3C_F32_ETD_65,
+            _W3C_F32_ETD_66,
+            -_W3C_F32_ETD_67,
+            _W3C_F32_ETD_68,
         )
         p4_i2 = _ieee_horner9_f32(
             u2,
-            -7.15603898e-09,
-            7.245122978e-08,
-            -6.074887835e-07,
-            4.850738851e-06,
-            -3.393653545e-05,
-            0.0002020386384,
-            -0.0009928549181,
-            0.003821410453,
-            -0.01043567317,
-            0.01566288038,
+            -_W3C_F32_ETD_69,
+            _W3C_F32_ETD_70,
+            -_W3C_F32_ETD_71,
+            _W3C_F32_ETD_72,
+            -_W3C_F32_ETD_73,
+            _W3C_F32_ETD_74,
+            -_W3C_F32_ETD_75,
+            _W3C_F32_ETD_76,
+            -_W3C_F32_ETD_77,
+            _W3C_F32_ETD_78,
         )
 
         phi1 = tl.where(z_int1, p1_i1, tl.where(z_int2, p1_i2, p1_ex))
@@ -954,29 +1052,29 @@ if _HAS_TRITON:  # pragma: no cover - GPU/Triton code
         uh2 = _ieee_f32_add_rn(zh, -c_mid2)
         p2h_i1 = _ieee_horner9_f32(
             uh1,
-            -1.02402675e-07,
-            1.025938853e-06,
-            -8.999931704e-06,
-            7.172408866e-05,
-            -0.0004994474997,
-            0.002970931344,
-            -0.01463938723,
-            0.05696446972,
-            -0.1606027941,
-            0.2642411177,
+            -_W3C_F32_ETD_21,
+            _W3C_F32_ETD_22,
+            -_W3C_F32_ETD_23,
+            _W3C_F32_ETD_24,
+            -_W3C_F32_ETD_25,
+            _W3C_F32_ETD_26,
+            -_W3C_F32_ETD_27,
+            _W3C_F32_ETD_28,
+            -_W3C_F32_ETD_29,
+            _W3C_F32_ETD_09,
         )
         p2h_i2 = _ieee_horner9_f32(
             uh2,
-            -8.935222014e-09,
-            9.278609636e-08,
-            -8.066797028e-07,
-            6.718090816e-06,
-            -4.964420111e-05,
-            0.0003184689631,
-            -0.001739278308,
-            0.007831433256,
-            -0.0274178487,
-            0.06316733959,
+            -_W3C_F32_ETD_49,
+            _W3C_F32_ETD_50,
+            -_W3C_F32_ETD_51,
+            _W3C_F32_ETD_52,
+            -_W3C_F32_ETD_53,
+            _W3C_F32_ETD_54,
+            -_W3C_F32_ETD_55,
+            _W3C_F32_ETD_56,
+            -_W3C_F32_ETD_57,
+            _W3C_F32_ETD_58,
         )
         return tl.where(zh_int1, p2h_i1, tl.where(zh_int2, p2h_i2, p2h_ex))
 
@@ -2252,7 +2350,7 @@ if _HAS_TRITON:  # pragma: no cover
         p = _ieee_f32_fma_rn(p, x2, one)
         t_sm = _ieee_f32_mul_rn(abs_x, p)
 
-        t_abs = tl.where(abs_x <= tl.full([], 0.26, tl.float32), t_sm, t_pos)
+        t_abs = tl.where(abs_x <= tl.full([], _W3C_F32_TANH_CUT, tl.float32), t_sm, t_pos)
         return tl.where(x < zero, -t_abs, t_abs)
 
     @triton.jit
@@ -3251,8 +3349,10 @@ if _HAS_TRITON:  # pragma: no cover
         tot_sq = tl.sum(p_sq, axis=0)
         max_v = tl.max(p_max, axis=0)
         ok_all = tl.min(p_fin, axis=0)
-        frob = _ieee_f64_sqrt_rn(tl.maximum(tot_sq, tl.full([], 1e-300, tl.float64)))
-        denom = frob * tl.full([], 1.01, tl.float64) + tl.full([], eps_rel, tl.float64)
+        c_1e300 = tl.full([], _W3C_F64_BITS_1E300, tl.int64).to(tl.float64, bitcast=True)
+        c_1p01 = tl.full([], _W3C_F64_BITS_1P01, tl.int64).to(tl.float64, bitcast=True)
+        frob = _ieee_f64_sqrt_rn(tl.maximum(tot_sq, c_1e300))
+        denom = frob * c_1p01 + tl.full([], eps_rel, tl.float64)
         inv_d = tl.where(
             (ok_all > 0) & (max_v > tl.full([], 0.0, tl.float64)),
             _ieee_f64_div_rn(tl.full([], 1.0, tl.float64), denom),

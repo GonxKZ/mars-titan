@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import sys
 from types import ModuleType
 from typing import Any
@@ -52,10 +53,21 @@ try:
 except ImportError:  # pragma: no cover - optional dev-verify group
     clarabel = None  # type: ignore[assignment]
 
+_SAVED_PANDERA_ENV: dict[str, str | None] = {
+    k: os.environ.get(k) for k in ("PYARROW_IGNORE_TIMEZONE", "SPARK_LOCAL_IP")
+}
 try:
     import pandera.polars as pa
 except ImportError:  # pragma: no cover - optional dev-verify group
     pa = None  # type: ignore[assignment]
+finally:
+    # Pandera's pyspark hook unconditionally sets PYARROW_IGNORE_TIMEZONE="1" at import
+    # time, which silently strips tzinfo in PyArrow C++ writes (Mode-A/Mode-B boundary hazard).
+    for _k, _prev in _SAVED_PANDERA_ENV.items():
+        if _prev is None:
+            os.environ.pop(_k, None)
+        else:
+            os.environ[_k] = _prev
 
 try:
     import polars as pl

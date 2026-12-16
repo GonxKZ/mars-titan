@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import math
 import os
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -2424,6 +2425,33 @@ def fused_associative_delta_scan(
     return out, s_final
 
 
+def _cpu_tail_free_unary(
+    fn: Callable[[torch.Tensor], torch.Tensor], x: torch.Tensor
+) -> torch.Tensor:
+    """Apply elementwise `fn` with 0-ULP CPU AVX-512 tail invariance (`0` CUDA cost)."""
+    if x.device.type != "cpu":
+        return fn(x)
+    n = int(x.numel())
+    if n == 0:
+        return fn(x)
+    flat = x.reshape(-1)
+    rem = n & 31
+    if rem != 0:
+        flat = nn.functional.pad(flat, (0, 32 - rem))
+    return fn(flat)[:n].reshape_as(x)
+
+
+def _cpu_row_exact_linear(layer: nn.Linear, x: torch.Tensor) -> torch.Tensor:
+    """Row-independent CPU linear projection (`0-ULP` across batch `M`; `0` CUDA cost)."""
+    if x.device.type != "cpu" or x.numel() == 0:
+        return layer(x)
+    w = layer.weight
+    if int(x.numel()) * int(w.shape[0]) <= 2_097_152:
+        y = (x.unsqueeze(-2) * w).sum(dim=-1)
+        return y + layer.bias if layer.bias is not None else y
+    return layer(x)
+
+
 class CarbonAssociativeDeltaScan(nn.Module):
     """Módulo F1 de memoria rápida recurrente con regla delta contractiva y scan fusionado."""
 
@@ -2545,16 +2573,18 @@ class CarbonAssociativeDeltaScan(nn.Module):
         )
 
         bsz, seq_len, _ = seq_in.shape
-        qkv = self.qkv_proj(seq_in).view(bsz, seq_len, 3, self.num_heads, self.head_dim)
+        qkv = _cpu_row_exact_linear(self.qkv_proj, seq_in).view(
+            bsz, seq_len, 3, self.num_heads, self.head_dim
+        )
         q_raw, k_raw, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
 
         # Normalización L2 de claves/consultas garantiza contracción Householder para beta in (0, 2)
         q = q_raw * torch.rsqrt((q_raw * q_raw).sum(dim=-1, keepdim=True) + self.eps)
         k = k_raw * torch.rsqrt((k_raw * k_raw).sum(dim=-1, keepdim=True) + self.eps)
 
-        gates = self.gate_proj(seq_in)
-        alpha = torch.sigmoid(gates[..., : self.num_heads])
-        beta = 2.0 * torch.sigmoid(gates[..., self.num_heads :])
+        gates = _cpu_row_exact_linear(self.gate_proj, seq_in)
+        alpha = _cpu_tail_free_unary(torch.sigmoid, gates[..., : self.num_heads])
+        beta = 2.0 * _cpu_tail_free_unary(torch.sigmoid, gates[..., self.num_heads :])
 
         scan_out, final_state = fused_associative_delta_scan(
             q,
@@ -2570,7 +2600,7 @@ class CarbonAssociativeDeltaScan(nn.Module):
         flat = scan_out.reshape(bsz, seq_len, self.hidden_dim)
         rstd = torch.rsqrt((flat.float() * flat.float()).mean(dim=-1, keepdim=True) + self.eps)
         normed = (flat.float() * rstd).to(x.dtype) * self.out_norm_weight.to(x.dtype)
-        projected = self.out_proj(normed)
+        projected = _cpu_row_exact_linear(self.out_proj, normed)
         out = projected.transpose(0, 1).contiguous() if panel_time_first else projected
         if return_state:
             return out, final_state

@@ -84,9 +84,10 @@ FROZEN_V12_6_PATH = (
 # Phase-1 Blackwell mastery (`v15-blackwell-mastery`): intentional sync-storm fix
 # (`DeepSeekAuxFreeSparseMoELayer` zero-sync sparse SwiGLU dispatch replacing `counts.tolist()`
 # with 0.0*Inf NaN immunity + `FactoredCautiousAdamWFP32` zero-grad unrouted-expert gating)
-# + `enable_reflect_ftz=False` on `_factored_cautious_update_2d_kernel` launch.
-FROZEN_V12_SHA256 = "0647df1c46562f51fe4319951d6ee143ce01590f7ab66aa0298ceb1406873fb9"
-FROZEN_V12_6_SHA256 = "faa6ba6a7a9ea869c2a80e05f2b8e89a2ca89b4d8505f4bdadb3d6dcdd33d547"
+# + `enable_reflect_ftz=False` strict IEEE-FP32 Blackwell PTX closure (`f4508c0f` on v12.6
+# Triton launches L474/L723/L799) + `a950e444` 1-line ruff-format wrap on v12 L259.
+FROZEN_V12_SHA256 = "b20611fbeaafb32f3882f7df578f748a3af30e6381da9c90c8f894c9804cbe28"
+FROZEN_V12_6_SHA256 = "cc6b4877051274c36110d0aa2c6f5e8a0583d2cef176896cfdcecac2fb517404"
 
 
 def _restore_fp32_knobs(snap: dict[str, object]) -> None:

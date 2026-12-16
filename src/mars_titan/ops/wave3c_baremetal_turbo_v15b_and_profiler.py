@@ -52,9 +52,14 @@ import traceback
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
 
 import numpy as np
+
+
+def _reject_json_nonfinite(token: str) -> NoReturn:
+    raise ValueError(f"Non-RFC-8259 JSON constant forbidden: {token!r}")
+
 
 try:
     import fcntl as _fcntl
@@ -382,7 +387,9 @@ class V15BProvenance:
     def cache_key_sha256(self) -> str:
         """Cryptographic invalidation key changing on any 1-bit provenance/code/config change."""
         self.validate()
-        canonical = json.dumps(asdict(self), sort_keys=True, separators=(",", ":")).encode("utf-8")
+        canonical = json.dumps(
+            asdict(self), sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
         return hashlib.sha256(canonical).hexdigest()
 
 
@@ -945,7 +952,7 @@ class V15BMmapSlab:
             if toc_pad != (b"\x00" * toc_pad_len):
                 raise V15BIntegrityError("TOC_ALIGNMENT_PADDING_TAMPERED: non-zero pad bytes")
         try:
-            toc = json.loads(toc_raw.decode("utf-8"))
+            toc = json.loads(toc_raw.decode("utf-8"), parse_constant=_reject_json_nonfinite)
         except Exception as exc:
             raise V15BIntegrityError(f"CORRUPT_TOC_JSON: {exc}") from exc
 

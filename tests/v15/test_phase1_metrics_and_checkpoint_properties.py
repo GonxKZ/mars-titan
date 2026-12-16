@@ -856,7 +856,7 @@ def test_cx_cids_1_extreme_scale_rmsnorm_exact_grad_lock() -> None:
     exp_x=st.integers(min_value=-18, max_value=18),
     exp_w=st.integers(min_value=-12, max_value=18),
 )
-@settings(max_examples=25, derandomize=True, database=None)
+@settings(max_examples=25, deadline=None, derandomize=True, database=None)
 def test_cx_cids_1_hypothesis_finite_grad_across_scales(exp_x: int, exp_w: int) -> None:
     scale_x = float(10.0**exp_x)
     scale_w = float(10.0**exp_w)

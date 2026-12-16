@@ -63,10 +63,15 @@ import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import unquote
 
 import numpy as np
+
+
+def _reject_json_nonfinite(token: str) -> NoReturn:
+    raise ValueError(f"Non-RFC-8259 JSON constant forbidden: {token!r}")
+
 
 # ---------------------------------------------------------------------------
 # Immutable Governance Constants & Canonical Registries
@@ -1464,7 +1469,7 @@ def load_ds1_manifest_mode_a(
     )
     ddir = validate_v155_source_path(century_domain_dir)
     mpath = validate_v155_source_path(ddir / "manifest.json")
-    raw = json.loads(mpath.read_text(encoding="utf-8"))
+    raw = json.loads(mpath.read_text(encoding="utf-8"), parse_constant=_reject_json_nonfinite)
     chunks_raw = raw.get("chunks")
     sessions_raw = raw.get("sessions")
     if not isinstance(chunks_raw, list) or not isinstance(sessions_raw, list):

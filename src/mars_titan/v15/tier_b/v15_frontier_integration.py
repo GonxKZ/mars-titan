@@ -500,7 +500,11 @@ class V15TierBIntelligenceOrgan(nn.Module):
                 else h_out
             )
             h_tree = self.tree_branch(h_out, tabular_features=tab_in, return_aux=False)
-            assert isinstance(h_tree, torch.Tensor)
+            if not isinstance(h_tree, torch.Tensor):
+                raise TypeError(
+                    "Expected Tensor from tree_branch(return_aux=False), "
+                    f"got {type(h_tree).__name__}"
+                )
             h_out = h_tree
 
         # 4. Orthogonal Regime MoE router (native Single-Zero, per-FM-8 isolated, 0 host syncs)
@@ -1153,7 +1157,8 @@ def run_v15_toggleable_posttrain_sft_rl(
                 w_prev_t = w_exec.detach()
                 prev_ids_t = cur_ids if isinstance(cur_ids, torch.Tensor) else None
                 y_raw = _extract_session_returns(sess)
-                assert y_raw is not None, "Session missing target_returns / y_returns"
+                if y_raw is None:
+                    raise ValueError("Session missing target_returns / y_returns")
                 y0 = y_raw[:, 0] if y_raw.ndim == 2 else y_raw.reshape(-1)
                 ws.append(w_exec.detach().cpu().numpy())
                 ys.append(y0.detach().cpu().numpy())
@@ -1198,7 +1203,8 @@ def run_v15_toggleable_posttrain_sft_rl(
                 a0 = (alpha[:, 0] if alpha.ndim == 2 else alpha.reshape(-1)).float()
                 v0 = (vol[:, 0] if vol.ndim == 2 else vol.reshape(-1)).float().abs().clamp_min(1e-3)
                 y_raw_s = _extract_session_returns(sess)
-                assert y_raw_s is not None
+                if y_raw_s is None:
+                    raise ValueError("Session missing target_returns / y_returns")
                 y_raw = y_raw_s.to(device=device, dtype=torch.float32)
                 y0 = y_raw[:, 0] if y_raw.ndim == 2 else y_raw.reshape(-1)
                 n_a = int(a0.shape[0])
@@ -1280,7 +1286,8 @@ def run_v15_toggleable_posttrain_sft_rl(
                 az = (a0 - a0.mean()) / a0.std().clamp_min(1e-6)
                 vz = (v0 - v0.mean()) / v0.std().clamp_min(1e-6)
                 y_raw_r = _extract_session_returns(sess)
-                assert y_raw_r is not None
+                if y_raw_r is None:
+                    raise ValueError("Session missing target_returns / y_returns")
                 y0_np = (
                     (y_raw_r[:, 0] if y_raw_r.ndim == 2 else y_raw_r.reshape(-1))
                     .detach()

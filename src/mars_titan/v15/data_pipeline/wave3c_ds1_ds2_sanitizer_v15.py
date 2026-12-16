@@ -1139,6 +1139,7 @@ class DS2ModeAOverlayStore:
                 },
             },
             sort_keys=True,
+            allow_nan=False,
         )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
@@ -1264,7 +1265,9 @@ def _float_canonical_token(val: float) -> str:
 
 
 def _hash_filtered_records(name: str, payload: object) -> str:
-    body = json.dumps({"overlay": name, "authorized_records": payload}, sort_keys=True)
+    body = json.dumps(
+        {"overlay": name, "authorized_records": payload}, sort_keys=True, allow_nan=False
+    )
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
