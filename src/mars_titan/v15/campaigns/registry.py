@@ -79,9 +79,16 @@ CANONICAL_V15_MODULE_MAP: dict[str, str] = {
     "wave3h_specialization_and_posttrain_5families": _P_FAM
     + "wave3h_specialization_and_posttrain_5families",
     "wave3j_pretrain_jepa_v2_5families": _P_FAM + "wave3j_pretrain_jepa_v2_5families",
+    "wave3k_blackwell_fused_triton_kernels": _P_KERN + "wave3k_blackwell_fused_triton_kernels",
+    "wave3k_zero_gap_frontier_5families": _P_FAM + "wave3k_zero_gap_frontier_5families",
+    "wave3l_cross_chart_dual_proto_jepa_5families": _P_FAM
+    + "wave3l_cross_chart_dual_proto_jepa_5families",
     "wave4c_native_cpp20_bridge": _P_RL + "wave4c_native_cpp20_bridge",
     "wave4d_adaptive_deadzone_and_5family_rl_tuning": _P_RL
     + "wave4d_adaptive_deadzone_and_5family_rl_tuning",
+    "wave4e_neural_cvar_calql_5family_rl": _P_RL + "wave4e_neural_cvar_calql_5family_rl",
+    "wave5a_autonomous_scale_trainer_and_monitor": _P_OPS
+    + "wave5a_autonomous_scale_trainer_and_monitor",
 }
 
 
