@@ -2019,3 +2019,185 @@ def test_round7_astra_turn06e_t6e_h_p0_01_02_receipt_freeze_and_direct_reopen_tr
     with v15b.V15BMmapSlab.open(eq_p) as slab_eq:
         assert slab_eq.provenance.actual_train_end_day == 17533
         assert int(slab_eq.array("day_int").max()) == 17533
+
+
+def test_window2_continuous_expanding_protocol_mode_and_legacy_compat(tmp_path: Path) -> None:
+    """Verify Window-2 `continuous_expanding` `.v15b` slabs, header flags, & legacy cache-key."""
+    days_w2 = np.array(
+        [-16071, -1, 0, 13148, 13149, 14000, 14609, 14610, 16435, 17531, 18627],
+        dtype=np.int64,
+    )
+    feats = np.arange(days_w2.size * 4, dtype=np.float32).reshape(days_w2.size, 4)
+
+    # 1. Default `mode_a_reserve_sealed` STILL rejects 2006-2009 Reserve days fail-closed
+    with pytest.raises(v15b.V15BSealError, match="RESERVE_2006_2009_BREACH"):
+        v15b.validate_epoch_days_sealed(days_w2)
+    with pytest.raises(v15b.V15BSealError, match="INVALID_PROTOCOL_MODE"):
+        v15b.validate_epoch_days_sealed(days_w2, protocol_mode="mode_b_unlocked")
+
+    # 2. `continuous_expanding` allows [-16071..18627] incl. 2006-2009; seals <1926/EVAL/Mode-B
+    lo, hi = v15b.validate_epoch_days_sealed(days_w2, protocol_mode="continuous_expanding")
+    assert lo == -16071 and hi == 18627
+    for bad_days, pat in (
+        (np.array([-16072, 0], dtype=np.int64), "PRE_1926_SEAL_BREACH"),
+        (np.array([14000, 18628], dtype=np.int64), "DISCOVERY_SEAL_BREACH"),
+        (np.array([14000, 19723], dtype=np.int64), "MODE_B_SEAL_BREACH"),
+    ):
+        with pytest.raises(v15b.V15BSealError, match=pat):
+            v15b.validate_epoch_days_sealed(bad_days, protocol_mode="continuous_expanding")
+
+    # 3. Provenance reserve_excluded conflict & valid Window-2 build + mmap roundtrip
+    with pytest.raises(v15b.V15BSealError, match="CONTINUOUS_EXPANDING_RESERVE_FLAG_CONFLICT"):
+        v15b.V15BProvenance(
+            dataset_sha256="a" * 64,
+            sanitizer_version="DS1_DS2_Sanitizer_V15_v1",
+            market="US",
+            era="DS1_TO_DS2_W2",
+            max_epoch_day=18627,
+            reserve_excluded=True,
+            dtype_strict_fp32=True,
+            breadth=64,
+            history_mode="recent_1008",
+            actual_train_end_day=16435,
+            storage_layout="dense",
+            code_sha256="b" * 64,
+            config_sha256="c" * 64,
+            source_names=("dataset_v14_complete/panels/US",),
+            protocol_mode="continuous_expanding",
+        ).validate()
+
+    prov_w2 = v15b.V15BProvenance(
+        dataset_sha256="a" * 64,
+        sanitizer_version="DS1_DS2_Sanitizer_V15_v1",
+        market="US",
+        era="DS1_TO_DS2_W2",
+        max_epoch_day=18627,
+        reserve_excluded=False,
+        dtype_strict_fp32=True,
+        breadth=64,
+        history_mode="recent_1008",
+        actual_train_end_day=16435,
+        storage_layout="dense",
+        code_sha256="b" * 64,
+        config_sha256="c" * 64,
+        source_names=("dataset_v14_complete/panels/US",),
+        protocol_mode="continuous_expanding",
+    )
+    w2_path = tmp_path / "window2_continuous.v15b"
+    rec_w2 = v15b.write_v15b_slab(
+        w2_path,
+        provenance=prov_w2,
+        epoch_days=days_w2,
+        gpu_neural={"features": feats},
+    )
+    with v15b.V15BMmapSlab.open(w2_path, expected_cache_key=rec_w2.cache_key_sha256) as slab_w2:
+        assert slab_w2.provenance.protocol_mode == "continuous_expanding"
+        assert slab_w2.provenance.reserve_excluded is False
+        assert bool(slab_w2.flags & v15b.V15B_FLAG_CONTINUOUS_EXPANDING) is True
+        assert bool(slab_w2.flags & v15b.V15B_FLAG_RESERVE_EXCLUDED) is False
+        assert slab_w2.toc["seals"]["protocol_mode"] == "continuous_expanding"
+        assert slab_w2.toc["seals"]["reserve_2006_2009_excluded"] is False
+        assert np.array_equal(slab_w2.array("day_int"), days_w2)
+        assert np.array_equal(slab_w2.array("features"), feats)
+
+    # Explicit matching & mismatching protocol_mode on open
+    with v15b.V15BMmapSlab.open(w2_path, protocol_mode="continuous_expanding") as slab_ok:
+        assert slab_ok.provenance.protocol_mode == "continuous_expanding"
+    with pytest.raises(v15b.V15BSealError, match="PROTOCOL_MODE_MISMATCH"):
+        v15b.V15BMmapSlab.open(w2_path, protocol_mode="mode_a_reserve_sealed")
+
+    # 4. Tampered header flags MUST fail closed (conflicting bits OR flipped mode bit!)
+    raw_w2 = bytearray(w2_path.read_bytes())
+    hdr = list(v15b.V15B_HEADER_STRUCT.unpack_from(raw_w2, 0))
+    b_both = bytearray(raw_w2)
+    struct.pack_into("<I", b_both, 8, hdr[2] | v15b.V15B_FLAG_RESERVE_EXCLUDED)
+    p_both = tmp_path / "tamper_both_flags.v15b"
+    p_both.write_bytes(b_both)
+    with pytest.raises(v15b.V15BIntegrityError, match="CONFLICTING_PROTOCOL_HEADER_FLAGS"):
+        v15b.V15BMmapSlab.open(p_both)
+
+    b_flip = bytearray(raw_w2)
+    flipped = (hdr[2] & ~v15b.V15B_FLAG_CONTINUOUS_EXPANDING) | v15b.V15B_FLAG_RESERVE_EXCLUDED
+    struct.pack_into("<I", b_flip, 8, flipped)
+    p_flip = tmp_path / "tamper_flip_flag.v15b"
+    p_flip.write_bytes(b_flip)
+    with pytest.raises(v15b.V15BIntegrityError, match="HEADER_PROTOCOL_FLAG_MISMATCH"):
+        v15b.V15BMmapSlab.open(p_flip)
+
+    # 5. Legacy pre-Window-2 slab without `protocol_mode` key in TOC opens bit-exact!
+    days_leg = _sample_valid_days(3)
+    leg_prov = _make_valid_provenance(max_epoch_day=int(days_leg[-1]), actual_train_end_day=17149)
+    leg_path = tmp_path / "legacy_compat.v15b"
+    v15b.write_v15b_slab(
+        leg_path,
+        provenance=leg_prov,
+        epoch_days=days_leg,
+        gpu_neural={"prices": np.ones((3, 2), dtype=np.float32)},
+    )
+    raw_leg = bytearray(leg_path.read_bytes())
+    magic, ver, flags, resv, toc_off, toc_nb, pay_off, tot_b, _ = (
+        v15b.V15B_HEADER_STRUCT.unpack_from(raw_leg, 0)
+    )
+    toc_leg = json.loads(bytes(raw_leg[toc_off : toc_off + toc_nb]).decode("utf-8"))
+    toc_leg["provenance"].pop("protocol_mode", None)
+    toc_leg["seals"].pop("protocol_mode", None)
+    # cache_key_sha256 MUST stay bit-identical without re-computing!
+    new_toc_b = json.dumps(toc_leg, sort_keys=True, separators=(",", ":"), allow_nan=False).encode(
+        "utf-8"
+    )
+    new_pay_off = v15b.align_up(v15b.V15B_HEADER_BYTES + len(new_toc_b), v15b.V15B_ALIGNMENT_BYTES)
+    payload_bytes = bytes(raw_leg[pay_off:])
+    # Adjust array byte_offsets if alignment bucket changed
+    if new_pay_off != pay_off:
+        delta = new_pay_off - pay_off
+        for it in toc_leg["arrays"]:
+            it["byte_offset"] += delta
+        new_toc_b = json.dumps(
+            toc_leg, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+        new_pay_off = v15b.align_up(
+            v15b.V15B_HEADER_BYTES + len(new_toc_b), v15b.V15B_ALIGNMENT_BYTES
+        )
+    pad_b = b"\x00" * (new_pay_off - (v15b.V15B_HEADER_BYTES + len(new_toc_b)))
+    new_hdr = v15b.V15B_HEADER_STRUCT.pack(
+        magic,
+        ver,
+        flags,
+        resv,
+        v15b.V15B_HEADER_BYTES,
+        len(new_toc_b),
+        new_pay_off,
+        new_pay_off + len(payload_bytes),
+        bytes.fromhex(hashlib.sha256(new_toc_b).hexdigest()[:32]),
+    )
+    old_style_path = tmp_path / "pre_w2_legacy_slab.v15b"
+    old_style_path.write_bytes(new_hdr + new_toc_b + pad_b + payload_bytes)
+    with v15b.V15BMmapSlab.open(
+        old_style_path, expected_cache_key=leg_prov.cache_key_sha256()
+    ) as slab_leg:
+        assert slab_leg.provenance.protocol_mode == "mode_a_reserve_sealed"
+        assert slab_leg.provenance.reserve_excluded is True
+
+    # 6. `build_v15b_from_sanitizer_bundle` supports Window-2 `continuous_expanding`
+    san_p = tmp_path / "san_window2.v15b"
+    v15b.build_v15b_from_sanitizer_bundle(
+        {
+            "epoch_days": days_w2,
+            "gpu_neural": {"features": feats},
+            "sanitizer_receipt": {
+                "reserve_excluded": False,
+                "protocol_mode": "continuous_expanding",
+            },
+        },
+        san_p,
+        market="US",
+        era="DS1_TO_DS2_W2",
+        dataset_sha256="a" * 64,
+        code_sha256="b" * 64,
+        config_sha256="c" * 64,
+        actual_train_end_day=16435,
+        protocol_mode="continuous_expanding",
+    )
+    with v15b.V15BMmapSlab.open(san_p) as slab_san:
+        assert slab_san.provenance.protocol_mode == "continuous_expanding"
+        assert np.array_equal(slab_san.array("day_int"), days_w2)

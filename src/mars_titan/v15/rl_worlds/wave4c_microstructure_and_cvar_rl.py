@@ -100,6 +100,12 @@ RESERVE_2009_END_DAY: int = 14609  # 2009-12-31 (SEALED!)
 PRE_DEV_TRAIN_MAX_DAY: int = 17149  # 2016-12-14
 DISCOVERY_MAX_EPOCH_DAY: int = 18627  # 2020-12-31 (strict Mode-A pre-EVAL wall!)
 MODE_B_EPOCH_DAY: int = 19723  # 2024-01-01 (SEALED FOREVER!)
+PROTOCOL_MODE_RESERVE_SEALED: str = "mode_a_reserve_sealed"
+PROTOCOL_MODE_CONTINUOUS_EXPANDING: str = "continuous_expanding"
+VALID_PROTOCOL_MODES_W4C: tuple[str, ...] = (
+    PROTOCOL_MODE_RESERVE_SEALED,
+    PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+)
 
 # Exact C++20 `v15_exact_math.hpp` fixed-point scales & bounds
 PRICE_TICK_SCALE: int = 1_000_000_000  # 10^9
@@ -493,14 +499,26 @@ def validate_domain(domain: Any) -> DomainCode:
     return domain  # type: ignore[return-value]
 
 
+def validate_protocol_mode_w4c(protocol_mode: Any) -> str:
+    """Validate explicit Window-1/Window-2 protocol_mode fail-closed."""
+    if not isinstance(protocol_mode, str) or protocol_mode not in VALID_PROTOCOL_MODES_W4C:
+        raise Wave4CSealViolationError(
+            f"INVALID_PROTOCOL_MODE: got {protocol_mode!r}; expected {VALID_PROTOCOL_MODES_W4C}"
+        )
+    return protocol_mode
+
+
 def validate_epoch_days_sealed(
     epoch_days: Any,
     name: str = "epoch_days",
     *,
     max_allowed_day: int = DISCOVERY_MAX_EPOCH_DAY,
     forbid_reserve: bool = True,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> np.ndarray:
-    """Enforce Mode-A <= 18627, 0 Mode-B, 0 EVAL, 0 2006-2009 Reserve, >= 1926-01-01."""
+    """Enforce Mode-A <= 18627, 0 Mode-B, 0 EVAL, >= 1926-01-01, and protocol-aware Reserve seal."""
+    pm = validate_protocol_mode_w4c(protocol_mode)
+    reserve_sealed = pm == PROTOCOL_MODE_RESERVE_SEALED
     if not isinstance(forbid_reserve, bool) or not forbid_reserve:
         raise Wave4CSealViolationError("forbid_reserve must unconditionally be True")
     max_day = require_strict_int(max_allowed_day, "max_allowed_day", lo=MIN_VALID_EPOCH_DAY)
@@ -508,7 +526,7 @@ def validate_epoch_days_sealed(
         raise Wave4CSealViolationError(
             f"max_allowed_day={max_day} exceeds Mode-A discovery wall {DISCOVERY_MAX_EPOCH_DAY}"
         )
-    if RESERVE_2006_START_DAY <= max_day <= RESERVE_2009_END_DAY:
+    if reserve_sealed and RESERVE_2006_START_DAY <= max_day <= RESERVE_2009_END_DAY:
         raise Wave4CSealViolationError(
             f"max_allowed_day={max_day} falls inside sealed 2006-2009 Reserve"
         )
@@ -525,11 +543,12 @@ def validate_epoch_days_sealed(
         )
     if int(np.max(days)) > max_day:
         raise Wave4CSealViolationError(f"{name} contains epoch day > max_allowed_day ({max_day})")
-    in_res = (days >= RESERVE_2006_START_DAY) & (days <= RESERVE_2009_END_DAY)
-    if bool(np.any(in_res)):
-        raise Wave4CSealViolationError(
-            f"{name} touches sealed Reserve [{RESERVE_2006_START_DAY}..{RESERVE_2009_END_DAY}]"
-        )
+    if reserve_sealed:
+        in_res = (days >= RESERVE_2006_START_DAY) & (days <= RESERVE_2009_END_DAY)
+        if bool(np.any(in_res)):
+            raise Wave4CSealViolationError(
+                f"{name} touches sealed Reserve [{RESERVE_2006_START_DAY}..{RESERVE_2009_END_DAY}]"
+            )
     return days
 
 
@@ -582,16 +601,23 @@ def slice_domain_partition_0ulp(
 class MaturedOriginLagQueueW4C:
     """Strictly causal lag queue enforcing origin < mat <= cur & min_lag >= 2 sessions."""
 
-    def __init__(self, *, min_lag_sessions: int = 2, max_gap_days: int = 30) -> None:
+    def __init__(
+        self,
+        *,
+        min_lag_sessions: int = 2,
+        max_gap_days: int = 30,
+        protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
+    ) -> None:
         self.min_lag_sessions = require_strict_int(min_lag_sessions, "min_lag_sessions", lo=2)
         self.max_gap_days = require_strict_int(max_gap_days, "max_gap_days", lo=1)
+        self.protocol_mode = validate_protocol_mode_w4c(protocol_mode)
         self._queue: deque[tuple[int, int, int, dict[str, Any]]] = deque()
         self._session_idx: int = 0
         self._last_day: int | None = None
 
     def advance_session(self, current_day: int) -> None:
         cur = require_strict_int(current_day, "current_day", lo=MIN_VALID_EPOCH_DAY)
-        validate_epoch_days_sealed([cur], "current_day")
+        validate_epoch_days_sealed([cur], "current_day", protocol_mode=self.protocol_mode)
         if self._last_day is not None:
             if cur < self._last_day:
                 raise Wave4CCausalViolationError(
@@ -599,7 +625,9 @@ class MaturedOriginLagQueueW4C:
                 )
             if cur > self._last_day:
                 if (cur - self._last_day) > self.max_gap_days or (
-                    self._last_day < RESERVE_2006_START_DAY and cur > RESERVE_2009_END_DAY
+                    self.protocol_mode == PROTOCOL_MODE_RESERVE_SEALED
+                    and self._last_day < RESERVE_2006_START_DAY
+                    and cur > RESERVE_2009_END_DAY
                 ):
                     self._queue.clear()
                 self._session_idx += 1
@@ -612,8 +640,14 @@ class MaturedOriginLagQueueW4C:
             )
         o_day = require_strict_int(origin_day, "origin_day", lo=MIN_VALID_EPOCH_DAY)
         m_day = require_strict_int(mat_day, "mat_day", lo=MIN_VALID_EPOCH_DAY)
-        validate_epoch_days_sealed([o_day, m_day], "origin_and_mat_day")
-        if o_day < RESERVE_2006_START_DAY and m_day > RESERVE_2009_END_DAY:
+        validate_epoch_days_sealed(
+            [o_day, m_day], "origin_and_mat_day", protocol_mode=self.protocol_mode
+        )
+        if (
+            self.protocol_mode == PROTOCOL_MODE_RESERVE_SEALED
+            and o_day < RESERVE_2006_START_DAY
+            and m_day > RESERVE_2009_END_DAY
+        ):
             raise Wave4CSealViolationError(
                 f"RESERVE_SPANNING_MATURITY forbidden: origin={o_day} -> mat={m_day}"
             )
@@ -1098,16 +1132,18 @@ class IntradayToDWindowProfile:
     window_rv_bars: tuple[float, ...]
     tod_profile_present: bool = True
     is_half_day: bool = False
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def __post_init__(self) -> None:
         validate_domain(self.domain)
+        pm = validate_protocol_mode_w4c(self.protocol_mode)
         if not isinstance(self.tod_profile_present, bool):
             raise TypeError("tod_profile_present must be bool")
         if not isinstance(self.is_half_day, bool):
             raise TypeError("is_half_day must be bool")
         p_day = require_strict_int(self.profile_avail_epoch_day, "profile_avail_epoch_day")
         s_day = require_strict_int(self.session_epoch_day, "session_epoch_day")
-        validate_epoch_days_sealed([p_day, s_day], "tod_profile_days")
+        validate_epoch_days_sealed([p_day, s_day], "tod_profile_days", protocol_mode=pm)
         if p_day >= s_day:
             raise Wave4CCausalViolationError(
                 f"ToD profile must be strictly lagged (< session): avail={p_day} >= session={s_day}"
@@ -1987,10 +2023,12 @@ def step_wave4c_0femto(
     impact_mult: int = 1,
     spread_mult: int = 1,
     strict_anti_free_maker: bool = True,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> tuple[Wave4CAccountState, list[Wave4CAssetState], Wave4CStepSummary]:
     """Transactional 0-femto Wave 4C market step (US / CN / CRYPTO) with Dual-Ledger invariant."""
     dom = validate_domain(account.domain)
-    s_days = validate_epoch_days_sealed([session_epoch_day], "session_epoch_day")
+    pm = validate_protocol_mode_w4c(protocol_mode)
+    s_days = validate_epoch_days_sealed([session_epoch_day], "session_epoch_day", protocol_mode=pm)
     s_day = int(s_days[0])
     if type(session_date) is not date:
         raise TypeError(
@@ -2523,6 +2561,7 @@ def run_paired_g6_crn_oracle_rollouts(
     vwap_tod_profile: IntradayToDWindowProfile | None = None,
     cvar_tail_penalty_weight: float = 0.25,
     cost_mult: int = 1,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> dict[str, Any]:
     """Step all G=6 exhaustive counterfactual execution arms on the EXACT same ExecutionView tape.
 
@@ -2530,17 +2569,24 @@ def run_paired_g6_crn_oracle_rollouts(
     Returns exact differential utilities ``Delta U_K^diff(a_g) = U(a_g) - U(a_1_gp)``
     (anchored identically to ``0.0`` for ``a_1_gp``!), zero-femto receipts, and SHA-256 digests.
     """
+    pm = validate_protocol_mode_w4c(protocol_mode)
     k_steps = len(horizon_bars)
     if k_steps < 1 or len(horizon_epoch_days) != k_steps or len(horizon_dates) != k_steps:
         raise ValueError(
             "horizon_bars, horizon_epoch_days, horizon_dates must share non-empty length"
         )
-    days = validate_epoch_days_sealed(list(horizon_epoch_days), "horizon_epoch_days")
+    days = validate_epoch_days_sealed(
+        list(horizon_epoch_days), "horizon_epoch_days", protocol_mode=pm
+    )
     if days.ndim != 1 or days.shape[0] != k_steps:
         raise ValueError("horizon_epoch_days must be 1D matching horizon_bars")
     if k_steps > 1 and not bool(np.all(np.diff(days) > 0)):
         raise Wave4CCausalViolationError("horizon_epoch_days must be strictly increasing")
-    if int(days[0]) < RESERVE_2006_START_DAY and int(days[-1]) > RESERVE_2009_END_DAY:
+    if (
+        pm == PROTOCOL_MODE_RESERVE_SEALED
+        and int(days[0]) < RESERVE_2006_START_DAY
+        and int(days[-1]) > RESERVE_2009_END_DAY
+    ):
         raise Wave4CSealViolationError(
             f"horizon_epoch_days [{int(days[0])}..{int(days[-1])}] spans sealed 2006-2009 Reserve"
         )
@@ -2644,6 +2690,7 @@ def run_paired_g6_crn_oracle_rollouts(
                 session_date=horizon_dates[step_t],
                 new_session_day=True,
                 cost_mult=cost_mult,
+                protocol_mode=pm,
             )
             max_res = max(max_res, abs(summ.dual_ledger_residual_femto))
             step_ret = (float(acc_c.nav_femto) - prev_n) / prev_n
@@ -3429,8 +3476,10 @@ class Wave4CStandaloneController:
         paired_diff_u_g6: Any,
         gp_baseline_losses_1d: Any,
         n_epochs: int = 40,
+        protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
     ) -> dict[str, Any]:
         """Strictly purged pre-DEV OOF training (`<= 17149`, `cal_max_day <= train_max_day`)."""
+        pm = validate_protocol_mode_w4c(protocol_mode)
         if validate_standalone_family(family) != self.family:
             raise Wave4CIntegrityError(
                 f"#419 family mismatch: expected {self.family}, got {family}"
@@ -3440,12 +3489,17 @@ class Wave4CStandaloneController:
                 f"FM-8 domain mismatch: expected {self.domain}, got {domain}"
             )
         days = validate_epoch_days_sealed(
-            train_epoch_days, "train_epoch_days", max_allowed_day=PRE_DEV_TRAIN_MAX_DAY
+            train_epoch_days,
+            "train_epoch_days",
+            max_allowed_day=PRE_DEV_TRAIN_MAX_DAY,
+            protocol_mode=pm,
         )
         if days.ndim != 1:
             raise ValueError(f"train_epoch_days must be 1D, got shape={days.shape}")
         cal_d = require_strict_int(cal_max_day, "cal_max_day", lo=MIN_VALID_EPOCH_DAY)
-        validate_epoch_days_sealed([cal_d], "cal_max_day", max_allowed_day=PRE_DEV_TRAIN_MAX_DAY)
+        validate_epoch_days_sealed(
+            [cal_d], "cal_max_day", max_allowed_day=PRE_DEV_TRAIN_MAX_DAY, protocol_mode=pm
+        )
         st = validate_strict_fp32_fp64_array(states_2d, "states_2d", ndim=2)
         yb = validate_strict_fp32_fp64_array(budgets_y_1d, "budgets_y_1d", ndim=1)
         pu = validate_strict_fp32_fp64_array(paired_diff_u_g6, "paired_diff_u_g6", ndim=2)

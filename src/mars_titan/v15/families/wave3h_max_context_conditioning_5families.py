@@ -2080,7 +2080,7 @@ def compute_gaussian_crps_fp64(
     erf_vec = np.frompyfunc(math.erf, 1, 1)
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
         z = np.where(tiny, 0.0, diff / s_safe)
-        phi_cdf = 0.5 * (1.0 + erf_vec(z * inv_sqrt2).astype(np.float64))
+        phi_cdf = 0.5 * (1.0 + np.asarray(erf_vec(z * inv_sqrt2), dtype=np.float64))
         phi_pdf = inv_sqrt2pi * np.exp(-0.5 * z * z)
         crps_reg = s_safe * (z * (2.0 * phi_cdf - 1.0) + 2.0 * phi_pdf - inv_sqrtpi)
     crps = np.where(tiny, abs_diff, crps_reg)

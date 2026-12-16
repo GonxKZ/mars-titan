@@ -86,7 +86,7 @@ MIN_VALID_EPOCH_DAY: int = -36525  # 1870-01-01 inclusive (covers 1871+ Shiller 
 DS1_START_EPOCH_DAY: int = -16071  # 1926-01-01 inclusive (DS1 Century floor)
 RESERVE_START_EPOCH_DAY: int = 13149  # 2006-01-01 inclusive (Confirmation Reserve)
 RESERVE_END_EPOCH_DAY: int = 14609  # 2009-12-31 inclusive (Confirmation Reserve)
-TRAIN_END_EPOCH_DAY: int = 17149  # 2016-12-30 inclusive (Mode-A Train cut)
+TRAIN_END_EPOCH_DAY: int = 17149  # 2016-12-14 inclusive (canonical Mode-A Train cutoff)
 DEV_END_EPOCH_DAY: int = 18627  # 2020-12-31 inclusive (Mode-A Discovery cap; >18627 EVAL)
 MODE_B_EPOCH_DAY: int = 19723  # 2024-01-01 strictly sealed
 
@@ -96,6 +96,7 @@ US_BLIZZARD_1996_EPOCH_DAY: int = 9503  # 1996-01-08 US 1m PARTIAL_EARLY_END sen
 MAX_SEGMENT_GAP_DAYS: int = 30  # Hard causal state reset across Reserve / >30d gaps
 PADDING_ASSET_UID: int = -1
 DAY_NS: int = 86_400_000_000_000
+CN_CLOSE_UTC_OFFSET_NS: int = 7 * 3_600_000_000_000  # 15:00 CST == 07:00 UTC
 
 # Closed canonical 9 FM-8 partition IDs: (MarketId << 4) | InstrumentType
 FM8_US_SINGLE_STOCK: int = 17
@@ -149,6 +150,26 @@ DS1_SKIP_EMPTY_AND_DUP_KEYS: frozenset[str] = frozenset(
     }
 )
 
+# Exact 14/14 dead/ALL-NAN Crypto Discovery columns verified on disk (synced with Wave 5E)
+CRYPTO_DEAD_DISCOVERY_COLS_14: frozenset[str] = frozenset(
+    {
+        "w2_cry_dvol_btc",
+        "w2_cry_dvol_btc_z90",
+        "w2_cry_dvol_btc_chg7d",
+        "w2_cry_dvol_eth",
+        "w2_cry_dvol_eth_z90",
+        "w2_cry_dvol_eth_chg7d",
+        "w2_cry_dvol_eth_btc_ratio",
+        "w2_cry_btc_vrp_30d",
+        "w2_cry_1m_rv_mean",
+        "w2_cry_1m_bv_ratio",
+        "w2_cry_1m_signed_jump",
+        "w2_cry_1m_ofi",
+        "w2_cry_1m_vwap_close_sp",
+        "w2_cry_1m_rough_h",
+    }
+)
+
 # Exact Mode-A dead/ALL-NAN columns across overlays cataloged in §1.6 of audit #1401
 MODE_A_DEAD_ALL_NAN_COLUMNS: frozenset[str] = frozenset(
     {
@@ -164,21 +185,8 @@ MODE_A_DEAD_ALL_NAN_COLUMNS: frozenset[str] = frozenset(
         "yc_30y_5y",
         "yc_30y_2y",
         "yc_30y_10y",
-        # Deribit DVOL (launched 2021-03) & Crypto 1m (0 Mode-A Discovery rows)
-        "w2_cry_dvol_btc",
-        "w2_cry_dvol_btc_z90",
-        "w2_cry_dvol_btc_chg7d",
-        "w2_cry_dvol_eth",
-        "w2_cry_dvol_eth_z90",
-        "w2_cry_dvol_eth_chg7d",
-        "w2_cry_dvol_eth_btc_ratio",
-        "w2_cry_btc_vrp_30d",
-        "w2_cry_1m_rv_mean",
-        "w2_cry_1m_bv_ratio",
-        "w2_cry_1m_signed_jump",
-        "w2_cry_1m_ofi",
-        "w2_cry_1m_rskew",
-        "w2_cry_1m_kyle_lambda",
+        # Deribit DVOL (launched 2021-03) & Crypto 1m (0 Mode-A Discovery rows, 14/14 exact)
+        *CRYPTO_DEAD_DISCOVERY_COLS_14,
         # CN DS1 dead zero tariff column (822,568/822,568 exact zeros)
         "v10_pol_trade_tariff_z",
     }
@@ -189,22 +197,66 @@ FORBIDDEN_PATH_TOKENS: tuple[str, ...] = (
     "mode_b",
     "modeb",
     "holdout_2024",
+    "lake_2024",
     "eval_",
     "preds_eval",
     "reserve_",
     "omni_",
     "scaler_train",
     "per_asset_session_rescued",
+    "rescued_fp32",
     "crypto_1m_causal_prefix",
     "us_revised_proxy_macro_non_pit",
     "em_cn_buybacks_outcome",
     "vix1d",
+    "bamlc0a0cm",
+    "bamlh0a0hym2",
     "quantmind_v15_dual_mask_csr_us",
+    "quantmind",
+    "price_raw",
+    "fund_compact",
+    "sector_taxonomy",
+    "company_tickers",
+    "etf_fund_other",
+    "delisting_post_exit_sec_followups",
+    "optionmetrics",
+    "polygon",
+    "bloomberg",
+    "finra",
+    "intraday_traj",
     "blocks/us/intraday_10tf_v2",
     "blocks/cn/intraday_10tf_v2",
     "binance_um_funding_per_symbol",
     "crypto_binance_vision_1m_30m",
 )
+
+_FORBIDDEN_EXACT_PATH_WORDS: frozenset[str] = frozenset(
+    {
+        "amex",
+        "bloomberg",
+        "eval",
+        "finra",
+        "gics",
+        "modeb",
+        "omni",
+        "optionmetrics",
+        "polygon",
+        "quantmind",
+        "reserve",
+        "sic",
+        "taq",
+    }
+)
+_PATH_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+# Blocks sealed Reserve (2006..2009) & EVAL/Mode-B (2021..2029) years & compact YYYYMM/YYYYMMDD,
+# while allowing canonical Mode-A directory name `modeA_pre2024` (letter 'e' precedes '2024'!).
+_FORBIDDEN_SEALED_YEAR_RE = re.compile(
+    r"(?<![a-z0-9])(200[6-9]|202[1-9])(?:(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])?)?(?![0-9])"
+)
+_COMPACT_SEALED_YYYYMMDD_RE = re.compile(
+    r"(?<!\d)(?:200[6-9]|202[1-9])(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?!\d)"
+)
+_FIVE_DIGIT_EPOCH_RE = re.compile(r"(?<![0-9])([0-9]{5})(?![0-9])")
 
 # Exact 4-bit vendor bad-tick/split-oscillation quarantine mask for training label validity
 # (scripts/v15_materialize_purified_dataset.py:195-210):
@@ -266,6 +318,10 @@ def _require_strict_int(val: Any, name: str) -> int:
 
 
 def _require_strict_finite_float(val: Any, name: str) -> float:
+    if isinstance(val, np.float16):
+        raise V155DataRescueError(
+            f"{name}: float16 scalar is forbidden under strict IEEE FP32/FP64"
+        )
     if isinstance(val, bool) or not isinstance(val, (int, float, np.integer, np.floating)):
         raise V155DataRescueError(f"{name} must be real scalar; got {type(val).__name__}")
     out = float(val)
@@ -422,6 +478,14 @@ def validate_v155_source_path(path_like: str | Path) -> Path:
         raise V155SealViolationError(
             f"SEAL_PATH_TRAVERSAL: path {str(path_like)!r} contains forbidden '..' segment"
         )
+    if (
+        collapsed.startswith("~")
+        or normed.startswith("~")
+        or any(seg.startswith("~") for seg in segs if seg)
+    ):
+        raise V155SealViolationError(
+            f"SEAL_PATH_TILDE_FORBIDDEN: path {str(path_like)!r} contains unexpanded '~'"
+        )
     for seg in segs:
         if (
             seg in ("eval", "reserve")
@@ -437,6 +501,47 @@ def validate_v155_source_path(path_like: str | Path) -> Path:
             raise V155SealViolationError(
                 f"SEAL_PATH_FORBIDDEN: path {str(path_like)!r} matched banned token {tok!r}"
             )
+    word_collapsed = _PATH_TOKEN_SPLIT_RE.sub("_", collapsed).strip("_")
+    nosep = _PATH_TOKEN_SPLIT_RE.sub("", collapsed)
+    words = set(_PATH_TOKEN_SPLIT_RE.split(collapsed)) | set(_PATH_TOKEN_SPLIT_RE.split(normed))
+    if "intraday_traj" in word_collapsed or "intradaytraj" in nosep:
+        raise V155SealViolationError(
+            f"SEAL_PATH_FORBIDDEN_INTRADAY_TRAJ: path {str(path_like)!r} references "
+            "globally quarantined intraday_traj archive"
+        )
+    if "intraday_10tf" in word_collapsed or "intraday10tf" in nosep:
+        if "crypto" not in segs or "us" in segs or "cn" in segs or "us" in words or "cn" in words:
+            raise V155SealViolationError(
+                f"SEAL_PATH_FORBIDDEN_INTRADAY_10TF: path {str(path_like)!r} must have explicit "
+                "'crypto' segment with zero 'us'/'cn' survivorship tokens"
+            )
+    bad_words = words & _FORBIDDEN_EXACT_PATH_WORDS
+    if bad_words:
+        raise V155SealViolationError(
+            f"SEAL_PATH_FORBIDDEN_WORD: path {str(path_like)!r} matched {sorted(bad_words)}"
+        )
+    for cand in (collapsed, normed):
+        m_ymd = _COMPACT_SEALED_YYYYMMDD_RE.search(cand)
+        if m_ymd is not None:
+            raise V155SealViolationError(
+                f"SEAL_PATH_FORBIDDEN_COMPACT_DATE: path {str(path_like)!r} matched sealed "
+                f"compact date {m_ymd.group(0)!r}"
+            )
+        m_yr = _FORBIDDEN_SEALED_YEAR_RE.search(cand)
+        if m_yr is not None:
+            raise V155SealViolationError(
+                f"SEAL_PATH_FORBIDDEN_YEAR: path {str(path_like)!r} matched sealed year "
+                f"{m_yr.group(0)!r}"
+            )
+        for m_ep in _FIVE_DIGIT_EPOCH_RE.finditer(cand):
+            ep_v = int(m_ep.group(1))
+            if (RESERVE_START_EPOCH_DAY <= ep_v <= RESERVE_END_EPOCH_DAY) or (
+                ep_v > DEV_END_EPOCH_DAY
+            ):
+                raise V155SealViolationError(
+                    f"SEAL_PATH_FORBIDDEN_EPOCH: path {str(path_like)!r} matched sealed epoch "
+                    f"day {ep_v}"
+                )
     return Path(path_like)
 
 
@@ -511,6 +616,7 @@ def validate_mode_a_epoch_days(
     *,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
     forbid_reserve: bool = True,
+    forbid_reserve_bridging: bool = True,
     require_strictly_increasing: bool = False,
     min_allowed_day: int = MIN_VALID_EPOCH_DAY,
     name: str = "epoch_days",
@@ -521,6 +627,7 @@ def validate_mode_a_epoch_days(
         forbid_reserve=forbid_reserve,
         min_allowed_day=min_allowed_day,
     )
+    forbid_bridge = _require_strict_bool(forbid_reserve_bridging, "forbid_reserve_bridging")
     strict_inc = _require_strict_bool(require_strictly_increasing, "require_strictly_increasing")
     days = _as_strict_int64(epoch_days, name, ndim=1)
     if days.size == 0:
@@ -542,6 +649,16 @@ def validate_mode_a_epoch_days(
         bad = int(days[res_mask][0])
         raise V155SealViolationError(
             f"SEAL_BREACH_RESERVE: {name} contains Confirmation Reserve day {bad}"
+        )
+    if (
+        forbid_bridge
+        and bool(np.any(days < RESERVE_START_EPOCH_DAY))
+        and bool(np.any(days > RESERVE_END_EPOCH_DAY))
+    ):
+        raise V155SealViolationError(
+            f"SEAL_BREACH_RESERVE_BRIDGING: {name} spans both pre-Reserve "
+            f"(<{RESERVE_START_EPOCH_DAY}) and post-Reserve (>{RESERVE_END_EPOCH_DAY}) "
+            "without explicit gap-reset opt-in"
         )
     if strict_inc and days.size > 1 and bool(np.any(days[1:] <= days[:-1])):
         raise V155DataRescueError(f"{name} must be strictly increasing (no duplicates/reversals)")
@@ -641,6 +758,7 @@ class V155ModeARepairBundle:
     # 1. PIT USD/CNY FX (from fred_DEXCHUS & cn_adv_usd_true_fp64_modeA)
     dexchus_avail_days: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int64))
     dexchus_rates: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float64))
+    dexchus_avail_ts_ns: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int64))
     cn_adv_market_days: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int64))
     cn_adv_market_usd: dict[str, np.ndarray] = field(default_factory=dict)
     # 2. Crypto 25 repaired OHLCV/spread/wick/CLV columns
@@ -667,7 +785,13 @@ class V155ModeARepairBundle:
     source_sha256s: dict[str, str] = field(default_factory=dict)
 
     def lookup_dexchus_pit(self, epoch_day: int, *, max_stale_days: int = 10) -> float:
-        """Strictly causal PIT USD/CNY FX lookup (avail_day <= epoch_day, never future!)."""
+        """Strictly UTC-causal PIT USD/CNY FX lookup (`[R3-P0-2]` CN 07:00 UTC < FRED 13:30 UTC).
+
+        - When `dexchus_avail_ts_ns` is populated: enforces exact nanosecond UTC causality
+          `avail_ts_ns[pos] <= epoch_day * DAY_NS + CN_CLOSE_UTC_OFFSET_NS` (`07:00 UTC`).
+        - Otherwise: enforces strict `avail_day[pos] < epoch_day` (`side="left" - 1`),
+          eliminating `6.5–8.0h` same-day post-CN-close FRED publication lookahead!
+        """
         d = validate_mode_a_epoch_day(
             epoch_day,
             max_allowed_day=self.max_allowed_day,
@@ -676,12 +800,32 @@ class V155ModeARepairBundle:
         stale = _require_strict_int(max_stale_days, "max_stale_days")
         if self.dexchus_avail_days.size == 0:
             raise V155DataRescueError("DEXCHUS PIT table is empty")
-        pos = int(np.searchsorted(self.dexchus_avail_days, d, side="right")) - 1
-        if pos < 0:
-            raise V155DataRescueError(
-                f"No PIT DEXCHUS observation available on or before epoch_day={d}"
-            )
+        use_ts = (
+            self.dexchus_avail_ts_ns.size == self.dexchus_avail_days.size
+            and self.dexchus_avail_ts_ns.size > 0
+        )
+        if use_ts:
+            cn_close_ts = int(d) * DAY_NS + CN_CLOSE_UTC_OFFSET_NS
+            pos = int(np.searchsorted(self.dexchus_avail_ts_ns, cn_close_ts, side="right")) - 1
+            if pos < 0:
+                raise V155DataRescueError(
+                    f"No strict-UTC PIT DEXCHUS available before epoch_day={d} (07:00 UTC)"
+                )
+            if int(self.dexchus_avail_ts_ns[pos]) > cn_close_ts:
+                raise V155SealViolationError(
+                    f"PIT_FX_UTC_LOOKAHEAD_BREACH: avail_ts_ns > cn_close_ts on epoch_day={d}"
+                )
+        else:
+            pos = int(np.searchsorted(self.dexchus_avail_days, d, side="left")) - 1
+            if pos < 0:
+                raise V155DataRescueError(
+                    f"No strict-UTC PIT DEXCHUS observation available strictly before epoch_day={d}"
+                )
         avail_d = int(self.dexchus_avail_days[pos])
+        if (not use_ts) and avail_d >= d:
+            raise V155SealViolationError(
+                f"PIT_FX_UTC_LOOKAHEAD_BREACH: avail_day={avail_d} >= epoch_day={d}"
+            )
         if d - avail_d > stale:
             raise V155DataRescueError(
                 f"DEXCHUS PIT too stale on day={d}: "
@@ -805,11 +949,15 @@ def _build_mode_a_parquet_filters(
     lo: int,
     cap: int,
     int_unit_scale: int = 1,
+    allow_fx_pre_post_reserve_bridge: bool = False,
 ) -> list[list[tuple[str, str, Any]]] | None:
     """Build PyArrow DNF pushdown filters excluding Reserve [13149..14609], EVAL & Mode B.
 
     Supports integer (epoch days, ms, ns), ISO string/large_string, date32/date64,
     and native timestamp columns so ZERO Reserve/EVAL/Mode-B rows are ever materialized.
+    When ``allow_fx_pre_post_reserve_bridge=True`` (macro exogenous FX denominator ONLY),
+    admits the strictly causal 30d pre-2010 public FX bridge ``[14579..14609]`` required
+    to price ``2010-01-01 (14610)`` without exposing any Reserve-period equity targets.
     """
     import pyarrow as pa
 
@@ -820,7 +968,12 @@ def _build_mode_a_parquet_filters(
         if lo <= hi1:
             intervals.append((lo, hi1))
     if cap > RESERVE_END_EPOCH_DAY:
-        lo2 = max(lo, RESERVE_END_EPOCH_DAY + 1)
+        lo2_floor = (
+            RESERVE_END_EPOCH_DAY - 30
+            if allow_fx_pre_post_reserve_bridge
+            else RESERVE_END_EPOCH_DAY + 1
+        )
+        lo2 = max(lo, lo2_floor)
         if lo2 <= cap:
             intervals.append((lo2, cap))
     if not intervals:
@@ -871,6 +1024,7 @@ def _read_parquet_mode_a_filtered(
     max_allowed_day: int = DEV_END_EPOCH_DAY,
     forbid_reserve: bool = True,
     min_allowed_day: int = MIN_VALID_EPOCH_DAY,
+    allow_fx_pre_post_reserve_bridge: bool = False,
 ) -> tuple[Any, np.ndarray]:
     """Predicate-pushdown Mode-A parquet reader (materializes ZERO Reserve/EVAL/Mode-B rows)."""
     import pyarrow as pa
@@ -881,6 +1035,9 @@ def _read_parquet_mode_a_filtered(
         forbid_reserve=forbid_reserve,
         min_allowed_day=min_allowed_day,
     )
+    fx_bridge = _require_strict_bool(
+        allow_fx_pre_post_reserve_bridge, "allow_fx_pre_post_reserve_bridge"
+    )
     clean_path = validate_v155_source_path(path)
     pf = pq.ParquetFile(clean_path)
     all_cols = pf.schema_arrow.names
@@ -890,23 +1047,56 @@ def _read_parquet_mode_a_filtered(
     if date_col not in read_cols:
         read_cols = [date_col] + read_cols
 
+    def _keep_mask(d_arr: np.ndarray) -> np.ndarray:
+        m_base = is_mode_a_discovery_mask(
+            d_arr, max_allowed_day=cap, forbid_reserve=forbid_reserve, min_allowed_day=lo
+        )
+        if fx_bridge and cap > RESERVE_END_EPOCH_DAY:
+            bridge_m = (d_arr >= max(lo, RESERVE_END_EPOCH_DAY - 30)) & (
+                d_arr <= RESERVE_END_EPOCH_DAY
+            )
+            return m_base | bridge_m
+        return m_base
+
+    def _verify_days(d_arr: np.ndarray) -> None:
+        if fx_bridge and cap > RESERVE_END_EPOCH_DAY:
+            if d_arr.size > 0 and (int(d_arr.max()) > cap or int(d_arr.min()) < lo):
+                raise V155SealViolationError(
+                    f"SEAL_BREACH_FX_RANGE: [{int(d_arr.min())}, {int(d_arr.max())}] "
+                    f"outside [{lo}, {cap}]"
+                )
+            bad_res = (d_arr >= RESERVE_START_EPOCH_DAY) & (d_arr < RESERVE_END_EPOCH_DAY - 30)
+            if bool(np.any(bad_res)):
+                raise V155SealViolationError(
+                    f"SEAL_BREACH_RESERVE: FX contains day {int(d_arr[bad_res][0])}"
+                )
+        else:
+            validate_mode_a_epoch_days(
+                d_arr,
+                max_allowed_day=cap,
+                forbid_reserve=forbid_reserve,
+                forbid_reserve_bridging=False,
+                min_allowed_day=lo,
+            )
+
     date_type = pf.schema_arrow.field(date_col).type
     int_scale = _infer_parquet_int_date_scale(pf, date_col) if pa.types.is_integer(date_type) else 1
     dnf = _build_mode_a_parquet_filters(
-        date_col, date_type, lo=lo, cap=cap, int_unit_scale=int_scale
+        date_col,
+        date_type,
+        lo=lo,
+        cap=cap,
+        int_unit_scale=int_scale,
+        allow_fx_pre_post_reserve_bridge=fx_bridge,
     )
     if dnf is not None:
         tbl = pq.read_table(clean_path, columns=read_cols, filters=dnf)
         days = _arrow_col_to_epoch_days(tbl[date_col])
-        m = is_mode_a_discovery_mask(
-            days, max_allowed_day=cap, forbid_reserve=forbid_reserve, min_allowed_day=lo
-        )
+        m = _keep_mask(days)
         if not bool(np.all(m)):
             tbl = tbl.filter(pa.array(m))
             days = days[m]
-        validate_mode_a_epoch_days(
-            days, max_allowed_day=cap, forbid_reserve=forbid_reserve, min_allowed_day=lo
-        )
+        _verify_days(days)
         return tbl, days
 
     # Fallback for non-predicate-pushdown timestamp/exotic columns: inspect date column first
@@ -914,9 +1104,7 @@ def _read_parquet_mode_a_filtered(
     kept_days: list[np.ndarray] = []
     for rg in range(pf.num_row_groups):
         d_rg = _arrow_col_to_epoch_days(pf.read_row_group(rg, columns=[date_col])[date_col])
-        m = is_mode_a_discovery_mask(
-            d_rg, max_allowed_day=cap, forbid_reserve=forbid_reserve, min_allowed_day=lo
-        )
+        m = _keep_mask(d_rg)
         if bool(np.any(m)):
             tbl_rg = pf.read_row_group(rg, columns=read_cols)
             if not bool(np.all(m)):
@@ -930,9 +1118,7 @@ def _read_parquet_mode_a_filtered(
         ), np.empty(0, dtype=np.int64)
     out_tbl = pa.concat_tables(kept_tables)
     out_days = np.concatenate(kept_days)
-    validate_mode_a_epoch_days(
-        out_days, max_allowed_day=cap, forbid_reserve=forbid_reserve, min_allowed_day=lo
-    )
+    _verify_days(out_days)
     return out_tbl, out_days
 
 
@@ -955,11 +1141,15 @@ def load_v155_mode_a_repair_bundle(
     if not eff_cfg.enabled:
         return bundle
 
-    # 1A. PIT DEXCHUS (fred_DEXCHUS.parquet — daily 1981..2020)
+    # 1A. PIT DEXCHUS (fred_DEXCHUS.parquet — daily 1981..2020; allow 2009-12 FX bridge for 14610!)
     p_fx = root / "v15_high_density_sources/modeA_pre2024/pack1_fred/fred_DEXCHUS.parquet"
     if p_fx.exists():
         tbl, avail_d = _read_parquet_mode_a_filtered(
-            p_fx, "avail_date", max_allowed_day=cap, forbid_reserve=forbid_res
+            p_fx,
+            "avail_date",
+            max_allowed_day=cap,
+            forbid_reserve=forbid_res,
+            allow_fx_pre_post_reserve_bridge=True,
         )
         val_col = next(
             (c for c in ("value", "DEXCHUS", "val", "rate") if c in tbl.column_names), None
@@ -970,21 +1160,54 @@ def load_v155_mode_a_repair_bundle(
             )
         vals = np.asarray(tbl[val_col].to_numpy(zero_copy_only=False), dtype=np.float64)
         ok = np.isfinite(vals) & (vals > 0.0)
-        order = np.argsort(avail_d[ok], kind="mergesort")
-        d_sorted = avail_d[ok][order]
-        v_sorted = vals[ok][order]
-        # Keep last observation per unique avail_day deterministically
-        if d_sorted.size > 1:
-            keep = np.empty(d_sorted.size, dtype=np.bool_)
-            keep[:-1] = d_sorted[:-1] != d_sorted[1:]
-            keep[-1] = True
-            d_sorted = d_sorted[keep]
-            v_sorted = v_sorted[keep]
+        if "is_strict_pit_eligible" in tbl.column_names:
+            pit_elig = np.asarray(
+                [
+                    bool(x) if x is not None else False
+                    for x in tbl["is_strict_pit_eligible"].to_pylist()
+                ],
+                dtype=np.bool_,
+            )
+            ok = ok & pit_elig
+        has_ts_col = "avail_ts_ns" in tbl.column_names
+        ts_raw = (
+            np.asarray(tbl["avail_ts_ns"].to_numpy(zero_copy_only=False), dtype=np.int64)
+            if has_ts_col
+            else None
+        )
+        if ts_raw is not None:
+            order = np.argsort(ts_raw[ok], kind="mergesort")
+            ts_sorted = ts_raw[ok][order]
+            d_sorted = avail_d[ok][order]
+            v_sorted = vals[ok][order]
+            # Keep last observation per unique avail_ts_ns deterministically
+            if ts_sorted.size > 1:
+                keep = np.empty(ts_sorted.size, dtype=np.bool_)
+                keep[:-1] = ts_sorted[:-1] != ts_sorted[1:]
+                keep[-1] = True
+                ts_sorted = ts_sorted[keep]
+                d_sorted = d_sorted[keep]
+                v_sorted = v_sorted[keep]
+            bundle.dexchus_avail_ts_ns = ts_sorted
+        else:
+            order = np.argsort(avail_d[ok], kind="mergesort")
+            d_sorted = avail_d[ok][order]
+            v_sorted = vals[ok][order]
+            # Keep last observation per unique avail_day deterministically
+            if d_sorted.size > 1:
+                keep = np.empty(d_sorted.size, dtype=np.bool_)
+                keep[:-1] = d_sorted[:-1] != d_sorted[1:]
+                keep[-1] = True
+                d_sorted = d_sorted[keep]
+                v_sorted = v_sorted[keep]
+            bundle.dexchus_avail_ts_ns = np.empty(0, dtype=np.int64)
         bundle.dexchus_avail_days = d_sorted
         bundle.dexchus_rates = v_sorted
         bundle.source_sha256s["fred_DEXCHUS"] = _sha256_file(p_fx)
 
-    # 1B. cn_adv_usd_true_fp64_modeA.parquet (market-level CN USD ADV + PIT dexchus merge)
+    # 1B. cn_adv_usd_true_fp64_modeA.parquet (market-level CN USD ADV reference; NEVER merge
+    # session_date into fred_DEXCHUS avail_days, since FRED with allow_fx_pre_post_reserve_bridge
+    # already achieves 0-ULP strict-UTC parity across all 4,116 CN Mode-A sessions!)
     p_cn_adv = root / "wave2_overlays/repairs/cn_adv_usd_true_fp64_modeA.parquet"
     if p_cn_adv.exists():
         tbl, s_days = _read_parquet_mode_a_filtered(
@@ -1002,23 +1225,6 @@ def load_v155_mode_a_repair_bundle(
                 bundle.cn_adv_market_usd[col] = np.asarray(
                     tbl[col].to_numpy(zero_copy_only=False), dtype=np.float64
                 )[order]
-        if "dexchus_pit" in bundle.cn_adv_market_usd:
-            v_cn = bundle.cn_adv_market_usd["dexchus_pit"]
-            ok_cn = np.isfinite(v_cn) & (v_cn > 0.0)
-            d_cn = bundle.cn_adv_market_days[ok_cn]
-            r_cn = v_cn[ok_cn]
-            if bundle.dexchus_avail_days.size == 0:
-                bundle.dexchus_avail_days = d_cn
-                bundle.dexchus_rates = r_cn
-            elif d_cn.size > 0:
-                # Merge missing post-Reserve / holiday PIT sessions without overwriting FRED
-                missing = ~np.isin(d_cn, bundle.dexchus_avail_days)
-                if bool(np.any(missing)):
-                    merged_d = np.concatenate([bundle.dexchus_avail_days, d_cn[missing]])
-                    merged_r = np.concatenate([bundle.dexchus_rates, r_cn[missing]])
-                    m_ord = np.argsort(merged_d, kind="mergesort")
-                    bundle.dexchus_avail_days = merged_d[m_ord]
-                    bundle.dexchus_rates = merged_r[m_ord]
         bundle.source_sha256s["cn_adv_usd_true_fp64_modeA"] = _sha256_file(p_cn_adv)
 
     # 2. crypto_modeA_ohlcv_25cols_repaired.parquet (repairs 25 ALL-NAN fm8_CRYPTO cols)
@@ -1164,12 +1370,16 @@ def overlay_repaired_series_by_day(
     """
     en = _require_strict_bool(enabled, "enabled")
     t_days = validate_mode_a_epoch_days(
-        target_days, max_allowed_day=max_allowed_day, forbid_reserve=forbid_reserve
+        target_days,
+        max_allowed_day=max_allowed_day,
+        forbid_reserve=forbid_reserve,
+        forbid_reserve_bridging=False,
     )
     r_days = validate_mode_a_epoch_days(
         repair_days,
         max_allowed_day=max_allowed_day,
         forbid_reserve=forbid_reserve,
+        forbid_reserve_bridging=False,
         require_strictly_increasing=True,
         name="repair_days",
     )
@@ -1177,7 +1387,15 @@ def overlay_repaired_series_by_day(
     for k, v in target_columns.items():
         _reject_untrusted_container(v, f"target_columns[{k}]")
         arr = np.asarray(v)
-        if arr.dtype == np.dtype(np.float16) or arr.dtype == np.dtype(object):
+        if (
+            arr.dtype == np.dtype(np.float16)
+            or arr.dtype == np.dtype(object)
+            or arr.dtype.kind == "c"
+            or (
+                arr.dtype.kind == "f"
+                and arr.dtype not in (np.dtype(np.float32), np.dtype(np.float64))
+            )
+        ):
             raise V155DataRescueError(
                 f"target_columns[{k}]: forbidden dtype={arr.dtype} under strict IEEE FP32/FP64"
             )
@@ -1189,7 +1407,15 @@ def overlay_repaired_series_by_day(
     for k, rv in repair_columns.items():
         _reject_untrusted_container(rv, f"repair_columns[{k}]")
         rv_arr = np.asarray(rv)
-        if rv_arr.dtype == np.dtype(np.float16) or rv_arr.dtype == np.dtype(object):
+        if (
+            rv_arr.dtype == np.dtype(np.float16)
+            or rv_arr.dtype == np.dtype(object)
+            or rv_arr.dtype.kind == "c"
+            or (
+                rv_arr.dtype.kind == "f"
+                and rv_arr.dtype not in (np.dtype(np.float32), np.dtype(np.float64))
+            )
+        ):
             raise V155DataRescueError(
                 f"repair_columns[{k}]: forbidden dtype={rv_arr.dtype} under strict IEEE FP32/FP64"
             )
@@ -1332,8 +1558,9 @@ def convert_cn_adv_cny_to_usd_session(
     """Convert raw CN ``adv_usd.npy`` & ``dollar_vol_raw.npy`` (CNY) to true PIT USD.
 
     Cures the ``~6.85x-8.28x`` CNY-as-USD unit bug across all ``8,934,223`` CN Mode-A
-    active cells (``4,116`` sessions, ``5,318`` A-shares) using strictly lagged
-    ``avail_day <= epoch_day`` ``DEXCHUS`` FX. Preserves exact ``0-ULP`` OFF parity.
+    active cells (``4,116`` sessions, ``5,318`` A-shares) using strict UTC-causal
+    ``avail_ts_ns <= CN 07:00 UTC`` (`avail_day < epoch_day`) ``DEXCHUS`` FX (`0-ULP` vs
+    `cn_adv_usd_true_fp64_modeA.parquet`). Preserves exact ``0-ULP`` OFF parity.
     """
     eff_cfg = cfg if cfg is not None else V155RepairConfig()
     d = validate_mode_a_epoch_day(
@@ -1451,16 +1678,18 @@ def classify_ds1_us_fm8_partitions_74(
     return fm8, valid
 
 
-def load_ds1_manifest_mode_a(
+def load_ds1_manifest_mode_a_with_local_idx(
     century_domain_dir: str | Path,
     *,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
     forbid_reserve: bool = True,
-) -> tuple[list[dict[str, Any]], list[tuple[int, int, int, int]]]:
-    """Load DS1 ``manifest.json`` and pre-filter sessions strictly to Mode-A (``<= cap``, !Reserve).
+) -> tuple[list[dict[str, Any]], list[tuple[int, int, int, int, int]]]:
+    """Load DS1 ``manifest.json`` with exact intra-chunk ``local_session_idx`` (`#1821 P0-4`).
 
     Returns ``(chunks_meta_list, mode_a_sessions)`` where each session tuple is
-    ``(chunk_idx, row_start, row_end, epoch_day)``.
+    ``(chunk_idx, row_start, row_end, epoch_day, local_session_idx)`` and each
+    ``chunks_meta_list[c]`` also carries ``global_session_offset`` so ``*__bcast.npy``
+    lookups on ``chunk_00001`` / ``chunk_00005`` (``800,381`` rows) NEVER hit OOB!
     """
     lo, cap = _validate_mode_a_bounds(
         max_allowed_day=max_allowed_day,
@@ -1477,8 +1706,10 @@ def load_ds1_manifest_mode_a(
 
     chunks: list[dict[str, Any]] = [dict(c) for c in chunks_raw]
     n_chunks = len(chunks)
-    out_sessions: list[tuple[int, int, int, int]] = []
-    for entry in sessions_raw:
+    local_counts = [0] * n_chunks
+    first_global: list[int | None] = [None] * n_chunks
+    out_sessions: list[tuple[int, int, int, int, int]] = []
+    for g_idx, entry in enumerate(sessions_raw):
         if not isinstance(entry, (list, tuple)) or len(entry) < 4:
             raise V155DataRescueError(f"{mpath}: malformed session entry {entry!r}")
         c_idx = _require_strict_int(entry[0], "chunk_idx")
@@ -1489,12 +1720,42 @@ def load_ds1_manifest_mode_a(
             raise V155DataRescueError(f"{mpath}: chunk_idx={c_idx} out of [0, {n_chunks})")
         if r0 < 0 or r1 < r0:
             raise V155DataRescueError(f"{mpath}: invalid session slice [{r0}, {r1})")
+        local_idx = local_counts[c_idx]
+        local_counts[c_idx] = local_idx + 1
+        if first_global[c_idx] is None:
+            first_global[c_idx] = g_idx
         if ep_day < lo or ep_day > cap:
             continue
         if RESERVE_START_EPOCH_DAY <= ep_day <= RESERVE_END_EPOCH_DAY:
             continue
-        out_sessions.append((c_idx, r0, r1, ep_day))
+        out_sessions.append((c_idx, r0, r1, ep_day, local_idx))
+    for c_i in range(n_chunks):
+        chunks[c_i]["global_session_offset"] = (
+            int(first_global[c_i]) if first_global[c_i] is not None else 0
+        )
+        chunks[c_i]["raw_n_sessions"] = int(local_counts[c_i])
     return chunks, out_sessions
+
+
+def load_ds1_manifest_mode_a(
+    century_domain_dir: str | Path,
+    *,
+    max_allowed_day: int = DEV_END_EPOCH_DAY,
+    forbid_reserve: bool = True,
+) -> tuple[list[dict[str, Any]], list[tuple[int, int, int, int]]]:
+    """Load DS1 ``manifest.json`` and pre-filter sessions strictly to Mode-A (``<= cap``, !Reserve).
+
+    Returns ``(chunks_meta_list, mode_a_sessions)`` where each session tuple is
+    ``(chunk_idx, row_start, row_end, epoch_day)`` (with ``global_session_offset`` stamped
+    on each chunk metadata dict for global-to-local ``__bcast`` resolution; use
+    ``load_ds1_manifest_mode_a_with_local_idx`` for 5-tuples carrying ``local_session_idx``).
+    """
+    chunks, sess_5 = load_ds1_manifest_mode_a_with_local_idx(
+        century_domain_dir,
+        max_allowed_day=max_allowed_day,
+        forbid_reserve=forbid_reserve,
+    )
+    return chunks, [(c, r0, r1, ep) for (c, r0, r1, ep, _loc) in sess_5]
 
 
 def read_ds1_chunk_array_with_bcast(
@@ -1584,11 +1845,17 @@ def read_ds1_chunk_array_with_bcast(
     bcast_mm = np.load(bcast_path, mmap_mode="r")
     if bcast_mm.dtype == np.dtype(np.float16):
         raise V155DataRescueError(f"{bcast_path.name}: float16 forbidden")
-    if s_idx >= int(bcast_mm.shape[0]):
+    n_bcast = int(bcast_mm.shape[0])
+    eff_s_idx = s_idx
+    if eff_s_idx >= n_bcast and "global_session_offset" in chunk_meta:
+        g_off = _require_strict_int(chunk_meta["global_session_offset"], "global_session_offset")
+        if g_off > 0 and 0 <= (eff_s_idx - g_off) < n_bcast:
+            eff_s_idx = eff_s_idx - g_off
+    if eff_s_idx >= n_bcast:
         raise V155DataRescueError(
-            f"{bcast_path.name}: session_idx={s_idx} out of bounds ({int(bcast_mm.shape[0])})"
+            f"{bcast_path.name}: session_idx={s_idx} out of bounds ({n_bcast})"
         )
-    b_row = np.asarray(bcast_mm[s_idx], dtype=dtype).reshape(-1)
+    b_row = np.asarray(bcast_mm[eff_s_idx], dtype=dtype).reshape(-1)
     if b_row.size < len(bcast_cols):
         raise V155DataRescueError(
             f"{bcast_path.name}: width {b_row.size} < len(broadcast_cols)={len(bcast_cols)}"
@@ -1917,27 +2184,14 @@ def compute_cn_price_limit_lock_physics_session(
         np.where(flat_4way, 0.0, np.clip(clv_raw, -1.0, 1.0)),
     )
 
-    # Open-lock execution feasibility (can't buy locked-up open, can't sell locked-down open)
-    open_up_lock = has_pc & (
-        ((ret_o >= lim - tol) & (o >= hi_p * (1.0 - 1e-6)))
-        | (
-            infer_5
-            & (lim <= 0.10 + 1e-9)
-            & (ret_o >= 0.05 - tol)
-            & (ret_o <= 0.05 + tol)
-            & flat_4way
-        )
-    )
-    open_dn_lock = has_pc & (
-        ((ret_o <= -lim + tol) & (o <= lo_p * (1.0 + 1e-6)))
-        | (
-            infer_5
-            & (lim <= 0.10 + 1e-9)
-            & (ret_o <= -0.05 + tol)
-            & (ret_o >= -0.05 - tol)
-            & flat_4way
-        )
-    )
+    # Strictly causal 09:30 CST open-lock execution feasibility (`#1815 P0-5` / `#1821 P0-7`):
+    # depends ONLY on (open_p[t], prev_close_p[t], daily_limit_pct[t]) with ZERO 15:00 CST
+    # hi_p/lo_p/close_p/flat_4way EOD lookahead!
+    has_pc_open = act & np.isfinite(o) & (o > 0.0) & np.isfinite(pc) & (pc > 0.0)
+    ret_o_open = np.zeros(n, dtype=np.float64)
+    ret_o_open[has_pc_open] = o[has_pc_open] / pc[has_pc_open] - 1.0
+    open_up_lock = has_pc_open & (ret_o_open >= lim - tol)
+    open_dn_lock = has_pc_open & (ret_o_open <= -lim + tol)
     can_buy = act & ~open_up_lock
     can_sell = act & ~open_dn_lock
 
@@ -2040,13 +2294,15 @@ class CausalVasicekBetaTracker:
 
         ok = vm & np.isfinite(r)
         if bool(np.any(ok)):
+            r_use = np.clip(r[ok], -0.50, 0.50)
+            m_use = max(-0.50, min(0.50, m_ret))
             lam = self.decay
             self._w_sum[ok] = lam * self._w_sum[ok] + 1.0
             self._n_obs[ok] += 1
-            self._s_f[ok] = lam * self._s_f[ok] + m_ret
-            self._s_r[ok] = lam * self._s_r[ok] + r[ok]
-            self._s_ff[ok] = lam * self._s_ff[ok] + (m_ret * m_ret)
-            self._s_fr[ok] = lam * self._s_fr[ok] + (m_ret * r[ok])
+            self._s_f[ok] = lam * self._s_f[ok] + m_use
+            self._s_r[ok] = lam * self._s_r[ok] + r_use
+            self._s_ff[ok] = lam * self._s_ff[ok] + (m_use * m_use)
+            self._s_fr[ok] = lam * self._s_fr[ok] + (m_use * r_use)
 
         beta = np.full(self.n_assets, self.prior_beta, dtype=np.float64)
         ready = self._n_obs >= self.min_obs
@@ -2126,6 +2382,7 @@ def compute_causal_session_active_ratio_guard(
         epoch_days,
         max_allowed_day=max_allowed_day,
         forbid_reserve=forbid_reserve,
+        forbid_reserve_bridging=False,
         require_strictly_increasing=True,
     )
     counts = _as_strict_int64(active_counts, "active_counts", shape=days.shape)
@@ -2171,6 +2428,32 @@ def compute_causal_session_active_ratio_guard(
             ratios[t] = r_t
             is_partial[t] = r_t < thr
     return ratios, is_partial
+
+
+def _detect_stub_quote_open_spikes(
+    open_adj: np.ndarray,
+    close_adj: np.ndarray,
+    traded_mask: np.ndarray,
+    *,
+    max_open_close_ratio: float = 50.0,
+) -> np.ndarray:
+    """Causally quarantine single-print stub-quote open spikes (e.g. SMBK/BOFIL $199,999.98).
+
+    Flags ONLY the individual bar whose ``open_adj`` diverges unphysically (>= 50x or <= 1/50x)
+    from same-bar ``close_adj`` — never dropping the ticker on clean days and preserving genuine
+    shocks/crashes where open and close move together.
+    """
+    ok = (
+        traded_mask
+        & np.isfinite(open_adj)
+        & np.isfinite(close_adj)
+        & (open_adj > 0.0)
+        & (close_adj > 0.0)
+    )
+    o_s = np.where(ok, open_adj, 1.0)
+    c_s = np.where(ok, close_adj, 1.0)
+    ratio = o_s / c_s
+    return ok & ((ratio >= max_open_close_ratio) | (ratio <= (1.0 / max_open_close_ratio)))
 
 
 def rescue_unclipped_labels_v155(
@@ -2224,6 +2507,7 @@ def rescue_unclipped_labels_v155(
         epoch_days,
         max_allowed_day=eff_cfg.max_allowed_day,
         forbid_reserve=eff_cfg.forbid_reserve,
+        forbid_reserve_bridging=False,
         require_strictly_increasing=True,
     )
     o = _as_strict_float64(open_adj, "open_adj", ndim=2)
@@ -2245,10 +2529,12 @@ def rescue_unclipped_labels_v155(
         else None
     )
     qf_clean_label: np.ndarray | None = None
+    qf_clean_bar = np.ones((t_len, n_assets), dtype=np.bool_)
     if quality_flags_u16 is not None:
         qf_arr = _as_strict_u16_flags(
             quality_flags_u16, "quality_flags_u16", shape=(t_len, n_assets)
         )
+        qf_clean_bar = (qf_arr & np.uint16(vendor_quarantine_mask_u16)) == 0
         qf_clean_label = build_vendor_glitch_label_mask(
             qf_arr,
             mode=mode,
@@ -2295,7 +2581,15 @@ def rescue_unclipped_labels_v155(
             for p_code in sorted(int(x) for x in np.unique(fm8_arr) if int(x) != PADDING_ASSET_UID)
         ]
 
+    # Precompute per-bar stale-close mask & single-print stub-quote open spike mask
+    stale_2d = np.zeros((t_len, n_assets), dtype=np.bool_)
+    if bundle is not None:
+        for t in range(t_len):
+            stale_2d[t] = bundle.stale_close_mask_for_session(market, int(days[t]), n_assets)
+    stub_open_2d = _detect_stub_quote_open_spikes(o, c, trd)
+
     # Causal <= t Vasicek shrunk beta trackers strictly isolated per FM-8 partition
+    # Excludes 0x8610 vendor-glitch & stale-close bars and robustly clips single-bar r1!
     betas = np.full((t_len, n_assets), eff_cfg.vasicek_prior_beta, dtype=np.float64)
     if bool(np.any(pad_mask)):
         betas[:, pad_mask] = 0.0
@@ -2317,7 +2611,7 @@ def rescue_unclipped_labels_v155(
                 prev_c[:] = np.nan
                 prev_trd[:] = False
             c_t = c[t, idx_p]
-            trd_t = trd[t, idx_p]
+            trd_t = trd[t, idx_p] & qf_clean_bar[t, idx_p] & (~stale_2d[t, idx_p])
             r1 = np.full(n_p, np.nan, dtype=np.float64)
             ok_r1 = (
                 trd_t
@@ -2328,7 +2622,7 @@ def rescue_unclipped_labels_v155(
                 & (prev_c > 0.0)
             )
             if bool(np.any(ok_r1)):
-                r1[ok_r1] = np.log(c_t[ok_r1] / prev_c[ok_r1])
+                r1[ok_r1] = np.clip(np.log(c_t[ok_r1] / prev_c[ok_r1]), -0.50, 0.50)
                 mkt_r1 = float(np.median(r1[ok_r1]))
             else:
                 mkt_r1 = 0.0
@@ -2340,7 +2634,7 @@ def rescue_unclipped_labels_v155(
                 max_allowed_day=eff_cfg.max_allowed_day,
                 forbid_reserve=eff_cfg.forbid_reserve,
             )
-            prev_c = np.where(trd_t, c_t, prev_c)
+            prev_c = np.where(trd_t, c_t, np.nan)
             prev_trd = trd_t
 
     y_out = np.full((t_len, n_assets), np.nan, dtype=np.float64)
@@ -2349,12 +2643,6 @@ def rescue_unclipped_labels_v155(
     n_term_settled = 0
 
     for t in range(t_len):
-        d = int(days[t])
-        q_mask = (
-            bundle.stale_close_mask_for_session(market, d, n_assets)
-            if bundle is not None
-            else np.zeros(n_assets, dtype=np.bool_)
-        )
         term_m = (
             (trd[t] & ~pad_mask & np.isfinite(dlret[t]))
             if dlret is not None
@@ -2369,6 +2657,7 @@ def rescue_unclipped_labels_v155(
                 exec_mask[t] if exec_mask is not None else np.ones(n_assets, dtype=np.bool_)
             )
             if contig_next[t]:
+                q_mask = stale_2d[t] | stale_2d[t + 1]
                 ok_all = (
                     trd[t]
                     & trd[t + 1]
@@ -2402,12 +2691,15 @@ def rescue_unclipped_labels_v155(
             else:
                 term_ex_ok = np.zeros(n_assets, dtype=np.bool_)
             if t + 2 < t_len and contig_next[t] and contig_next[t + 1]:
+                q_mask = stale_2d[t] | stale_2d[t + 1] | stale_2d[t + 2]
+                stub_bad = stub_open_2d[t + 1] | stub_open_2d[t + 2]
                 ok_all = (
                     trd[t]
                     & trd[t + 1]
                     & trd[t + 2]
                     & ~pad_mask
                     & ~q_mask
+                    & ~stub_bad
                     & term_ex_ok
                     & qf_ok
                     & np.isfinite(o[t + 1])
@@ -2430,7 +2722,7 @@ def rescue_unclipped_labels_v155(
                         leg_tv[t]
                         & trd[t]
                         & ~pad_mask
-                        & (~trd[t + 1] | ~trd[t + 2] | q_mask)
+                        & (~trd[t + 1] | ~trd[t + 2] | q_mask | stub_bad)
                         & ~term_m
                     )
                 )
@@ -2456,6 +2748,7 @@ def rescue_unclipped_labels_v155(
 __all__ = [
     "CN_CHINEXT_20PCT_EPOCH_DAY",
     "CN_DS1_10PCT_LIMIT_EPOCH_DAY",
+    "CRYPTO_DEAD_DISCOVERY_COLS_14",
     "DAY_NS",
     "DEV_END_EPOCH_DAY",
     "DS1_SKIP_EMPTY_AND_DUP_KEYS",
@@ -2505,6 +2798,7 @@ __all__ = [
     "infer_cn_daily_limit_pct",
     "is_mode_a_discovery_mask",
     "load_ds1_manifest_mode_a",
+    "load_ds1_manifest_mode_a_with_local_idx",
     "load_v155_mode_a_repair_bundle",
     "overlay_repaired_series_by_day",
     "prune_and_substitute_dead_overlay_columns",

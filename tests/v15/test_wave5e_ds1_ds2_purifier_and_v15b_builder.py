@@ -292,17 +292,19 @@ def test_02_us_ds2_surgical_repairs_0x8610_vasicek_and_zero_ulp_off() -> None:
         untraded_vol_repairs=[
             {"day_int": int(p["ep"][4]), "col_idx": 1, "vol_adj_after": 0.0},
         ],
-        stale_close_pairs=[(int(p["ep"][7]), 2)],
+        stale_close_pairs=[(int(p["ep"][10]), 2)],
     )
     assert res.enabled
     # All 3 repairs applied
     assert res.vol_raw[3, 0] == 933.0 and res.adv_usd[3, 0] == 29557.5
     assert bool(res.active_mask[12, 5]) and res.close_adj[12, 5] == 295041.0
     assert res.vol_adj[4, 1] == 0.0
-    # 0x8610 scrubbed, bit 11 & bit 12 strictly preserved, stale-close masked!
-    assert np.all(~res.target_valid_mask[5, :4])
+    # 0x8610 scrubbed across ALL 3 bars (t-2, t-1, t = 3..5), bit 11/12 kept,
+    # forward-halt stale_close at t_s=10 preserves clean t_s-2=8 and masks (t_s-1, t_s)=(9, 10)!
+    assert np.all(~res.target_valid_mask[3:6, :4])
     assert np.all(res.target_valid_mask[6, :3])
-    assert not bool(res.target_valid_mask[7, 2])
+    assert bool(res.target_valid_mask[8, 2])
+    assert np.all(~res.target_valid_mask[9:11, 2])
     # Causal Vasicek rescued clean IPO cells on col 4 (days 8..15)!
     assert int(np.sum(res.target_valid_mask[8:16, 4])) >= 6
     assert res.receipt["vasicek_rescued_net"] >= 6
@@ -488,13 +490,17 @@ def test_03_cn_ds2_pit_fx_limits_t1_open_lock_and_5_pit_fundamentals() -> None:
         board_limit_pct=lim_3,
     )
     assert list(phys_0930["cn_open_locked_0930"][4].tolist()) == [True, True, True]
-    # Exact PIT CNY->USD conversion: 70M / 7.0 = 10M on t=0..2; 70M / 6.8 on t=3..5!
+    # Strictly UTC-causal PIT FX (`[W2-P0-03]`): CN closes at 07:00 UTC while FRED publishes at
+    # 13:30-15:00 UTC => strict `fx_avail_day < ep[t]`! Thus `18498` (6.8) is NOT yet available
+    # on t=3 (`ep=18498`, stays 7.0), takes effect on t=4 (`ep=18499`), and `18505` (10.0) has 0!
     assert math.isclose(float(res.adv_usd_true[0, 0]), 10_000_000.0, rel_tol=1e-12)
+    assert math.isclose(float(res.adv_usd_true[3, 0]), 10_000_000.0, rel_tol=1e-12)
     assert math.isclose(
-        float(res.adv_usd_true[3, 0]),
+        float(res.adv_usd_true[4, 0]),
         70_000_000.0 / 6.8,
         rel_tol=1e-12,
     )
+    assert res.receipt["fx_receipt"]["utc_strict_causality"] is True
     # Limit-hit & ChiNext 18498 reform exactness
     assert list(res.cn_limit_hit[1].tolist()) == [True, True, False]
     assert list(res.cn_limit_locked_flat[1].tolist()) == [True, True, False]
@@ -507,14 +513,18 @@ def test_03_cn_ds2_pit_fx_limits_t1_open_lock_and_5_pit_fundamentals() -> None:
     assert res.pit_fundamentals_5.shape == (n_t, n_a, 5)
     assert math.isclose(float(res.pit_fundamentals_5[0, 0, 4]), 0.25, abs_tol=1e-6)
 
-    # Missing PIT FX before earliest session fails closed!
-    with pytest.raises(w5e.Wave5ESealError):
-        w5e.convert_cn_adv_cny_to_usd_pit_fp64(
-            session_epochs=ep,
-            adv_cny=adv_cny,
-            fx_avail_days=np.array([18496, 18498], dtype=np.int64),
-            fx_cny_per_usd=np.array([7.0, 6.8], dtype=np.float64),
-        )
+    # Missing PIT FX strictly BEFORE earliest session fails closed (including same-day 18495!)
+    for bad_fx_days in (
+        np.array([18495, 18498], dtype=np.int64),
+        np.array([18496, 18498], dtype=np.int64),
+    ):
+        with pytest.raises(w5e.Wave5ESealError):
+            w5e.convert_cn_adv_cny_to_usd_pit_fp64(
+                session_epochs=ep,
+                adv_cny=adv_cny,
+                fx_avail_days=bad_fx_days,
+                fx_cny_per_usd=np.array([7.0, 6.8], dtype=np.float64),
+            )
     # Mode-B FX fails closed even when enabled=False!
     with pytest.raises(w5e.Wave5ESealError):
         w5e.convert_cn_adv_cny_to_usd_pit_fp64(
@@ -823,7 +833,7 @@ def test_06_maturity_seal_titans_cap_and_distinct_panel_hashes() -> None:
 def test_07_z3_non_vacuous_formal_proofs() -> None:
     pytest.importorskip("z3")
     res = w5e.run_z3_wave5e_formal_proofs()
-    assert len(res) >= 6
+    assert len(res) >= 8
     for name, rec in res.items():
         assert rec["premises_sat"] is True, f"Vacuous premises in {name}"
         assert rec["negation_unsat"] is True, f"Counterexample in {name}"
@@ -1101,6 +1111,7 @@ def test_10_r2_hostile_seal_integrity_and_all_9_carbon_mutant_killers(
     for bad in (
         "intraday_traj_v2",
         "blocks/intraday_traj_v2",
+        "blocks/CRYPTO/intraday_traj_v2",
         ".",
         "./train.parquet",
         "a/./b.parquet",
@@ -1121,11 +1132,11 @@ def test_10_r2_hostile_seal_integrity_and_all_9_carbon_mutant_killers(
             w5e.validate_wave5e_source_names((bad,))
     assert w5e.validate_wave5e_source_names(
         (
-            "blocks/CRYPTO/intraday_traj_v2",
+            "blocks/CRYPTO/intraday_10tf_v2",
             "v15_clean_data_layer/modeA_pre2024/a.parquet",
         )
     ) == (
-        "blocks/CRYPTO/intraday_traj_v2",
+        "blocks/CRYPTO/intraday_10tf_v2",
         "v15_clean_data_layer/modeA_pre2024/a.parquet",
     )
 
@@ -1249,8 +1260,8 @@ def test_10_r2_hostile_seal_integrity_and_all_9_carbon_mutant_killers(
         active_mask=p_cn["act"],
         target_valid_mask=p_cn["tv"],
         target_y=p_cn["ty"],
-        fx_avail_days=np.array([18480], dtype=np.int64),
-        fx_cny_per_usd=np.array([7.0], dtype=np.float64),
+        fx_avail_days=np.array([18488, 18495, 18502], dtype=np.int64),
+        fx_cny_per_usd=np.array([7.0, 7.0, 7.0], dtype=np.float64),
         tickers=["000001.SZ", "300001.SZ", "688001.SH", "430047.BJ"],
         stale_close_pairs=[
             (int(p_cn["ep"][8]), 2),
@@ -1462,3 +1473,2118 @@ def test_10_r2_hostile_seal_integrity_and_all_9_carbon_mutant_killers(
             _base_csr(td_p, prices=px_ovf)
         with pytest.raises(w5e.Wave5EContractError):
             _base_csr(td_p, col_idx=np.array([1, 0, 0, 1], dtype=np.int32))
+
+
+def test_13_fep_brka_quarantined_nan_fail_closed_and_non_quarantined_rejected() -> None:
+    """Catch 1: FLAG_*_QUARANTINED NaNs quarantine fail-closed; non-quarantined NaNs still raise."""
+    p = _make_panel(16, 6, start_day=17000, seed=1313)
+    # Seed non-zero finite values at target cells (r=4, c=1) and (r=5, c=2)
+    p["tv"][:, :] = True
+    p["act"][:, :] = True
+    p["vr"][4, 1] = 2.8e9
+    p["adv"][5, 2] = 1.6e8
+    # Also test Vasicek rescue exclusion: mark tv=False at r=6, c=2? Check r=4,c=1 and r=5,c=2!
+    quar_recs = [
+        {
+            "day_int": int(p["ep"][4]),
+            "col_idx": 1,
+            "flag_code": "FLAG_BAD_VOLUME_QUARANTINED",
+            "vol_raw_after": float("nan"),
+            "vol_adj_after": float("nan"),
+            "dollar_vol_raw_after": float("nan"),
+            "adv_usd_after": float("nan"),
+        },
+        {
+            "day_int": int(p["ep"][5]),
+            "col_idx": 2,
+            "status": "FLAG_BRKB_POSTSPLIT_VOL_QUARANTINED",
+            "vol_raw_after": float("nan"),
+            "vol_adj_after": None,
+            "dollar_vol_raw_after": float("nan"),
+            "adv_usd_after": float("nan"),
+        },
+        {
+            "day_int": int(p["ep"][3]),
+            "col_idx": 0,
+            "flag_code": "FLAG_WIKI_ROUNDLOT_DIV100",
+            "vol_raw_after": 933.0,
+            "vol_adj_after": 933.0,
+            "dollar_vol_raw_after": 29557.5,
+            "adv_usd_after": 29557.5,
+        },
+    ]
+
+    res = w5e.apply_us_ds2_surgical_purification_fp64(
+        session_epochs=p["ep"],
+        open_adj=p["op"],
+        high_adj=p["hi"],
+        low_adj=p["lo"],
+        close_adj=p["cl"],
+        vol_raw=p["vr"],
+        vol_adj=p["va"],
+        dollar_vol_raw=p["dv"],
+        adv_usd=p["adv"],
+        active_mask=p["act"],
+        target_valid_mask=p["tv"],
+        target_y=p["ty"],
+        quality_flags_u16=p["qf"],
+        fep_brka_repairs=quar_recs,
+    )
+    assert res.receipt["fep_brka_applied"] == 1
+    assert res.receipt["fep_brka_quarantined"] == 2
+    assert res.vol_raw[3, 0] == 933.0
+    # Quarantined cells MUST be masked inactive + non-target + zeroed (ZERO NaN leakage!)
+    for r_q, c_q in ((4, 1), (5, 2)):
+        assert not bool(res.active_mask[r_q, c_q])
+        assert not bool(res.target_valid_mask[r_q, c_q])
+        assert res.vol_raw[r_q, c_q] == 0.0
+        assert res.vol_adj[r_q, c_q] == 0.0
+        assert res.dollar_vol_raw[r_q, c_q] == 0.0
+        assert res.adv_usd[r_q, c_q] == 0.0
+    assert bool(np.all(np.isfinite(res.vol_raw)))
+    assert bool(np.all(np.isfinite(res.vol_adj)))
+    assert bool(np.all(np.isfinite(res.dollar_vol_raw)))
+    assert bool(np.all(np.isfinite(res.adv_usd)))
+
+    # Non-quarantined NaN (including FLAG_WIKI_ROUNDLOT_DIV100 or missing flag_code) MUST raise!
+    for bad_flag in (None, "FLAG_WIKI_ROUNDLOT_DIV100", "FLAG_BAD_VOLUME_ADV20_RECOMPUTED"):
+        bad_rec: dict[str, object] = {
+            "day_int": int(p["ep"][4]),
+            "col_idx": 1,
+            "vol_raw_after": float("nan"),
+        }
+        if bad_flag is not None:
+            bad_rec["flag_code"] = bad_flag
+        with pytest.raises(w5e.Wave5EContractError):
+            w5e.apply_us_ds2_surgical_purification_fp64(
+                session_epochs=p["ep"],
+                open_adj=p["op"],
+                high_adj=p["hi"],
+                low_adj=p["lo"],
+                close_adj=p["cl"],
+                vol_raw=p["vr"],
+                vol_adj=p["va"],
+                dollar_vol_raw=p["dv"],
+                adv_usd=p["adv"],
+                active_mask=p["act"],
+                target_valid_mask=p["tv"],
+                target_y=p["ty"],
+                quality_flags_u16=p["qf"],
+                fep_brka_repairs=[bad_rec],
+            )
+
+    # Even on a QUARANTINED row, +/-Inf and float16 MUST still fail closed!
+    with pytest.raises(w5e.Wave5EContractError):
+        w5e.apply_us_ds2_surgical_purification_fp64(
+            session_epochs=p["ep"],
+            open_adj=p["op"],
+            high_adj=p["hi"],
+            low_adj=p["lo"],
+            close_adj=p["cl"],
+            vol_raw=p["vr"],
+            vol_adj=p["va"],
+            dollar_vol_raw=p["dv"],
+            adv_usd=p["adv"],
+            active_mask=p["act"],
+            target_valid_mask=p["tv"],
+            target_y=p["ty"],
+            quality_flags_u16=p["qf"],
+            fep_brka_repairs=[
+                {
+                    "day_int": int(p["ep"][4]),
+                    "col_idx": 1,
+                    "flag_code": "FLAG_BAD_VOLUME_QUARANTINED",
+                    "vol_raw_after": float("inf"),
+                }
+            ],
+        )
+    with pytest.raises(w5e.Wave5EPrecisionError):
+        w5e.apply_us_ds2_surgical_purification_fp64(
+            session_epochs=p["ep"],
+            open_adj=p["op"],
+            high_adj=p["hi"],
+            low_adj=p["lo"],
+            close_adj=p["cl"],
+            vol_raw=p["vr"],
+            vol_adj=p["va"],
+            dollar_vol_raw=p["dv"],
+            adv_usd=p["adv"],
+            active_mask=p["act"],
+            target_valid_mask=p["tv"],
+            target_y=p["ty"],
+            quality_flags_u16=p["qf"],
+            fep_brka_repairs=[
+                {
+                    "day_int": int(p["ep"][4]),
+                    "col_idx": 1,
+                    "flag_code": "FLAG_BAD_VOLUME_QUARANTINED",
+                    "vol_raw_after": np.float16("nan"),
+                }
+            ],
+        )
+
+    # Real Mode-A parquet witness: all 10 quarantined rows in 2010-2011 load & quarantine cleanly!
+    rep_pq = _SEALED_ROOT / "wave2_overlays/repairs/us_panel_fep_brka_vol_repairs_modeA.parquet"
+    if rep_pq.exists():
+        tbl = w5e.read_parquet_mode_a_dnf_5e(
+            rep_pq,
+            day_col="session_date",
+            columns=[
+                "col_idx",
+                "vol_raw_after",
+                "vol_adj_after",
+                "dollar_vol_raw_after",
+                "adv_usd_after",
+                "flag_code",
+            ],
+            max_allowed_day=w5e.DEV_END_EPOCH_DAY,
+            min_allowed_day=14610,
+            is_iso_date_str=True,
+        )
+        d_map = tbl.to_pydict()
+        real_quar = [
+            {
+                "day_int": w5e.iso_date_to_epoch_day(str(d_map["session_date"][i])),
+                "col_idx": i % 6,
+                "vol_raw_after": d_map["vol_raw_after"][i],
+                "vol_adj_after": d_map["vol_adj_after"][i],
+                "dollar_vol_raw_after": d_map["dollar_vol_raw_after"][i],
+                "adv_usd_after": d_map["adv_usd_after"][i],
+                "flag_code": d_map["flag_code"][i],
+            }
+            for i in range(tbl.num_rows)
+            if "QUARANTINED" in str(d_map["flag_code"][i]).upper()
+        ]
+        assert len(real_quar) == 10
+        ep_q = np.array(sorted({int(r["day_int"]) for r in real_quar}), dtype=np.int64)
+        pq_p = _make_panel(ep_q.size, 6, start_day=int(ep_q[0]), seed=1314)
+        pq_p["ep"] = ep_q
+        res_real = w5e.apply_us_ds2_surgical_purification_fp64(
+            session_epochs=pq_p["ep"],
+            open_adj=pq_p["op"],
+            high_adj=pq_p["hi"],
+            low_adj=pq_p["lo"],
+            close_adj=pq_p["cl"],
+            vol_raw=pq_p["vr"],
+            vol_adj=pq_p["va"],
+            dollar_vol_raw=pq_p["dv"],
+            adv_usd=pq_p["adv"],
+            active_mask=pq_p["act"],
+            target_valid_mask=pq_p["tv"],
+            target_y=pq_p["ty"],
+            quality_flags_u16=pq_p["qf"],
+            fep_brka_repairs=real_quar,
+        )
+        assert res_real.receipt["fep_brka_quarantined"] == 10
+        assert bool(np.all(np.isfinite(res_real.adv_usd)))
+
+
+def test_14_preflight_512m_budget_and_chunked_streaming_fp32_checks() -> None:
+    """Catch 2: 512M cap admits 251M US prices while rejecting >512M and streaming NaN/overflow."""
+    assert w5e.DEFAULT_MAX_PREFLIGHT_ELEMENTS == 536_870_912
+    # Zero-copy 0-stride broadcast views are exact `np.ndarray` and allocate 0 extra RAM!
+    us_full_view = np.broadcast_to(np.float32(1.0), (251_290_480,))
+    shape_ok, dt_ok = w5e._inspect_ndarray_strict(us_full_view, "us_prices_251m", mode="float")
+    assert shape_ok == (251_290_480,) and dt_ok == np.dtype(np.float32)
+
+    over_cap_view = np.broadcast_to(np.float32(1.0), (536_870_913,))
+    with pytest.raises(w5e.Wave5EContractError, match="ELEMENT_BUDGET_EXCEEDED"):
+        w5e._inspect_ndarray_strict(over_cap_view, "over_512m", mode="float")
+
+    # Chunked streaming check catches NaN/Inf/overflow placed past the 8M-element chunk boundary!
+    n_multi = w5e._STREAM_CHECK_CHUNK_ELEMENTS + 17
+    arr_ok = np.zeros(n_multi, dtype=np.float32)
+    out_ok = w5e._safe_fp32(arr_ok, "multi_ok", require_finite=True)
+    assert out_ok.shape == (n_multi,) and out_ok.dtype == np.float32
+
+    arr_nan = np.zeros(n_multi, dtype=np.float32)
+    arr_nan[-1] = np.float32(np.nan)
+    with pytest.raises(w5e.Wave5EContractError, match="NON_FINITE_GPU_NEURAL_ARRAY"):
+        w5e._safe_fp32(arr_nan, "multi_nan", require_finite=True)
+
+    arr_ovf = np.zeros(n_multi, dtype=np.float64)
+    arr_ovf[-1] = 1.0e300
+    with pytest.raises(w5e.Wave5EPrecisionError, match="FP32_OVERFLOW"):
+        w5e._safe_fp32(arr_ovf, "multi_ovf", require_finite=True)
+
+
+# ---------------------------------------------------------------------------
+# T15: Uniform H_O2O, SMBK/BOFIL Stub-Quote Cleaner, 3-Bar 0x8610, Corrupt OHLC, ETF FM-8=22
+# ---------------------------------------------------------------------------
+
+
+def test_15_uniform_h_o2o_stub_quote_cleaner_3bar_0x8610_and_corrupt_ohlc_quarantine() -> None:
+    p = _make_panel(26, 8, start_day=16800, seed=1515)
+    # 1. Poison legacy target_y with clipped C2C sentinel 0.35 -> uniform H_O2O MUST replace it!
+    p["ty"][:, :] = 0.35
+    # 2. Inject real SMBK-style unflagged (qf=0x0) $199,999.98 stub-quote open on bar s=15, col=3
+    #    while close remains continuous (~$15.55); mark t=13 as IPO (tv=False) AND t=14 as tv=True!
+    p["op"][15, 3] = 199_999.984375
+    p["hi"][15, 3] = 199_999.984375
+    p["tv"][13, 3] = False
+    # 3. Inject 0x8610 glitch on bar s=11, col=1 (t=9, 10, 11 must ALL be scrubbed!)
+    p["qf"][11, 1] = np.uint16(1 << 4)
+    # 4. Inject genuine -85% bit 11|12 shock on bar s=18, col=2 (open & close co-move -> KEPT!)
+    p["op"][18:, 2] *= 0.15
+    p["hi"][18:, 2] *= 0.15
+    p["lo"][18:, 2] *= 0.15
+    p["cl"][18:, 2] *= 0.15
+    p["qf"][18, 2] = np.uint16((1 << 11) | (1 << 12))
+    # 5. Inject active corrupt OHLC: NaN on (6, 4) and inverted lo > hi on (7, 5)
+    p["op"][6, 4] = np.nan
+    p["lo"][7, 5] = p["hi"][7, 5] + 5.0
+    # 6. Simulate delisting exit after t=19 on col=6 (~act[20:] with Shumway dlret=-0.30 at t=19)
+    #    AND unmatured ~act[21] ghost on col=7 (no dlret -> MUST be masked False!)
+    p["act"][20:, 6] = False
+    p["act"][21:, 7] = False
+    dlret = np.full_like(p["ty"], np.nan)
+    dlret[19, 6] = -0.30
+
+    tickers = ["AAPL", "MSFT", "TSLA", "SMBK", "NVDA", "META", "SPY", "QQQ"]
+    res = w5e.apply_us_ds2_surgical_purification_fp64(
+        session_epochs=p["ep"],
+        open_adj=p["op"],
+        high_adj=p["hi"],
+        low_adj=p["lo"],
+        close_adj=p["cl"],
+        vol_raw=p["vr"],
+        vol_adj=p["va"],
+        dollar_vol_raw=p["dv"],
+        adv_usd=p["adv"],
+        active_mask=p["act"],
+        target_valid_mask=p["tv"],
+        target_y=p["ty"],
+        quality_flags_u16=p["qf"],
+        tickers=tickers,
+        us_etf_tickers=w5e.US_CORE_ETF_TICKERS,
+        delist_terminal_dlret=dlret,
+    )
+    # Uniform pure log H_O2O replaced legacy 0.35 clipped C2C across clean bars!
+    assert bool(res.target_valid_mask[2, 0])
+    assert abs(float(res.target_y[2, 0]) - 0.35) > 0.1
+    assert res.receipt["uniform_o2o_computed"] > 0
+    # SMBK stub-quote open on s=15 masks ONLY {13, 14, 15}; clean bars of SMBK stay active & valid!
+    assert res.receipt["stub_quote_open_quarantined"] >= 1
+    assert np.all(~res.target_valid_mask[13:16, 3])
+    assert bool(res.active_mask[10, 3]) and bool(res.target_valid_mask[10, 3])
+    assert bool(res.active_mask[16, 3]) and bool(res.target_valid_mask[16, 3])
+    assert float(np.max(np.abs(res.target_y))) < 5.0  # Zero +12,986x spike anywhere!
+    # 3-bar 0x8610 scrub catches t-2=9, t-1=10, t=11 (and preserves t=12)!
+    assert np.all(~res.target_valid_mask[9:12, 1])
+    assert bool(res.target_valid_mask[12, 1])
+    assert res.receipt["scrub_0x8610"]["scrubbed_0x8610_t1_t2_count"] >= 2
+    # Genuine -85% bit 11|12 co-moving crash is PRESERVED!
+    assert bool(res.target_valid_mask[18, 2])
+    # Active corrupt OHLC surgically quarantined (0 NaN leaked!)
+    assert not bool(res.active_mask[6, 4]) and not bool(res.target_valid_mask[6, 4])
+    assert not bool(res.active_mask[7, 5]) and not bool(res.target_valid_mask[7, 5])
+    assert bool(np.all(np.isfinite(res.open_adj[res.active_mask])))
+    assert bool(np.all(np.isfinite(res.high_adj[res.active_mask])))
+    assert bool(np.all(np.isfinite(res.low_adj[res.active_mask])))
+    assert bool(np.all(np.isfinite(res.close_adj[res.active_mask])))
+    # Unmatured ~act[t+2] masked False (col 7 at t=19); Shumway terminal dlret settled (col 6 t=19)!
+    assert not bool(res.target_valid_mask[19, 7])
+    assert bool(res.target_valid_mask[19, 6])
+    assert res.receipt["shumway_terminal_settled"] == 1
+    # US ETF FM-8 = 22 isolated alongside FM-8 = 17!
+    assert list(res.fm8_partition_ids.tolist()) == [17, 17, 17, 17, 17, 17, 22, 22]
+    assert res.receipt["fm8_etf_22_count"] == 2
+    # Mutating ETF cols (FM-8=22) MUST leave stock cols (FM-8=17) 0-ULP identical!
+    op_etf_shock = p["op"].copy()
+    cl_etf_shock = p["cl"].copy()
+    op_etf_shock[:, 6:] *= 1.35
+    cl_etf_shock[:, 6:] *= 1.35
+    res_etf = w5e.apply_us_ds2_surgical_purification_fp64(
+        session_epochs=p["ep"],
+        open_adj=op_etf_shock,
+        high_adj=p["hi"] * np.where(np.arange(8) >= 6, 1.35, 1.0),
+        low_adj=p["lo"] * np.where(np.arange(8) >= 6, 1.35, 1.0),
+        close_adj=cl_etf_shock,
+        vol_raw=p["vr"],
+        vol_adj=p["va"],
+        dollar_vol_raw=p["dv"],
+        adv_usd=p["adv"],
+        active_mask=p["act"],
+        target_valid_mask=p["tv"],
+        target_y=p["ty"],
+        quality_flags_u16=p["qf"],
+        tickers=tickers,
+        us_etf_tickers=w5e.US_CORE_ETF_TICKERS,
+        delist_terminal_dlret=dlret,
+    )
+    assert np.array_equal(
+        res.target_y[:, :6].view(np.uint64), res_etf.target_y[:, :6].view(np.uint64)
+    )
+
+    # Causal partial-feed guard catches -38% outage (US 2019-08-23 / 2019-09-17) with 0 lookahead!
+    ep_pf = np.arange(18120, 18145, dtype=np.int64)
+    cnts_pf = np.full(ep_pf.size, 7650, dtype=np.int64)
+    cnts_pf[11] = 4732  # 2019-08-23 exact active count (-38.1%)
+    flg1, rat1 = w5e.compute_causal_session_active_ratio_guard_5e(
+        session_epochs=ep_pf, active_counts=cnts_pf
+    )
+    assert bool(flg1[11]) and rat1[11] < 0.70 and not bool(np.any(flg1[:11]))
+    cnts_pf2 = cnts_pf.copy()
+    cnts_pf2[15:] = 100
+    flg2, rat2 = w5e.compute_causal_session_active_ratio_guard_5e(
+        session_epochs=ep_pf, active_counts=cnts_pf2
+    )
+    assert np.array_equal(flg1[:15], flg2[:15])
+    assert np.array_equal(rat1[:15].view(np.uint64), rat2[:15].view(np.uint64))
+
+
+# ---------------------------------------------------------------------------
+# T16: Terminal Boundaries, Hardened CN FX + dvol USD, Default Bridging Seal, DS1 CN RV Rescue
+# ---------------------------------------------------------------------------
+
+
+def test_16_terminal_boundaries_hardened_cn_fx_dvol_usd_firewall_and_ds1_cn_rv_rescue() -> None:
+    # 1. Terminal boundary sessions (18626..18627 & 13147..13148) cleanly clamp with sess_ok=False!
+    ep_dev_end = np.array([18623, 18624, 18625, 18626, 18627], dtype=np.int64)
+    mat_d, ok_d = w5e.build_trading_calendar_mat_day_h4_0(ep_dev_end)
+    assert list(mat_d.tolist()) == [18625, 18626, 18627, 18627, 18627]
+    assert list(ok_d.tolist()) == [True, True, True, False, False]
+
+    ep_pre_end = np.array([13144, 13145, 13146, 13147, 13148], dtype=np.int64)
+    mat_p, ok_p = w5e.build_trading_calendar_mat_day_h4_0(ep_pre_end)
+    assert list(mat_p.tolist()) == [13146, 13147, 13148, 13148, 13148]
+    assert list(ok_p.tolist()) == [True, True, True, False, False]
+
+    # build_active_csr_v15b_slab_5e accepts terminal clamped sentinel ONLY when tv==False!
+    with tempfile.TemporaryDirectory(prefix="w5e_term_") as td:
+        td_p = pathlib.Path(td)
+        tv_ok = np.array(
+            [True, True, True, True, True, True, False, False, False, False], dtype=np.bool_
+        )
+        rec_t = w5e.build_active_csr_v15b_slab_5e(
+            out_path=td_p / "term_ok.v15b",
+            market="US",
+            era="DS2",
+            breadth=10,
+            day_int=ep_dev_end,
+            row_ptr=np.array([0, 2, 4, 6, 8, 10], dtype=np.int64),
+            col_idx=np.tile(np.array([0, 1], dtype=np.int32), 5),
+            asset_ids=np.tile(np.array([1, 2], dtype=np.int64), 5),
+            fm8_partition_ids=np.full(10, 17, dtype=np.int64),
+            prices=np.ones((10, 16), dtype=np.float32),
+            channel_a_features=np.ones((10, 15), dtype=np.float32),
+            channel_b_features=np.ones((10, 12), dtype=np.float32),
+            channel_c_features=np.ones((10, 5), dtype=np.float32),
+            adv_usd=np.ones(10, dtype=np.float32),
+            realized_vol=np.full(10, 0.02, dtype=np.float32),
+            modality_mask=np.ones((10, 5), dtype=np.float32),
+            target_returns=np.zeros(10, dtype=np.float32),
+            target_valid_mask=tv_ok,
+            mat_day_h4_0=mat_d,
+            actual_train_end_day=17149,
+        )
+        assert rec_t.zero_ulp_roundtrip and rec_t.n_sessions == 5
+        # Active target on terminal clamped sentinel STILL fails closed!
+        tv_bad = tv_ok.copy()
+        tv_bad[-1] = True
+        with pytest.raises(w5e.Wave5ESealError, match="INVALID_H_O2O_MATURITY_DAY"):
+            w5e.build_active_csr_v15b_slab_5e(
+                out_path=td_p / "term_bad.v15b",
+                market="US",
+                era="DS2",
+                breadth=10,
+                day_int=ep_dev_end,
+                row_ptr=np.array([0, 2, 4, 6, 8, 10], dtype=np.int64),
+                col_idx=np.tile(np.array([0, 1], dtype=np.int32), 5),
+                asset_ids=np.tile(np.array([1, 2], dtype=np.int64), 5),
+                fm8_partition_ids=np.full(10, 17, dtype=np.int64),
+                prices=np.ones((10, 16), dtype=np.float32),
+                channel_a_features=np.ones((10, 15), dtype=np.float32),
+                channel_b_features=np.ones((10, 12), dtype=np.float32),
+                channel_c_features=np.ones((10, 5), dtype=np.float32),
+                adv_usd=np.ones(10, dtype=np.float32),
+                realized_vol=np.full(10, 0.02, dtype=np.float32),
+                modality_mask=np.ones((10, 5), dtype=np.float32),
+                target_returns=np.zeros(10, dtype=np.float32),
+                target_valid_mask=tv_bad,
+                mat_day_h4_0=mat_d,
+                actual_train_end_day=17149,
+            )
+
+    # 2. Hardened CN PIT FX guards (reject EVAL >18627, fx=1.0 raw CNY, lag >10d) + dollar_vol USD!
+    ep_fx = np.array([17000, 17001, 17002], dtype=np.int64)
+    adv_cny = np.full((3, 2), 70_000_000.0, dtype=np.float64)
+    with pytest.raises(w5e.Wave5ESealError, match="EVAL_OR_CAP_FX_BREACH"):
+        w5e.convert_cn_adv_cny_to_usd_pit_fp64(
+            session_epochs=ep_fx,
+            adv_cny=adv_cny,
+            fx_avail_days=np.array([16999, 19000], dtype=np.int64),
+            fx_cny_per_usd=np.array([6.8, 7.0], dtype=np.float64),
+        )
+    with pytest.raises(w5e.Wave5ESealError, match="UNPHYSICAL_CNY_FX_RATE"):
+        w5e.convert_cn_adv_cny_to_usd_pit_fp64(
+            session_epochs=ep_fx,
+            adv_cny=adv_cny,
+            fx_avail_days=np.array([16999], dtype=np.int64),
+            fx_cny_per_usd=np.array([1.0], dtype=np.float64),
+        )
+    with pytest.raises(w5e.Wave5ESealError, match="STALE_PIT_FX_BREACH"):
+        w5e.convert_cn_adv_cny_to_usd_pit_fp64(
+            session_epochs=ep_fx,
+            adv_cny=adv_cny,
+            fx_avail_days=np.array([16985], dtype=np.int64),
+            fx_cny_per_usd=np.array([6.8], dtype=np.float64),
+        )
+    p_cn = _make_panel(8, 3, start_day=17000, seed=1616)
+    p_cn["dv"][:, :] = 35_000_000.0
+    p_cn["op"][3, 1] = np.nan  # Active corrupt OHLC on CN quarantined cleanly!
+    cn_res = w5e.apply_cn_ds2_surgical_purification_fp64(
+        session_epochs=p_cn["ep"],
+        open_adj=p_cn["op"],
+        high_adj=p_cn["hi"],
+        low_adj=p_cn["lo"],
+        close_adj=p_cn["cl"],
+        adv_cny=p_cn["adv"],
+        dollar_vol_cny=p_cn["dv"],
+        active_mask=p_cn["act"],
+        target_valid_mask=p_cn["tv"],
+        target_y=p_cn["ty"],
+        fx_avail_days=np.array([16999, 17004], dtype=np.int64),
+        fx_cny_per_usd=np.array([7.0, 7.0], dtype=np.float64),
+        tickers=["000001.SZ", "300001.SZ", "688001.SH"],
+    )
+    assert cn_res.dollar_vol_usd_true is not None
+    assert math.isclose(float(cn_res.dollar_vol_usd_true[0, 0]), 5_000_000.0, rel_tol=1e-12)
+    assert cn_res.active_mask is not None and not bool(cn_res.active_mask[3, 1])
+    assert cn_res.receipt["corrupt_ohlc_quarantined"] == 1
+
+    # 3. Default forbid_reserve_bridging=True + compact date & epoch-day firewall!
+    with pytest.raises(w5e.Wave5ESealError, match="RESERVE_BRIDGING_BREACH"):
+        w5e.validate_mode_a_epochs_5e(np.array([13148, 14610], dtype=np.int64))
+    for bad_src in (
+        "data/us_20240102.parquet",
+        "data/cn_20210104.parquet",
+        "data/res_20080915.parquet",
+        "data/day_18628.parquet",
+        "data/day19723.parquet",
+        "data/epoch_13500.parquet",
+    ):
+        with pytest.raises(w5e.Wave5ESealError):
+            w5e.validate_wave5e_source_names((bad_src,))
+    assert w5e.validate_wave5e_source_names(
+        ("data/us_20161214.parquet", "data/day_17149.parquet", "data/day_18627.parquet")
+    ) == ("data/us_20161214.parquet", "data/day_17149.parquet", "data/day_18627.parquet")
+
+    # 4. DS1 CN causal 21d realized_vol rescue + strict 0-ULP prefix causality!
+    rng = np.random.default_rng(2026)
+    n_t_ds1, n_a_ds1 = 35, 4
+    ep_ds1 = np.arange(9840, 9840 + n_t_ds1, dtype=np.int64)
+    rp_ds1 = np.arange(0, (n_t_ds1 + 1) * n_a_ds1, n_a_ds1, dtype=np.int64)
+    aids_ds1 = np.tile(np.array([0, 1, 2, 3], dtype=np.int64), n_t_ds1)
+    rets_ds1 = rng.normal(0.0, 0.03, size=n_t_ds1 * n_a_ds1)
+    tv_ds1 = np.ones(n_t_ds1 * n_a_ds1, dtype=np.bool_)
+    rv1, rec_rv = w5e.repair_ds1_cn_realized_vol_causal_fp64(
+        session_epochs=ep_ds1,
+        session_row_ptr=rp_ds1,
+        asset_ids=aids_ds1,
+        target_returns=rets_ds1,
+        target_valid_mask=tv_ds1,
+    )
+    assert rec_rv["empirical_21d_rows"] > 0 and bool(np.all(np.isfinite(rv1)))
+    # Mutating returns at t >= 19 (unmatured at t <= 20!) MUST leave rv[:21] 0-ULP identical!
+    rets_mut = rets_ds1.copy()
+    rets_mut[19 * n_a_ds1 :] *= 100.0
+    rv2, _ = w5e.repair_ds1_cn_realized_vol_causal_fp64(
+        session_epochs=ep_ds1,
+        session_row_ptr=rp_ds1,
+        asset_ids=aids_ds1,
+        target_returns=rets_mut,
+        target_valid_mask=tv_ds1,
+    )
+    assert np.array_equal(rv1[: 21 * n_a_ds1].view(np.uint64), rv2[: 21 * n_a_ds1].view(np.uint64))
+    assert w5e.get_market_universe_cap_5e("US", era="DS1_1926_1999_MODE_A") == 26745
+    assert w5e.get_market_universe_cap_5e("CN", era="DS1_1992_1999_MODE_A") == 923
+
+
+# ---------------------------------------------------------------------------
+# T17: LIVE Real Non-Stub Features, Truthful Modality, CAL 2017, Pre-Reserve, CRYPTO 10tf & DS1
+# ---------------------------------------------------------------------------
+
+
+def test_17_live_real_features_truthful_modality_cal2017_prereserve_crypto_10tf_and_ds1_v15b() -> (
+    None
+):
+    us_ep_p = _SEALED_ROOT / "dataset_v14_complete/panels/US/session_epochs.npy"
+    if not us_ep_p.exists():
+        pytest.skip("Sealed Mode-A corpus not mounted in this environment")
+    v15b_mod = w5e._import_v15b_module()
+
+    with tempfile.TemporaryDirectory(prefix="w5e_slice3_live_") as td:
+        td_p = pathlib.Path(td)
+
+        # 1. US DS2 with pre-Reserve 2000-2005 + TRAIN + CAL 2017 + DEV + US ETF FM-8=22!
+        rec_us, meta_us = w5e.materialize_sealed_slice_to_v15b_5e(
+            sealed_root=_SEALED_ROOT,
+            market="US",
+            out_path=td_p / "us_full_slice.v15b",
+            n_train_sessions=4,
+            n_dev_sessions=4,
+            n_cal_sessions=4,
+            n_pre_reserve_sessions=4,
+            include_cal_2017=True,
+            include_pre_reserve_ds2=True,
+            classify_us_etfs_fm8_22=True,
+        )
+        assert rec_us.aligned_64b and rec_us.zero_ulp_roundtrip
+        assert meta_us["n_pre_reserve_sessions"] == 4 and meta_us["n_cal_2017_sessions"] == 4
+        assert set(rec_us.fm8_codes_present) == {17, 22}
+        with v15b_mod.V15BMmapSlab.open(
+            rec_us.path, verify_payload_sha256=True, max_allowed_day=w5e.DEV_END_EPOCH_DAY
+        ) as slab_u:
+            ep_u = slab_u.array("day_int")
+            assert not bool(np.any((ep_u >= 13149) & (ep_u <= 14609)))
+            seg_u = slab_u.array("is_segment_start")
+            assert bool(seg_u[0]) and bool(seg_u[4])  # Post-Reserve boundary marked!
+            # Zero stub-zero channels: ALL 4 feature tensors have real live non-zero data!
+            assert bool(np.any(slab_u.array("prices")[:, 4:] != 0.0))
+            assert bool(np.any(slab_u.array("channel_a_features")[:, 2:] != 0.0))
+            assert bool(np.any(slab_u.array("channel_b_features") != 0.0))
+            assert bool(np.any(slab_u.array("channel_c_features") != 0.0))
+
+        # 2. CRYPTO DS2: live non-zero channel_c (20 live TRAIN cols!) + aligned intraday_10tf_v2!
+        rec_cry, meta_cry = w5e.materialize_sealed_slice_to_v15b_5e(
+            sealed_root=_SEALED_ROOT,
+            market="CRYPTO",
+            out_path=td_p / "cry_full_slice.v15b",
+            n_train_sessions=4,
+            n_dev_sessions=4,
+            n_cal_sessions=4,
+            include_cal_2017=True,
+        )
+        assert rec_cry.aligned_64b and rec_cry.zero_ulp_roundtrip
+        assert meta_cry["n_cal_2017_sessions"] == 4
+        assert len(meta_cry["live_channel_c_cols"]) == 5
+        with v15b_mod.V15BMmapSlab.open(
+            rec_cry.path, verify_payload_sha256=True, max_allowed_day=w5e.DEV_END_EPOCH_DAY
+        ) as slab_c:
+            cc_c = slab_c.array("channel_c_features")
+            assert bool(np.any(cc_c != 0.0)), "CRYPTO channel_c MUST NOT be all-zero!"
+            tf_f = slab_c.array("intraday_10tf_v2_features")
+            tf_m = slab_c.array("intraday_10tf_v2_mask")
+            mm_c = slab_c.array("modality_mask")
+            assert tf_f.shape == (rec_cry.nnz_total, 96) and tf_f.dtype == np.float32
+            assert tf_m.shape == (rec_cry.nnz_total, 6) and tf_m.dtype == np.uint8
+            assert bool(np.any(tf_f != 0.0))
+            # Truthful modality_mask[:, 4] matches aligned 10tf validity bit-for-bit!
+            assert np.array_equal(mm_c[:, 4] > 0.5, np.any(tf_m > 0, axis=1))
+
+        # 3. DS1_US (26,745 cap, FM-8 {17, 18}, id==0!) & DS1_CN (923 cap, real 21d RV rescue!)
+        rec_d1_us, meta_d1_us = w5e.materialize_sealed_slice_to_v15b_5e(
+            sealed_root=_SEALED_ROOT,
+            market="DS1_US",
+            out_path=td_p / "ds1_us_slice.v15b",
+            n_train_sessions=4,
+            n_dev_sessions=4,
+        )
+        assert rec_d1_us.aligned_64b and rec_d1_us.zero_ulp_roundtrip
+        assert rec_d1_us.breadth == 26745
+        assert set(rec_d1_us.fm8_codes_present).issubset({17, 18})
+        assert 18 in rec_d1_us.fm8_codes_present
+        assert meta_d1_us["modality_coverage_means"][4] == 0.0  # Truthful pre-1m slot!
+
+        rec_d1_cn, meta_d1_cn = w5e.materialize_sealed_slice_to_v15b_5e(
+            sealed_root=_SEALED_ROOT,
+            market="DS1_CN",
+            out_path=td_p / "ds1_cn_slice.v15b",
+            n_train_sessions=4,
+            n_dev_sessions=4,
+        )
+        assert rec_d1_cn.aligned_64b and rec_d1_cn.zero_ulp_roundtrip
+        assert rec_d1_cn.breadth == 923 and rec_d1_cn.fm8_codes_present == (35,)
+        assert meta_d1_cn["purifier_receipt"]["cn_realized_vol_rescued"] is True
+        with v15b_mod.V15BMmapSlab.open(
+            rec_d1_cn.path, verify_payload_sha256=True, max_allowed_day=w5e.DEV_END_EPOCH_DAY
+        ) as slab_d1c:
+            px_d1c = slab_d1c.array("prices")
+            rv_d1c = slab_d1c.array("realized_vol")
+            # Proves fabricated |prices[:, 5]|*0.02+0.01 (MAE=7.99e-10) is GONE!
+            synth_mae = float(np.mean(np.abs(rv_d1c - (np.abs(px_d1c[:, 5]) * 0.02 + 0.01))))
+            assert synth_mae > 1e-4
+            assert float(np.mean(slab_d1c.array("modality_mask")[:, 4])) == 0.0
+
+
+def test_18_r3_stale_close_shumway_43_of_43_and_hostile_firewall_matrix() -> None:
+    """[R2-P1-1] & [R2-P1-3] regression: forward-halt stale_mask vs Shumway + 30-vector firewall."""
+    # ------------------------------------------------------------------
+    # 1. [R2-P1-1] Synthetic US: stale_mask forward-halt vs Shumway + corrupt bar separation
+    # ------------------------------------------------------------------
+    p = _make_panel(24, 6, start_day=16790, seed=181)
+    dl = np.full((24, 6), np.nan, dtype=np.float64)
+
+    # Col 1: genuine delisting at t_s=12 overlapping stale_close:
+    # t_s-2=10 stays clean, t_s-1=11 masked, t_s=12 Shumway-settled!
+    p["act"][13:, 1] = False
+    dl[12, 1] = -0.55
+    # Col 2: non-delisted stale_close at t_s=12 -> t_s-2=10 clean, (t_s-1, t_s)=(11, 12) False!
+    # Col 3: hostile stray dlret=-0.30 on NON-exiting active stale_close bar
+    # MUST stay False at (11, 12)!
+    dl[12, 3] = -0.30
+    # Col 4: price-corrupt 0x8610 glitch at t_s=12 + exit + dlret -> ALL 3 bars (10, 11, 12) False!
+    p["qf"][12, 4] = np.uint16(1 << 4)
+    p["act"][13:, 4] = False
+    dl[12, 4] = -0.55
+
+    stale_syn = [
+        (int(p["ep"][12]), 1),
+        (int(p["ep"][12]), 2),
+        (int(p["ep"][12]), 3),
+        (int(p["ep"][12]), 4),
+    ]
+    res = w5e.apply_us_ds2_surgical_purification_fp64(
+        session_epochs=p["ep"],
+        open_adj=p["op"],
+        high_adj=p["hi"],
+        low_adj=p["lo"],
+        close_adj=p["cl"],
+        vol_raw=p["vr"],
+        vol_adj=p["va"],
+        dollar_vol_raw=p["dv"],
+        adv_usd=p["adv"],
+        active_mask=p["act"],
+        target_valid_mask=p["tv"],
+        target_y=p["ty"],
+        quality_flags_u16=p["qf"],
+        stale_close_pairs=stale_syn,
+        delist_terminal_dlret=dl,
+    )
+    # Col 1: clean t_s-2=10 preserved, t_s-1=11 masked, t_s=12 Shumway-settled!
+    assert bool(res.target_valid_mask[10, 1])
+    assert not bool(res.target_valid_mask[11, 1])
+    assert bool(res.target_valid_mask[12, 1])
+    assert math.isfinite(float(res.target_y[12, 1])) and float(res.target_y[12, 1]) < -0.5
+    assert res.receipt["shumway_terminal_settled"] == 1
+    # Col 2: clean t_s-2=10 preserved, (11, 12) forward-halt masked & target_y zeroed!
+    assert bool(res.target_valid_mask[10, 2])
+    assert np.all(~res.target_valid_mask[11:13, 2])
+    assert np.all(res.target_y[11:13, 2] == 0.0)
+    # Col 3: non-exiting active stale bar MUST NOT be exempted by stray dlret!
+    assert bool(res.target_valid_mask[10, 3])
+    assert np.all(~res.target_valid_mask[11:13, 3])
+    # Col 4: price-corrupt 0x8610 bar at t_s=12 masks ALL 3 bars (10, 11, 12) & never settles!
+    assert np.all(~res.target_valid_mask[10:13, 4])
+
+    # Exact 0-ULP prefix causality: mutating t >= 18 leaves t <= 15 bit-identical!
+    op_fut = p["op"].copy()
+    cl_fut = p["cl"].copy()
+    op_fut[18:] *= 2.25
+    cl_fut[18:] *= 2.25
+    res_fut = w5e.apply_us_ds2_surgical_purification_fp64(
+        session_epochs=p["ep"],
+        open_adj=op_fut,
+        high_adj=p["hi"] * np.where(np.arange(24)[:, None] >= 18, 2.25, 1.0),
+        low_adj=p["lo"] * np.where(np.arange(24)[:, None] >= 18, 2.25, 1.0),
+        close_adj=cl_fut,
+        vol_raw=p["vr"],
+        vol_adj=p["va"],
+        dollar_vol_raw=p["dv"],
+        adv_usd=p["adv"],
+        active_mask=p["act"],
+        target_valid_mask=p["tv"],
+        target_y=p["ty"],
+        quality_flags_u16=p["qf"],
+        stale_close_pairs=stale_syn,
+        delist_terminal_dlret=dl,
+    )
+    assert np.array_equal(res.target_valid_mask[:16], res_fut.target_valid_mask[:16])
+    assert np.array_equal(res.target_y[:16], res_fut.target_y[:16])
+
+    # Synthetic CN: stale_close preserves clean t_s-2=8 while masking forward-halt (9, 10)!
+    p_cn = _make_panel(16, 4, start_day=18490, seed=182)
+    res_cn = w5e.apply_cn_ds2_surgical_purification_fp64(
+        session_epochs=p_cn["ep"],
+        open_adj=p_cn["op"],
+        high_adj=p_cn["hi"],
+        low_adj=p_cn["lo"],
+        close_adj=p_cn["cl"],
+        adv_cny=p_cn["adv"],
+        active_mask=p_cn["act"],
+        target_valid_mask=p_cn["tv"],
+        target_y=p_cn["ty"],
+        fx_avail_days=np.array([18488, 18495, 18502], dtype=np.int64),
+        fx_cny_per_usd=np.array([7.0, 7.0, 7.0], dtype=np.float64),
+        tickers=["000001.SZ", "300001.SZ", "688001.SH", "430047.BJ"],
+        stale_close_pairs=[(int(p_cn["ep"][10]), 2)],
+    )
+    assert bool(res_cn.target_valid_mask[8, 2])
+    assert np.all(~res_cn.target_valid_mask[9:11, 2])
+
+    # ------------------------------------------------------------------
+    # 2. [R2-P1-3] Full 30-vector hostile source firewall matrix + canonical Mode-A allowlist
+    # ------------------------------------------------------------------
+    hostile_sources = (
+        "panel_2021.parquet",
+        "panel_2022.parquet",
+        "panel_2023.parquet",
+        "us_2000_2023.parquet",
+        "snap_202106.parquet",
+        "snap_200706.parquet",
+        "slice_18999.npy",
+        "slice_13500.npy",
+        "blocks/CRYPTO/intraday_traj_v2",
+        "data/20240102.parquet",
+        "d20240102.parquet",
+        "day_18628.parquet",
+        "day19723.parquet",
+        "intraday_traj_v2",
+        "blocks/US/intraday_traj_v2",
+        "intraday__traj__v2",
+        "US/intraday_10tf_v2",
+        "CN/intraday_10tf_v2",
+        "blocks/US/intraday_10tf_v2",
+        "blocks/CN/intraday_10tf_v2",
+        "intraday_10tf_v2",
+        "intraday__10tf_v2",
+        "intraday10tf_v2",
+        "mycrypto/intraday_10tf_v2",
+        "mode_b/a.parquet",
+        "scaler_train.json",
+        "reserve_2006/a.parquet",
+        "eval_holdout/a.parquet",
+        "quantmind_csr/a.parquet",
+        "finra_regsho/a.parquet",
+    )
+    for bad_src in hostile_sources:
+        with pytest.raises(w5e.Wave5ESealError):
+            w5e.validate_wave5e_source_names((bad_src,))
+    # Public source firewall has ZERO exemption for *_2023_derived_indices; DNF reader rejects
+    # poisoned parent dirs & non-PIT macro files even when suffix matches!
+    with pytest.raises(w5e.Wave5ESealError):
+        w5e.validate_wave5e_source_names(
+            (
+                "v15_clean_data_layer/modeA_pre2024/derived_indices/"
+                "us_continuous_1926_2023_derived_indices.parquet",
+            )
+        )
+    with pytest.raises(w5e.Wave5ESealError):
+        w5e.read_parquet_mode_a_dnf_5e(
+            "/tmp/2022/v15_clean_data_layer/modeA_pre2024/derived_indices/"
+            "us_continuous_1926_2023_derived_indices.parquet",
+            day_col="session_epoch",
+        )
+    with pytest.raises(w5e.Wave5ESealError):
+        w5e.read_parquet_mode_a_dnf_5e(
+            "/tmp/us_2000_2023.parquet",
+            day_col="session_epoch",
+        )
+
+    canonical_mode_a_sources = (
+        "v15_clean_data_layer/modeA_pre2024/a.parquet",
+        "blocks/CRYPTO/intraday_10tf_v2",
+        "panels/US/2010_2020.parquet",
+        "century_purified/US/chunk_00001.parquet",
+        "slice_17149.npy",
+        "slice_18627.npy",
+        "data/test_2017_cal.parquet",
+    )
+    assert w5e.validate_wave5e_source_names(canonical_mode_a_sources) == canonical_mode_a_sources
+
+    # ------------------------------------------------------------------
+    # 3. [R2-P1-1] + [W2-P0-01] Live Sealed Mode-A US Delisting Verification:
+    #    - 16790..16884: 3/3 truly terminal exits (`BARK`/`RENT`/`RJET`) settle 100% while all
+    #      40/40 interior surviving-stock gaps are strictly rejected (`tv=False`, `0` fake dlret!)
+    #    - 17459..17485 (2017-10-20..11-15): >=10 truly terminal exits overlapping `stale_close`
+    #      settle 100%, preserving clean `t_s - 2` and masking `t_s - 1`!
+    # ------------------------------------------------------------------
+    p_us = _SEALED_ROOT / "dataset_v14_complete" / "panels" / "US"
+    if _SEALED_ROOT.exists() and (p_us / "session_epochs.npy").exists():
+        ep_all = np.asarray(np.load(p_us / "session_epochs.npy", mmap_mode="r"), dtype=np.int64)
+        mm_act_all = np.load(p_us / "active_mask.npy", mmap_mode="r")
+        panel_fad_ma = w5e.compute_mode_a_final_active_days_5e(
+            ep_all, mm_act_all, max_allowed_day=w5e.DEV_END_EPOCH_DAY
+        )
+        idx = np.flatnonzero((ep_all >= 16790) & (ep_all <= 16884))
+        ep_w = np.array(ep_all[idx], dtype=np.int64)
+        ep_set = set(ep_w.tolist())
+        day_to_row = {int(ep_w[i]): i for i in range(len(ep_w))}
+
+        op_w = np.array(np.load(p_us / "open_adj.npy", mmap_mode="r")[idx], dtype=np.float64)
+        hi_w = np.array(np.load(p_us / "high_adj.npy", mmap_mode="r")[idx], dtype=np.float64)
+        lo_w = np.array(np.load(p_us / "low_adj.npy", mmap_mode="r")[idx], dtype=np.float64)
+        cl_w = np.array(np.load(p_us / "close_adj.npy", mmap_mode="r")[idx], dtype=np.float64)
+        vr_w = np.array(np.load(p_us / "vol_raw.npy", mmap_mode="r")[idx], dtype=np.float64)
+        va_w = np.array(np.load(p_us / "vol_adj.npy", mmap_mode="r")[idx], dtype=np.float64)
+        dv_w = np.array(np.load(p_us / "dollar_vol_raw.npy", mmap_mode="r")[idx], dtype=np.float64)
+        adv_w = np.array(np.load(p_us / "adv_usd.npy", mmap_mode="r")[idx], dtype=np.float64)
+        act_w = np.array(mm_act_all[idx], dtype=np.bool_)
+        tv_w = np.array(np.load(p_us / "target_valid_mask.npy", mmap_mode="r")[idx], dtype=np.bool_)
+        ty_w = np.array(np.load(p_us / "target_y.npy", mmap_mode="r")[idx], dtype=np.float64)
+        qf_w = np.array(
+            np.load(p_us / "quality_flags_u16.npy", mmap_mode="r")[idx], dtype=np.uint16
+        )
+
+        ov_dir = _SEALED_ROOT / "v15_clean_data_layer" / "full_dataset_overlays"
+        t_st = w5e.read_parquet_mode_a_dnf_5e(
+            ov_dir / "stale_close_quarantine_mask.parquet",
+            day_col="decision_day_int",
+            columns=["market", "legacy_asset_id", "quarantine_target_valid"],
+            max_allowed_day=16884,
+            min_allowed_day=16790,
+        )
+        stale_w = [
+            (int(d_v), int(c_v))
+            for m_v, d_v, c_v, q_v in zip(
+                t_st["market"].to_pylist(),
+                t_st["decision_day_int"].to_pylist(),
+                t_st["legacy_asset_id"].to_pylist(),
+                t_st["quarantine_target_valid"].to_pylist(),
+                strict=True,
+            )
+            if m_v == "US" and bool(q_v) and int(d_v) in ep_set
+        ]
+
+        t_dl = w5e.read_parquet_mode_a_dnf_5e(
+            ov_dir / "delisting_quarantine_overlay.parquet",
+            day_col="last_traded_date",
+            columns=["legacy_asset_id", "dlret_calibrated_prior"],
+            max_allowed_day=16884,
+            min_allowed_day=16790,
+            is_iso_date_str=True,
+        )
+        dl_w = np.full(ty_w.shape, np.nan, dtype=np.float64)
+        term_rc_w: list[tuple[int, int]] = []
+        inter_rc_w: list[tuple[int, int]] = []
+        for ds_i, aid_i, rv_i in zip(
+            t_dl["last_traded_date"].to_pylist(),
+            t_dl["legacy_asset_id"].to_pylist(),
+            t_dl["dlret_calibrated_prior"].to_pylist(),
+            strict=True,
+        ):
+            if ds_i is None or aid_i is None or rv_i is None:
+                continue
+            d_i = w5e.iso_date_to_epoch_day(str(ds_i))
+            c_i = int(aid_i)
+            rv_f = float(rv_i)
+            if (
+                d_i in day_to_row
+                and 0 <= c_i < act_w.shape[1]
+                and bool(act_w[day_to_row[d_i], c_i])
+                and math.isfinite(rv_f)
+                and -1.0 < rv_f <= 5.0
+            ):
+                r_i = day_to_row[d_i]
+                dl_w[r_i, c_i] = rv_f
+                if int(panel_fad_ma[c_i]) == d_i:
+                    term_rc_w.append((r_i, c_i))
+                else:
+                    inter_rc_w.append((r_i, c_i))
+
+        assert int(np.sum(np.isfinite(dl_w))) == 43
+        assert len(term_rc_w) == 3 and len(inter_rc_w) == 40
+        res_real = w5e.apply_us_ds2_surgical_purification_fp64(
+            session_epochs=ep_w,
+            open_adj=op_w,
+            high_adj=hi_w,
+            low_adj=lo_w,
+            close_adj=cl_w,
+            vol_raw=vr_w,
+            vol_adj=va_w,
+            dollar_vol_raw=dv_w,
+            adv_usd=adv_w,
+            active_mask=act_w,
+            target_valid_mask=tv_w,
+            target_y=ty_w,
+            quality_flags_u16=qf_w,
+            stale_close_pairs=stale_w,
+            delist_terminal_dlret=dl_w,
+            panel_final_active_day=panel_fad_ma,
+        )
+        assert res_real.receipt["shumway_terminal_settled"] == 3
+        assert res_real.receipt["shumway_interior_gap_rejected"] == 40
+        assert int(np.sum(res_real.target_valid_mask & np.isfinite(dl_w))) == 3
+        for r_i, c_i in term_rc_w:
+            assert bool(res_real.target_valid_mask[r_i, c_i])
+            assert math.isfinite(float(res_real.target_y[r_i, c_i]))
+        for r_i, c_i in inter_rc_w:
+            assert not bool(res_real.target_valid_mask[r_i, c_i])
+            assert float(res_real.target_y[r_i, c_i]) == 0.0
+
+        # Live 2017-10-20..2017-11-15: truly terminal exits overlapping `stale_close` settle 100%!
+        idx_17 = np.flatnonzero((ep_all >= 17459) & (ep_all <= 17485))
+        ep_17 = np.array(ep_all[idx_17], dtype=np.int64)
+        ep17_set = set(ep_17.tolist())
+        d2r_17 = {int(ep_17[i]): i for i in range(len(ep_17))}
+        act_17 = np.array(mm_act_all[idx_17], dtype=np.bool_)
+        qf_17 = np.array(
+            np.load(p_us / "quality_flags_u16.npy", mmap_mode="r")[idx_17], dtype=np.uint16
+        )
+        t_st17 = w5e.read_parquet_mode_a_dnf_5e(
+            ov_dir / "stale_close_quarantine_mask.parquet",
+            day_col="decision_day_int",
+            columns=["market", "legacy_asset_id", "quarantine_target_valid"],
+            max_allowed_day=17485,
+            min_allowed_day=17459,
+        )
+        stale_17 = [
+            (int(d_v), int(c_v))
+            for m_v, d_v, c_v, q_v in zip(
+                t_st17["market"].to_pylist(),
+                t_st17["decision_day_int"].to_pylist(),
+                t_st17["legacy_asset_id"].to_pylist(),
+                t_st17["quarantine_target_valid"].to_pylist(),
+                strict=True,
+            )
+            if m_v == "US" and bool(q_v) and int(d_v) in ep17_set
+        ]
+        stale_17_set = set(stale_17)
+        t_dl17 = w5e.read_parquet_mode_a_dnf_5e(
+            ov_dir / "delisting_quarantine_overlay.parquet",
+            day_col="last_traded_date",
+            columns=["legacy_asset_id", "dlret_calibrated_prior"],
+            max_allowed_day=17485,
+            min_allowed_day=17459,
+            is_iso_date_str=True,
+        )
+        dl_17 = np.full(act_17.shape, np.nan, dtype=np.float64)
+        term_ov_17: list[tuple[int, int]] = []
+        for ds_i, aid_i, rv_i in zip(
+            t_dl17["last_traded_date"].to_pylist(),
+            t_dl17["legacy_asset_id"].to_pylist(),
+            t_dl17["dlret_calibrated_prior"].to_pylist(),
+            strict=True,
+        ):
+            if ds_i is None or aid_i is None or rv_i is None:
+                continue
+            d_i = w5e.iso_date_to_epoch_day(str(ds_i))
+            c_i = int(aid_i)
+            rv_f = float(rv_i)
+            if (
+                d_i in d2r_17
+                and 0 <= c_i < act_17.shape[1]
+                and bool(act_17[d2r_17[d_i], c_i])
+                and math.isfinite(rv_f)
+                and -1.0 < rv_f <= 5.0
+            ):
+                r_i = d2r_17[d_i]
+                dl_17[r_i, c_i] = rv_f
+                if int(panel_fad_ma[c_i]) == d_i and (d_i, c_i) in stale_17_set:
+                    term_ov_17.append((r_i, c_i))
+        assert len(term_ov_17) >= 10
+        res_17 = w5e.apply_us_ds2_surgical_purification_fp64(
+            session_epochs=ep_17,
+            open_adj=np.array(
+                np.load(p_us / "open_adj.npy", mmap_mode="r")[idx_17], dtype=np.float64
+            ),
+            high_adj=np.array(
+                np.load(p_us / "high_adj.npy", mmap_mode="r")[idx_17], dtype=np.float64
+            ),
+            low_adj=np.array(
+                np.load(p_us / "low_adj.npy", mmap_mode="r")[idx_17], dtype=np.float64
+            ),
+            close_adj=np.array(
+                np.load(p_us / "close_adj.npy", mmap_mode="r")[idx_17], dtype=np.float64
+            ),
+            vol_raw=np.array(
+                np.load(p_us / "vol_raw.npy", mmap_mode="r")[idx_17], dtype=np.float64
+            ),
+            vol_adj=np.array(
+                np.load(p_us / "vol_adj.npy", mmap_mode="r")[idx_17], dtype=np.float64
+            ),
+            dollar_vol_raw=np.array(
+                np.load(p_us / "dollar_vol_raw.npy", mmap_mode="r")[idx_17], dtype=np.float64
+            ),
+            adv_usd=np.array(
+                np.load(p_us / "adv_usd.npy", mmap_mode="r")[idx_17], dtype=np.float64
+            ),
+            active_mask=act_17,
+            target_valid_mask=np.array(
+                np.load(p_us / "target_valid_mask.npy", mmap_mode="r")[idx_17], dtype=np.bool_
+            ),
+            target_y=np.array(
+                np.load(p_us / "target_y.npy", mmap_mode="r")[idx_17], dtype=np.float64
+            ),
+            quality_flags_u16=qf_17,
+            stale_close_pairs=stale_17,
+            delist_terminal_dlret=dl_17,
+            panel_final_active_day=panel_fad_ma,
+        )
+        for r_i, c_i in term_ov_17:
+            assert bool(res_17.target_valid_mask[r_i, c_i])
+            assert math.isfinite(float(res_17.target_y[r_i, c_i]))
+            assert not bool(res_17.target_valid_mask[r_i - 1, c_i])
+            if (
+                r_i >= 2
+                and bool(np.all(act_17[r_i - 2 : r_i + 1, c_i]))
+                and not bool(
+                    np.any(
+                        (qf_17[r_i - 2 : r_i + 1, c_i] & np.uint16(w5e.US_VENDOR_GLITCH_SCRUB_MASK))
+                        != 0
+                    )
+                )
+            ):
+                assert bool(res_17.target_valid_mask[r_i - 2, c_i])
+
+
+def test_19_r3_1926_ds1_canonical_bcast_alignment_and_prealloc_memory_safety() -> None:
+    """[1926-P0-04] & [1926-P1-04] regression: canonical broadcast_cols scatter + bounded RAM."""
+    import json as _json
+
+    # ------------------------------------------------------------------
+    # 1. Direct unit & fail-closed checks on DS1 canonical reconstructors
+    # ------------------------------------------------------------------
+    km_c0 = {"asset_cols": [], "broadcast_cols": [0, 1, 10, 11], "width": 18, "dtype": "<f4"}
+    km_c1 = {
+        "asset_cols": [],
+        "broadcast_cols": [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11],
+        "width": 18,
+        "dtype": "<f4",
+    }
+    km_c2 = {"asset_cols": [], "broadcast_cols": list(range(12)), "width": 18, "dtype": "<f4"}
+
+    bc0 = np.array([-1.25, 0.85, -0.20, -0.01], dtype=np.float32)
+    c0_full, p0_full = w5e.reconstruct_ds1_bcast_session_row_fp64(
+        bc0, key_meta=km_c0, key_name="macro"
+    )
+    assert c0_full.shape == (18,) and p0_full.shape == (18,)
+    assert math.isclose(float(c0_full[0]), -1.25, rel_tol=0.0, abs_tol=1e-6)
+    assert math.isclose(float(c0_full[1]), 0.85, rel_tol=0.0, abs_tol=1e-6)
+    assert math.isclose(float(c0_full[10]), -0.20, rel_tol=0.0, abs_tol=1e-6)
+    assert math.isclose(float(c0_full[11]), -0.01, rel_tol=0.0, abs_tol=1e-6)
+    assert bool(np.all(np.isnan(c0_full[2:10]))) and bool(np.all(~p0_full[2:10]))
+    assert bool(np.all(np.isnan(c0_full[12:]))) and bool(np.all(~p0_full[12:]))
+
+    c0_4, p0_4 = w5e.reconstruct_ds1_bcast_session_row_fp64(
+        bc0, key_meta=km_c0, key_name="macro", target_cols=(0, 1, 2, 3)
+    )
+    assert list(p0_4.tolist()) == [True, True, False, False]
+    assert math.isnan(float(c0_4[2])) and math.isnan(float(c0_4[3]))
+
+    # high_snr_context canonical reconstruction: absent col 4 MUST stay NaN (never shift col 5!)
+    km_hs_missing4 = {
+        "asset_cols": [5, 6, 7],
+        "broadcast_cols": [0, 1],
+        "width": 8,
+        "dtype": "<f4",
+    }
+    hs_out, hs_pres = w5e.reconstruct_ds1_canonical_key_slice_fp64(
+        np.array([[9.0, 8.0, 7.0], [6.0, 5.0, 4.0]], dtype=np.float32),
+        key_meta=km_hs_missing4,
+        bcast_row=np.array([1.5, -2.5], dtype=np.float32),
+        key_name="high_snr_context",
+        target_cols=(0, 1, 2, 4, 5),
+    )
+    assert list(hs_pres.tolist()) == [True, True, False, False, True]
+    assert bool(np.all(np.isnan(hs_out[:, 2]))) and bool(np.all(np.isnan(hs_out[:, 3])))
+    assert np.allclose(hs_out[:, 4], [9.0, 6.0])
+
+    # Fail-closed checks: width mismatch, overlapping cols, float16, MaskedArray
+    with pytest.raises(w5e.Wave5EContractError):
+        w5e.reconstruct_ds1_bcast_session_row_fp64(
+            np.array([1.0, 2.0], dtype=np.float32), key_meta=km_c0, key_name="macro"
+        )
+    with pytest.raises(w5e.Wave5EContractError):
+        w5e.reconstruct_ds1_canonical_key_slice_fp64(
+            np.zeros((2, 1), dtype=np.float32),
+            key_meta={"asset_cols": [0], "broadcast_cols": [0], "width": 4},
+            bcast_row=np.zeros(1, dtype=np.float32),
+        )
+    with pytest.raises(w5e.Wave5EPrecisionError):
+        w5e.reconstruct_ds1_bcast_session_row_fp64(
+            np.zeros(4, dtype=np.float16), key_meta=km_c0, key_name="macro"
+        )
+    with pytest.raises(w5e.Wave5ESealError):
+        w5e.reconstruct_ds1_bcast_session_row_fp64(
+            np.ma.array(bc0, mask=[False, False, False, False]),
+            key_meta=km_c0,
+            key_name="macro",
+        )
+
+    # [1926-P1-04] Zero-copy _safe_fp32 on contiguous all-finite float32 + NaN fail-closed!
+    a32 = np.ones((64, 16), dtype=np.float32)
+    assert w5e._safe_fp32(a32, "zcopy_ok", require_finite=True) is a32
+    a32_nan = a32.copy()
+    a32_nan[17, 3] = np.float32(np.nan)
+    with pytest.raises(w5e.Wave5EContractError, match="NON_FINITE_GPU_NEURAL_ARRAY"):
+        w5e._safe_fp32(a32_nan, "zcopy_nan", require_finite=True)
+
+    # ------------------------------------------------------------------
+    # 2. Synthetic 3-chunk century_purified/US fixture spanning all 3 macro layouts
+    # ------------------------------------------------------------------
+    v15b_mod = w5e._import_v15b_module()
+    with tempfile.TemporaryDirectory(prefix="w5e_ds1_3layout_") as td:
+        root_s = pathlib.Path(td)
+        ds1_u = root_s / "century_purified" / "US"
+        ds1_u.mkdir(parents=True)
+        n_a_s = 3
+        aids_day = np.array([0, 10, 15400], dtype=np.int64)
+        chunk_specs = [
+            (0, [-15890, -15889, -15888], km_c0, [0, 1], True),
+            (1, [-1, 1, 2], km_c1, [0, 1, 2, 3], False),
+            (2, [9864, 9865, 9866], km_c2, [0, 1, 2, 3], False),
+        ]
+        manifest_chunks: list[dict[str, object]] = []
+        manifest_sessions: list[list[int]] = []
+        expected_cb4_by_day: dict[int, list[float]] = {}
+        expected_hs4_by_day: dict[int, list[float]] = {}
+        for cid, days_c, km_m, hs_bcols, use_tv_bcast in chunk_specs:
+            chd = ds1_u / f"chunk_{cid:05d}"
+            chd.mkdir(parents=True)
+            n_s_c = len(days_c)
+            n_r_c = n_s_c * n_a_s
+            np.save(chd / "asset_ids.npy", np.tile(aids_day, n_s_c))
+            np.save(chd / "prices.npy", np.full((n_r_c, 7), 0.25 + 0.1 * cid, dtype=np.float32))
+            np.save(chd / "physics_v4.npy", np.full((n_r_c, 7), 0.05, dtype=np.float32))
+            np.save(chd / "exposures.npy", np.full((n_r_c, 4), 0.10, dtype=np.float32))
+            np.save(chd / "realized_vol.npy", np.full((n_r_c, 1), 0.02, dtype=np.float32))
+            np.save(chd / "target_returns.npy", np.full((n_r_c, 1), 0.01, dtype=np.float32))
+            np.save(chd / "adv_usd.npy", np.empty((n_r_c, 0), dtype=np.float32))
+            np.save(chd / "adv_usd__bcast.npy", np.full((n_s_c, 1), 1.0e7, dtype=np.float32))
+            if use_tv_bcast:
+                np.save(chd / "target_valid_mask.npy", np.empty((n_r_c, 0), dtype=np.bool_))
+                np.save(chd / "target_valid_mask__bcast.npy", np.ones((n_s_c, 1), dtype=np.bool_))
+            else:
+                np.save(chd / "target_valid_mask.npy", np.ones((n_r_c, 1), dtype=np.bool_))
+
+            bcols_m = km_m["broadcast_cols"]
+            mac_bc = np.zeros((n_s_c, len(bcols_m)), dtype=np.float32)
+            hs_bc = np.zeros((n_s_c, len(hs_bcols)), dtype=np.float32)
+            hs_raw = np.zeros((n_r_c, 4), dtype=np.float32)
+            for s_i, d_val in enumerate(days_c):
+                if cid == 0:
+                    # cols [0, 1, 10, 11]: put huge distinctive sentinels in cols 10 & 11!
+                    mac_bc[s_i] = np.array([1.25 + s_i, -0.75, 99.5, -88.5], dtype=np.float32)
+                    expected_cb4_by_day[d_val] = [float(np.float32(1.25 + s_i)), -0.75, 0.0, 0.0]
+                    hs_bc[s_i] = mac_bc[s_i, :2]
+                else:
+                    row_vals = np.arange(len(bcols_m), dtype=np.float32) * 0.25 + (cid * 10 + s_i)
+                    mac_bc[s_i] = row_vals
+                    expected_cb4_by_day[d_val] = [float(x) for x in row_vals[:4].tolist()]
+                    hs_bc[s_i] = row_vals[:4]
+                st_r, en_r = s_i * n_a_s, (s_i + 1) * n_a_s
+                hs_c4 = np.array([0.5 + cid + 0.01 * s_i, 0.6 + cid, 0.7 + cid], dtype=np.float32)
+                hs_raw[st_r:en_r, 0] = hs_c4
+                expected_hs4_by_day[d_val] = [float(x) for x in hs_c4.tolist()]
+                manifest_sessions.append([cid, st_r, en_r, d_val])
+
+            np.save(chd / "macro.npy", np.empty((n_r_c, 0), dtype=np.float32))
+            np.save(chd / "macro__bcast.npy", mac_bc)
+            np.save(chd / "high_snr_context.npy", hs_raw)
+            np.save(chd / "high_snr_context__bcast.npy", hs_bc)
+            manifest_chunks.append(
+                {
+                    "dir": f"chunk_{cid:05d}",
+                    "keys": {
+                        "prices": {"support": [0, 1, 2, 3, 4, 5, 6], "width": 24, "dtype": "<f4"},
+                        "physics_v4": {
+                            "asset_cols": [0, 1, 2, 3, 4, 5, 6],
+                            "broadcast_cols": [],
+                            "width": 253,
+                            "dtype": "<f4",
+                        },
+                        "adv_usd": {
+                            "asset_cols": [],
+                            "broadcast_cols": [0],
+                            "width": 1,
+                            "dtype": "<f4",
+                        },
+                        "exposures": {"support": "all", "width": 4, "dtype": "<f4"},
+                        "macro": km_m,
+                        "high_snr_context": {
+                            "asset_cols": [4, 5, 6, 7],
+                            "broadcast_cols": hs_bcols,
+                            "width": 8,
+                            "dtype": "<f4",
+                        },
+                    },
+                }
+            )
+        (ds1_u / "manifest.json").write_text(
+            _json.dumps(
+                {"chunks": manifest_chunks, "sessions": manifest_sessions}, allow_nan=False
+            ),
+            encoding="utf-8",
+        )
+        out_syn = root_s / "ds1_syn_3layout.v15b"
+        rec_syn, meta_syn = w5e.materialize_sealed_slice_to_v15b_5e(
+            sealed_root=root_s,
+            market="DS1_US",
+            out_path=out_syn,
+            full_mode_a=True,
+        )
+        assert rec_syn.aligned_64b and rec_syn.zero_ulp_roundtrip
+        assert meta_syn["ds1_macro_era_absent_sessions"] == 3
+        assert len(meta_syn["ds1_macro_bcast_layouts_seen"]) == 3
+        with v15b_mod.V15BMmapSlab.open(
+            out_syn, verify_payload_sha256=True, max_allowed_day=w5e.DEV_END_EPOCH_DAY
+        ) as slab_s:
+            ep_s = slab_s.array("day_int")
+            rp_s = slab_s.array("row_ptr")
+            cb_s = slab_s.array("channel_b_features")
+            cc_s = slab_s.array("channel_c_features")
+            for s_idx in range(ep_s.size):
+                d_v = int(ep_s[s_idx])
+                r0_s, r1_s = int(rp_s[s_idx]), int(rp_s[s_idx + 1])
+                exp4 = np.array(expected_cb4_by_day[d_v], dtype=np.float32)
+                for rr in range(r0_s, r1_s):
+                    assert np.array_equal(cb_s[rr, :4], exp4)
+                assert np.array_equal(
+                    cc_s[r0_s:r1_s, 4], np.array(expected_hs4_by_day[d_v], dtype=np.float32)
+                )
+
+    # ------------------------------------------------------------------
+    # 3. Live Sealed `century_purified/US` chunk_00003 -> chunk_00004 -> chunk_00033
+    # ------------------------------------------------------------------
+    ds1_live = _SEALED_ROOT / "century_purified" / "US"
+    if _SEALED_ROOT.exists() and (ds1_live / "manifest.json").exists():
+        man_l = _json.loads((ds1_live / "manifest.json").read_text(encoding="utf-8"))
+        sess_l = man_l["sessions"]
+        chunks_l = man_l["chunks"]
+        idx_c4 = next(i for i, s in enumerate(sess_l) if int(s[0]) == 4)
+        idx_c33 = next(i for i, s in enumerate(sess_l) if int(s[0]) == 33)
+
+        # Direct memmap reconstruction check across all 3 real disk layouts
+        bc_c3_last = np.load(ds1_live / "chunk_00003/macro__bcast.npy", mmap_mode="r")[-1]
+        bc_c4_first = np.load(ds1_live / "chunk_00004/macro__bcast.npy", mmap_mode="r")[0]
+        bc_c33_first = np.load(ds1_live / "chunk_00033/macro__bcast.npy", mmap_mode="r")[0]
+        m3, p3 = w5e.reconstruct_ds1_bcast_session_row_fp64(
+            bc_c3_last, key_meta=chunks_l[3]["keys"]["macro"], key_name="macro"
+        )
+        m4, p4 = w5e.reconstruct_ds1_bcast_session_row_fp64(
+            bc_c4_first, key_meta=chunks_l[4]["keys"]["macro"], key_name="macro"
+        )
+        m33, p33 = w5e.reconstruct_ds1_bcast_session_row_fp64(
+            bc_c33_first, key_meta=chunks_l[33]["keys"]["macro"], key_name="macro"
+        )
+        assert list(p3[:4].tolist()) == [True, True, False, False]
+        assert bool(np.all(np.isnan(m3[2:10]))) and bool(p3[10]) and bool(p3[11])
+        assert list(p4[:4].tolist()) == [True, True, True, True] and (not bool(p4[9]))
+        assert bool(np.all(p33[:12]))
+
+        # Live .v15b slab straddling chunk_00003 -> chunk_00004 AND chunk_00032 -> chunk_00033!
+        with tempfile.TemporaryDirectory(prefix="w5e_ds1_live_bcast_") as td_l:
+            out_34 = pathlib.Path(td_l) / "live_c3_c4.v15b"
+            rec_34, meta_34 = w5e.materialize_sealed_slice_to_v15b_5e(
+                sealed_root=_SEALED_ROOT,
+                market="DS1_US",
+                out_path=out_34,
+                n_train_sessions=4,
+                n_dev_sessions=4,
+                ds1_session_start_idx=idx_c4 - 4,
+            )
+            assert rec_34.aligned_64b and rec_34.zero_ulp_roundtrip
+            assert meta_34["ds1_macro_era_absent_sessions"] == 4
+            with v15b_mod.V15BMmapSlab.open(
+                out_34, verify_payload_sha256=True, max_allowed_day=w5e.DEV_END_EPOCH_DAY
+            ) as slab_34:
+                rp_34 = slab_34.array("row_ptr")
+                cb_34 = slab_34.array("channel_b_features")
+                r_c3 = int(rp_34[3])
+                r_c4 = int(rp_34[4])
+                bc3_f32 = np.asarray(bc_c3_last, dtype=np.float32)
+                bc4_f32 = np.asarray(bc_c4_first, dtype=np.float32)
+                assert np.array_equal(cb_34[r_c3, :2], bc3_f32[:2])
+                assert np.array_equal(cb_34[r_c3, 2:4], np.zeros(2, dtype=np.float32))
+                assert not np.array_equal(cb_34[r_c3, 2:4], bc3_f32[2:4])
+                assert np.array_equal(cb_34[r_c4, :4], bc4_f32[:4])
+
+            out_3233 = pathlib.Path(td_l) / "live_c32_c33.v15b"
+            rec_3233, meta_3233 = w5e.materialize_sealed_slice_to_v15b_5e(
+                sealed_root=_SEALED_ROOT,
+                market="DS1_US",
+                out_path=out_3233,
+                n_train_sessions=4,
+                n_dev_sessions=4,
+                ds1_session_start_idx=idx_c33 - 4,
+            )
+            assert rec_3233.aligned_64b and rec_3233.zero_ulp_roundtrip
+            assert meta_3233["ds1_macro_era_absent_sessions"] == 0
+            with v15b_mod.V15BMmapSlab.open(
+                out_3233, verify_payload_sha256=True, max_allowed_day=w5e.DEV_END_EPOCH_DAY
+            ) as slab_3233:
+                rp_3233 = slab_3233.array("row_ptr")
+                cb_3233 = slab_3233.array("channel_b_features")
+                r_c33 = int(rp_3233[4])
+                assert np.array_equal(
+                    cb_3233[r_c33, :4], np.asarray(bc_c33_first, dtype=np.float32)[:4]
+                )
+
+
+def test_20_r3_duckdb_data_bugs_01_to_04_synthetic_and_live_closures() -> None:
+    """[DATA-BUG-01..04] regression: DS1 US RV, 0x0800/10x US spikes, CN 2015 halts & Y2K seam."""
+    # ------------------------------------------------------------------
+    # 1. [DATA-BUG-01] DS1 US causal 21d RV rescue with strict FM-8=18 vs FM-8=17 isolation!
+    # ------------------------------------------------------------------
+    rng = np.random.default_rng(202601)
+    n_t_d, n_a_d = 32, 6
+    ep_d = np.arange(5000, 5000 + n_t_d, dtype=np.int64)
+    rp_d = np.arange(0, (n_t_d + 1) * n_a_d, n_a_d, dtype=np.int64)
+    # 3 FM-8=17 single stocks (high vol 0.05) + 3 FM-8=18 CRSP portfolios (low vol 0.01)
+    aids_day = np.array([0, 10, 20, 15400, 15401, 15402], dtype=np.int64)
+    aids_d = np.tile(aids_day, n_t_d)
+    rets_2d = np.column_stack(
+        [
+            rng.normal(0.0, 0.05, size=(n_t_d, 3)),
+            rng.normal(0.0, 0.01, size=(n_t_d, 3)),
+        ]
+    )
+    tv_2d = np.ones((n_t_d, n_a_d), dtype=np.bool_)
+    # Keep col 2 (FM-8=17) & col 5 (FM-8=18) unmatured until day 25 to test per-FM-8 CS median!
+    tv_2d[:25, 2] = False
+    tv_2d[:25, 5] = False
+    raw_fab_rv = np.full(n_t_d * n_a_d, 0.01, dtype=np.float64)
+    res_d1u = w5e.apply_ds1_century_surgical_purification_fp64(
+        market="US",
+        session_epochs=ep_d,
+        session_row_ptr=rp_d,
+        asset_ids=aids_d,
+        raw_target_valid_mask=tv_2d.reshape(-1),
+        target_returns=rets_2d.reshape(-1),
+        raw_realized_vol=raw_fab_rv,
+    )
+    assert res_d1u.receipt["us_realized_vol_rescued"] is True
+    assert res_d1u.receipt["ds1_realized_vol_rescued"] is True
+    assert res_d1u.realized_vol_repaired is not None
+    rv_2d = res_d1u.realized_vol_repaired.reshape(n_t_d, n_a_d)
+    assert bool(np.all(np.isfinite(rv_2d)))
+    # At day 20, IPO col 2 (FM-8=17) MUST get FM-8=17 median (~0.05), NOT FM-8=18 (~0.01)!
+    assert float(rv_2d[20, 2]) > 0.025
+    assert float(rv_2d[20, 5]) < 0.020
+    # 0-ULP prefix causality: mutating t >= 18 leaves rv[:20] bit-identical!
+    rets_mut = rets_2d.copy()
+    rets_mut[18:] *= 50.0
+    rv_m1, _ = w5e.repair_ds1_realized_vol_causal_fp64(
+        session_epochs=ep_d,
+        session_row_ptr=rp_d,
+        asset_ids=aids_d,
+        target_returns=rets_2d.reshape(-1),
+        target_valid_mask=tv_2d.reshape(-1),
+        fm8_partition_ids=res_d1u.fm8_partition_ids,
+    )
+    rv_m2, _ = w5e.repair_ds1_realized_vol_causal_fp64(
+        session_epochs=ep_d,
+        session_row_ptr=rp_d,
+        asset_ids=aids_d,
+        target_returns=rets_mut.reshape(-1),
+        target_valid_mask=tv_2d.reshape(-1),
+        fm8_partition_ids=res_d1u.fm8_partition_ids,
+    )
+    assert np.array_equal(rv_m1[: 20 * n_a_d].view(np.uint64), rv_m2[: 20 * n_a_d].view(np.uint64))
+
+    # ------------------------------------------------------------------
+    # 2. [DATA-BUG-02] Synthetic 0x0800 rev-split + 10x-20x bracketed stub-open vs 0x1800/squeeze
+    # ------------------------------------------------------------------
+    p = _make_panel(24, 6, start_day=16000, seed=202)
+    # Col 0: unadjusted 0x0800-only +20x overnight reverse split at t=12
+    p["op"][12:, 0] *= 20.0
+    p["hi"][12:, 0] *= 20.0
+    p["lo"][12:, 0] *= 20.0
+    p["cl"][12:, 0] *= 20.0
+    p["qf"][12, 0] = np.uint16(0x0800)
+    # Col 1: unflagged (qf=0) 13x isolated downward bracketed stub-open at t=12 (calm close!)
+    p["cl"][12, 1] = p["cl"][11, 1] * 1.02
+    p["op"][12, 1] = p["cl"][11, 1] / 13.0
+    p["lo"][12, 1] = min(p["lo"][12, 1], p["op"][12, 1])
+    p["hi"][12, 1] = max(p["hi"][12, 1], p["cl"][12, 1])
+    # Col 2: genuine 0x1800 -90% bankruptcy crash at t=12 -> MUST BE PRESERVED!
+    p["op"][12:, 2] *= 0.10
+    p["hi"][12:, 2] *= 0.10
+    p["lo"][12:, 2] *= 0.10
+    p["cl"][12:, 2] *= 0.10
+    p["qf"][12, 2] = np.uint16(0x1800)
+    # Col 3: genuine 0x0800 intraday squeeze (opens flat 1.05x, closes 7x) -> MUST BE PRESERVED!
+    p["op"][12, 3] = p["cl"][11, 3] * 1.05
+    p["cl"][12, 3] = p["cl"][11, 3] * 7.0
+    p["hi"][12, 3] = p["cl"][12, 3]
+    p["lo"][12, 3] = p["op"][12, 3]
+    p["qf"][12, 3] = np.uint16(0x0800)
+
+    res_u = w5e.apply_us_ds2_surgical_purification_fp64(
+        session_epochs=p["ep"],
+        open_adj=p["op"],
+        high_adj=p["hi"],
+        low_adj=p["lo"],
+        close_adj=p["cl"],
+        vol_raw=p["vr"],
+        vol_adj=p["va"],
+        dollar_vol_raw=p["dv"],
+        adv_usd=p["adv"],
+        active_mask=p["act"],
+        target_valid_mask=p["tv"],
+        target_y=p["ty"],
+        quality_flags_u16=p["qf"],
+    )
+    assert res_u.receipt["reverse_split_0x0800_quarantined"] >= 1
+    assert res_u.receipt["stub_quote_open_quarantined"] >= 1
+    # Col 0 (0x0800 rev-split) & Col 1 (13x stub-open): 3-bar masked, 0 active assets dropped!
+    assert np.all(~res_u.target_valid_mask[10:13, 0]) and bool(res_u.active_mask[12, 0])
+    assert np.all(~res_u.target_valid_mask[10:13, 1]) and bool(res_u.active_mask[12, 1])
+    # Col 2 (0x1800 bankruptcy) & Col 3 (intraday squeeze): PRESERVED!
+    assert bool(res_u.target_valid_mask[10, 2])
+    assert bool(res_u.target_valid_mask[10, 3])
+
+    # ------------------------------------------------------------------
+    # 3. [DATA-BUG-03] CN July-2015 gradual multi-day halts NOT flagged; 1-day cliff & <0.30 flagged
+    # ------------------------------------------------------------------
+    ep_cn15 = np.arange(16610, 16632, dtype=np.int64)
+    cnt_cn15 = np.full(ep_cn15.size, 2326, dtype=np.int64)
+    cnt_cn15[13:18] = np.array([2019, 1467, 1341, 1397, 1751], dtype=np.int64)
+    flg_cn15, _ = w5e.compute_causal_session_active_ratio_guard_5e(
+        session_epochs=ep_cn15, active_counts=cnt_cn15
+    )
+    assert not bool(np.any(flg_cn15))
+    # Severe < 0.30 collapse MUST still be flagged even after a prior dip!
+    cnt_sev = cnt_cn15.copy()
+    cnt_sev[16] = 500
+    flg_sev, _ = w5e.compute_causal_session_active_ratio_guard_5e(
+        session_epochs=ep_cn15, active_counts=cnt_sev
+    )
+    assert bool(flg_sev[16]) and np.array_equal(flg_cn15[:16], flg_sev[:16])
+
+    # ------------------------------------------------------------------
+    # 4. [DATA-BUG-04] Derived-indices Y2K seam guard + loo_dvw_count int64 + US 2000-01-03 repair
+    # ------------------------------------------------------------------
+    ep_seam = np.array([10955, 10956, 10959, 10960], dtype=np.int64)
+    n_act_seam = np.array([9520, 9388, 0, 2145], dtype=np.int64)
+    san_u, rec_su = w5e.sanitize_derived_indices_seam_5e(
+        session_epochs=ep_seam,
+        n_active=n_act_seam,
+        cols={
+            "mcclellan_osc": np.array([14.84, 31.19, 0.0, -28.36], dtype=np.float64),
+            "mkt_ret_ew": np.array([0.004, 0.014, np.nan, -0.021], dtype=np.float64),
+            "cs_dispersion": np.array([0.052, 0.053, np.nan, 0.052], dtype=np.float64),
+            "cs_skew": np.array([0.99, 1.22, np.nan, 8.64], dtype=np.float64),
+            "loo_dvw_count": np.array([np.nan, np.nan, 0.0, 2145.0], dtype=np.float64),
+        },
+        us_seam_2000_repair={
+            "session_epoch": 10959,
+            "after_cs_ret_mean": -0.009214,
+            "after_cs_ret_std": 0.061423,
+            "after_cs_ret_skew": 5.032922,
+        },
+    )
+    assert rec_su["zero_active_seam_rows_guarded"] == 1
+    assert rec_su["mcclellan_zero_resets_cured"] == 1
+    assert rec_su["loo_dvw_count_normalized_int64"] is True
+    assert math.isclose(float(san_u["mcclellan_osc"][2]), 31.19, abs_tol=1e-12)
+    assert math.isclose(float(san_u["mkt_ret_ew"][2]), -0.009214, abs_tol=1e-12)
+    assert math.isclose(float(san_u["cs_dispersion"][2]), 0.061423, abs_tol=1e-12)
+    assert san_u["loo_dvw_count"].dtype == np.int64
+    assert list(san_u["loo_dvw_count_valid"].tolist()) == [False, False, False, True]
+    assert int(san_u["loo_dvw_count"][3]) == 2145
+    # Fractional loo_dvw_count rejected fail-closed!
+    with pytest.raises(w5e.Wave5EContractError):
+        w5e.sanitize_derived_indices_seam_5e(
+            session_epochs=ep_seam,
+            n_active=n_act_seam,
+            cols={"loo_dvw_count": np.array([np.nan, np.nan, 0.0, 2145.5], dtype=np.float64)},
+        )
+
+    # ------------------------------------------------------------------
+    # 5. Live Sealed Mode-A Disk Verification Across All 4 Bugs
+    # ------------------------------------------------------------------
+    p_us = _SEALED_ROOT / "dataset_v14_complete" / "panels" / "US"
+    p_cn = _SEALED_ROOT / "dataset_v14_complete" / "panels" / "CN"
+    if _SEALED_ROOT.exists() and (p_us / "session_epochs.npy").exists():
+        # Bug 01 live DS1_US: fabricated realized_vol CURED!
+        v15b_mod = w5e._import_v15b_module()
+        with tempfile.TemporaryDirectory(prefix="w5e_bug01_t20_") as td_b:
+            out_u1 = pathlib.Path(td_b) / "ds1_us_t20.v15b"
+            _, meta_u1 = w5e.materialize_sealed_slice_to_v15b_5e(
+                sealed_root=_SEALED_ROOT,
+                market="DS1_US",
+                out_path=out_u1,
+                n_train_sessions=4,
+                n_dev_sessions=4,
+            )
+            assert meta_u1["purifier_receipt"]["us_realized_vol_rescued"] is True
+            with v15b_mod.V15BMmapSlab.open(
+                out_u1, verify_payload_sha256=True, max_allowed_day=w5e.DEV_END_EPOCH_DAY
+            ) as slab_u1:
+                px_u1 = slab_u1.array("prices")
+                rv_u1 = slab_u1.array("realized_vol")
+                mae_u1 = float(np.mean(np.abs(rv_u1 - (np.abs(px_u1[:, 5]) * 0.02 + 0.01))))
+                assert mae_u1 > 1e-4
+
+        # Bug 02 live panels/US: NETE, TAM, TOMZ, USIO, EDIG quarantined; GTAT & VTL preserved!
+        ep_us = np.asarray(np.load(p_us / "session_epochs.npy", mmap_mode="r"), dtype=np.int64)
+        ep_to_r = {int(d): i for i, d in enumerate(ep_us.tolist())}
+        for ref_iso, col_i, should_mask in (
+            ("2012-10-03", 11079, True),  # NETE +67.2x 0x800 rev-split
+            ("2013-04-18", 13897, True),  # TAM +66.0x 0x800 rev-split
+            ("2012-07-30", 14171, True),  # TOMZ 15.3x qf=0 stub-open
+            ("2011-03-18", 14521, True),  # USIO 13.8x qf=0 stub-open
+            ("2002-02-07", 7070, True),  # EDIG 11.1x qf=0 stub-open
+            ("2014-10-07", 8427, False),  # GTAT 0x1800 bankruptcy (PRESERVE!)
+            ("2018-09-12", 14776, False),  # VTL 0x1800 bankruptcy (PRESERVE!)
+        ):
+            r_ref = ep_to_r[w5e.iso_date_to_epoch_day(ref_iso)]
+            sl = slice(max(0, r_ref - 10), min(ep_us.size, r_ref + 5))
+            cols_s = sorted({col_i, *range(24)})
+            c_pos = cols_s.index(col_i)
+            res_live = w5e.apply_us_ds2_surgical_purification_fp64(
+                session_epochs=np.array(ep_us[sl], dtype=np.int64),
+                open_adj=np.array(
+                    np.load(p_us / "open_adj.npy", mmap_mode="r")[sl][:, cols_s], dtype=np.float64
+                ),
+                high_adj=np.array(
+                    np.load(p_us / "high_adj.npy", mmap_mode="r")[sl][:, cols_s], dtype=np.float64
+                ),
+                low_adj=np.array(
+                    np.load(p_us / "low_adj.npy", mmap_mode="r")[sl][:, cols_s], dtype=np.float64
+                ),
+                close_adj=np.array(
+                    np.load(p_us / "close_adj.npy", mmap_mode="r")[sl][:, cols_s], dtype=np.float64
+                ),
+                vol_raw=np.array(
+                    np.load(p_us / "vol_raw.npy", mmap_mode="r")[sl][:, cols_s], dtype=np.float64
+                ),
+                vol_adj=np.array(
+                    np.load(p_us / "vol_adj.npy", mmap_mode="r")[sl][:, cols_s], dtype=np.float64
+                ),
+                dollar_vol_raw=np.array(
+                    np.load(p_us / "dollar_vol_raw.npy", mmap_mode="r")[sl][:, cols_s],
+                    dtype=np.float64,
+                ),
+                adv_usd=np.array(
+                    np.load(p_us / "adv_usd.npy", mmap_mode="r")[sl][:, cols_s], dtype=np.float64
+                ),
+                active_mask=np.array(
+                    np.load(p_us / "active_mask.npy", mmap_mode="r")[sl][:, cols_s], dtype=np.bool_
+                ),
+                target_valid_mask=np.array(
+                    np.load(p_us / "target_valid_mask.npy", mmap_mode="r")[sl][:, cols_s],
+                    dtype=np.bool_,
+                ),
+                target_y=np.array(
+                    np.load(p_us / "target_y.npy", mmap_mode="r")[sl][:, cols_s], dtype=np.float64
+                ),
+                quality_flags_u16=np.array(
+                    np.load(p_us / "quality_flags_u16.npy", mmap_mode="r")[sl][:, cols_s],
+                    dtype=np.uint16,
+                ),
+            )
+            loc_r = r_ref - sl.start
+            assert bool(res_live.active_mask[loc_r, c_pos])
+            if should_mask:
+                assert not bool(res_live.target_valid_mask[loc_r - 2, c_pos])
+            else:
+                assert bool(res_live.target_valid_mask[loc_r - 2, c_pos])
+
+        # Bug 03 live panels/CN 2015-07-08..10 (0 FPs) & panels/US 2019-08-23/09-17 (2/2 caught!)
+        if (p_cn / "session_epochs.npy").exists():
+            ep_cn = np.asarray(np.load(p_cn / "session_epochs.npy", mmap_mode="r"), dtype=np.int64)
+            idx_c15 = np.flatnonzero((ep_cn >= 16585) & (ep_cn <= 16650))
+            cnt_c15 = np.sum(
+                np.load(p_cn / "active_mask.npy", mmap_mode="r")[idx_c15], axis=1, dtype=np.int64
+            )
+            flg_c15, _ = w5e.compute_causal_session_active_ratio_guard_5e(
+                session_epochs=ep_cn[idx_c15], active_counts=cnt_c15
+            )
+            assert not bool(np.any(flg_c15))
+        idx_u19 = np.flatnonzero((ep_us >= 18090) & (ep_us <= 18175))
+        cnt_u19 = np.sum(
+            np.load(p_us / "active_mask.npy", mmap_mode="r")[idx_u19], axis=1, dtype=np.int64
+        )
+        flg_u19, _ = w5e.compute_causal_session_active_ratio_guard_5e(
+            session_epochs=ep_us[idx_u19], active_counts=cnt_u19
+        )
+        assert ep_us[idx_u19][flg_u19].tolist() == [18131, 18156]
+
+        # Bug 04 live us_fm8_seam_repaired_2000_modeA.parquet + derived_indices seam
+        seam_live = w5e.load_us_fm8_seam_repaired_2000_5e(_SEALED_ROOT)
+        assert seam_live is not None and seam_live["session_epoch"] == 10959
+        d_p = (
+            _SEALED_ROOT
+            / "v15_clean_data_layer/modeA_pre2024/derived_indices"
+            / "us_continuous_1926_2023_derived_indices.parquet"
+        )
+        if d_p.exists():
+            t_d = w5e.read_parquet_mode_a_dnf_5e(
+                d_p,
+                day_col="session_epoch",
+                columns=[
+                    "n_active",
+                    "mkt_ret_ew",
+                    "cs_dispersion",
+                    "mcclellan_osc",
+                    "loo_dvw_count",
+                ],
+                min_allowed_day=10954,
+                max_allowed_day=10962,
+            )
+            ep_dl = np.asarray(t_d["session_epoch"].to_numpy(zero_copy_only=False), dtype=np.int64)
+            san_dl, rec_dl = w5e.sanitize_derived_indices_seam_5e(
+                session_epochs=ep_dl,
+                n_active=np.asarray(t_d["n_active"].to_numpy(zero_copy_only=False), dtype=np.int64),
+                cols={
+                    k: np.asarray(t_d[k].to_numpy(zero_copy_only=False), dtype=np.float64)
+                    for k in ("mkt_ret_ew", "cs_dispersion", "mcclellan_osc", "loo_dvw_count")
+                },
+                us_seam_2000_repair=seam_live,
+            )
+            zi_l = int(np.flatnonzero(ep_dl == 10959)[0])
+            assert rec_dl["mcclellan_zero_resets_cured"] == 1
+            assert float(san_dl["mcclellan_osc"][zi_l]) > 30.0
+            assert math.isclose(
+                float(san_dl["cs_dispersion"][zi_l]), seam_live["after_cs_ret_std"], abs_tol=1e-12
+            )
+
+
+# ---------------------------------------------------------------------------
+# T21: #1913 Window-2 (`continuous_expanding`) + [W2-P0-01] + [W2-P0-03]
+#      + [W2-P1-01] (6.0x Stub-Open) + [W2-P1-02] (GFC BRK-A DNF) + Wave 5D!
+# ---------------------------------------------------------------------------
+
+
+def test_21_w2_continuous_expanding_gfc_shumway_utc_fx_6x_stub_and_brka() -> None:
+    """Permanent regression proving all 5 `#1913` Window-2 & GFC closures end-to-end."""
+    pm_cont = w5e.PROTOCOL_MODE_CONTINUOUS_EXPANDING_5E
+    pm_seal = w5e.PROTOCOL_MODE_RESERVE_SEALED_5E
+
+    # ------------------------------------------------------------------
+    # 1. Window-2 `protocol_mode` fail-closed contract & source firewall
+    # ------------------------------------------------------------------
+    for bad_pm in ("invalid_mode", "mode_b", "", None, True, 42):
+        with pytest.raises(w5e.Wave5ESealError, match="INVALID_PROTOCOL_MODE"):
+            w5e.validate_mode_a_epochs_5e(
+                np.array([17000, 17001], dtype=np.int64), protocol_mode=bad_pm
+            )
+        with pytest.raises(w5e.Wave5ESealError, match="INVALID_PROTOCOL_MODE"):
+            w5e.build_mode_a_dnf_filter_5e("day_int", protocol_mode=bad_pm)
+        with pytest.raises(w5e.Wave5ESealError, match="INVALID_PROTOCOL_MODE"):
+            w5e.Wave5EPurifierConfig(market="US", protocol_mode=bad_pm)
+
+    # Continuous epochs [-16071..18627] incl. 2006-2009 pass under `continuous_expanding`
+    # while STILL rejecting Reserve under default `mode_a_reserve_sealed`!
+    ep_span = np.array([-16071, 13148, 13149, 14083, 14609, 14610, 18627], dtype=np.int64)
+    assert np.array_equal(w5e.validate_mode_a_epochs_5e(ep_span, protocol_mode=pm_cont), ep_span)
+    with pytest.raises(w5e.Wave5ESealError, match="RESERVE_2006_2009_SEAL_BREACH"):
+        w5e.validate_mode_a_epochs_5e(ep_span, protocol_mode=pm_seal)
+
+    # STILL 100% FAIL-CLOSED on < -16071, EVAL > 18627, and Mode B >= 19723 in Window 2!
+    for bad_ep in (
+        np.array([-16072, 13149], dtype=np.int64),
+        np.array([13149, 18628], dtype=np.int64),
+        np.array([13149, 19723], dtype=np.int64),
+    ):
+        with pytest.raises(w5e.Wave5ESealError):
+            w5e.validate_mode_a_epochs_5e(bad_ep, protocol_mode=pm_cont)
+
+    # Source firewall: `continuous_expanding` allows 2006..2009 & 13149..14609 ONLY,
+    # STILL banning 2021..2029 / EVAL / Mode B / scaler_train / intraday_traj / US|CN 10tf!
+    gfc_srcs = ("panels/US/2008_gfc.parquet", "data/us_20080915.parquet", "slice_13500.npy")
+    assert w5e.validate_wave5e_source_names(gfc_srcs, protocol_mode=pm_cont) == gfc_srcs
+    for s_gfc in gfc_srcs:
+        with pytest.raises(w5e.Wave5ESealError):
+            w5e.validate_wave5e_source_names((s_gfc,), protocol_mode=pm_seal)
+    for still_banned in (
+        "panel_2021.parquet",
+        "panel_2024.parquet",
+        "slice_18628.npy",
+        "slice_19723.npy",
+        "mode_b/a.parquet",
+        "eval_holdout/a.parquet",
+        "scaler_train.json",
+        "blocks/CRYPTO/intraday_traj_v2",
+        "blocks/US/intraday_10tf_v2",
+        "blocks/CN/intraday_10tf_v2",
+        "reserve_2006/a.parquet",
+    ):
+        with pytest.raises(w5e.Wave5ESealError):
+            w5e.validate_wave5e_source_names((still_banned,), protocol_mode=pm_cont)
+
+    # Single continuous DNF clause under `continuous_expanding` vs 2-clause Reserve-split default
+    dnf_cont = w5e.build_mode_a_dnf_filter_5e("day_int", protocol_mode=pm_cont)
+    dnf_seal = w5e.build_mode_a_dnf_filter_5e("day_int", protocol_mode=pm_seal)
+    assert len(dnf_cont) == 1 and dnf_cont[0] == [
+        ("day_int", ">=", w5e.MIN_MODE_A_EPOCH_DAY),
+        ("day_int", "<=", w5e.DEV_END_EPOCH_DAY),
+    ]
+    assert len(dnf_seal) == 2
+
+    # ------------------------------------------------------------------
+    # 2. [W2-P0-01] Synthetic interior-gap vs truly-terminal Shumway proof
+    # ------------------------------------------------------------------
+    p = _make_panel(40, 5, start_day=13160, seed=2101)
+    dl = np.full((40, 5), np.nan, dtype=np.float64)
+    # Col 1: interior 25-day illiquidity gap (inactive t=6..30, resumes t=31) -> MUST NOT settle!
+    p["act"][6:31, 1] = False
+    dl[5, 1] = -0.55
+    # Col 2: truly terminal exit at t=5 (act[6:]=False, final_active_day==ep[5]) -> MUST settle!
+    p["act"][6:, 2] = False
+    dl[5, 2] = -0.55
+    # Col 3: inactive after t=5 in this slice, BUT resumes later in Mode-A panel (`ep[-1]+100`)!
+    p["act"][6:, 3] = False
+    dl[5, 3] = -0.55
+    panel_fad_syn = np.array(
+        [
+            int(p["ep"][-1]),
+            int(p["ep"][-1]),
+            int(p["ep"][5]),
+            int(p["ep"][-1]) + 100,
+            int(p["ep"][-1]),
+        ],
+        dtype=np.int64,
+    )
+    res_syn = w5e.apply_us_ds2_surgical_purification_fp64(
+        session_epochs=p["ep"],
+        open_adj=p["op"],
+        high_adj=p["hi"],
+        low_adj=p["lo"],
+        close_adj=p["cl"],
+        vol_raw=p["vr"],
+        vol_adj=p["va"],
+        dollar_vol_raw=p["dv"],
+        adv_usd=p["adv"],
+        active_mask=p["act"],
+        target_valid_mask=p["tv"],
+        target_y=p["ty"],
+        quality_flags_u16=p["qf"],
+        stale_close_pairs=[(int(p["ep"][5]), 1), (int(p["ep"][5]), 2), (int(p["ep"][5]), 3)],
+        delist_terminal_dlret=dl,
+        panel_final_active_day=panel_fad_syn,
+        protocol_mode=pm_cont,
+    )
+    assert not bool(res_syn.target_valid_mask[5, 1]) and float(res_syn.target_y[5, 1]) == 0.0
+    assert bool(res_syn.target_valid_mask[5, 2]) and float(res_syn.target_y[5, 2]) < -0.5
+    assert not bool(res_syn.target_valid_mask[5, 3]) and float(res_syn.target_y[5, 3]) == 0.0
+    assert res_syn.receipt["shumway_terminal_settled"] == 1
+    assert res_syn.receipt["shumway_interior_gap_rejected"] == 2
+
+    # Fail-closed rejection if `panel_final_active_day` peeks into EVAL (18628) or Mode B (19723)!
+    for bad_fad in (18628, 19723):
+        fad_poison = panel_fad_syn.copy()
+        fad_poison[0] = bad_fad
+        with pytest.raises(w5e.Wave5ESealError):
+            w5e.apply_us_ds2_surgical_purification_fp64(
+                session_epochs=p["ep"],
+                open_adj=p["op"],
+                high_adj=p["hi"],
+                low_adj=p["lo"],
+                close_adj=p["cl"],
+                vol_raw=p["vr"],
+                vol_adj=p["va"],
+                dollar_vol_raw=p["dv"],
+                adv_usd=p["adv"],
+                active_mask=p["act"],
+                target_valid_mask=p["tv"],
+                target_y=p["ty"],
+                quality_flags_u16=p["qf"],
+                panel_final_active_day=fad_poison,
+                protocol_mode=pm_cont,
+            )
+
+    # ------------------------------------------------------------------
+    # 3. [W2-P0-03] Synthetic strict UTC nanosecond CN FX causality (07:00 < 14:30 UTC!)
+    # ------------------------------------------------------------------
+    ep_cn_s = np.array([14080, 14081, 14082], dtype=np.int64)
+    adv_cn_s = np.full((3, 2), 68_000_000.0, dtype=np.float64)
+    fx_d_s = np.array([14079, 14080, 14081], dtype=np.int64)
+    fx_v_s = np.array([6.80, 6.85, 6.90], dtype=np.float64)
+    fx_ts_s = fx_d_s * w5e.DAY_NS + int(14.5 * 3_600_000_000_000)  # 14:30 UTC FRED release!
+    adv_u_ts, fx_m_ts, rec_ts = w5e.convert_cn_adv_cny_to_usd_pit_fp64(
+        session_epochs=ep_cn_s,
+        adv_cny=adv_cn_s,
+        fx_avail_days=fx_d_s,
+        fx_cny_per_usd=fx_v_s,
+        fx_avail_ts_ns=fx_ts_s,
+        protocol_mode=pm_cont,
+    )
+    adv_u_day, fx_m_day, rec_day = w5e.convert_cn_adv_cny_to_usd_pit_fp64(
+        session_epochs=ep_cn_s,
+        adv_cny=adv_cn_s,
+        fx_avail_days=fx_d_s,
+        fx_cny_per_usd=fx_v_s,
+        protocol_mode=pm_cont,
+    )
+    # 0-ULP identity between UTC ns join & strict `fx_avail_day < ep[t]` day join!
+    assert np.array_equal(fx_m_ts.view(np.uint64), fx_m_day.view(np.uint64))
+    assert np.array_equal(adv_u_ts.view(np.uint64), adv_u_day.view(np.uint64))
+    assert fx_m_ts.tolist() == [6.80, 6.85, 6.90]
+    assert rec_ts["used_utc_ts_ns"] is True and rec_day["used_utc_ts_ns"] is False
+    assert rec_ts["utc_strict_causality"] is True and rec_day["min_pit_lag_days"] == 1
+
+    # ------------------------------------------------------------------
+    # 4. Live Sealed Mode-A GFC (2006-2009) Proofs + Wave 5D Roundtrip!
+    # ------------------------------------------------------------------
+    p_us = _SEALED_ROOT / "dataset_v14_complete" / "panels" / "US"
+    p_cn = _SEALED_ROOT / "dataset_v14_complete" / "panels" / "CN"
+    if not (_SEALED_ROOT.exists() and (p_us / "session_epochs.npy").exists()):
+        return
+
+    # 4a. [W2-P1-02] GFC BRK-A DNF wiring: 1,007/1,007 rows loaded in Window 2 vs 0 in Window 1!
+    fep_p = _SEALED_ROOT / "wave2_overlays/repairs/us_panel_fep_brka_vol_repairs_modeA.parquet"
+    t_fep_w2 = w5e.read_parquet_mode_a_dnf_5e(
+        fep_p,
+        day_col="session_date",
+        columns=["col_idx", "vol_raw_after", "flag_code"],
+        min_allowed_day=w5e.RESERVE_START_EPOCH_DAY,
+        max_allowed_day=w5e.RESERVE_END_EPOCH_DAY,
+        is_iso_date_str=True,
+        protocol_mode=pm_cont,
+    )
+    assert t_fep_w2.num_rows == 1007
+    t_fep_w1 = w5e.read_parquet_mode_a_dnf_5e(
+        fep_p,
+        day_col="session_date",
+        columns=["col_idx"],
+        max_allowed_day=w5e.DEV_END_EPOCH_DAY,
+        is_iso_date_str=True,
+        protocol_mode=pm_seal,
+    )
+    w1_days = [w5e.iso_date_to_epoch_day(str(d)) for d in t_fep_w1["session_date"].to_pylist()]
+    assert not any(w5e.RESERVE_START_EPOCH_DAY <= d <= w5e.RESERVE_END_EPOCH_DAY for d in w1_days)
+
+    # 4b. [W2-P0-01] Live GFC BCDA (col=427) 2006-01-20..2006-04-20 -> 0 fake Shumway injections!
+    ep_us_all = np.asarray(np.load(p_us / "session_epochs.npy", mmap_mode="r"), dtype=np.int64)
+    mm_act_us = np.load(p_us / "active_mask.npy", mmap_mode="r")
+    panel_fad_w2 = w5e.compute_mode_a_final_active_days_5e(
+        ep_us_all, mm_act_us, max_allowed_day=w5e.DEV_END_EPOCH_DAY, protocol_mode=pm_cont
+    )
+    assert int(panel_fad_w2[427]) == w5e.DEV_END_EPOCH_DAY  # BCDA traded through 2020-12-31!
+    idx_bcda = np.flatnonzero((ep_us_all >= 13168) & (ep_us_all <= 13258))
+    ep_bcda = np.array(ep_us_all[idx_bcda], dtype=np.int64)
+    d2r_bcda = {int(ep_bcda[i]): i for i in range(ep_bcda.size)}
+    act_bcda = np.array(mm_act_us[idx_bcda], dtype=np.bool_)
+    ov_dir = _SEALED_ROOT / "v15_clean_data_layer" / "full_dataset_overlays"
+    t_dl_bcda = w5e.read_parquet_mode_a_dnf_5e(
+        ov_dir / "delisting_quarantine_overlay.parquet",
+        day_col="last_traded_date",
+        columns=["legacy_asset_id", "dlret_calibrated_prior"],
+        min_allowed_day=13168,
+        max_allowed_day=13258,
+        is_iso_date_str=True,
+        protocol_mode=pm_cont,
+    )
+    dl_bcda = np.full(act_bcda.shape, np.nan, dtype=np.float64)
+    for ds_i, aid_i, rv_i in zip(
+        t_dl_bcda["last_traded_date"].to_pylist(),
+        t_dl_bcda["legacy_asset_id"].to_pylist(),
+        t_dl_bcda["dlret_calibrated_prior"].to_pylist(),
+        strict=True,
+    ):
+        if ds_i is None or aid_i is None or rv_i is None:
+            continue
+        d_i = w5e.iso_date_to_epoch_day(str(ds_i))
+        c_i = int(aid_i)
+        rv_f = float(rv_i)
+        if d_i in d2r_bcda and 0 <= c_i < act_bcda.shape[1] and math.isfinite(rv_f):
+            dl_bcda[d2r_bcda[d_i], c_i] = rv_f
+    assert np.isfinite(dl_bcda[d2r_bcda[13180], 427])  # 2006-02-01 BCDA fake -0.55 prior
+    assert np.isfinite(dl_bcda[d2r_bcda[13244], 427])  # 2006-04-06 BCDA fake -0.55 prior
+    res_bcda = w5e.apply_us_ds2_surgical_purification_fp64(
+        session_epochs=ep_bcda,
+        open_adj=np.array(
+            np.load(p_us / "open_adj.npy", mmap_mode="r")[idx_bcda], dtype=np.float64
+        ),
+        high_adj=np.array(
+            np.load(p_us / "high_adj.npy", mmap_mode="r")[idx_bcda], dtype=np.float64
+        ),
+        low_adj=np.array(np.load(p_us / "low_adj.npy", mmap_mode="r")[idx_bcda], dtype=np.float64),
+        close_adj=np.array(
+            np.load(p_us / "close_adj.npy", mmap_mode="r")[idx_bcda], dtype=np.float64
+        ),
+        vol_raw=np.array(np.load(p_us / "vol_raw.npy", mmap_mode="r")[idx_bcda], dtype=np.float64),
+        vol_adj=np.array(np.load(p_us / "vol_adj.npy", mmap_mode="r")[idx_bcda], dtype=np.float64),
+        dollar_vol_raw=np.array(
+            np.load(p_us / "dollar_vol_raw.npy", mmap_mode="r")[idx_bcda], dtype=np.float64
+        ),
+        adv_usd=np.array(np.load(p_us / "adv_usd.npy", mmap_mode="r")[idx_bcda], dtype=np.float64),
+        active_mask=act_bcda,
+        target_valid_mask=np.array(
+            np.load(p_us / "target_valid_mask.npy", mmap_mode="r")[idx_bcda], dtype=np.bool_
+        ),
+        target_y=np.array(
+            np.load(p_us / "target_y.npy", mmap_mode="r")[idx_bcda], dtype=np.float64
+        ),
+        quality_flags_u16=np.array(
+            np.load(p_us / "quality_flags_u16.npy", mmap_mode="r")[idx_bcda], dtype=np.uint16
+        ),
+        delist_terminal_dlret=dl_bcda,
+        panel_final_active_day=panel_fad_w2,
+        protocol_mode=pm_cont,
+    )
+    assert res_bcda.receipt["shumway_terminal_settled"] == 0
+    assert res_bcda.receipt["shumway_interior_gap_rejected"] >= 2
+    assert not bool(res_bcda.target_valid_mask[d2r_bcda[13180], 427])
+    assert not bool(res_bcda.target_valid_mask[d2r_bcda[13244], 427])
+    assert float(res_bcda.target_y[d2r_bcda[13180], 427]) == 0.0
+    assert float(res_bcda.target_y[d2r_bcda[13244], 427]) == 0.0
+
+    # 4c. [W2-P1-01] Live 6.0x bracketed stub-open: OPRX/PTN/GLPW 3/3 caught + XTLB preserved!
+    idx_stub = np.flatnonzero((ep_us_all >= 14080) & (ep_us_all <= 14205))
+    ep_stub = np.array(ep_us_all[idx_stub], dtype=np.int64)
+    d2r_stub = {int(ep_stub[i]): i for i in range(ep_stub.size)}
+    op_stub = np.array(np.load(p_us / "open_adj.npy", mmap_mode="r")[idx_stub], dtype=np.float64)
+    cl_stub = np.array(np.load(p_us / "close_adj.npy", mmap_mode="r")[idx_stub], dtype=np.float64)
+    act_stub = np.array(mm_act_us[idx_stub], dtype=np.bool_)
+    m_stub6 = w5e.detect_stub_quote_open_spikes_fp64(
+        session_epochs=ep_stub,
+        open_adj=op_stub,
+        close_adj=cl_stub,
+        active_mask=act_stub,
+        protocol_mode=pm_cont,
+    )
+    assert bool(m_stub6[d2r_stub[14083], 2818])  # OPRX 2008-07-23 (8.20x)
+    assert bool(m_stub6[d2r_stub[14154], 3129])  # PTN  2008-10-02 (7.00x / 6.56x)
+    assert bool(m_stub6[d2r_stub[14181], 8234])  # GLPW 2008-10-29 (10.0x / 8.00x)
+    assert not bool(m_stub6[d2r_stub[14201], 4164])  # XTLB 2008-11-18 (-3.055 genuine shock!)
+
+    # 4d. [W2-P0-03] Live CN strict UTC FX: 0-ULP vs cn_adv_usd_true_fp64_modeA across GFC + 2010!
+    if (p_cn / "session_epochs.npy").exists():
+        ep_cn_all = np.asarray(np.load(p_cn / "session_epochs.npy", mmap_mode="r"), dtype=np.int64)
+        ep_cn_gfc = ep_cn_all[(ep_cn_all >= 13149) & (ep_cn_all <= 14615)]  # 973 GFC + 2010-01-04!
+        fx_p = (
+            _SEALED_ROOT / "v15_high_density_sources/modeA_pre2024/pack1_fred/fred_DEXCHUS.parquet"
+        )
+        t_fx = w5e.read_parquet_mode_a_dnf_5e(
+            fx_p,
+            day_col="avail_date",
+            columns=["value", "is_strict_pit_eligible", "avail_ts_ns"],
+            max_allowed_day=14615,
+            is_iso_date_str=True,
+            protocol_mode=pm_cont,
+        )
+        fx_d_l, fx_v_l, fx_ts_l = w5e._filter_strict_pit_fx_rows_with_ts_5e(
+            np.array(
+                [w5e.iso_date_to_epoch_day(str(x)) for x in t_fx["avail_date"].to_pylist()],
+                dtype=np.int64,
+            ),
+            np.asarray(t_fx["value"].to_numpy(zero_copy_only=False), dtype=np.float64),
+            np.asarray(
+                t_fx["is_strict_pit_eligible"].to_numpy(zero_copy_only=False), dtype=np.bool_
+            ),
+            np.asarray(t_fx["avail_ts_ns"].to_numpy(zero_copy_only=False), dtype=np.int64),
+        )
+        dummy_adv = np.full(ep_cn_gfc.size, 1_000_000.0, dtype=np.float64)
+        _, fx_live_ts, rec_live_ts = w5e.convert_cn_adv_cny_to_usd_pit_fp64(
+            session_epochs=ep_cn_gfc,
+            adv_cny=dummy_adv,
+            fx_avail_days=fx_d_l,
+            fx_cny_per_usd=fx_v_l,
+            fx_avail_ts_ns=fx_ts_l,
+            protocol_mode=pm_cont,
+        )
+        _, fx_live_day, _ = w5e.convert_cn_adv_cny_to_usd_pit_fp64(
+            session_epochs=ep_cn_gfc,
+            adv_cny=dummy_adv,
+            fx_avail_days=fx_d_l,
+            fx_cny_per_usd=fx_v_l,
+            protocol_mode=pm_cont,
+        )
+        assert np.array_equal(fx_live_ts.view(np.uint64), fx_live_day.view(np.uint64))
+        assert rec_live_ts["max_pit_lag_days"] == 4
+        cn_ref_p = _SEALED_ROOT / "wave2_overlays/repairs/cn_adv_usd_true_fp64_modeA.parquet"
+        t_cn_ref = w5e.read_parquet_mode_a_dnf_5e(
+            cn_ref_p,
+            day_col="session_date",
+            columns=["dexchus_pit"],
+            min_allowed_day=13149,
+            max_allowed_day=14615,
+            is_iso_date_str=True,
+            protocol_mode=pm_cont,
+        )
+        ref_map = {
+            w5e.iso_date_to_epoch_day(str(ds)): float(v)
+            for ds, v in zip(
+                t_cn_ref["session_date"].to_pylist(),
+                t_cn_ref["dexchus_pit"].to_pylist(),
+                strict=True,
+            )
+        }
+        ref_vec = np.array([ref_map[int(d)] for d in ep_cn_gfc.tolist()], dtype=np.float64)
+        assert np.array_equal(fx_live_ts.view(np.uint64), ref_vec.view(np.uint64))
+
+    # 4e. Live Window-2 `continuous_expanding` `.v15b` materialization (US & CN GFC)
+    #     -> `#1902` Wave 3C `V15BMmapSlab` + Wave 5D `ActiveCSRZeroCopyStreamer5D` roundtrip!
+    v15b_mod = w5e._import_v15b_module()
+    w5d_mod = importlib.import_module(
+        "mars_titan.ops.wave5d_blackwell_baremetal_zerocopy_and_profiler"
+    )
+    with tempfile.TemporaryDirectory(prefix="w5e_w2_gfc_") as td:
+        td_p = pathlib.Path(td)
+        # US GFC window covering OPRX (14083) & live BRK-A (col=5507) GFC vol repairs!
+        rec_us_w2, meta_us_w2 = w5e.materialize_sealed_slice_to_v15b_5e(
+            sealed_root=_SEALED_ROOT,
+            market="US",
+            out_path=td_p / "us_gfc_w2.v15b",
+            ds2_day_range=(14080, 14090),
+            protocol_mode=pm_cont,
+        )
+        assert rec_us_w2.aligned_64b and rec_us_w2.zero_ulp_roundtrip
+        assert rec_us_w2.protocol_mode == pm_cont
+        assert meta_us_w2["protocol_mode"] == pm_cont
+        assert meta_us_w2["n_gfc_2006_2009_sessions"] >= 7
+        assert meta_us_w2["purifier_receipt"]["fep_brka_applied"] > 0
+        assert meta_us_w2["purifier_receipt"]["stub_quote_open_quarantined"] >= 1
+        assert meta_us_w2["purifier_receipt"]["shumway_terminal_settled"] == 0
+
+        with v15b_mod.V15BMmapSlab.open(
+            rec_us_w2.path, verify_payload_sha256=True, protocol_mode=pm_cont
+        ) as slab_u2:
+            assert slab_u2.provenance.protocol_mode == pm_cont
+            assert slab_u2.provenance.reserve_excluded is False
+            assert (slab_u2.flags & v15b_mod.V15B_FLAG_CONTINUOUS_EXPANDING) != 0
+        # Opening Window-2 slab under sealed mode MUST fail closed!
+        with pytest.raises(v15b_mod.V15BSealError):
+            v15b_mod.V15BMmapSlab.open(
+                rec_us_w2.path, verify_payload_sha256=True, protocol_mode=pm_seal
+            )
+        # Wave 5D ActiveCSRZeroCopyStreamer5D auto-propagates `continuous_expanding`!
+        with w5d_mod.ActiveCSRZeroCopyStreamer5D(
+            rec_us_w2.path,
+            cfg=w5d_mod.ActiveCSRZeroCopyConfig5D(requested_breadth=1024),
+        ) as st_us:
+            assert st_us.protocol_mode == pm_cont
+            assert st_us.is_segment_start is None
+            s0 = st_us.slice_session(0)
+            assert w5e.RESERVE_START_EPOCH_DAY <= s0.epoch_day <= w5e.RESERVE_END_EPOCH_DAY
+            assert s0.n_active > 0
+
+        # CN continuous_expanding seamlessly crossing 2009-12-31 (14609) -> 2010-01-04 (14613)!
+        if (p_cn / "session_epochs.npy").exists():
+            rec_cn_w2, meta_cn_w2 = w5e.materialize_sealed_slice_to_v15b_5e(
+                sealed_root=_SEALED_ROOT,
+                market="CN",
+                out_path=td_p / "cn_gfc_w2.v15b",
+                ds2_day_range=(14605, 14618),
+                protocol_mode=pm_cont,
+            )
+            assert rec_cn_w2.aligned_64b and rec_cn_w2.zero_ulp_roundtrip
+            assert rec_cn_w2.protocol_mode == pm_cont
+            assert meta_cn_w2["n_gfc_2006_2009_sessions"] >= 2
+            assert meta_cn_w2["purifier_receipt"]["fx_receipt"]["utc_strict_causality"] is True
+            assert meta_cn_w2["purifier_receipt"]["fx_receipt"]["used_utc_ts_ns"] is True
+            assert 5.5 < meta_cn_w2["adv_cny_to_usd_ratio"] < 8.5
+            with w5d_mod.ActiveCSRZeroCopyStreamer5D(
+                rec_cn_w2.path,
+                cfg=w5d_mod.ActiveCSRZeroCopyConfig5D(requested_breadth=512),
+            ) as st_cn:
+                assert st_cn.protocol_mode == pm_cont
+                assert st_cn.is_segment_start is None
+                ep_streamed = [st_cn.slice_session(i).epoch_day for i in range(st_cn.n_sessions)]
+                assert 14609 in ep_streamed and 14613 in ep_streamed
+
+            # [R3-P0-1] Legacy mode_a_reserve_sealed CN early-2010 (14614..14640) MUST NOT pull
+            # 14613 back into ep_ext via seg_valid_pool (would hit lag=1466d STALE_PIT_FX_BREACH)!
+            rec_cn_s14, meta_cn_s14 = w5e.materialize_sealed_slice_to_v15b_5e(
+                sealed_root=_SEALED_ROOT,
+                market="CN",
+                out_path=td_p / "cn_sealed_14614_14640.v15b",
+                ds2_day_range=(14614, 14640),
+                protocol_mode=pm_seal,
+            )
+            assert rec_cn_s14.aligned_64b and rec_cn_s14.zero_ulp_roundtrip
+            assert rec_cn_s14.protocol_mode == pm_seal
+            assert meta_cn_s14["n_gfc_2006_2009_sessions"] == 0
+            with v15b_mod.V15BMmapSlab.open(
+                rec_cn_s14.path, verify_payload_sha256=True, protocol_mode=pm_seal
+            ) as slab_cn_s14:
+                ep_s14 = slab_cn_s14.array("day_int").tolist()
+                assert 14613 not in ep_s14 and 14614 in ep_s14
+
+        # EVAL (> 18627) & Mode B (>= 19723) STILL fail closed under `continuous_expanding`!
+        for bad_cap in (18628, 19723):
+            with pytest.raises(w5e.Wave5ESealError):
+                w5e.materialize_sealed_slice_to_v15b_5e(
+                    sealed_root=_SEALED_ROOT,
+                    market="US",
+                    out_path=td_p / f"bad_{bad_cap}.v15b",
+                    ds2_day_range=(14080, 14090),
+                    max_allowed_day=bad_cap,
+                    protocol_mode=pm_cont,
+                )

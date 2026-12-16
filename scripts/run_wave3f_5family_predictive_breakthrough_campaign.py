@@ -137,7 +137,7 @@ WAVE3F_PEER_PINNED_SHA256: dict[str, str | None] = {
         "d3fcba5424d3872b6f858ad0bf1b0a9643215a8a17f32432d40b47c345f2b14d"
     ),
     "wave3f_tier_a_signal_stack.py": (
-        "d423edd2575ce52c2fbadc164ebc1c4619ed5940bf4a73c758e072fae121124d"
+        "3e2104e901bee6781b60bfdbbea0a34bc9d53d48d94b0b1fe53d1c9e79b26cbe"
     ),
     "wave3f_f1_f2_standalone_upgrades.py": (
         "0949fc9bf4d604ab15c92015c9218b389c60a3e880d36885ca0206b7b0b04b9b"

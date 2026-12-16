@@ -2789,8 +2789,15 @@ class ZeroCrossFamilyIndependenceAuditor:
 
                 try:
                     loaded = torch.load(ckpt_path, map_location="cpu", weights_only=True)
-                except Exception:
-                    loaded = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+                except Exception as exc:
+                    msg = (
+                        f"{fam}: UNSAFE_OR_UNLOADABLE_CHECKPOINT({ckpt_path.name}): "
+                        f"weights_only=True rejected payload ({type(exc).__name__}: {exc})"
+                    )
+                    if fail_closed:
+                        raise CrossFamilyLeakageError(msg) from exc
+                    violations.append(msg)
+                    continue
                 if not isinstance(loaded, Mapping):
                     violations.append(f"{fam}: checkpoint root is not a mapping")
                     continue

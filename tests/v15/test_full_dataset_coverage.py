@@ -1,7 +1,7 @@
 """Full-dataset coverage, zero-duplication, Pass 1A closure, and Mode A/B isolation tests.
 
 Verifies the real materialized overlays and audit manifests in
-``/home/gpic/.local/state/mars-titan/v15_clean_data_layer/full_dataset_overlays/``
+``<STATE_ROOT>/v15_clean_data_layer/full_dataset_overlays/``
 and ``reports/v15_full_dataset_1926_2026_audit.md`` without mocks or synthetic shortcuts.
 """
 
@@ -3850,3 +3850,68 @@ def test_pass5a_fda_all_p0_p1_p2_surgical_closures(tmp_path: Path) -> None:
         reversed(list(rev_res["mode_a_inventory"]["datasets"].items()))
     )
     assert render_full_dataset_audit_markdown(rev_res) == rep_a
+
+
+def test_v15_5_slice2_crsp_74_portfolios_15400_15473_and_portable_docstrings() -> None:
+    """V15.5 Slice-2: All 74 CRSP portfolios (15400..15473) -> FM-8=18 & portable docstrings."""
+    from mars_titan.v15.data_pipeline.full_dataset_streaming_auditor import (
+        DS1_US_CRSP_PORTFOLIO_ID_MAX,
+        DS1_US_CRSP_PORTFOLIO_ID_MIN,
+        classify_us_century_asset_descriptor,
+    )
+
+    # 1. Zero stale hardcoded user-home literal in auditor or coverage test
+    aud_src = (
+        REPO_ROOT
+        / "src"
+        / "mars_titan"
+        / "v15"
+        / "data_pipeline"
+        / "full_dataset_streaming_auditor.py"
+    ).read_text(encoding="utf-8")
+    cov_src = (REPO_ROOT / "tests" / "v15" / "test_full_dataset_coverage.py").read_text(
+        encoding="utf-8"
+    )
+    stale_home = "/home/" + "gpic"
+    assert stale_home not in aud_src
+    assert stale_home not in cov_src
+
+    # 2. All 74 CRSP portfolio legacy IDs [15400..15473] -> CRSP_PORTFOLIO_1926 (FM-8=18)
+    assert DS1_US_CRSP_PORTFOLIO_ID_MIN == 15_400
+    assert DS1_US_CRSP_PORTFOLIO_ID_MAX == 15_473
+    assert (DS1_US_CRSP_PORTFOLIO_ID_MAX - DS1_US_CRSP_PORTFOLIO_ID_MIN + 1) == 74
+
+    epoch_origin = dt.date(1970, 1, 1)
+
+    def _d(y: int, m: int, d: int) -> int:
+        return (dt.date(y, m, d) - epoch_origin).days
+
+    # Specifically verify the 6 post-1962 Ken French portfolios 15468..15473 (1963/1965/1969!)
+    post62_cases = [
+        (15468, _d(1963, 7, 1)),
+        (15469, _d(1963, 7, 1)),
+        (15470, _d(1963, 7, 1)),
+        (15471, _d(1963, 7, 1)),
+        (15472, _d(1965, 7, 1)),
+        (15473, _d(1969, 7, 1)),
+    ]
+    for aid, fd in post62_cases:
+        desc = classify_us_century_asset_descriptor(aid, fd)
+        assert desc.canonical_symbol == f"KF_PORT_{aid}"
+        assert desc.market_id == int(MarketId.US_EQ)
+        assert desc.instrument_type == int(InstrumentType.CRSP_PORTFOLIO_1926)
+        assert (desc.market_id * 16 + desc.instrument_type) == 18
+
+    # Verify all 74 IDs 15400..15473 classify as CRSP_PORTFOLIO_1926 (even with post-1962 dates)
+    for aid in range(15_400, 15_474):
+        fd = _d(1926, 7, 1) if aid <= 15_467 else _d(1963, 7, 1)
+        desc = classify_us_century_asset_descriptor(aid, fd)
+        assert desc.instrument_type == int(InstrumentType.CRSP_PORTFOLIO_1926)
+        assert desc.canonical_symbol == f"KF_PORT_{aid}"
+        assert (desc.market_id * 16 + desc.instrument_type) == 18
+
+    # Verify non-portfolio post-1962 historical equity 15474 remains US_HIST EQUITY (FM-8=17)
+    hist_desc = classify_us_century_asset_descriptor(15_474, _d(1992, 1, 2))
+    assert hist_desc.canonical_symbol == "HIST_15474"
+    assert hist_desc.instrument_type == int(InstrumentType.SINGLE_STOCK_US)
+    assert (hist_desc.market_id * 16 + hist_desc.instrument_type) == 17

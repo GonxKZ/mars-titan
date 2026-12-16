@@ -660,3 +660,188 @@ def test_05_hypothesis_iterated_cvar_coherence(vals: list[float], alpha: float) 
     cvar, var, mean = w4e.iterated_cvar_from_quantiles_fp64(q, alpha=alpha)
     assert float(cvar[0].item()) <= float(var[0].item()) + 1e-12
     assert float(cvar[0].item()) <= float(mean[0].item()) + 1e-12
+
+
+def test_06_breadth_invariant_simba_bro_critic_n15000_and_100pct_live_grads() -> None:
+    """Regression for RL-P0-01 (N=64..15,000 O(1) var_a & params) and CARBON-IMP-P1-03."""
+    torch.manual_seed(42)
+
+    # 1. RL-P0-01: N_act-scaled permutation-invariant SimBa-BRO Critic keeps var_a O(1) at N=15,000!
+    state_dim = 16
+    hidden_dim = 32
+    var_a_by_n: dict[int, float] = {}
+    param_counts: dict[int, int] = {}
+    for n_assets in (64, 500, 15_000):
+        cfg_n = w4e.Wave4EConfig(
+            family="F1",
+            domain="US",
+            state_dim=state_dim,
+            action_dim=n_assets,
+            hidden_dim=hidden_dim,
+            n_ensemble=2,
+            use_breadth_invariant_critic=True,
+        )
+        crit_n = w4e.BROQuantileCriticEnsemble4E(cfg_n)
+        param_counts[n_assets] = sum(p.numel() for p in crit_n.parameters())
+        # Gross-capped portfolio actions w_i ~ O(1 / N)
+        raw_w = torch.randn(4, n_assets, dtype=torch.float32)
+        w_gross1 = raw_w / raw_w.abs().sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        s_in = torch.randn(4, state_dim, dtype=torch.float32)
+        c0 = crit_n.critics[0]
+        phi, pooled = c0.encode_action_features(w_gross1)
+        h_a = c0.action_proj(c0.action_ln(pooled))
+        var_a_by_n[n_assets] = float(h_a.var().item())
+        assert float(phi.var().item()) > 1e-2
+        out_n = crit_n(s_in, w_gross1)
+        assert bool(torch.isfinite(out_n["cvar_lcb"]).all())
+
+    # Exact O(1) parameter count independent of N (N=64 == N=15,000!)
+    assert param_counts[64] == param_counts[500] == param_counts[15_000]
+    # var_a stays O(1) across 234x breadth jump (NO 29,450x / 131,900x collapse!)
+    assert var_a_by_n[15_000] > 0.05
+    assert 0.25 <= (var_a_by_n[15_000] / var_a_by_n[64]) <= 4.0
+
+    # Permutation invariance & valid_mask 0-ULP NaN isolation on breadth-invariant critic
+    cfg_pi = w4e.Wave4EConfig(
+        family="F3",
+        domain="US",
+        state_dim=12,
+        action_dim=32,
+        hidden_dim=24,
+        use_breadth_invariant_critic=True,
+    )
+    crit_pi = w4e.BROQuantileCriticEnsemble4E(cfg_pi).double()
+    s_pi = torch.randn(3, 12, dtype=torch.float64)
+    a_pi = torch.randn(3, 32, dtype=torch.float64) / 32.0
+    vm_pi = torch.ones(3, 32, dtype=torch.bool)
+    vm_pi[:, -4:] = False
+    perm = torch.randperm(32)
+    out_a = crit_pi(s_pi, a_pi, valid_mask=vm_pi)["cvar_lcb"]
+    out_b = crit_pi(s_pi, a_pi[:, perm], valid_mask=vm_pi[:, perm])["cvar_lcb"]
+    assert float((out_a - out_b).abs().max().item()) < 1e-12
+    a_poison = a_pi.clone()
+    a_poison[:, -4:] = float("nan")
+    out_p = crit_pi(s_pi, a_poison, valid_mask=vm_pi)["cvar_lcb"]
+    assert torch.equal(out_a.view(torch.int64), out_p.view(torch.int64))
+
+    # 2. CARBON-IMP-P1-03: 100% of active trainable params receive non-None live grads on Step 1
+    #    and > 0 grads by Step 2 (BOTH use_world_rollout=False AND use_world_rollout=True!)
+    for use_wr in (False, True):
+        for fam in w4e.CANONICAL_FAMILIES:
+            cfg = w4e.Wave4EConfig(
+                family=fam,
+                domain="US",
+                state_dim=8,
+                action_dim=6,
+                hidden_dim=16,
+                n_ensemble=2,
+                use_breadth_invariant_critic=True,
+                use_world_rollout=use_wr,
+            )
+            ag = w4e.StandaloneNeuralActorCritic4E(cfg)
+            assert (ag.world_rollout is not None) is use_wr
+            opt = torch.optim.AdamW([p for p in ag.parameters() if p.requires_grad], lr=1e-2)
+            s = torch.randn(4, 8, dtype=torch.float32)
+            ab = torch.randn(4, 6, dtype=torch.float32) * 0.05
+            rew = torch.randn(4, dtype=torch.float32) * 0.01
+            ns = torch.randn(4, 8, dtype=torch.float32)
+            dn = torch.zeros(4, dtype=torch.float32)
+            vref = torch.full((4,), -0.01, dtype=torch.float32)
+            alpha = torch.randn(4, 6, dtype=torch.float32) * 0.03
+            h_d = torch.full((4, 6), 0.02, dtype=torch.float32)
+            wp = torch.zeros(4, 6, dtype=torch.float32)
+            c1 = torch.full((4, 6), 0.0005, dtype=torch.float32)
+            vm = torch.ones(4, 6, dtype=torch.bool)
+            hm = torch.zeros(4, 6, dtype=torch.bool)
+            adv = torch.full((4, 6), 1e7, dtype=torch.float32)
+            dd = torch.full((4,), 0.02, dtype=torch.float32)
+
+            for step_idx in (1, 2):
+                opt.zero_grad(set_to_none=True)
+                ld = ag.compute_offline_online_losses(
+                    state=s,
+                    action_beh=ab,
+                    reward=rew,
+                    next_state=ns,
+                    done=dn,
+                    v_behavior_ref=vref,
+                    alpha_calibrated=alpha,
+                    h_diag=h_d,
+                    w_prev=wp,
+                    c1_friction=c1,
+                    valid_mask=vm,
+                    halt_mask=hm,
+                    adv_usd=adv,
+                    drawdown_cur=dd,
+                    cur_day=18010,
+                    mat_day=18005,
+                )
+                (ld["critic_loss"] + ld["actor_loss"]).backward()
+                for pname, p in ag.named_parameters():
+                    if not p.requires_grad:
+                        continue
+                    assert p.grad is not None, (
+                        f"None grad on {fam} wr={use_wr} step={step_idx}: {pname}"
+                    )
+                    assert bool(torch.all(torch.isfinite(p.grad))), f"NaN grad: {pname}"
+                    if step_idx == 2:
+                        assert float(p.grad.abs().max().item()) > 0.0, (
+                            f"Dead zero grad at step 2 on {fam} wr={use_wr}: {pname}"
+                        )
+                opt.step()
+
+
+def test_w2c_wave4e_window2_continuous_expanding_protocol_mode() -> None:
+    """W2-C: Wave4EConfig & validators support protocol_mode='continuous_expanding' safely."""
+    # 1. Default mode_a_reserve_sealed unchanged; unknown protocol_mode fails closed
+    with pytest.raises(w4e.Wave4ETemporalSealError, match="RESERVE_2006_2009_FORBIDDEN"):
+        w4e.validate_mode_a_day_scalar_4e(13500)
+    with pytest.raises(w4e.Wave4ETemporalSealError, match="INVALID_PROTOCOL_MODE"):
+        w4e.Wave4EConfig(protocol_mode="invalid_mode", verify_pins=False)
+
+    # 2. continuous_expanding spans 1926 -> 2006..2009 -> 2015..2017 -> 2020
+    cont = np.array([-16071, 0, 13148, 13149, 13800, 14609, 14610, 17531, 18627], dtype=np.int64)
+    out_d = w4e.validate_mode_a_days_1d_4e(cont, "cont", protocol_mode="continuous_expanding")
+    assert np.array_equal(out_d, cont)
+
+    # Still blocks < -16071, EVAL 18628, Mode B 19723!
+    for bad_d in (-16072, 18628, 19723):
+        with pytest.raises(w4e.Wave4ETemporalSealError):
+            w4e.validate_mode_a_day_scalar_4e(bad_d, protocol_mode="continuous_expanding")
+
+    # 3. Rollout & loss gates under continuous_expanding vs mode_a_reserve_sealed
+    cfg_sealed = w4e.Wave4EConfig(
+        family="F1", domain="US", state_dim=8, action_dim=4, hidden_dim=16, verify_pins=False
+    )
+    cfg_cont = w4e.Wave4EConfig(
+        family="F1",
+        domain="US",
+        state_dim=8,
+        action_dim=4,
+        hidden_dim=16,
+        verify_pins=False,
+        protocol_mode="continuous_expanding",
+    )
+    ro_sealed = w4e.ImaginedImpactRollout4E(cfg_sealed)
+    ro_cont = w4e.ImaginedImpactRollout4E(cfg_cont)
+
+    z = torch.randn(2, 8, dtype=torch.float32)
+    sig = torch.full((2, 4), 0.02, dtype=torch.float32)
+    phi = torch.full((2, 4), 0.01, dtype=torch.float32)
+    af = torch.zeros((2, 4), dtype=torch.float32)
+
+    # Default sealed forbids Reserve-spanning rollout (13148 -> 14610)
+    with pytest.raises(w4e.Wave4ETemporalSealError, match="RESERVE_SPANNING_ROLLOUT_FORBIDDEN"):
+        ro_sealed.rollout(z, af, sigma_vec=sig, participation_phi=phi, cur_day=14610, mat_day=13148)
+
+    # continuous_expanding allows 13148 -> 14610 and Reserve cur_day=13500 (mat_day=13498)
+    ro = ro_cont.rollout(z, af, sigma_vec=sig, participation_phi=phi, cur_day=14610, mat_day=13148)
+    assert all(bool(torch.isfinite(v).all()) for v in ro.values() if isinstance(v, torch.Tensor))
+    ro2 = ro_cont.rollout(z, af, sigma_vec=sig, participation_phi=phi, cur_day=13500, mat_day=13498)
+    assert all(bool(torch.isfinite(v).all()) for v in ro2.values() if isinstance(v, torch.Tensor))
+
+    # Still blocks inverted maturity (mat >= cur) and EVAL 18628!
+    with pytest.raises(w4e.Wave4ETemporalSealError, match="CAUSAL_MATURITY_VIOLATION"):
+        ro_cont.rollout(z, af, sigma_vec=sig, participation_phi=phi, cur_day=13500, mat_day=13500)
+    with pytest.raises(w4e.Wave4ETemporalSealError, match="SEALED_EVAL_OR_CAP_FORBIDDEN"):
+        ro_cont.rollout(z, af, sigma_vec=sig, participation_phi=phi, cur_day=18628, mat_day=18626)

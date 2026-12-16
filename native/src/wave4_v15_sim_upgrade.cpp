@@ -13,6 +13,9 @@
 namespace mars_titan::v15::wave4 {
 namespace {
 
+constexpr int64_t W4_MIN_VALID_SESSION_ID = -16071LL;  // 1926-01-01 inclusive (DS1 floor)
+constexpr int64_t W4_SSR_UNSET_SESSION_ID = std::numeric_limits<int64_t>::min();
+
 // ---------------------------------------------------------------------------
 // Checked Multi-Precision Helpers (UInt256 / SInt256 / UInt512)
 // ---------------------------------------------------------------------------
@@ -1523,7 +1526,7 @@ int32_t v15_step_world_v3_wave4(const mars_titan::v15::V15StepConfigV3 *cfg,
                     next_assets_ex[i].base = next_assets[i];
                     next_assets_ex[i].last_market_mark_px_i64 =
                         next_assets[i].last_valid_mark_px_i64;
-                    next_assets_ex[i].ssr_until_session_id = -1LL;
+                    next_assets_ex[i].ssr_until_session_id = W4_SSR_UNSET_SESSION_ID;
                 }
             }
         }
@@ -1538,6 +1541,8 @@ int32_t v15_step_world_v3_wave4(const mars_titan::v15::V15StepConfigV3 *cfg,
     const uint32_t n_assets = cfg->n_assets;
     if (n_assets == 0U || is_ts_sentinel_i64(cfg->decision_ts_ns) ||
         is_ts_sentinel_i64(cfg->open_ts_ns) || is_ts_sentinel_i64(cfg->close_ts_ns) ||
+        (prev_account->has_committed_avail_ts != 0U &&
+         is_ts_sentinel_i64(prev_account->last_committed_avail_ts_ns)) ||
         cfg->open_ts_ns < cfg->decision_ts_ns || cfg->close_ts_ns < cfg->open_ts_ns ||
         cfg->ow_impact_mode > V15_OW_IMPACT_GATHERAL_Q64_OW2 ||
         prev_account->cfg_ow_impact_mode > V15_OW_IMPACT_GATHERAL_Q64_OW2 ||
@@ -1574,7 +1579,7 @@ int32_t v15_step_world_v3_wave4(const mars_titan::v15::V15StepConfigV3 *cfg,
         if (bars_ex != nullptr &&
             (bars_ex[i].half_spread_ppb < 0LL || bars_ex[i].half_spread_ppb >= PRICE_TICK_SCALE ||
              bars_ex[i].temp_impact_r_ppb < 0LL || bars_ex[i].recall_qty_micro < 0LL ||
-             bars_ex[i].session_id < 0LL ||
+             bars_ex[i].session_id < W4_MIN_VALID_SESSION_ID ||
              bars_ex[i].delist_shumway_tier > W4_SHUMWAY_MINUS_100)) {
             return V15_SIM_INVALID_ARGUMENT;
         }
@@ -1585,9 +1590,10 @@ int32_t v15_step_world_v3_wave4(const mars_titan::v15::V15StepConfigV3 *cfg,
         }
     }
 
-    // Lock 1 Step-0 & mid-episode OW mode provenance guard!
+    // Lock 1 Step-0 & mid-episode OW mode provenance + strict clock advancement guard!
     if (prev_account->has_committed_avail_ts != 0U) {
         if (cfg->decision_ts_ns < prev_account->last_committed_avail_ts_ns ||
+            cfg->close_ts_ns <= prev_account->last_committed_avail_ts_ns ||
             cfg->ow_impact_mode != prev_account->cfg_ow_impact_mode) {
             return V15_SIM_INVALID_ARGUMENT;
         }
@@ -1632,7 +1638,7 @@ int32_t v15_step_world_v3_wave4(const mars_titan::v15::V15StepConfigV3 *cfg,
         int64_t last_market_mark_px_i64{0LL};
         int64_t v_used_session_micro{0LL};
         int64_t recall_pending_micro{0LL};
-        int64_t ssr_until_session_id{-1LL};
+        int64_t ssr_until_session_id{W4_SSR_UNSET_SESSION_ID};
     };
     std::vector<V15AssetStateV3> work_assets(prev_assets, prev_assets + n_assets);
     std::vector<AssetExCompact> work_assets_ex(n_assets);
@@ -1641,12 +1647,17 @@ int32_t v15_step_world_v3_wave4(const mars_titan::v15::V15StepConfigV3 *cfg,
             work_assets_ex[i].last_market_mark_px_i64 = prev_assets_ex[i].last_market_mark_px_i64;
             work_assets_ex[i].v_used_session_micro = prev_assets_ex[i].v_used_session_micro;
             work_assets_ex[i].recall_pending_micro = prev_assets_ex[i].recall_pending_micro;
-            work_assets_ex[i].ssr_until_session_id = prev_assets_ex[i].ssr_until_session_id;
+            int64_t init_ssr_until = prev_assets_ex[i].ssr_until_session_id;
+            if (prev_account->has_committed_avail_ts == 0U && work_assets[i].ssr_countdown == 0U &&
+                (init_ssr_until == 0LL || init_ssr_until == -1LL)) {
+                init_ssr_until = W4_SSR_UNSET_SESSION_ID;
+            }
+            work_assets_ex[i].ssr_until_session_id = init_ssr_until;
         } else {
             work_assets_ex[i].last_market_mark_px_i64 = work_assets[i].last_valid_mark_px_i64;
             work_assets_ex[i].v_used_session_micro = 0LL;
             work_assets_ex[i].recall_pending_micro = 0LL;
-            work_assets_ex[i].ssr_until_session_id = -1LL;
+            work_assets_ex[i].ssr_until_session_id = W4_SSR_UNSET_SESSION_ID;
         }
     }
     std::vector<V15FlatBookL2> work_books;
@@ -2079,7 +2090,8 @@ int32_t v15_step_world_v3_wave4(const mars_titan::v15::V15StepConfigV3 *cfg,
                     const bool ssr_on =
                         ((bits & TRAD_BIT_SSR_ACTIVE) != 0U) || (a.ssr_countdown > 0U) ||
                         open_ssr ||
-                        (bars_ex != nullptr && ax.ssr_until_session_id > 0LL && sess_id > 0LL &&
+                        (bars_ex != nullptr &&
+                         ax.ssr_until_session_id != W4_SSR_UNSET_SESSION_ID &&
                          ax.ssr_until_session_id >= sess_id);
                     if (ssr_on && bar.uptick_flag == 0U && desired < 0LL) {
                         const int64_t max_sell = (a.qty_micro > 0LL) ? a.qty_micro : 0LL;
@@ -3240,7 +3252,7 @@ int32_t v15_step_world_v3_wave4(const mars_titan::v15::V15StepConfigV3 *cfg,
                 const bool trig = bar_ssr_triggered(bar, low_px, has_ex_low || bar_low_px_i64 != nullptr);
                 if (trig) {
                     a.ssr_countdown = 1U;
-                    if (bars_ex != nullptr && bars_ex[idx].session_id > 0LL) {
+                    if (bars_ex != nullptr) {
                         if (!checked_add_i64(bars_ex[idx].session_id, 1LL,
                                              ax.ssr_until_session_id)) {
                             return V15_SIM_ARITH_OVERFLOW;
@@ -3248,6 +3260,11 @@ int32_t v15_step_world_v3_wave4(const mars_titan::v15::V15StepConfigV3 *cfg,
                     }
                 } else if (bar.new_session_day != 0U && a.ssr_countdown > 0U) {
                     a.ssr_countdown = static_cast<uint8_t>(a.ssr_countdown - 1U);
+                    if (a.ssr_countdown == 0U && bars_ex != nullptr &&
+                        (ax.ssr_until_session_id == W4_SSR_UNSET_SESSION_ID ||
+                         ax.ssr_until_session_id < bars_ex[idx].session_id)) {
+                        ax.ssr_until_session_id = bars_ex[idx].session_id;
+                    }
                 }
             }
 
@@ -3754,7 +3771,7 @@ int32_t v15_rollout_v3_wave4_soa(uint32_t n_steps, uint32_t n_assets,
                 cur_ax[i].last_market_mark_px_i64 = cur_a[i].last_valid_mark_px_i64;
                 cur_ax[i].v_used_session_micro = 0LL;
                 cur_ax[i].recall_pending_micro = 0LL;
-                cur_ax[i].ssr_until_session_id = -1LL;
+                cur_ax[i].ssr_until_session_id = W4_SSR_UNSET_SESSION_ID;
             }
         }
     }

@@ -152,6 +152,7 @@ def resolve_default_wave4_lib_path() -> Path:
 DEFAULT_WAVE4_LIB_PATH: Path = resolve_default_wave4_lib_path()
 
 _TS_SENTINEL_I64: int = I64_MIN
+_W4_SSR_UNSET_SESSION_ID: int = I64_MIN
 _D_Q30: int = 1 << 30
 _SCALE_1E18: int = 1_000_000_000 * 1_000_000_000
 # Largest IEEE-754 float64 strictly representable inside signed int64 without cast overflow.
@@ -2004,6 +2005,10 @@ def step_world_v3_wave4_py(
         or int(cfg.decision_ts_ns) in (I64_MIN, I64_MIN + 1)
         or int(cfg.open_ts_ns) in (I64_MIN, I64_MIN + 1)
         or int(cfg.close_ts_ns) in (I64_MIN, I64_MIN + 1)
+        or (
+            int(prev_account.has_committed_avail_ts) != 0
+            and int(prev_account.last_committed_avail_ts_ns) in (I64_MIN, I64_MIN + 1)
+        )
         or int(cfg.open_ts_ns) < int(cfg.decision_ts_ns)
         or int(cfg.close_ts_ns) < int(cfg.open_ts_ns)
         or int(cfg.ow_impact_mode) > V15_OW_IMPACT_GATHERAL_Q64_OW2
@@ -2058,7 +2063,7 @@ def step_world_v3_wave4_py(
             or int(bars_ex[i].half_spread_ppb) >= PRICE_TICK_SCALE
             or int(bars_ex[i].temp_impact_r_ppb) < 0
             or int(bars_ex[i].recall_qty_micro) < 0
-            or int(bars_ex[i].session_id) < 0
+            or int(bars_ex[i].session_id) < MIN_VALID_EPOCH_DAY
             or int(bars_ex[i].delist_shumway_tier) > W4_SHUMWAY_MINUS_100
         ):
             return _fail(V15_SIM_INVALID_ARGUMENT)
@@ -2068,11 +2073,13 @@ def step_world_v3_wave4_py(
         ):
             return _fail(V15_SIM_INVALID_ARGUMENT)
 
-    # Step-0 & mid-episode OW mode provenance guard
+    # Step-0 & mid-episode OW mode provenance + strict clock advancement guard
     if int(prev_account.has_committed_avail_ts) != 0:
-        if int(cfg.decision_ts_ns) < int(prev_account.last_committed_avail_ts_ns) or int(
-            cfg.ow_impact_mode
-        ) != int(prev_account.cfg_ow_impact_mode):
+        if (
+            int(cfg.decision_ts_ns) < int(prev_account.last_committed_avail_ts_ns)
+            or int(cfg.close_ts_ns) <= int(prev_account.last_committed_avail_ts_ns)
+            or int(cfg.ow_impact_mode) != int(prev_account.cfg_ow_impact_mode)
+        ):
             return _fail(V15_SIM_INVALID_ARGUMENT)
     else:
         if int(prev_account.cfg_ow_impact_mode) != 0 and int(cfg.ow_impact_mode) != int(
@@ -2118,13 +2125,20 @@ def step_world_v3_wave4_py(
         if prev_assets_ex is not None:
             ax = clone_ctype_struct(prev_assets_ex[i])
             ax.base = clone_ctype_struct(work_assets[i])
+            init_ssr_until = int(ax.ssr_until_session_id)
+            if (
+                int(prev_account.has_committed_avail_ts) == 0
+                and int(work_assets[i].ssr_countdown) == 0
+                and init_ssr_until in (0, -1)
+            ):
+                ax.ssr_until_session_id = _W4_SSR_UNSET_SESSION_ID
         else:
             ax = CTypesAssetStateV3Ex()
             ax.base = clone_ctype_struct(work_assets[i])
             ax.last_market_mark_px_i64 = int(work_assets[i].last_valid_mark_px_i64)
             ax.v_used_session_micro = 0
             ax.recall_pending_micro = 0
-            ax.ssr_until_session_id = -1
+            ax.ssr_until_session_id = _W4_SSR_UNSET_SESSION_ID
         work_assets_ex.append(ax)
 
     work_books: list[FlatBookL2Py] | None = (
@@ -2492,8 +2506,7 @@ def step_world_v3_wave4_py(
                         or open_ssr
                         or (
                             bars_ex is not None
-                            and int(ax.ssr_until_session_id) > 0
-                            and sess_id > 0
+                            and int(ax.ssr_until_session_id) != _W4_SSR_UNSET_SESSION_ID
                             and int(ax.ssr_until_session_id) >= sess_id
                         )
                     )
@@ -3365,13 +3378,22 @@ def step_world_v3_wave4_py(
                 )
                 if _bar_ssr_triggered_py(bar, low_px, has_ex_low or bar_low_px_i64 is not None):
                     a.ssr_countdown = 1
-                    if bars_ex is not None and int(bars_ex[idx].session_id) > 0:
+                    if bars_ex is not None:
                         nxt_ssr_sid = int(bars_ex[idx].session_id) + 1
                         if not _check_i64_range(nxt_ssr_sid):
                             return _fail(V15_SIM_ARITH_OVERFLOW)
                         ax.ssr_until_session_id = nxt_ssr_sid
                 elif int(bar.new_session_day) != 0 and int(a.ssr_countdown) > 0:
                     a.ssr_countdown = int(a.ssr_countdown) - 1
+                    if (
+                        int(a.ssr_countdown) == 0
+                        and bars_ex is not None
+                        and (
+                            int(ax.ssr_until_session_id) == _W4_SSR_UNSET_SESSION_ID
+                            or int(ax.ssr_until_session_id) < int(bars_ex[idx].session_id)
+                        )
+                    ):
+                        ax.ssr_until_session_id = int(bars_ex[idx].session_id)
 
             if int(a.qty_micro) != 0:
                 if cm <= 0:
@@ -3669,7 +3691,7 @@ def rollout_v3_wave4_soa_py(
                 ax = CTypesAssetStateV3Ex()
                 ax.base = clone_ctype_struct(cur_a[i])
                 ax.last_market_mark_px_i64 = int(cur_a[i].last_valid_mark_px_i64)
-                ax.ssr_until_session_id = -1
+                ax.ssr_until_session_id = _W4_SSR_UNSET_SESSION_ID
                 cur_ax.append(ax)
     cur_w4 = clone_ctype_struct(init_w4_ext) if init_w4_ext is not None else CTypesAccountWave4Ext()
 

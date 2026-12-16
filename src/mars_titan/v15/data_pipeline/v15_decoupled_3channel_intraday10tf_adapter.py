@@ -23,14 +23,16 @@ Implements the two adopted Wave-3+ building blocks from Board `#515`/`#516`:
    - **HARD BAN on prebuilt scalers (`scaler_train.json`)**: `T4-AUD-5` / `#516` revealed that
      `US/intraday_10tf_v2/scaler_train.json` fit up to `last_session_day = 18999` (`2022-01-07`).
      Any attempt to open a `scaler*.json` file raises `PrebuiltScalerLeakError` fail-closed.
-   - Enforces Mode-A seal (`max_epoch_day < 19723`), rejects quarantined `intraday_traj_v2`, reads
-     raw unscaled CSR `features.npy` (`float32 [nnz, 10, 16]`) and bitpacked `mask.npy`
-     (`uint8 [nnz, 2]`, `bitorder="little"`) strictly via `mmap_mode="r"` sliced by role:
-       * `train`: `<= 17166` (`2000-01-03..2005-12-31` & `2010-01-01..2016-12-31`, 0 `2006–2009`!)
-       * `cal`:   `17167..17531` (`2017-01-01..2017-12-31`)
+   - Enforces Mode-A seal (`max_epoch_day < 19723`), rejects quarantined `intraday_traj_v2` AND
+     hard-bans Tier-C survivorship-trapped `blocks/{US,CN}/intraday_10tf_v2` (allowing legal
+     `CRYPTO` `6x16=96` or synthetic `10x16=160` blocks), reads raw unscaled CSR `features.npy`
+     (strict FP32/FP64 `[nnz, T_tf, 16]`) and bitpacked `mask.npy` (`bitorder="little"`) strictly
+     via `mmap_mode="r"` sliced by role:
+       * `train`: `<= 17149` (`2000-01-03..2005-12-31` & `2010-01-01..2016-12-14`, 0 `2006–2009`!)
+       * `cal`:   `17150..17531` (`2016-12-15..2017-12-31`)
        * `dev`:   `17532..18627` (`2018-01-01..2020-12-31`)
        * `eval` (`18628..19722`) and `reserve` (`13149..14609`) are HARD-BLOCKED by default!
-   - Routes raw `10x16` features strictly into disjoint Protected Channels A / B / C (with typed
+   - Routes raw `10x16` or CRYPTO `6x16` features into disjoint Protected Channels A/B/C (with typed
      aux hooks for `#483` M4/M5/M3 and `#500` F08+F04_lag1+F05), preserves Astra Turn-04 `uint16`
      missingness states without NaN-stitching, and fits strictly causal FP64 Welford scaling
      (`train_only` or lag-1 `expanding_causal`) with `0-ULP` future-perturbation causality!
@@ -62,8 +64,11 @@ __all__ = [
     "CAL_END_DAY",
     "CAL_START_DAY",
     "CHANNEL_A_SPECS",
+    "CHANNEL_A_SPECS_CRYPTO_6TF",
     "CHANNEL_B_SPECS",
+    "CHANNEL_B_SPECS_CRYPTO_6TF",
     "CHANNEL_C_SPECS",
+    "CHANNEL_C_SPECS_CRYPTO_6TF",
     "CausalWelfordChannelScaler",
     "DEV_END_DAY",
     "DEV_START_DAY",
@@ -82,6 +87,7 @@ __all__ = [
     "RESERVE_START_DAY",
     "RawIntraday10tfModeAExtractor",
     "RoleSliceViolationError",
+    "TIMEFRAMES_6_CRYPTO",
     "TIMEFRAMES_10",
     "TRAIN_END_DAY",
     "assert_never_loads_prebuilt_scaler",
@@ -97,8 +103,8 @@ EPOCH_ORIGIN = datetime.date(1970, 1, 1)
 MODE_B_EPOCH_DAY: int = 19723  # 2024-01-01 UTC (exclusive Mode-A seal)
 RESERVE_START_DAY: int = 13149  # 2006-01-01 UTC
 RESERVE_END_DAY: int = 14609  # 2009-12-31 UTC
-TRAIN_END_DAY: int = 17166  # 2016-12-31 UTC
-CAL_START_DAY: int = 17167  # 2017-01-01 UTC
+TRAIN_END_DAY: int = 17149  # 2016-12-14 UTC (canonical V15 train end; 0 CAL leak!)
+CAL_START_DAY: int = 17150  # 2016-12-15 UTC (canonical V15 CAL start)
 CAL_END_DAY: int = 17531  # 2017-12-31 UTC
 DEV_START_DAY: int = 17532  # 2018-01-01 UTC
 DEV_END_DAY: int = 18627  # 2020-12-31 UTC
@@ -147,7 +153,17 @@ FEATURES_16: tuple[str, ...] = (
     "cross_scale_coherence",
 )
 
+TIMEFRAMES_6_CRYPTO: tuple[str, ...] = (
+    "1h",
+    "4h",
+    "1d",
+    "1w",
+    "1mo",
+    "1y",
+)
+
 _TF_TO_IDX: dict[str, int] = {name: i for i, name in enumerate(TIMEFRAMES_10)}
+_TF6_TO_IDX: dict[str, int] = {name: i for i, name in enumerate(TIMEFRAMES_6_CRYPTO)}
 _FEAT_TO_IDX: dict[str, int] = {name: i for i, name in enumerate(FEATURES_16)}
 
 
@@ -192,14 +208,54 @@ CHANNEL_C_SPECS: tuple[tuple[str, str], ...] = (
     ("1m", "bar_completeness_entropy"),
 )
 
+# Canonical 6-timeframe CRYPTO routing specs (`blocks/CRYPTO/intraday_10tf_v2`: 6x16=96 features)
+# Preserves exact (9, 7, 3) protected channel widths and strict disjointness!
+CHANNEL_A_SPECS_CRYPTO_6TF: tuple[tuple[str, str], ...] = (
+    ("1h", "vwap_close_imbalance"),
+    ("1h", "vpin_orderflow_toxicity"),
+    ("1h", "log_return"),
+    ("4h", "log_return"),
+    ("1d", "log_return"),
+    ("1w", "log_return"),
+    ("1mo", "log_return"),
+    ("1h", "lo_mackinlay_vr_hurst"),
+    ("1h", "cross_scale_coherence"),
+)
+
+CHANNEL_B_SPECS_CRYPTO_6TF: tuple[tuple[str, str], ...] = (
+    ("1h", "realized_vol"),
+    ("4h", "realized_vol"),
+    ("4h", "signed_jump_bipower_ratio"),
+    ("1h", "bipower_continuous_vol"),
+    ("4h", "bipower_continuous_vol"),
+    ("1h", "downside_semivar_pressure"),
+    ("1h", "trailing_drawdown_pressure"),
+)
+
+CHANNEL_C_SPECS_CRYPTO_6TF: tuple[tuple[str, str], ...] = (
+    ("1h", "corwin_schultz_roll_spread"),
+    ("1h", "amihud_illiquidity"),
+    ("1h", "bar_completeness_entropy"),
+)
+
 
 def _validate_channel_disjointness() -> None:
-    sa, sb, sc = set(CHANNEL_A_SPECS), set(CHANNEL_B_SPECS), set(CHANNEL_C_SPECS)
-    if (sa & sb) or (sa & sc) or (sb & sc):
-        raise RuntimeError("Protected 3-channel routing specs overlap!")
-    for tf, fn in CHANNEL_A_SPECS + CHANNEL_B_SPECS + CHANNEL_C_SPECS:
-        if tf not in _TF_TO_IDX or fn not in _FEAT_TO_IDX:
-            raise RuntimeError(f"Unknown (timeframe, feature) spec: {(tf, fn)!r}")
+    for label, specs_a, specs_b, specs_c, tf_map in (
+        ("10TF", CHANNEL_A_SPECS, CHANNEL_B_SPECS, CHANNEL_C_SPECS, _TF_TO_IDX),
+        (
+            "6TF_CRYPTO",
+            CHANNEL_A_SPECS_CRYPTO_6TF,
+            CHANNEL_B_SPECS_CRYPTO_6TF,
+            CHANNEL_C_SPECS_CRYPTO_6TF,
+            _TF6_TO_IDX,
+        ),
+    ):
+        sa, sb, sc = set(specs_a), set(specs_b), set(specs_c)
+        if (sa & sb) or (sa & sc) or (sb & sc):
+            raise RuntimeError(f"Protected 3-channel routing specs overlap ({label})!")
+        for tf, fn in specs_a + specs_b + specs_c:
+            if tf not in tf_map or fn not in _FEAT_TO_IDX:
+                raise RuntimeError(f"Invalid channel spec ({tf!r}, {fn!r}) for {label}")
 
 
 _validate_channel_disjointness()
@@ -739,6 +795,19 @@ class DecoupledThreeChannelHead(nn.Module):
         parent_quantiles: Tensor | None = None,
     ) -> DecoupledThreeChannelOutput:
         """Execute 3-channel forward pass (or `0-ULP` OFF passthrough when `enabled=False`)."""
+        # Strict IEEE FP32/FP64 gate (#1934) on ALL tensor inputs BEFORE enabled=False passthrough!
+        _assert_fp32_or_fp64(x_a, "x_a")
+        _assert_fp32_or_fp64(x_b, "x_b")
+        if x_c is not None:
+            _assert_fp32_or_fp64(x_c, "x_c")
+        if parent_mu is not None:
+            _assert_fp32_or_fp64(parent_mu, "parent_mu")
+        if parent_sigma is not None:
+            _assert_fp32_or_fp64(parent_sigma, "parent_sigma")
+        if parent_quantiles is not None:
+            _assert_fp32_or_fp64(parent_quantiles, "parent_quantiles")
+        if valid_mask is not None and valid_mask.dtype in (torch.float16, torch.bfloat16):
+            raise TypeError(f"valid_mask must not use half/bf16 dtype; got {valid_mask.dtype}")
         if not self.config.enabled:
             if parent_mu is None or parent_sigma is None or parent_quantiles is None:
                 raise RuntimeError(
@@ -914,6 +983,43 @@ class DecoupledThreeChannelHead(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+def _validate_strict_fp32_fp64_array(arr: Any, name: str) -> np.ndarray:
+    """Fail closed on numpy MaskedArray and non-FP32/FP64 arrays/tensors (e.g. FP16/BF16)."""
+    if isinstance(arr, np.ma.MaskedArray):
+        raise TypeError(
+            f"MaskedArray forbidden for {name}: pass plain FP32/FP64 array + explicit mask"
+        )
+    if isinstance(arr, torch.Tensor):
+        if arr.dtype not in (torch.float32, torch.float64):
+            raise TypeError(
+                f"Strict FP32/FP64 policy violation for {name}: got torch dtype {arr.dtype}"
+            )
+        return arr.detach().cpu().numpy()
+    if isinstance(arr, np.ndarray):
+        if arr.dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
+            raise TypeError(
+                f"Strict FP32/FP64 policy violation for {name}: got numpy dtype {arr.dtype}"
+            )
+        return arr
+    arr_np = np.asarray(arr)
+    if arr_np.dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
+        raise TypeError(f"Strict FP32/FP64 policy violation for {name}: got dtype {arr_np.dtype}")
+    return arr_np
+
+
+def _validate_mask_array(mask: Any, name: str) -> np.ndarray:
+    """Fail closed on MaskedArray or half/bf16 tensor passed as boolean mask."""
+    if isinstance(mask, np.ma.MaskedArray):
+        raise TypeError(f"MaskedArray forbidden for {name}: pass plain boolean mask array")
+    if isinstance(mask, torch.Tensor):
+        if mask.dtype in (torch.float16, torch.bfloat16):
+            raise TypeError(f"Forbidden half/bf16 torch dtype {mask.dtype} for {name}")
+        return mask.detach().cpu().numpy()
+    if isinstance(mask, np.ndarray) and mask.dtype == np.dtype(np.float16):
+        raise TypeError(f"Forbidden float16 numpy dtype for {name}")
+    return np.asarray(mask)
+
+
 class CausalWelfordChannelScaler:
     """Strictly causal FP64 parallel Chan-Welford feature scaler (`0-ULP` future causality).
 
@@ -977,8 +1083,10 @@ class CausalWelfordChannelScaler:
                     f"SCALER_CAUSALITY_VIOLATION: epoch_day={epoch_day} > "
                     f"max_allowed_epoch_day={max_allowed_epoch_day}"
                 )
-        x64 = np.asarray(x, dtype=np.float64)
-        vm = np.asarray(valid_mask, dtype=bool) & np.isfinite(x64)
+        x_checked = _validate_strict_fp32_fp64_array(x, "x")
+        vm_checked = _validate_mask_array(valid_mask, "valid_mask")
+        x64 = np.asarray(x_checked, dtype=np.float64)
+        vm = np.asarray(vm_checked, dtype=bool) & np.isfinite(x64)
         if x64.ndim != 2 or x64.shape[1] != self.n_features or vm.shape != x64.shape:
             raise ValueError(
                 f"Expected x, valid_mask shape [N, {self.n_features}]; got {x64.shape}, {vm.shape}"
@@ -1034,8 +1142,12 @@ class CausalWelfordChannelScaler:
 
         Features with `count < min_count` stay `+0.0` with `MissingnessState.WARMUP`.
         """
-        x64 = np.asarray(x, dtype=np.float64)
-        vm = np.asarray(valid_mask, dtype=bool) & np.isfinite(x64)
+        x_checked = _validate_strict_fp32_fp64_array(x, "x")
+        vm_checked = _validate_mask_array(valid_mask, "valid_mask")
+        if isinstance(state_codes, np.ma.MaskedArray):
+            raise TypeError("MaskedArray forbidden for state_codes")
+        x64 = np.asarray(x_checked, dtype=np.float64)
+        vm = np.asarray(vm_checked, dtype=bool) & np.isfinite(x64)
         if x64.ndim != 2 or x64.shape[1] != self.n_features or vm.shape != x64.shape:
             raise ValueError(
                 f"Expected x, valid_mask shape [N, {self.n_features}]; got {x64.shape}, {vm.shape}"
@@ -1095,7 +1207,9 @@ class RawIntraday10tfModeAExtractor:
       - NEVER opens or touches `scaler_train.json` (`assert_never_loads_prebuilt_scaler`).
       - Rejects quarantined `intraday_traj_v2` paths fail-closed.
       - Enforces strict Mode-A seal (`max(session_epochs) < 19723`) before touching `features.npy`.
-      - Slices strictly by role (`train <= 17166` excl. `2006–2009`, `cal 17167..17531`,
+      - Hard-bans Tier-C survivorship-trapped `blocks/{US,CN}/intraday_10tf_v2` (allowing legal
+        `CRYPTO` `6x16=96` or synthetic `10x16=160` blocks).
+      - Slices strictly by role (`train <= 17149` excl. `2006–2009`, `cal 17150..17531`,
         `dev 17532..18627`) — ZERO touch of `2006–2009` Reserve or `2021–2023` EVAL rows!
       - Unpacks bitpacked `uint8 [nnz, 2]` masks with `bitorder="little"` and maps raw
         `[nnz, 10, 16]` CSR features strictly into disjoint Channels A, B, and C.
@@ -1117,10 +1231,22 @@ class RawIntraday10tfModeAExtractor:
         allow_eval_2021_2023: bool = False,
     ) -> None:
         self.block_dir = Path(block_dir)
-        if "intraday_traj_v2" in str(self.block_dir).lower():
-            raise QuarantinedArchiveError(
-                f"FORBIDDEN_QUARANTINED_ARCHIVE: refusing to open {self.block_dir}"
-            )
+        # Hard-ban globally quarantined intraday_traj* AND Tier-C survivorship-trapped
+        # blocks/{US,CN}/intraday_10tf_v2 across BOTH raw AND symlink-resolved paths (`[R3-P1-1]`)!
+        for cand_path in (self.block_dir, self.block_dir.resolve()):
+            if "intraday_traj" in str(cand_path).lower():
+                raise QuarantinedArchiveError(
+                    f"FORBIDDEN_QUARANTINED_ARCHIVE: refusing to open {self.block_dir}"
+                )
+            parts_up = [part.upper() for part in cand_path.parts]
+            for idx, seg in enumerate(parts_up):
+                if seg == "INTRADAY_10TF_V2" and idx > 0 and parts_up[idx - 1] in ("US", "CN"):
+                    raise QuarantinedArchiveError(
+                        f"TIER_C_SURVIVORSHIP_TRAP_FORBIDDEN: refusing Tier-C "
+                        f"{parts_up[idx - 1]}/intraday_10tf_v2 at {self.block_dir} "
+                        "(only CRYPTO intraday_10tf_v2 is legal; US/CN 10TF blocks have "
+                        "survivorship bias)."
+                    )
         if not self.block_dir.is_dir():
             raise FileNotFoundError(f"Block directory not found: {self.block_dir}")
 
@@ -1129,14 +1255,78 @@ class RawIntraday10tfModeAExtractor:
         self.cal_end_day = int(cal_end_day)
         self.dev_start_day = int(dev_start_day)
         self.dev_end_day = int(dev_end_day)
+        if not isinstance(exclude_reserve_2006_2009, bool):
+            raise TypeError(
+                "exclude_reserve_2006_2009 must be bool; "
+                f"got {type(exclude_reserve_2006_2009).__name__}"
+            )
+        if not isinstance(allow_eval_2021_2023, bool):
+            raise TypeError(
+                f"allow_eval_2021_2023 must be bool; got {type(allow_eval_2021_2023).__name__}"
+            )
         self.reserve_start_day = int(reserve_start_day)
         self.reserve_end_day = int(reserve_end_day)
-        self.exclude_reserve_2006_2009 = bool(exclude_reserve_2006_2009)
-        self.allow_eval_2021_2023 = bool(allow_eval_2021_2023)
+        self.exclude_reserve_2006_2009 = exclude_reserve_2006_2009
+        self.allow_eval_2021_2023 = allow_eval_2021_2023
+
+        if not self.exclude_reserve_2006_2009:
+            raise RoleSliceViolationError(
+                "RESERVE_2006_2009_FORBIDDEN: exclude_reserve_2006_2009=False is forbidden; "
+                f"sealed Confirmation Reserve [{RESERVE_START_DAY}..{RESERVE_END_DAY}] cannot "
+                "be unlocked."
+            )
+        if self.reserve_start_day > RESERVE_START_DAY or self.reserve_end_day < RESERVE_END_DAY:
+            raise RoleSliceViolationError(
+                f"RESERVE_2006_2009_FORBIDDEN: reserve window [{self.reserve_start_day}.."
+                f"{self.reserve_end_day}] cannot shrink canonical sealed Reserve "
+                f"[{RESERVE_START_DAY}..{RESERVE_END_DAY}]."
+            )
 
         if self.dev_end_day >= MODE_B_EPOCH_DAY:
             raise ModeASealViolationError(
                 f"dev_end_day={self.dev_end_day} >= MODE_B_EPOCH_DAY ({MODE_B_EPOCH_DAY})"
+            )
+        if not self.allow_eval_2021_2023 and (
+            self.dev_end_day > DEV_END_DAY
+            or self.cal_end_day > DEV_END_DAY
+            or self.train_end_day > DEV_END_DAY
+        ):
+            raise RoleSliceViolationError(
+                f"EVAL_2021_2023_FORBIDDEN: dev_end_day={self.dev_end_day}, "
+                f"cal_end_day={self.cal_end_day}, train_end_day={self.train_end_day} "
+                f"exceed DEV_END_DAY ({DEV_END_DAY}) with allow_eval_2021_2023=False."
+            )
+        if not (
+            self.train_end_day
+            < self.cal_start_day
+            <= self.cal_end_day
+            < self.dev_start_day
+            <= self.dev_end_day
+        ):
+            raise RoleSliceViolationError(
+                "Invalid role day boundaries: require "
+                "train_end_day < cal_start_day <= cal_end_day < dev_start_day <= dev_end_day; "
+                f"got train_end={self.train_end_day}, "
+                f"cal={self.cal_start_day}..{self.cal_end_day}, "
+                f"dev={self.dev_start_day}..{self.dev_end_day}"
+            )
+
+        eff_res_lo = min(RESERVE_START_DAY, self.reserve_start_day)
+        eff_res_hi = max(RESERVE_END_DAY, self.reserve_end_day)
+        if eff_res_lo <= self.train_end_day <= eff_res_hi:
+            raise RoleSliceViolationError(
+                f"RESERVE_2006_2009_FORBIDDEN: train_end_day={self.train_end_day} lies inside "
+                f"sealed Reserve [{eff_res_lo}..{eff_res_hi}]."
+            )
+        if self.cal_start_day <= eff_res_hi and self.cal_end_day >= eff_res_lo:
+            raise RoleSliceViolationError(
+                f"RESERVE_2006_2009_FORBIDDEN: cal range [{self.cal_start_day}.."
+                f"{self.cal_end_day}] overlaps sealed Reserve [{eff_res_lo}..{eff_res_hi}]."
+            )
+        if self.dev_start_day <= eff_res_hi and self.dev_end_day >= eff_res_lo:
+            raise RoleSliceViolationError(
+                f"RESERVE_2006_2009_FORBIDDEN: dev range [{self.dev_start_day}.."
+                f"{self.dev_end_day}] overlaps sealed Reserve [{eff_res_lo}..{eff_res_hi}]."
             )
 
         manifest_p = self._guarded_path("manifest.json")
@@ -1146,23 +1336,41 @@ class RawIntraday10tfModeAExtractor:
         )
         self.market = str(self.manifest.get("market", "UNKNOWN"))
         self.bitpack_mask = bool(self.manifest.get("bitpack_mask", True))
-        self.mask_width = int(self.manifest.get("mask_shape", [10])[0])
 
-        # Verify manifest feature names match canonical 10x16 layout
+        # Support BOTH canonical 10x16=160 and CRYPTO 6x16=96 manifest layouts cleanly
         feat_names = list(self.manifest.get("feature_names", []))
-        if len(feat_names) != len(TIMEFRAMES_10) * len(FEATURES_16):
+        n_feats_per_tf = len(FEATURES_16)
+        if len(feat_names) == len(TIMEFRAMES_10) * n_feats_per_tf:
+            active_tfs = TIMEFRAMES_10
+            tf_to_idx = _TF_TO_IDX
+            specs_a, specs_b, specs_c = CHANNEL_A_SPECS, CHANNEL_B_SPECS, CHANNEL_C_SPECS
+        elif len(feat_names) == len(TIMEFRAMES_6_CRYPTO) * n_feats_per_tf:
+            active_tfs = TIMEFRAMES_6_CRYPTO
+            tf_to_idx = _TF6_TO_IDX
+            specs_a = CHANNEL_A_SPECS_CRYPTO_6TF
+            specs_b = CHANNEL_B_SPECS_CRYPTO_6TF
+            specs_c = CHANNEL_C_SPECS_CRYPTO_6TF
+        else:
             raise ValueError(
-                f"Expected {len(TIMEFRAMES_10) * len(FEATURES_16)} feature_names in manifest; "
-                f"got {len(feat_names)}"
+                f"Expected {len(TIMEFRAMES_10) * n_feats_per_tf} (10x16) or "
+                f"{len(TIMEFRAMES_6_CRYPTO) * n_feats_per_tf} (6x16 CRYPTO) feature_names "
+                f"in manifest; got {len(feat_names)}"
             )
-        for tf_i, tf in enumerate(TIMEFRAMES_10):
+        for tf_i, tf in enumerate(active_tfs):
             for f_i, fn in enumerate(FEATURES_16):
                 expected = f"{tf}:{fn}"
-                actual = feat_names[tf_i * len(FEATURES_16) + f_i]
+                actual = feat_names[tf_i * n_feats_per_tf + f_i]
                 if actual != expected:
                     raise ValueError(
                         f"Manifest schema mismatch at ({tf_i},{f_i}): {actual!r} != {expected!r}"
                     )
+        self.active_timeframes: tuple[str, ...] = active_tfs
+        self.n_timeframes: int = len(active_tfs)
+        self.mask_width = int(self.manifest.get("mask_shape", [self.n_timeframes])[0])
+        if self.mask_width != self.n_timeframes:
+            raise ValueError(
+                f"Manifest mask_shape width {self.mask_width} != n_timeframes {self.n_timeframes}"
+            )
 
         # Open session_epochs & indptr via memmap and enforce Mode-A seal FIRST!
         se_p = self._guarded_path("session_epochs.npy")
@@ -1192,16 +1400,33 @@ class RawIntraday10tfModeAExtractor:
 
         nnz = int(self._asset_ids.shape[0])
         if int(self._indptr[0]) != 0 or int(self._indptr[-1]) != nnz:
-            raise ValueError(f"Invalid CSR indptr bounds for nnz={nnz}")
-        if self._features.shape != (nnz, len(TIMEFRAMES_10), len(FEATURES_16)):
-            raise ValueError(f"Unexpected features.npy shape: {self._features.shape}")
+            raise ValueError("indptr endpoints do not match asset_ids nnz")
+        if self._features.dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
+            raise TypeError(
+                f"Strict FP32/FP64 policy violation in {self.block_dir / 'features.npy'}: "
+                f"got dtype={self._features.dtype}; FP16/BF16/non-IEEE32-64 forbidden!"
+            )
+        if tuple(self._features.shape) != (nnz, self.n_timeframes, len(FEATURES_16)):
+            raise ValueError(
+                f"Unexpected features.npy shape: {self._features.shape}; "
+                f"expected {(nnz, self.n_timeframes, len(FEATURES_16))}"
+            )
+        if int(self._mask.shape[0]) != nnz:
+            raise ValueError(f"mask.npy leading dim {self._mask.shape[0]} != nnz {nnz}")
+        if self.bitpack_mask and (
+            self._mask.ndim != 2 or int(self._mask.shape[1]) * 8 < self.mask_width
+        ):
+            raise ValueError(
+                f"Unexpected bitpacked mask.npy shape {self._mask.shape} "
+                f"for mask_width={self.mask_width}"
+            )
 
-        self._a_idx = [(_TF_TO_IDX[tf], _FEAT_TO_IDX[fn]) for tf, fn in CHANNEL_A_SPECS]
-        self._b_idx = [(_TF_TO_IDX[tf], _FEAT_TO_IDX[fn]) for tf, fn in CHANNEL_B_SPECS]
-        self._c_idx = [(_TF_TO_IDX[tf], _FEAT_TO_IDX[fn]) for tf, fn in CHANNEL_C_SPECS]
-        self._a_names = tuple(f"{tf}:{fn}" for tf, fn in CHANNEL_A_SPECS)
-        self._b_names = tuple(f"{tf}:{fn}" for tf, fn in CHANNEL_B_SPECS)
-        self._c_names = tuple(f"{tf}:{fn}" for tf, fn in CHANNEL_C_SPECS)
+        self._a_idx = [(tf_to_idx[tf], _FEAT_TO_IDX[fn]) for tf, fn in specs_a]
+        self._b_idx = [(tf_to_idx[tf], _FEAT_TO_IDX[fn]) for tf, fn in specs_b]
+        self._c_idx = [(tf_to_idx[tf], _FEAT_TO_IDX[fn]) for tf, fn in specs_c]
+        self._a_names = tuple(f"{tf}:{fn}" for tf, fn in specs_a)
+        self._b_names = tuple(f"{tf}:{fn}" for tf, fn in specs_b)
+        self._c_names = tuple(f"{tf}:{fn}" for tf, fn in specs_c)
 
     def _guarded_path(self, filename: str) -> Path:
         p = assert_never_loads_prebuilt_scaler(self.block_dir / filename)
@@ -1214,11 +1439,11 @@ class RawIntraday10tfModeAExtractor:
     ) -> np.ndarray:
         """Return role-filtered session indices (blocking `eval` & `reserve` by default)."""
         ep = np.asarray(self._session_epochs, dtype=np.int64)
-        in_reserve = (ep >= self.reserve_start_day) & (ep <= self.reserve_end_day)
+        in_reserve = ((ep >= RESERVE_START_DAY) & (ep <= RESERVE_END_DAY)) | (
+            (ep >= self.reserve_start_day) & (ep <= self.reserve_end_day)
+        )
         if role == "train":
             sel = ep <= self.train_end_day
-            if self.exclude_reserve_2006_2009:
-                sel = sel & (~in_reserve)
         elif role == "cal":
             sel = (ep >= self.cal_start_day) & (ep <= self.cal_end_day)
         elif role == "dev":
@@ -1236,6 +1461,8 @@ class RawIntraday10tfModeAExtractor:
             )
         else:
             raise ValueError(f"Unknown role: {role!r}")
+        # Unconditional defense-in-depth Reserve exclusion across ALL roles (train/cal/dev/eval)!
+        sel = sel & (~in_reserve)
         return np.flatnonzero(sel)
 
     def _unpack_tf_mask(self, raw_mask: np.ndarray) -> np.ndarray:
@@ -1292,7 +1519,8 @@ class RawIntraday10tfModeAExtractor:
         extra_states: list[np.ndarray] = []
         extra_names: list[str] = []
         for k in sorted(aux.keys()):
-            arr = np.asarray(aux[k], dtype=np.float32)
+            arr_checked = _validate_strict_fp32_fp64_array(aux[k], f"aux_{channel_tag}[{k!r}]")
+            arr = np.asarray(arr_checked, dtype=np.float32)
             if arr.ndim == 1:
                 arr = arr[:, None]
             if arr.ndim != 2 or int(arr.shape[0]) != n_rows:

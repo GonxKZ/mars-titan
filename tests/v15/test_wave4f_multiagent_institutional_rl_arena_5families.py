@@ -1681,3 +1681,145 @@ def test_06c_hypothesis_reserve_bridging_always_blocked(
 ) -> None:
     with pytest.raises(w4f.Wave4FTemporalSealError, match="RESERVE_BRIDGING"):
         w4f.validate_mode_a_days_1d_4f(np.asarray([d_pre, d_post], dtype=np.int64))
+
+
+def test_07_portable_repo_root_and_upstream_pins_resolution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catch 4: Wave 4F REPO_ROOT resolves portably without hardcoded user paths."""
+    src_text = PROD_PATH.read_text(encoding="utf-8")
+    assert "/home/gonzalo" not in src_text
+    assert "/home/gpic" not in src_text
+
+    expected_root = Path(__file__).resolve().parents[2]
+    monkeypatch.delenv("MARS_TITAN_REPO_ROOT", raising=False)
+    assert w4f._resolve_wave4f_repo_root() == expected_root
+    assert w4f.REPO_ROOT == expected_root
+    verified_default = w4f.verify_wave4f_upstream_pins()
+    assert len(verified_default) == len(w4f.PINNED_W4F_UPSTREAM) == 6
+
+    # Relocated checkout via MARS_TITAN_REPO_ROOT env override fails closed when files are missing
+    empty_root = tmp_path / "relocated_empty"
+    empty_root.mkdir()
+    monkeypatch.setenv("MARS_TITAN_REPO_ROOT", str(empty_root))
+    assert w4f._resolve_wave4f_repo_root() == empty_root.resolve()
+    with pytest.raises(w4f.Wave4FSealError, match="UPSTREAM_PIN_MISSING"):
+        w4f.verify_wave4f_upstream_pins()
+
+    # Relocated checkout containing the 6 pinned files verifies cleanly at arbitrary path!
+    reloc_root = tmp_path / "relocated_checkout"
+    for _k, (rel_p, _sha) in w4f.PINNED_W4F_UPSTREAM.items():
+        dst = reloc_root / rel_p
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes((expected_root / rel_p).read_bytes())
+    monkeypatch.setenv("MARS_TITAN_REPO_ROOT", str(reloc_root))
+    verified_reloc = w4f.verify_wave4f_upstream_pins()
+    assert verified_reloc == verified_default
+
+
+def test_w2c_wave4f_window2_continuous_expanding_and_upstream_pins() -> None:
+    """W2-C: Wave4FConfig & validators support continuous_expanding + 6/6 upstream pins PASS."""
+    # 1. verify_wave4f_upstream_pins() passes 6/6 with synced wave4e SHA-256!
+    verified = w4f.verify_wave4f_upstream_pins()
+    assert len(verified) == 6
+
+    # 2. Default mode_a_reserve_sealed unchanged; unknown protocol_mode fails closed
+    with pytest.raises(w4f.Wave4FTemporalSealError, match="RESERVE_2006_2009_FORBIDDEN"):
+        w4f.validate_mode_a_day_scalar_4f(13500)
+    with pytest.raises(w4f.Wave4FTemporalSealError, match="INVALID_PROTOCOL_MODE"):
+        w4f.Wave4FConfig(protocol_mode="unknown_mode")
+
+    # 3. continuous_expanding spans 1926 -> 2006..2009 -> 2015..2017 -> 2020
+    cont = np.array([-16071, 0, 13148, 13149, 13800, 14609, 14610, 17531, 18627], dtype=np.int64)
+    out_d = w4f.validate_mode_a_days_1d_4f(cont, "cont", protocol_mode="continuous_expanding")
+    assert np.array_equal(out_d, cont)
+    c_p, m_p = w4f.validate_mode_a_pair_4f(13148, 14610, protocol_mode="continuous_expanding")
+    assert (c_p, m_p) == (13148, 14610)
+
+    # Still blocks < -16071, EVAL 18628, Mode B 19723, and inverted pair (mat < cur)!
+    for bad_d in (-16072, 18628, 19723):
+        with pytest.raises(w4f.Wave4FTemporalSealError):
+            w4f.validate_mode_a_day_scalar_4f(bad_d, protocol_mode="continuous_expanding")
+    with pytest.raises(w4f.Wave4FTemporalSealError, match="CAUSAL_MATURITY_INVERTED"):
+        w4f.validate_mode_a_pair_4f(14610, 13148, protocol_mode="continuous_expanding")
+
+    # 4. MultiAgentArena4F.step under continuous_expanding crosses 2005->2006..2009->2010
+    cfg_w2 = w4f.Wave4FConfig(
+        family="F1",
+        domain="US",
+        action_dim=2,
+        state_dim=8,
+        hidden_dim=16,
+        protocol_mode="continuous_expanding",
+    )
+    px = [100_000_000_000, 100_000_000_000]
+    sig_q32 = [int(0.02 * (1 << 32)), int(0.02 * (1 << 32))]
+    adv_m = [10**12, 10**12]
+    with w4f.Wave4FMultiAgentArena(
+        cfg_w2,
+        fm8_partition_ids=np.array([17, 17], dtype=np.int64),
+        init_close_px_i64=px,
+    ) as arena:
+        # Cross 2005->2010 boundary cleanly under continuous_expanding (default sealed blocks it;
+        # stepping inside [13149..14609] awaits unowned wave4c protocol_mode support)
+        for step_day in (13148, 14610):
+            rec = arena.step(
+                day_int=step_day,
+                prev_close_px_i64=px,
+                open_px_i64=px,
+                low_px_i64=px,
+                close_px_i64=px,
+                adv_micro=adv_m,
+                sigma_q32=sig_q32,
+                desired_delta_qty_micro=[0, 0],
+                new_session_day=True,
+            )
+            assert rec.day_int == step_day
+        with pytest.raises(w4f.Wave4FTemporalSealError, match="EVAL_OR_POST_CAP_FORBIDDEN"):
+            arena.step(
+                day_int=18628,
+                prev_close_px_i64=px,
+                open_px_i64=px,
+                low_px_i64=px,
+                close_px_i64=px,
+                adv_micro=adv_m,
+                sigma_q32=sig_q32,
+                desired_delta_qty_micro=[0, 0],
+                new_session_day=True,
+            )
+    cfg_sealed = w4f.Wave4FConfig(
+        family="F1",
+        domain="US",
+        action_dim=2,
+        state_dim=8,
+        hidden_dim=16,
+    )
+    with w4f.Wave4FMultiAgentArena(
+        cfg_sealed,
+        fm8_partition_ids=np.array([17, 17], dtype=np.int64),
+        init_close_px_i64=px,
+    ) as arena_sealed:
+        arena_sealed.step(
+            day_int=13148,
+            prev_close_px_i64=px,
+            open_px_i64=px,
+            low_px_i64=px,
+            close_px_i64=px,
+            adv_micro=adv_m,
+            sigma_q32=sig_q32,
+            desired_delta_qty_micro=[0, 0],
+            new_session_day=True,
+        )
+        with pytest.raises(w4f.Wave4FTemporalSealError, match="RESERVE_BRIDGING_STEP_FORBIDDEN"):
+            arena_sealed.step(
+                day_int=14610,
+                prev_close_px_i64=px,
+                open_px_i64=px,
+                low_px_i64=px,
+                close_px_i64=px,
+                adv_micro=adv_m,
+                sigma_q32=sig_q32,
+                desired_delta_qty_micro=[0, 0],
+                new_session_day=True,
+            )

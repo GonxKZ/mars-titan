@@ -105,7 +105,7 @@ PINNED_CERTIFIED_ARTIFACTS: dict[str, tuple[str, str]] = {
     ),
     "wave4_sim_exact_math_v3_upgrade": (
         "src/mars_titan/v15/rl_worlds/wave4_sim_exact_math_v3_upgrade.py",
-        "6f1e91c356fbf527b786de26a5d07c5f4633f31d2911e108b8efbcc3d0512388",
+        "659c2b16045545c9d1acc4f631aa126060eebfc34bb260370053f80194d61766",
     ),
     "wave4_counterfactual_rl_v15": (
         "src/mars_titan/v15/rl_worlds/wave4_counterfactual_rl_v15.py",
@@ -121,7 +121,7 @@ PINNED_CERTIFIED_ARTIFACTS: dict[str, tuple[str, str]] = {
     ),
     "wave4_v15_sim_upgrade_cpp": (
         "native/src/wave4_v15_sim_upgrade.cpp",
-        "0b06d1fea3cdeaf501297db0e62e34e78cec2c317d8341e491a814c4a81048da",
+        "c2e011fc2bbd9d5da77fd3efc9f14671640b48c92922fee583a435e209a8e987",
     ),
 }
 

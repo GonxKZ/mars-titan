@@ -1290,6 +1290,9 @@ inline V15SimStatus absorb_bankruptcy_checked(
         if (px <= 0LL) {
             return V15_SIM_UNVALUED_HOLDING;
         }
+        if (asset.qty_micro == std::numeric_limits<int64_t>::min()) {
+            return V15_SIM_ARITH_OVERFLOW;
+        }
         const int64_t liq_qty = -asset.qty_micro;
         const auto lst = apply_forced_close_trade_checked(
             asset, bars[i], work_trades[i], liq_qty, px, liq_reason, cash_femto, fees_femto,
@@ -1616,8 +1619,11 @@ int32_t v15_step_world_v3_ex(const mars_titan::v15::V15StepConfigV3 *cfg,
             return V15_SIM_INVALID_ARGUMENT;
         }
 
+        constexpr int64_t I64_MIN_V = std::numeric_limits<int64_t>::min();
         if (asset.market_id < V15_MARKET_US_EQ || asset.market_id > V15_MARKET_CRYPTO_24X7 ||
             asset.board_type > V15_CN_BOARD_IPO_UNLIMITED ||
+            asset.qty_micro == I64_MIN_V || asset.ow_trans_q32 == I64_MIN_V ||
+            asset.ow_perm_q32 == I64_MIN_V || bar.funding_rate_ppb == I64_MIN_V ||
             (bar.bar_tradability_bits & TRAD_BITS_RESERVED_MASK) != 0U ||
             (asset.tradability_bits & TRAD_BITS_RESERVED_MASK) != 0U ||
             asset.corp_event_history_count > CORP_EVENT_HISTORY_SLOTS ||

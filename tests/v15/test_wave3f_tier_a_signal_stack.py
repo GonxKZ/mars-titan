@@ -772,16 +772,21 @@ def test_09_hostile_closed_allowlist_masked_memoryview_fp16_wrappers_and_dag_oom
     with pytest.raises(mod.Wave3FSignalContractError, match="OBJECT_ARRAY_FORBIDDEN"):
         mod._as_strict_fp64(np.array([1.0, 2.0], dtype=object), "x")
 
-    # Anti-aliasing DAG memory bomb (< 8 MiB peak!)
+    # Preflight element budget accommodates full US Mode-A panels (2769x15300 = 42.4M) up to 512M!
+    assert mod.DEFAULT_MAX_PREFLIGHT_ELEMENTS == 536_870_912
     leaf_4 = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
-    nested_32m = [[leaf_4] * 15300] * 523  # 32,007,600 logical elements > 32,000,000 cap
+    # 42,365,700 logical elements (exact US 2769 x 15300 panel size) MUST pass preflight!
+    us_panel_42m = [[leaf_4] * 3825] * 2769  # 42,365,700 logical elements <= 536,870,912
+    mod._normalize_closed_input_tree(us_panel_42m, "us_panel_42m", mode="float")
+    # Anti-aliasing DAG memory bomb (> 536,870,912 elements, < 8 MiB peak!)
+    nested_540m = [[leaf_4] * 15300] * 8824  # 540,028,800 logical elements > 536,870,912 cap
     dag_1e12: Any = [1.0] * 100
     for _ in range(5):
         dag_1e12 = [dag_1e12] * 100
     tracemalloc.start()
     try:
         with pytest.raises(mod.Wave3FSignalContractError, match="PREFLIGHT_ELEMENT_BUDGET"):
-            mod._normalize_closed_input_tree(nested_32m, "nested", mode="float")
+            mod._normalize_closed_input_tree(nested_540m, "nested", mode="float")
         with pytest.raises(mod.Wave3FSignalContractError, match="PREFLIGHT_ELEMENT_BUDGET"):
             mod._normalize_closed_input_tree(dag_1e12, "dag", mode="float")
         _, pk_b = tracemalloc.get_traced_memory()
@@ -1190,3 +1195,313 @@ def test_14_live_mode_a_sealed_disk_readonly_smoke() -> None:
     assert float(np.std(dev_extra[:, :, 0])) > 0.3
     assert float(np.std(dev_extra[:, :, 1])) > 0.3
     assert float(np.std(dev_extra[:, :, 3])) > 0.3
+
+
+def test_15_zero_ulp_pca_invariance_to_inactive_future_ipo_columns() -> None:
+    """Defect #2 (#1815 P0-4/#1821 P0-2): Active-only PCA yields 0-ULP future-IPO invariance."""
+    p = _make_synthetic_panel(n_t=155, n_a=30, n_train_days=85)
+    rng = np.random.default_rng(31415)
+    n_pre, n_post = 15, 25
+
+    def _pad_future_ipos(mat: np.ndarray, *, is_mask: bool = False) -> np.ndarray:
+        if is_mask:
+            return np.concatenate(
+                [
+                    np.zeros((mat.shape[0], n_pre), dtype=np.bool_),
+                    mat,
+                    np.zeros((mat.shape[0], n_post), dtype=np.bool_),
+                ],
+                axis=1,
+            )
+        # Fill inactive future-IPO columns with hostile junk/large prices (must NEVER leak!)
+        junk_pre = rng.uniform(5.0, 5000.0, size=(mat.shape[0], n_pre))
+        junk_post = rng.uniform(5.0, 5000.0, size=(mat.shape[0], n_post))
+        return np.concatenate([junk_pre, mat, junk_post], axis=1)
+
+    op_aug = _pad_future_ipos(p["open_adj"])
+    hi_aug = _pad_future_ipos(p["high_adj"])
+    lo_aug = _pad_future_ipos(p["low_adj"])
+    cl_aug = _pad_future_ipos(p["close_adj"])
+    act_aug = _pad_future_ipos(p["active_mask"], is_mask=True)
+    pids_aug = np.concatenate(
+        [
+            np.full(n_pre, 17, dtype=np.int64),
+            p["fm8_partition_ids"],
+            np.full(n_post, 17, dtype=np.int64),
+        ]
+    )
+    core_aug = np.concatenate(
+        [
+            np.ones(n_pre, dtype=np.bool_),
+            p["core_mask"],
+            np.ones(n_post, dtype=np.bool_),
+        ]
+    )
+
+    for use_core in (False, True):
+        r_base = mod.build_wave3f_tier_a_signal_stack(
+            session_epochs=p["session_epochs"],
+            open_adj=p["open_adj"],
+            high_adj=p["high_adj"],
+            low_adj=p["low_adj"],
+            close_adj=p["close_adj"],
+            active_mask=p["active_mask"],
+            fm8_partition_ids=p["fm8_partition_ids"],
+            market_1m_overlays=p["overlays"],
+            core_mask=p["core_mask"] if use_core else None,
+            config=p["config"],
+        )
+        r_aug = mod.build_wave3f_tier_a_signal_stack(
+            session_epochs=p["session_epochs"],
+            open_adj=op_aug,
+            high_adj=hi_aug,
+            low_adj=lo_aug,
+            close_adj=cl_aug,
+            active_mask=act_aug,
+            fm8_partition_ids=pids_aug,
+            market_1m_overlays=p["overlays"],
+            core_mask=core_aug if use_core else None,
+            config=p["config"],
+        )
+        _assert_0ulp(r_base.wave3f_extra_7, r_aug.wave3f_extra_7[:, n_pre : n_pre + 30, :])
+        _assert_0ulp(r_base.causal_yz_sigma, r_aug.causal_yz_sigma[:, n_pre : n_pre + 30])
+        # Inactive future-IPO columns stay strictly 0.0
+        assert bool(np.all(r_aug.wave3f_extra_7[:, :n_pre, :] == 0.0))
+        assert bool(np.all(r_aug.wave3f_extra_7[:, n_pre + 30 :, :] == 0.0))
+
+
+def test_16_within_train_1m_overlay_0ulp_prefix_causality_and_close_window_sentinel(
+    tmp_path: Path,
+) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    # 1. Defect #3C (#1821 P1-5): Shock inside TRAIN (t >= 70 < n_train=110) gives 0-ULP on [:70]!
+    p = _make_synthetic_panel(n_t=150, n_a=24, start_day=17020, n_train_days=110)
+    t_shk_in_train = 70
+    assert int(p["session_epochs"][t_shk_in_train]) < int(p["config"].train_cutoff_day)
+    r_orig = mod.build_wave3f_tier_a_signal_stack(
+        session_epochs=p["session_epochs"],
+        open_adj=p["open_adj"],
+        high_adj=p["high_adj"],
+        low_adj=p["low_adj"],
+        close_adj=p["close_adj"],
+        active_mask=p["active_mask"],
+        fm8_partition_ids=p["fm8_partition_ids"],
+        market_1m_overlays=p["overlays"],
+        avail_ts_ns_by_key=p["avail_ts"],
+        base_channel_a=p["base_15"],
+        wave3c_extra_21=p["w3c_21"],
+        core_mask=p["core_mask"],
+        config=p["config"],
+    )
+    assert (
+        r_orig.receipt["overlay_standardization_mode"]
+        == "causal_expanding_welford_train_frozen_dev"
+    )
+
+    ov_shk = {k: v.copy() for k, v in p["overlays"].items()}
+    for val in ov_shk.values():
+        val[t_shk_in_train:] = 5000.0
+    r_shk = mod.build_wave3f_tier_a_signal_stack(
+        session_epochs=p["session_epochs"],
+        open_adj=p["open_adj"],
+        high_adj=p["high_adj"],
+        low_adj=p["low_adj"],
+        close_adj=p["close_adj"],
+        active_mask=p["active_mask"],
+        fm8_partition_ids=p["fm8_partition_ids"],
+        market_1m_overlays=ov_shk,
+        avail_ts_ns_by_key=p["avail_ts"],
+        base_channel_a=p["base_15"],
+        wave3c_extra_21=p["w3c_21"],
+        core_mask=p["core_mask"],
+        config=p["config"],
+    )
+    _assert_0ulp(r_orig.market_1m_head_5[:t_shk_in_train], r_shk.market_1m_head_5[:t_shk_in_train])
+    _assert_0ulp(r_orig.market_1m_all_7[:t_shk_in_train], r_shk.market_1m_all_7[:t_shk_in_train])
+    _assert_0ulp(r_orig.wave3f_extra_7[:t_shk_in_train], r_shk.wave3f_extra_7[:t_shk_in_train])
+    _assert_0ulp(r_orig.channel_a_out[:t_shk_in_train], r_shk.channel_a_out[:t_shk_in_train])
+
+    # 2. Defect #3B (#1821 P0-6): US 1996-01-08 (day=9503) close_window_avail_ts_ns=-1 masked!
+    d_1m_dir = tmp_path / "v15_clean_data_layer/intraday_1m_rescued/modeA_pre2024"
+    d_w2_dir = tmp_path / "wave2_overlays/modeA_pre2024"
+    d_1m_dir.mkdir(parents=True)
+    d_w2_dir.mkdir(parents=True)
+    ep_syn = np.concatenate([[9503], np.arange(14610, 14680, dtype=np.int64)])
+    n_s = int(ep_syn.size)
+    av_good = (ep_syn + 1) * mod.DAY_NS
+    cw_ts = av_good.copy()
+    cw_ts[0] = -1  # exact 1996-01-08 blizzard close-window sentinel!
+    cw_flag = np.ones(n_s, dtype=np.int64)
+    cw_flag[0] = 0
+    pq.write_table(
+        pa.table(
+            {
+                "market": ["US"] * n_s,
+                "session_epoch_day": ep_syn,
+                "avail_ts_ns": av_good,
+                "intraday_1m_avail": np.ones(n_s, dtype=np.int64),
+                "mean_bv_1m": np.linspace(0.5, 1.5, n_s),
+                "mean_rs_neg": np.linspace(0.1, 0.9, n_s),
+                "close_window_avail_ts_ns": cw_ts,
+                "close_window_avail_flag": cw_flag,
+            }
+        ),
+        d_1m_dir / "market_session_1m_rescued_fp64.parquet",
+    )
+    from datetime import date
+
+    ord0 = date(1970, 1, 1).toordinal()
+    iso_s = [date.fromordinal(ord0 + int(d)).isoformat() for d in ep_syn.tolist()]
+    pq.write_table(
+        pa.table(
+            {
+                "market": ["US"] * n_s,
+                "session_date": iso_s,
+                "avail_ts_ns": av_good,
+                "w2_us_1m_jv_share": np.linspace(0.1, 0.5, n_s),
+                "w2_us_1m_ofi": np.linspace(-0.2, 0.2, n_s),
+                "w2_us_1m_smart_money": np.linspace(-0.1, 0.3, n_s),
+                "w2_us_mkt_dd_252": np.linspace(-0.2, 0.0, n_s),
+                "w2_us_1m_roll_spread": np.linspace(0.01, 0.05, n_s),
+            }
+        ),
+        d_w2_dir / "w2_us_equity_physics_intraday.parquet",
+    )
+    ov_syn, av_syn = mod.load_tier_a_1m_market_overlays_mode_a(
+        tmp_path,
+        ep_syn,
+        train_cutoff_day=mod.TRAIN_END_EPOCH_DAY,
+        max_allowed_day=mod.DEV_END_EPOCH_DAY,
+        min_train_obs=50,
+    )
+    # [R2-P1-2]: ALL 6 1m-derived overlays masked (NaN, av=0) on 9503; daily dd_252 preserved!
+    all_1m_keys = (
+        "mean_bv_1m",
+        "mean_rs_neg",
+        "w2_us_1m_jv_share",
+        "w2_us_1m_ofi",
+        "w2_us_1m_smart_money",
+        "w2_us_1m_roll_spread",
+    )
+    for k1m in all_1m_keys:
+        assert np.isnan(ov_syn[k1m][0]), f"{k1m} leaked on 9503 blizzard: {ov_syn[k1m][0]}"
+        assert int(av_syn[k1m][0]) == 0, f"{k1m} avail_ts_ns leaked on 9503"
+        assert bool(np.all(np.isfinite(ov_syn[k1m][1:])))
+    assert np.isfinite(ov_syn["w2_us_mkt_dd_252"][0]) and int(av_syn["w2_us_mkt_dd_252"][0]) > 0
+
+    # Live sealed disk check on US 1996-01-08 (day=9503) if mounted
+    p_live_1m = (
+        SEALED_ROOT
+        / "v15_clean_data_layer/intraday_1m_rescued/modeA_pre2024/"
+        / "market_session_1m_rescued_fp64.parquet"
+    )
+    if p_live_1m.is_file():
+        ep_live_check = np.concatenate([[9503], np.arange(14613, 15200, dtype=np.int64)])
+        ov_l, av_l = mod.load_tier_a_1m_market_overlays_mode_a(
+            SEALED_ROOT,
+            ep_live_check,
+            train_cutoff_day=mod.TRAIN_END_EPOCH_DAY,
+            max_allowed_day=mod.DEV_END_EPOCH_DAY,
+            min_train_obs=252,
+        )
+        for k1m in all_1m_keys:
+            assert np.isnan(ov_l[k1m][0]), f"Live {k1m} leaked on US 9503: {ov_l[k1m][0]}"
+            assert int(av_l[k1m][0]) == 0, f"Live {k1m} avail_ts_ns leaked on US 9503"
+        # Daily w2_us_mkt_dd_252 MUST remain finite & preserved on 1996-01-08!
+        assert np.isfinite(ov_l["w2_us_mkt_dd_252"][0])
+        assert int(av_l["w2_us_mkt_dd_252"][0]) > 0
+        assert float(ov_l["w2_us_mkt_dd_252"][0]) == pytest.approx(-0.026687406102830824, rel=1e-6)
+
+
+def test_17_enrich_splits_0based_asset_id_0_hardened_sources_and_reserve_bridging() -> None:
+    # 1. Defect #3D (#1821 P1-6): Omitting panel_ohlc_by_day['asset_ids'] uses 0-based [0..N-1]!
+    p = _make_synthetic_panel(n_t=100, n_a=24, n_train_days=60)
+    aids_0 = np.arange(0, 24, dtype=np.int64)
+    splits_0 = {
+        "train": [
+            {
+                "day_int": int(p["session_epochs"][t]),
+                "asset_ids": aids_0.copy(),
+                "channel_a_features": p["base_15"][t].copy(),
+            }
+            for t in range(60)
+        ],
+        "dev": [
+            {
+                "day_int": int(p["session_epochs"][t]),
+                "asset_ids": aids_0.copy(),
+                "channel_a_features": p["base_15"][t].copy(),
+            }
+            for t in range(60, 100)
+        ],
+    }
+    panel_no_ids = {
+        "session_epochs": p["session_epochs"],
+        "open_adj": p["open_adj"],
+        "high_adj": p["high_adj"],
+        "low_adj": p["low_adj"],
+        "close_adj": p["close_adj"],
+        "active_mask": p["active_mask"],
+        "fm8_partition_ids": p["fm8_partition_ids"],
+        "wave3c_extra_21": p["w3c_21"],
+        "core_mask": p["core_mask"],
+    }
+    sp_0, meta_0 = mod.enrich_splits_with_wave3f_tier_a_signals(
+        splits_0,
+        enabled=True,
+        market_1m_overlays=p["overlays"],
+        avail_ts_ns_by_key=p["avail_ts"],
+        panel_ohlc_by_day=panel_no_ids,
+        config=p["config"],
+    )
+    r_direct = mod.build_wave3f_tier_a_signal_stack(
+        session_epochs=p["session_epochs"],
+        open_adj=p["open_adj"],
+        high_adj=p["high_adj"],
+        low_adj=p["low_adj"],
+        close_adj=p["close_adj"],
+        active_mask=p["active_mask"],
+        fm8_partition_ids=p["fm8_partition_ids"],
+        market_1m_overlays=p["overlays"],
+        avail_ts_ns_by_key=p["avail_ts"],
+        base_channel_a=p["base_15"],
+        wave3c_extra_21=p["w3c_21"],
+        core_mask=p["core_mask"],
+        config=p["config"],
+    )
+    assert meta_0["channel_a_dim"] == 43
+    # Asset 0 MUST NOT be silently zeroed; matches direct stack col 0 at literal 0-ULP!
+    assert float(np.max(np.abs(sp_0["dev"][0]["channel_a_features"][0, 36:43]))) > 1e-4
+    _assert_0ulp(sp_0["dev"][0]["channel_a_features"][0], r_direct.channel_a_out[60, 0])
+
+    # 2. Defect #9: Hardened source firewall & default Reserve-bridging rejection
+    hardened_banned = (
+        "~/panel.parquet",
+        "data/optionmetrics_iv.parquet",
+        "data/polygon_us.parquet",
+        "data/bloomberg_px.parquet",
+        "data/taq_quotes.parquet",
+        "data/reserve/us.parquet",
+        "data/2006/panel.parquet",
+        "data/us_2024_bars.parquet",
+        "data/test_2021.parquet",
+        "data/20240102_bars.parquet",
+        "d20240102.parquet",
+        "x20210615.parquet",
+        "p20080915.npy",
+        "data/day_18628.parquet",
+        "data/day_14000.parquet",
+    )
+    for bad_s in hardened_banned:
+        with pytest.raises(mod.Wave3FSignalSealError):
+            mod.validate_wave3f_source_names((bad_s,))
+    assert mod.validate_wave3f_source_names(("wave2_overlays/modeA_pre2024/w2_2010_2020.parquet",))
+
+    with pytest.raises(mod.Wave3FSignalSealError, match="RESERVE_BRIDGING_SEAL_BREACH"):
+        mod.validate_mode_a_epochs(np.array([13148, 14610], dtype=np.int64))
+    ok_ep = mod.validate_mode_a_epochs(
+        np.array([13148, 14610], dtype=np.int64), forbid_reserve_bridging=False
+    )
+    np.testing.assert_array_equal(ok_ep, np.array([13148, 14610], dtype=np.int64))

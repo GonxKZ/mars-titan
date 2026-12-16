@@ -1231,6 +1231,7 @@ def test_pretrain_feeder_all_five_families_and_on_demand_raw_stream(
         family_id=family_id,
         market=market,
         dtype=np.float64,
+        allow_eval_2021_2023=(mode == DataMode.MODE_A_PRE2024),
     )
     batches = list(feeder.iter_market_session_batches(batch_sessions=2048))
     assert len(batches) >= 1
@@ -1303,6 +1304,7 @@ def test_pretrain_feeder_all_five_families_and_on_demand_raw_stream(
                 data_mode=DataMode.MODE_A_PRE2024,
                 family_id="F4",
                 market="CRYPTO",
+                allow_eval_2021_2023=True,
             )
             sess_out = cr_feeder.stream_raw_1m_session_causal(
                 cr_raw, ticker="BTCUSDT", session_date="2023-12-15"
@@ -2076,6 +2078,7 @@ def test_p1_8_strict_auditors_tod_clock_gate_and_enum_rejection(tmp_path: Path) 
         dataset_era="dataset_2000",
         data_mode=DataMode.MODE_A_PRE2024,
         market="US",
+        allow_eval_2021_2023=True,
     )
     assert f_tod.load_lagged_tod_profile("2023-06-15") is None  # blocked by profile_avail_ts_ns!
 
@@ -2181,6 +2184,7 @@ def test_p1_11_and_p2_1_missing_cols_fp32_overflow_and_exact_running_high(tmp_pa
         data_mode=DataMode.MODE_A_PRE2024,
         market="US",
         dtype=np.float32,
+        allow_eval_2021_2023=True,
     )
     with pytest.raises(KeyError, match="Missing 1 required"):
         list(f_miss.iter_market_session_batches())
@@ -2907,7 +2911,11 @@ def test_pass2c_p0_5_crypto_strict_lt_tod_clock_and_cross_archive_raw_feeder(
         eq_dir / "causal_tod_20d_profiles_fp32.parquet",
     )
     cr_f = V15Intraday1mPretrainFeeder(
-        tmp_path / "eq_tod", dataset_era="dataset_2000", data_mode="MODE_A", market="CRYPTO"
+        tmp_path / "eq_tod",
+        dataset_era="dataset_2000",
+        data_mode="MODE_A",
+        market="CRYPTO",
+        allow_eval_2021_2023=True,
     )
     assert cr_f.load_lagged_tod_profile("2023-12-10") is None  # equality strictly rejected!
 
@@ -3022,6 +3030,7 @@ def test_pass2c_p0_6_and_p0_7_shard_uid_refresh_and_listing_epoch_ingest(tmp_pat
         data_mode=DataMode.MODE_A_PRE2024,
         family_id="F2",
         market="US",
+        allow_eval_2021_2023=True,
     )
     batches = list(feeder.iter_per_asset_session_batches(batch_sessions=16))
     assert len(batches) == 1
@@ -3323,7 +3332,11 @@ def test_pass2c_p1_4_and_p1_6_sparse_open_cn_4h_clock_and_cross_year_raw(tmp_pat
         p23,
     )
     f_us = V15Intraday1mPretrainFeeder(
-        tmp_path / "empty_root", dataset_era="dataset_2000", data_mode="MODE_A", market="US"
+        tmp_path / "empty_root",
+        dataset_era="dataset_2000",
+        data_mode="MODE_A",
+        market="US",
+        allow_eval_2021_2023=True,
     )
     out_23 = f_us.stream_raw_1m_session_causal(p23, ticker="AAPL", session_date="2023-01-03")
     assert out_23.gap_fill_anchor_avail is True
@@ -3370,7 +3383,11 @@ def test_pass2c_p1_8_missing_clocks_mode_b_tod_and_foreign_mode_b_enum(tmp_path:
         tod_root / "modeA_pre2024" / "causal_tod_20d_profiles_fp32.parquet",
     )
     f_a = V15Intraday1mPretrainFeeder(
-        tod_root, dataset_era="dataset_2000", data_mode=DataMode.MODE_A_PRE2024, market="US"
+        tod_root,
+        dataset_era="dataset_2000",
+        data_mode=DataMode.MODE_A_PRE2024,
+        market="US",
+        allow_eval_2021_2023=True,
     )
     with pytest.raises(KeyError, match="profile_avail_ts_ns"):
         f_a.load_lagged_tod_profile("2023-06-15")
@@ -4319,7 +4336,11 @@ def test_pass3c_p1_1_p1_2_p1_3_gate_a_multi_epoch_strict_feeder_and_shard_gate(
         noep_cols[col] = pa.array([0.0], type=pa.float64())
     pq.write_table(pa.table(noep_cols), pa_noep / "us_2000_2023_rescued_fp32.parquet")
     f_noep = V15Intraday1mPretrainFeeder(
-        sh_noep, dataset_era="dataset_2000", data_mode=DataMode.MODE_A_PRE2024, market="US"
+        sh_noep,
+        dataset_era="dataset_2000",
+        data_mode=DataMode.MODE_A_PRE2024,
+        market="US",
+        allow_eval_2021_2023=True,
     )
     with pytest.raises(KeyError, match="listing_epoch_id"):
         list(f_noep.iter_per_asset_session_batches())
@@ -4850,12 +4871,14 @@ def test_pass4c_p0_3_gap_day_tod_no_retroactive_deletion(tmp_path: Path) -> None
         dataset_era="dataset_2000",
         data_mode=DataMode.MODE_A_PRE2024,
         market="US",
+        allow_eval_2021_2023=True,
     )
     f_fut = V15Intraday1mPretrainFeeder(
         tmp_path / "gap_fut",
         dataset_era="dataset_2000",
         data_mode=DataMode.MODE_A_PRE2024,
         market="US",
+        allow_eval_2021_2023=True,
     )
     p_pre = f_pre.load_lagged_tod_profile(gap_iso, scope="market_total")
     p_fut = f_fut.load_lagged_tod_profile(gap_iso, scope="market_total")
@@ -6019,3 +6042,164 @@ def test_pass5c_p2_2_extreme_volume_market_day_totals_stay_finite(tmp_path: Path
         assert math.isfinite(float(mr["total_dollar_vol"]))
         assert float(mr["total_volume"]) <= float(np.finfo(np.float64).max)
         assert float(mr["total_dollar_vol"]) <= float(np.finfo(np.float64).max)
+
+
+def test_v15_5_slice2_feeder_discovery_seal_and_portable_workspace_root(tmp_path: Path) -> None:
+    """V15.5 Slice-2: Default Mode-A feeder blocks Reserve (13149..14609) & EVAL (>18627)."""
+    import os
+
+    from mars_titan.v15.contracts.asset_uid import build_canonical_asset_descriptor
+    from mars_titan.v15.data_pipeline.intraday_1m_rescue import (
+        DEFAULT_WORKSPACE_ROOT,
+        DEV_END_EPOCH_DAY,
+        RESERVE_END_EPOCH_DAY,
+        RESERVE_START_EPOCH_DAY,
+    )
+
+    # 1. Portable DEFAULT_WORKSPACE_ROOT fallback (no stale ~/TITANS-IA when env unset)
+    if "MARS_TITAN_WORKSPACE_ROOT" not in os.environ:
+        assert "TITANS-IA" not in str(DEFAULT_WORKSPACE_ROOT)
+        assert (DEFAULT_WORKSPACE_ROOT / "pyproject.toml").is_file()
+
+    # 2. Constructor enforces max_allowed_day <= 18627 when allow_eval_2021_2023=False
+    with pytest.raises(SealViolationError, match="EVAL_2021_2023_FORBIDDEN"):
+        V15Intraday1mPretrainFeeder(
+            tmp_path, data_mode=DataMode.MODE_A_PRE2024, market="US", max_allowed_day=18628
+        )
+    with pytest.raises(SealViolationError, match="MODE_A_PRE2024"):
+        V15Intraday1mPretrainFeeder(
+            tmp_path,
+            data_mode=DataMode.MODE_A_PRE2024,
+            market="US",
+            allow_eval_2021_2023=True,
+            max_allowed_day=19723,
+        )
+
+    # 3. Synthetic tables spanning pre-reserve, Reserve (2006-2009), DEV (<=2020), EVAL (2021-2023)
+    root = tmp_path / "disc_seal"
+    ma_dir = root / "modeA_pre2024"
+    sh_dir = ma_dir / "per_asset_session_rescued"
+    sh_dir.mkdir(parents=True)
+
+    test_dates = [
+        "2005-12-30",  # legal pre-reserve
+        "2006-01-03",  # Reserve start
+        "2008-09-15",  # Reserve GFC
+        "2009-12-31",  # Reserve end
+        "2010-01-04",  # legal post-reserve
+        "2020-12-31",  # legal DEV end (18627)
+        "2021-01-04",  # EVAL start (18631)
+        "2023-06-15",  # EVAL
+    ]
+    test_days = [iso_to_epoch_day(d) for d in test_dates]
+    test_avails = [
+        int(dt.datetime.fromisoformat(f"{d}T21:00:00+00:00").timestamp()) * 1_000_000_000
+        for d in test_dates
+    ]
+
+    mkt_cols: dict[str, Any] = {
+        "market": pa.array(["US"] * len(test_dates)),
+        "session_date": pa.array(test_dates),
+        "session_epoch_day": pa.array(test_days, type=pa.int32()),
+        "avail_ts_ns": pa.array(test_avails, type=pa.int64()),
+        "era_tag": pa.array([int(EraTag.FRESH)] * len(test_dates), type=pa.int8()),
+        "intraday_1m_avail": pa.array([1] * len(test_dates), type=pa.int8()),
+        "absent_reason": pa.array([int(LabelAbsentReason.OK)] * len(test_dates), type=pa.int16()),
+    }
+    for col in PER_ASSET_SESSION_FEATURE_COLS:
+        mkt_cols[f"mean_{col}"] = pa.array([0.01] * len(test_dates), type=pa.float64())
+    pq.write_table(pa.table(mkt_cols), ma_dir / "market_session_1m_rescued_fp64.parquet")
+
+    desc = build_canonical_asset_descriptor(
+        market_id=1,
+        instrument_type=1,
+        canonical_symbol="AAPL",
+        exchange_code="XNAS",
+        listing_date_iso="1980-12-12",
+        listing_epoch_id=1,
+    )
+    sh_cols: dict[str, Any] = {
+        "asset_uid": pa.array([desc.asset_uid] * len(test_dates), type=pa.int64()),
+        "instrument_type": pa.array([1] * len(test_dates), type=pa.int16()),
+        "listing_epoch_id": pa.array([1] * len(test_dates), type=pa.int32()),
+        "ticker": pa.array(["AAPL"] * len(test_dates)),
+        "session_epoch_day": pa.array(test_days, type=pa.int32()),
+        "avail_ts_ns": pa.array(test_avails, type=pa.int64()),
+        "close_window_avail_ts_ns": pa.array(test_avails, type=pa.int64()),
+        "is_partial_session": pa.array([False] * len(test_dates)),
+    }
+    for col in PER_ASSET_SESSION_FEATURE_COLS:
+        sh_cols[col] = pa.array([0.02] * len(test_dates), type=pa.float64())
+    pq.write_table(pa.table(sh_cols), sh_dir / "us_2000_2023_rescued_fp32.parquet")
+
+    # TOD table with a Reserve-origin profile (2009-12-31 avail) effective on 2010-01-04
+    t_res_avail = (
+        int(dt.datetime.fromisoformat("2009-12-31T21:00:00+00:00").timestamp()) * 1_000_000_000
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "market": pa.array(["US", "US"]),
+                "effective_from_date": pa.array(["2009-12-31", "2010-01-04"]),
+                "profile_avail_ts_ns": pa.array([t_res_avail, t_res_avail], type=pa.int64()),
+                "rth_slot": pa.array([0, 0], type=pa.int16()),
+                "lagged_20d_mean_vol": pa.array([777.0, 888.0], type=pa.float32()),
+                "lagged_20d_per_asset_vol": pa.array([77.0, 88.0], type=pa.float32()),
+            }
+        ),
+        ma_dir / "causal_tod_20d_profiles_fp32.parquet",
+    )
+
+    f_disc = V15Intraday1mPretrainFeeder(
+        root, dataset_era="dataset_2000", data_mode=DataMode.MODE_A_PRE2024, market="US"
+    )
+    assert f_disc.allow_eval_2021_2023 is False
+    assert f_disc.forbid_reserve is True
+    assert f_disc.max_allowed_day == DEV_END_EPOCH_DAY == 18_627
+
+    expected_legal = ("2005-12-30", "2010-01-04", "2020-12-31")
+    mkt_batches = list(f_disc.iter_market_session_batches(batch_sessions=64))
+    assert len(mkt_batches) == 1
+    assert mkt_batches[0].session_dates == expected_legal
+
+    sh_batches = list(f_disc.iter_per_asset_session_batches(batch_sessions=64))
+    assert len(sh_batches) == 1
+    assert sh_batches[0].session_dates == expected_legal
+
+    # load_lagged_tod_profile blocks Reserve & EVAL and never leaks 2009-12-31 Reserve TOD!
+    with pytest.raises(SealViolationError, match="RESERVE_2006_2009_SEAL_VIOLATION"):
+        f_disc.load_lagged_tod_profile("2008-09-15")
+    with pytest.raises(SealViolationError, match="DISCOVERY_EVAL_SEAL_VIOLATION"):
+        f_disc.load_lagged_tod_profile("2021-01-04")
+    with pytest.raises(SealViolationError, match="DISCOVERY_EVAL_SEAL_VIOLATION"):
+        f_disc.load_lagged_tod_profile("2023-06-15")
+    assert f_disc.load_lagged_tod_profile("2010-01-04") is None
+
+    # stream_raw_1m_session_causal blocks Reserve & EVAL fail-closed before reading file
+    with pytest.raises(SealViolationError, match="RESERVE_2006_2009_SEAL_VIOLATION"):
+        f_disc.stream_raw_1m_session_causal(
+            Path("/nonexistent.parquet"), ticker="AAPL", session_date="2008-09-15"
+        )
+    with pytest.raises(SealViolationError, match="DISCOVERY_EVAL_SEAL_VIOLATION"):
+        f_disc.stream_raw_1m_session_causal(
+            Path("/nonexistent.parquet"), ticker="AAPL", session_date="2021-01-04"
+        )
+
+    # 4. Real on-disk Mode-A rescued table: default feeder yields 0 Reserve & 0 EVAL sessions!
+    real_mkt_pq = (
+        DEFAULT_RESCUE_OUT_ROOT / "modeA_pre2024" / "market_session_1m_rescued_fp64.parquet"
+    )
+    if real_mkt_pq.is_file():
+        for mkt_name in ("US", "CN"):
+            real_f = V15Intraday1mPretrainFeeder(
+                DEFAULT_RESCUE_OUT_ROOT,
+                dataset_era="dataset_2000",
+                data_mode=DataMode.MODE_A_PRE2024,
+                market=mkt_name,
+            )
+            all_days: list[int] = []
+            for b in real_f.iter_market_session_batches(batch_sessions=4096):
+                all_days.extend(iso_to_epoch_day(d) for d in b.session_dates)
+            assert len(all_days) > 0
+            assert max(all_days) <= DEV_END_EPOCH_DAY
+            assert not any(RESERVE_START_EPOCH_DAY <= d <= RESERVE_END_EPOCH_DAY for d in all_days)

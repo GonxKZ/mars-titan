@@ -30,11 +30,12 @@ import json
 import math
 import os
 import re
+import tempfile
 import time
 import unicodedata
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -1294,8 +1295,9 @@ class AutonomousConvergenceGovernor5A:
             self._best_sha256 = sha
             self._no_improve_streak = 0
             if self.cfg.checkpoint_dir is not None:
-                self.cfg.checkpoint_dir.mkdir(parents=True, exist_ok=True)
-                ckpt_p = self.cfg.checkpoint_dir / f"best_cal_{self.cfg.family}.pt"
+                ckpt_dir = Path(self.cfg.checkpoint_dir)
+                ckpt_dir.mkdir(parents=True, exist_ok=True)
+                ckpt_p = ckpt_dir / f"best_cal_{self.cfg.family}.pt"
                 tmp_p = ckpt_p.with_suffix(f".pt.tmp.{os.getpid()}")
                 torch.save(snap_cpu, tmp_p)
                 os.replace(tmp_p, ckpt_p)
@@ -1484,12 +1486,16 @@ def _atomic_write_json_fsync(path: Path, payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def _default_wave5a_telemetry_dir() -> Path:
+    return Path(tempfile.gettempdir()) / f"wave5a_telemetry_uid_{os.getuid()}"
+
+
 @dataclass(frozen=True)
 class ProductionTelemetryConfig5A:
     enabled: bool = True
     run_id: str = "wave5a_live_run"
     family: str = "F1"
-    out_dir: Path | str = Path("/tmp/wave5a_telemetry")
+    out_dir: Path | str = field(default_factory=_default_wave5a_telemetry_dir)
     allow_pre2024_span: bool = False
 
     def __post_init__(self) -> None:
@@ -1519,10 +1525,9 @@ class ProductionTelemetryStreamer5A:
     def __init__(self, cfg: ProductionTelemetryConfig5A | None = None) -> None:
         self.cfg = cfg if cfg is not None else ProductionTelemetryConfig5A()
         self._records_emitted: int = 0
-        self._jsonl_path: Path = self.cfg.out_dir / f"{self.cfg.run_id}_{self.cfg.family}.jsonl"
-        self._summary_path: Path = (
-            self.cfg.out_dir / f"{self.cfg.run_id}_{self.cfg.family}_latest.json"
-        )
+        out_dir = Path(self.cfg.out_dir)
+        self._jsonl_path: Path = out_dir / f"{self.cfg.run_id}_{self.cfg.family}.jsonl"
+        self._summary_path: Path = out_dir / f"{self.cfg.run_id}_{self.cfg.family}_latest.json"
 
     @property
     def jsonl_path(self) -> Path:
@@ -1623,7 +1628,7 @@ class ProductionTelemetryStreamer5A:
         if not self.cfg.enabled:
             return rec
 
-        self.cfg.out_dir.mkdir(parents=True, exist_ok=True)
+        Path(self.cfg.out_dir).mkdir(parents=True, exist_ok=True)
         line_bytes = (json.dumps(rec, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
         # Atomic-line fsync append for tailer + atomic temp+fsync+rename latest snapshot
         with self._jsonl_path.open("ab") as fh:

@@ -1188,3 +1188,157 @@ def test_11_subnormal_h_fail_closed_and_cabi_dn_zero_mutants() -> None:
         )
     )
     assert rc_n0 == 0 and nu_out.value == 0.0 and mu_out.value == 0.0
+
+
+def test_12_w2_d_wave4c_bridge_and_wave4f_arena_2008_gfc_continuous_expanding(
+    native_accel: Any,
+) -> None:
+    """W2-D: Atomic pin cascade + 0-bit C++20/Py & Wave4F Arena on 2008 GFC (13880/14137)."""
+    from datetime import date, timedelta
+
+    import mars_titan.v15.rl_worlds.wave4e_neural_cvar_calql_5family_rl as w4e
+    import mars_titan.v15.rl_worlds.wave4f_multiagent_institutional_rl_arena_5families as w4f
+
+    # 1. All 3 upstream SHA-256 pin tables MUST pass 100%!
+    assert len(bridge.verify_frozen_wave4_pins()) == 3
+    assert len(w4e.verify_wave4e_upstream_pins()) == 4
+    assert len(w4f.verify_wave4f_upstream_pins()) == 6
+
+    # 2. Direct Wave4CNativeAccelerator 0-bit C++20 == Python parity on 2008 GFC day_int=13880
+    d_13880 = date(1970, 1, 1) + timedelta(days=13880)
+    acc0 = w4c.Wave4CAccountState(
+        domain="US",
+        cash_femto=1_000_000 * w4c.FEMTO_SCALE,
+        nav_femto=1_000_000 * w4c.FEMTO_SCALE,
+        peak_nav_femto=1_000_000 * w4c.FEMTO_SCALE,
+    )
+    ass0 = [
+        w4c.Wave4CAssetState(
+            asset_uid=1,
+            fm8_partition_id=17,
+            qty_micro=0,
+            lot_size_micro=w4c.QTY_MICRO_SCALE,
+            min_order_micro=w4c.QTY_MICRO_SCALE,
+            last_market_mark_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        )
+    ]
+    bar = w4c.Wave4CBarMicro(
+        prev_close_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        open_px_i64=98 * w4c.PRICE_TICK_SCALE,
+        low_px_i64=91 * w4c.PRICE_TICK_SCALE,
+        close_px_i64=94 * w4c.PRICE_TICK_SCALE,
+        adv_micro=500_000 * w4c.QTY_MICRO_SCALE,
+        sigma_q32=round(0.04 * w4c.Q32_ONE),
+        half_spread_ppb=1_000_000,
+    )
+    # Default mode_a_reserve_sealed MUST reject 13880 fail-closed!
+    with pytest.raises(w4c.Wave4CSealViolationError, match="sealed Reserve"):
+        native_accel.run_pillar1_state_sha256_parity_step(
+            acc0,
+            ass0,
+            [bar],
+            [50 * w4c.QTY_MICRO_SCALE],
+            session_epoch_day=13880,
+            session_date=d_13880,
+        )
+    # continuous_expanding MUST match Python 0-bit SHA-256 with 0-femto residual!
+    _, _, summ_py = w4c.step_wave4c_0femto(
+        acc0,
+        ass0,
+        [bar],
+        [50 * w4c.QTY_MICRO_SCALE],
+        session_epoch_day=13880,
+        session_date=d_13880,
+        protocol_mode=w4c.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+    )
+    _, _, summ_cpp = native_accel.run_pillar1_state_sha256_parity_step(
+        acc0,
+        ass0,
+        [bar],
+        [50 * w4c.QTY_MICRO_SCALE],
+        session_epoch_day=13880,
+        session_date=d_13880,
+        protocol_mode=w4c.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+    )
+    assert summ_cpp.dual_ledger_residual_femto == 0
+    assert summ_cpp.state_sha256 == summ_py.state_sha256
+
+    # 3. Live Wave4FMultiAgentArena.step(day_int=13880 & 14137 Lehman) under continuous_expanding!
+    px100 = [100 * w4c.PRICE_TICK_SCALE, 50 * w4c.PRICE_TICK_SCALE]
+    adv2 = [500_000 * w4c.QTY_MICRO_SCALE, 500_000 * w4c.QTY_MICRO_SCALE]
+    sig2 = [round(0.04 * w4c.Q32_ONE), round(0.05 * w4c.Q32_ONE)]
+    fm8 = np.array([17, 17], dtype=np.int64)
+
+    cfg_w2 = w4f.Wave4FConfig(
+        family="F1",
+        domain="US",
+        action_dim=2,
+        enabled=True,
+        verify_pins=True,
+        protocol_mode=w4f.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+    )
+    with w4f.Wave4FMultiAgentArena(
+        cfg_w2, fm8_partition_ids=fm8, init_close_px_i64=px100, accel=native_accel
+    ) as arena_w2:
+        rec1 = arena_w2.step(
+            day_int=13880,
+            prev_close_px_i64=px100,
+            open_px_i64=px100,
+            low_px_i64=[92 * w4c.PRICE_TICK_SCALE, 46 * w4c.PRICE_TICK_SCALE],
+            close_px_i64=[96 * w4c.PRICE_TICK_SCALE, 48 * w4c.PRICE_TICK_SCALE],
+            adv_micro=adv2,
+            sigma_q32=sig2,
+            desired_delta_qty_micro=[20 * w4c.QTY_MICRO_SCALE, -10 * w4c.QTY_MICRO_SCALE],
+        )
+        assert rec1.dual_ledger_residual_femto == 0
+        assert len(rec1.state_sha256) == 64
+
+        rec2 = arena_w2.step(
+            day_int=14137,  # 2008-09-15 Lehman collapse!
+            prev_close_px_i64=[96 * w4c.PRICE_TICK_SCALE, 48 * w4c.PRICE_TICK_SCALE],
+            open_px_i64=[90 * w4c.PRICE_TICK_SCALE, 44 * w4c.PRICE_TICK_SCALE],
+            low_px_i64=[80 * w4c.PRICE_TICK_SCALE, 40 * w4c.PRICE_TICK_SCALE],
+            close_px_i64=[84 * w4c.PRICE_TICK_SCALE, 42 * w4c.PRICE_TICK_SCALE],
+            adv_micro=adv2,
+            sigma_q32=sig2,
+            desired_delta_qty_micro=[-10 * w4c.QTY_MICRO_SCALE, 10 * w4c.QTY_MICRO_SCALE],
+        )
+        assert rec2.dual_ledger_residual_femto == 0
+
+        # continuous_expanding MUST STILL fail closed on EVAL (18628) & Mode B (19723)!
+        for sealed_d in (18628, 19723):
+            with pytest.raises(w4f.Wave4FTemporalSealError):
+                arena_w2.step(
+                    day_int=sealed_d,
+                    prev_close_px_i64=px100,
+                    open_px_i64=px100,
+                    low_px_i64=px100,
+                    close_px_i64=px100,
+                    adv_micro=adv2,
+                    sigma_q32=sig2,
+                    desired_delta_qty_micro=[0, 0],
+                )
+
+    # Default mode_a_reserve_sealed Arena MUST STILL fail closed on 13880!
+    cfg_w1 = w4f.Wave4FConfig(
+        family="F1",
+        domain="US",
+        action_dim=2,
+        enabled=True,
+        verify_pins=True,
+        protocol_mode=w4f.PROTOCOL_MODE_RESERVE_SEALED,
+    )
+    with w4f.Wave4FMultiAgentArena(
+        cfg_w1, fm8_partition_ids=fm8, init_close_px_i64=px100, accel=native_accel
+    ) as arena_w1:
+        with pytest.raises(w4f.Wave4FTemporalSealError, match="RESERVE"):
+            arena_w1.step(
+                day_int=13880,
+                prev_close_px_i64=px100,
+                open_px_i64=px100,
+                low_px_i64=px100,
+                close_px_i64=px100,
+                adv_micro=adv2,
+                sigma_q32=sig2,
+                desired_delta_qty_micro=[0, 0],
+            )

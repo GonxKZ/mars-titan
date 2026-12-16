@@ -20,8 +20,10 @@ import ctypes as ct
 import hashlib
 import math
 import os
+import stat
 import struct
 import subprocess
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
@@ -746,7 +748,7 @@ class FlatBookL2Py:
 
 
 def book_is_unset_ts_py(book: FlatBookL2Py) -> bool:
-    """4B-P1-1 + 5B-P1-1: Unset ONLY when has_committed_ts==0 and sentinel/empty book."""
+    """4B-P1-1 + 5B-P1-1 + NATIVE-P1-1926-01: Unset when uncommitted with sentinel/zero ts state."""
     if book.has_committed_ts != 0:
         return False
     if book.last_ts_ns == I64_MIN:
@@ -760,14 +762,6 @@ def book_is_unset_ts_py(book: FlatBookL2Py) -> bool:
         or book.overflow_shadow_depl_i64[1] != 0
     ):
         return False
-    for lv in range(BOOK_MAX_LEVELS):
-        if (
-            book.bid_px_i64[lv] != 0
-            or book.bid_qty_i64[lv] != 0
-            or book.ask_px_i64[lv] != 0
-            or book.ask_qty_i64[lv] != 0
-        ):
-            return False
     for s in range(DEPL_TABLE_SLOTS):
         if book.depl_key[s] != 0 or book.depl_qty_i64[s] != 0:
             return False
@@ -2650,6 +2644,16 @@ def _absorb_bankruptcy_py(
                 mtm_femto,
                 ruin_writeoff_femto,
             )
+        if asset.qty_micro <= I64_MIN or asset.qty_micro > I64_MAX:
+            return (
+                V15_SIM_ARITH_OVERFLOW,
+                cash_femto,
+                receivable_femto,
+                fees_femto,
+                turnover_femto,
+                mtm_femto,
+                ruin_writeoff_femto,
+            )
         liq_qty = -asset.qty_micro
         lst, cash_femto, fees_femto, turnover_femto, mtm_femto = _apply_forced_close_trade_py(
             asset,
@@ -2818,7 +2822,11 @@ def step_world_v3_py(
         asset = work_assets[i]
         bar = bars[i]
         if (
-            bar.bar_tradability_bits < 0
+            asset.qty_micro == I64_MIN
+            or asset.ow_trans_q32 == I64_MIN
+            or asset.ow_perm_q32 == I64_MIN
+            or bar.funding_rate_ppb == I64_MIN
+            or bar.bar_tradability_bits < 0
             or bar.bar_tradability_bits > 0xFFFF
             or (bar.bar_tradability_bits & TRAD_BITS_RESERVED_MASK) != 0
             or asset.tradability_bits < 0
@@ -4820,7 +4828,89 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[4]
 
 
-DEFAULT_NATIVE_BUILD_DIR: Path = Path("/tmp/v15_native_build")
+def _default_native_build_dir() -> Path:
+    return Path(tempfile.gettempdir()) / f"v15_native_build_uid_{os.getuid()}"
+
+
+DEFAULT_NATIVE_BUILD_DIR: Path = _default_native_build_dir()
+
+
+def _verify_existing_secure_dir(path: Path) -> None:
+    """Fail closed if directory is a symlink, wrong UID, or group/world-writable."""
+    uid = os.getuid()
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        raise PermissionError(f"Refusing symlink native build directory: {path}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise PermissionError(f"Native build path is not a directory: {path}")
+    if st.st_uid != uid:
+        raise PermissionError(
+            f"Refusing native build directory not owned by uid={uid}: {path} (uid={st.st_uid})"
+        )
+    if (st.st_mode & 0o022) != 0:
+        raise PermissionError(
+            f"Refusing group/world-writable native build directory: {path} "
+            f"(mode={oct(st.st_mode & 0o777)})"
+        )
+
+
+def _ensure_secure_dir(path: Path) -> None:
+    """Create private 0o700 directory if absent and verify lstat ownership/mode invariants."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        try:
+            parent_st = os.lstat(path.parent)
+            if stat.S_ISLNK(parent_st.st_mode):
+                raise PermissionError(f"Refusing symlink parent directory: {path.parent}")
+        except FileNotFoundError:
+            pass
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.mkdir(path, 0o700)
+            os.chmod(path, 0o700)
+        except FileExistsError:
+            pass
+    _verify_existing_secure_dir(path)
+
+
+def _verify_secure_so_file(so_path: Path) -> None:
+    """Verify parent dir, lstat/fstat owner+mode, non-symlink, and ELF magic before dlopen."""
+    uid = os.getuid()
+    _verify_existing_secure_dir(so_path.parent)
+    st = os.lstat(so_path)
+    if stat.S_ISLNK(st.st_mode):
+        raise PermissionError(f"Refusing symlink shared library: {so_path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise PermissionError(f"Refusing non-regular shared library: {so_path}")
+    if st.st_uid != uid:
+        raise PermissionError(
+            f"Refusing shared library not owned by uid={uid}: {so_path} (uid={st.st_uid})"
+        )
+    if (st.st_mode & 0o022) != 0:
+        raise PermissionError(
+            f"Refusing group/world-writable shared library: {so_path} "
+            f"(mode={oct(st.st_mode & 0o777)})"
+        )
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(so_path, flags)
+    try:
+        fst = os.fstat(fd)
+        if (
+            not stat.S_ISREG(fst.st_mode)
+            or fst.st_uid != uid
+            or (fst.st_mode & 0o022) != 0
+            or fst.st_ino != st.st_ino
+            or fst.st_dev != st.st_dev
+        ):
+            raise PermissionError(f"TOCTOU metadata violation on shared library: {so_path}")
+        magic = os.read(fd, 4)
+        if magic != b"\x7fELF":
+            raise PermissionError(
+                f"Refusing non-ELF shared library payload before dlopen: {so_path}"
+            )
+    finally:
+        os.close(fd)
 
 
 def build_v15_native_library(
@@ -4829,7 +4919,7 @@ def build_v15_native_library(
     force_rebuild: bool = False,
     sanitize_ubsan: bool = False,
 ) -> Path:
-    """Compile `native/src/v15_world_sim_core.cpp` into `/tmp/v15_native_build/`."""
+    """Compile `native/src/v15_world_sim_core.cpp` into UID-scoped `0o700` native build dir."""
     root = _repo_root()
     inc_dir = root / "native" / "include"
     hdr = inc_dir / "v15_exact_math.hpp"
@@ -4837,7 +4927,7 @@ def build_v15_native_library(
     if not hdr.exists() or not src.exists():
         raise FileNotFoundError(f"Missing V15 native sources: {hdr}, {src}")
 
-    build_dir.mkdir(parents=True, exist_ok=True)
+    _ensure_secure_dir(build_dir)
     suffix = "_ubsan" if sanitize_ubsan else ""
     # 9B-P1-14: Snapshot exact source bytes once, hash those exact bytes, and compile from
     # a private immutable staging copy (zero TOCTOU between digest & compiler read!).
@@ -4847,8 +4937,14 @@ def build_v15_native_library(
         hdr_bytes + src_bytes + (b"ubsan_fpco" if sanitize_ubsan else b"o3_fpco")
     ).hexdigest()
     so_path = build_dir / f"libv15_world_sim_core{suffix}_{src_hash[:16]}.so"
-    if not force_rebuild and so_path.exists():
-        return so_path
+    if not force_rebuild:
+        try:
+            os.lstat(so_path)
+        except FileNotFoundError:
+            pass
+        else:
+            _verify_secure_so_file(so_path)
+            return so_path
 
     import shutil
     import uuid
@@ -4857,6 +4953,7 @@ def build_v15_native_library(
     stage_dir = build_dir / f".stage_{so_path.stem}_{nonce}"
     tmp_so = build_dir / f".{so_path.name}.{nonce}.tmp"
     try:
+        _ensure_secure_dir(stage_dir)
         stage_inc = stage_dir / "include"
         stage_src_dir = stage_dir / "src"
         stage_inc.mkdir(parents=True, exist_ok=True)
@@ -4906,7 +5003,9 @@ def build_v15_native_library(
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if res.returncode != 0:
             raise RuntimeError(f"Failed compiling {so_path.name}:\n{res.stderr}\n{res.stdout}")
+        os.chmod(tmp_so, 0o700)
         os.replace(tmp_so, so_path)
+        _verify_secure_so_file(so_path)
     finally:
         if tmp_so.exists():
             tmp_so.unlink(missing_ok=True)
@@ -5220,6 +5319,7 @@ class V15NativeWorldSimBridge:
                 force_rebuild=force_rebuild, sanitize_ubsan=sanitize_ubsan
             )
         )
+        _verify_secure_so_file(self.so_path)
         self.lib = ct.CDLL(str(self.so_path))
         self._bind_signatures()
         self.abi_layout = self.verify_abi_layout()

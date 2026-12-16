@@ -71,6 +71,9 @@ __all__ = [
     "run_wave4e_0femto_rollout_smoke",
     "sign_preserving_residual_add",
     "validate_fm8_domain_ids_4e",
+    "PROTOCOL_MODE_CONTINUOUS_EXPANDING",
+    "PROTOCOL_MODE_RESERVE_SEALED",
+    "VALID_PROTOCOL_MODES_4E",
     "validate_mode_a_day_scalar_4e",
     "validate_mode_a_days_1d_4e",
     "validate_mode_a_source_path_4e",
@@ -112,6 +115,12 @@ RESERVE_END_DAY: int = 14609  # 2009-12-31
 MODE_A_DEV_MAX_DAY: int = 18627  # 2020-12-31
 EVAL_START_DAY: int = 18628  # 2021-01-01
 MODE_B_START_DAY: int = 19723  # 2024-01-01
+PROTOCOL_MODE_RESERVE_SEALED: str = "mode_a_reserve_sealed"
+PROTOCOL_MODE_CONTINUOUS_EXPANDING: str = "continuous_expanding"
+VALID_PROTOCOL_MODES_4E: tuple[str, ...] = (
+    PROTOCOL_MODE_RESERVE_SEALED,
+    PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+)
 EPOCH_ORIGIN: date = date(1970, 1, 1)
 
 # Certified `#1598` & `#1614` Frozen Upstream SHA-256 Locks
@@ -122,11 +131,11 @@ PINNED_W4E_UPSTREAM: dict[str, tuple[str, str]] = {
     ),
     "wave4c_native_cpp20_bridge": (
         "src/mars_titan/v15/rl_worlds/wave4c_native_cpp20_bridge.py",
-        "090ae4f726abd4129817c6c3ce99a8cfd53b6d88c23c0d8eeb0976dc30a178a7",
+        "e3fee9dd8fc49d5ec3f5511209b79ad6a49eddaa0da1502d66ba110d648a043e",
     ),
     "wave4c_microstructure_and_cvar_rl": (
         "src/mars_titan/v15/rl_worlds/wave4c_microstructure_and_cvar_rl.py",
-        "21d2601880ff55e596400a4a8fc1c297fea1bed9df70238ca9498759fc27ffca",
+        "1920a15e5f71325b42995ab63767494ebcf6a68e504df50b3214cfb0416aca6f",
     ),
     "wave4d_adaptive_deadzone_and_5family_rl_tuning": (
         "src/mars_titan/v15/rl_worlds/wave4d_adaptive_deadzone_and_5family_rl_tuning.py",
@@ -305,19 +314,29 @@ def sign_preserving_residual_add(base: Tensor, delta: Tensor) -> Tensor:
         return torch.where(b_fin, out, torch.zeros_like(b_safe))
 
 
+def _validate_protocol_mode_4e(protocol_mode: Any) -> str:
+    if not isinstance(protocol_mode, str) or protocol_mode not in VALID_PROTOCOL_MODES_4E:
+        raise Wave4ETemporalSealError(
+            f"INVALID_PROTOCOL_MODE: got {protocol_mode!r}; expected {VALID_PROTOCOL_MODES_4E}"
+        )
+    return protocol_mode
+
+
 def validate_mode_a_day_scalar_4e(
     day_int: Any,
     *,
     label: str = "day_int",
     max_allowed_day: int = MODE_A_DEV_MAX_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> int:
-    """Strict scalar Mode-A seal (`-16071 <= d <= max_allowed_day`, 0 Reserve/EVAL/Mode-B)."""
+    """Strict scalar Mode-A seal (`mode_a_reserve_sealed` default or `continuous_expanding`)."""
+    pm = _validate_protocol_mode_4e(protocol_mode)
     d = _req_int(day_int, label)
     if d < MIN_VALID_EPOCH_DAY:
         raise Wave4ETemporalSealError(
             f"DAY_BELOW_1926_FLOOR ({label}): {d} < {MIN_VALID_EPOCH_DAY}"
         )
-    if RESERVE_START_DAY <= d <= RESERVE_END_DAY:
+    if pm == PROTOCOL_MODE_RESERVE_SEALED and RESERVE_START_DAY <= d <= RESERVE_END_DAY:
         raise Wave4ETemporalSealError(
             f"RESERVE_2006_2009_FORBIDDEN ({label}): "
             f"{d} in [{RESERVE_START_DAY}..{RESERVE_END_DAY}]"
@@ -336,15 +355,18 @@ def validate_mode_a_days_1d_4e(
     *,
     require_strictly_increasing: bool = True,
     max_allowed_day: int = MODE_A_DEV_MAX_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> np.ndarray:
-    """Strict 1D Mode-A epoch-day vector seal blocking pre-1926, Reserve, bridging, EVAL, B."""
+    """Strict 1D Mode-A epoch-day seal (`mode_a_reserve_sealed` or `continuous_expanding`)."""
+    pm = _validate_protocol_mode_4e(protocol_mode)
+    reserve_sealed = pm == PROTOCOL_MODE_RESERVE_SEALED
     if type(days) is not np.ndarray or days.dtype != np.dtype(np.int64) or days.ndim != 1:
         raise Wave4ETemporalSealError(f"EXACT_INT64_1D_REQUIRED ({label})")
     if days.size == 0:
         raise Wave4ETemporalSealError(f"EMPTY_DAYS_ARRAY ({label})")
     if bool(np.any(days < MIN_VALID_EPOCH_DAY)):
         raise Wave4ETemporalSealError(f"DAY_BELOW_1926_FLOOR ({label})")
-    if bool(np.any((days >= RESERVE_START_DAY) & (days <= RESERVE_END_DAY))):
+    if reserve_sealed and bool(np.any((days >= RESERVE_START_DAY) & (days <= RESERVE_END_DAY))):
         raise Wave4ETemporalSealError(f"RESERVE_2006_2009_FORBIDDEN ({label})")
     if bool(np.any(days >= MODE_B_START_DAY)):
         raise Wave4ETemporalSealError(f"MODE_B_FORBIDDEN ({label})")
@@ -352,9 +374,13 @@ def validate_mode_a_days_1d_4e(
         raise Wave4ETemporalSealError(f"SEALED_EVAL_OR_CAP_FORBIDDEN ({label})")
     if require_strictly_increasing and days.size > 1 and bool(np.any(np.diff(days) <= 0)):
         raise Wave4ETemporalSealError(f"DAYS_NOT_STRICTLY_INCREASING ({label})")
-    if days.size >= 2 and (
-        bool(np.any((days[:-1] < RESERVE_START_DAY) & (days[1:] > RESERVE_END_DAY)))
-        or (int(np.min(days)) < RESERVE_START_DAY and int(np.max(days)) > RESERVE_END_DAY)
+    if (
+        reserve_sealed
+        and days.size >= 2
+        and (
+            bool(np.any((days[:-1] < RESERVE_START_DAY) & (days[1:] > RESERVE_END_DAY)))
+            or (int(np.min(days)) < RESERVE_START_DAY and int(np.max(days)) > RESERVE_END_DAY)
+        )
     ):
         raise Wave4ETemporalSealError(
             f"RESERVE_SPANNING_SEQUENCE_FORBIDDEN ({label}): "
@@ -502,6 +528,9 @@ class Wave4EConfig:
     seed: int = 42
     enabled: bool = True
     verify_pins: bool = True
+    use_breadth_invariant_critic: bool = False
+    use_world_rollout: bool = False
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def __post_init__(self) -> None:
         self.validate()
@@ -512,6 +541,9 @@ class Wave4EConfig:
         _validate_domain(self.domain)
         _req_bool(self.enabled, "enabled")
         _req_bool(self.verify_pins, "verify_pins")
+        _req_bool(self.use_breadth_invariant_critic, "use_breadth_invariant_critic")
+        _req_bool(self.use_world_rollout, "use_world_rollout")
+        _validate_protocol_mode_4e(self.protocol_mode)
         _req_int(self.state_dim, "state_dim", lo=2, hi=32768)
         _req_int(self.action_dim, "action_dim", lo=2, hi=65536)
         _req_int(self.hidden_dim, "hidden_dim", lo=8, hi=16384)
@@ -1246,6 +1278,115 @@ class _SingleBROQuantileCritic4E(nn.Module):
         return torch.cat([q0, q0 + torch.cumsum(inc, dim=-1)], dim=-1)
 
 
+class _SingleBreadthInvariantSimBaBROCritic4E(nn.Module):
+    """Permutation-invariant `N_act`-scaled DeepSets/Attention-Pool `SimBa-BRO` critic.
+
+    Eliminates `O(1/N^2)` action-variance collapse (`RL-P0-01`) across `N = 64..15,000+` by
+    encoding breadth-normalized per-asset features `u_i = [N_act * w_i, ...]` with an `O(1)`-param
+    shared encoder + masked Mean/RMS/Attention pooling + global portfolio invariants + `SimBa`
+    LayerNorm + `1/sqrt(2*L)` BRO residual blocks (`0` host syncs, `#1934` FP32/FP64).
+    """
+
+    def __init__(self, state_dim: int, hidden_dim: int, n_quantiles: int) -> None:
+        super().__init__()
+        self.state_dim = state_dim
+        self.hidden_dim = hidden_dim
+        self.n_quantiles = n_quantiles
+        self.res_scale = 1.0 / math.sqrt(4.0)  # 1 / sqrt(2 * L) for L = 2 BRO blocks
+        self.state_ln = nn.LayerNorm(state_dim)
+        self.in_proj = nn.Linear(state_dim, hidden_dim)
+        self.asset_enc = nn.Linear(4, hidden_dim)
+        self.attn_score = nn.Linear(hidden_dim, 1)
+        self.action_ln = nn.LayerNorm(3 * hidden_dim + 4)
+        self.action_proj = nn.Linear(3 * hidden_dim + 4, hidden_dim)
+        self.block1 = _BROPreLNBlock4E(hidden_dim)
+        self.block2 = _BROPreLNBlock4E(hidden_dim)
+        self.out_ln = nn.LayerNorm(hidden_dim)
+        self.head = nn.Linear(hidden_dim, n_quantiles)
+
+    def encode_action_features(
+        self,
+        action: Tensor,
+        valid_mask: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """Return `(per_asset_phi [B, N, H], pooled_action_feat [B, 3*H + 4])`."""
+        b, n_a = action.shape
+        if valid_mask is not None:
+            m_bool = valid_mask.to(device=action.device, dtype=torch.bool)
+            m_f = m_bool.to(dtype=action.dtype)
+            n_act = m_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
+            w_clean = torch.where(m_bool, action, torch.zeros_like(action))
+        else:
+            m_bool = None
+            m_f = None
+            n_act = torch.full(
+                (b, 1),
+                float(max(1, n_a)),
+                dtype=action.dtype,
+                device=action.device,
+            )
+            w_clean = action
+
+        # Breadth-normalized per-asset feature u_i = [N_act * w_i, smooth_|.|, tanh, silu]
+        x_sc = n_act * w_clean  # [B, N], Theta(1) for gross-capped weights w_i ~ O(1/N_act)
+        u = torch.stack(
+            [
+                x_sc,
+                torch.sqrt(x_sc * x_sc + 1e-6),
+                torch.tanh(x_sc),
+                torch.nn.functional.silu(x_sc),
+            ],
+            dim=-1,
+        )  # [B, N, 4]
+        phi = torch.nn.functional.silu(self.asset_enc(u))  # [B, N, H]
+        if m_bool is not None and m_f is not None:
+            m3 = m_bool.unsqueeze(-1)
+            phi = torch.where(m3, phi, torch.zeros_like(phi))
+            a_mean = phi.sum(dim=1) / n_act
+            a_rms = torch.sqrt((phi * phi).sum(dim=1) / n_act + 1e-8)
+            logits = self.attn_score(phi).squeeze(-1)
+            neg_inf = torch.full_like(logits, float("-inf"))
+            has_act = m_bool.any(dim=-1, keepdim=True)
+            safe_logits = torch.where(m_bool, logits, neg_inf)
+            safe_logits = torch.where(has_act, safe_logits, torch.zeros_like(logits))
+            attn_w = torch.softmax(safe_logits, dim=-1)
+            attn_w = torch.where(m_bool, attn_w, torch.zeros_like(attn_w))
+            a_attn = torch.sum(phi * attn_w.unsqueeze(-1), dim=1)
+            abs_x = torch.where(m_bool, torch.abs(x_sc), torch.zeros_like(x_sc))
+        else:
+            a_mean = phi.mean(dim=1)
+            a_rms = torch.sqrt((phi * phi).mean(dim=1) + 1e-8)
+            attn_w = torch.softmax(self.attn_score(phi).squeeze(-1), dim=-1)
+            a_attn = torch.sum(phi * attn_w.unsqueeze(-1), dim=1)
+            abs_x = torch.abs(x_sc)
+
+        # Scale-invariant global portfolio invariants (Theta(1) for N=64..15,000+)
+        gross_l1 = torch.sum(torch.abs(w_clean), dim=-1, keepdim=True)
+        net_sum = torch.sum(w_clean, dim=-1, keepdim=True)
+        l2_scaled = torch.sqrt(n_act * torch.sum(w_clean * w_clean, dim=-1, keepdim=True) + 1e-12)
+        max_scaled = abs_x.amax(dim=-1, keepdim=True)
+        g_glob = torch.cat([gross_l1, net_sum, l2_scaled, max_scaled], dim=-1)
+        pooled = torch.cat([a_mean, a_attn, a_rms, g_glob], dim=-1)
+        return phi, pooled
+
+    def forward(
+        self,
+        state: Tensor,
+        action: Tensor,
+        valid_mask: Tensor | None = None,
+    ) -> Tensor:
+        h_s = self.in_proj(self.state_ln(state))
+        _, a_pooled = self.encode_action_features(action, valid_mask=valid_mask)
+        h_a = self.action_proj(self.action_ln(a_pooled))
+        h = torch.nn.functional.silu(h_s + h_a)
+        h = h + self.res_scale * (self.block1(h) - h)
+        h = h + self.res_scale * (self.block2(h) - h)
+        raw = self.head(self.out_ln(h))
+        q0 = raw[..., :1]
+        inc = torch.nn.functional.softplus(raw[..., 1:])
+        return torch.cat([q0, q0 + torch.cumsum(inc, dim=-1)], dim=-1)
+
+
 class BROQuantileCriticEnsemble4E(nn.Module):
     """`E = 5` BRO Pre-LN quantile critic ensemble computing Iterated-CVaR & epistemic variance."""
 
@@ -1253,15 +1394,31 @@ class BROQuantileCriticEnsemble4E(nn.Module):
         super().__init__()
         config.validate()
         self.config: Wave4EConfig = config
-        in_dim = config.state_dim + config.action_dim
-        self.critics = nn.ModuleList(
-            [
-                _SingleBROQuantileCritic4E(in_dim, config.hidden_dim, config.n_quantiles)
-                for _ in range(config.n_ensemble)
-            ]
-        )
+        if config.use_breadth_invariant_critic:
+            self.critics = nn.ModuleList(
+                [
+                    _SingleBreadthInvariantSimBaBROCritic4E(
+                        config.state_dim, config.hidden_dim, config.n_quantiles
+                    )
+                    for _ in range(config.n_ensemble)
+                ]
+            )
+        else:
+            in_dim = config.state_dim + config.action_dim
+            self.critics = nn.ModuleList(
+                [
+                    _SingleBROQuantileCritic4E(in_dim, config.hidden_dim, config.n_quantiles)
+                    for _ in range(config.n_ensemble)
+                ]
+            )
 
-    def forward(self, state: Tensor, action: Tensor) -> dict[str, Tensor]:
+    def forward(
+        self,
+        state: Tensor,
+        action: Tensor,
+        *,
+        valid_mask: Tensor | None = None,
+    ) -> dict[str, Tensor]:
         """Return stacked `[E, B, M]` quantiles + FP64 Iterated-CVaR, VaR, LCB & epistemic std."""
         s = _check_fp_tensor(state, "state", ndim=2)
         a = _check_fp_tensor(action, "action", ndim=2)
@@ -1269,14 +1426,29 @@ class BROQuantileCriticEnsemble4E(nn.Module):
             raise Wave4EContractError(f"CRITIC_STATE_SHAPE: {s.shape}")
         if a.shape[1] != self.config.action_dim:
             raise Wave4EContractError(f"CRITIC_ACTION_SHAPE: {a.shape}")
+        vm_b: Tensor | None = None
+        if valid_mask is not None:
+            if not isinstance(valid_mask, Tensor) or valid_mask.dtype != torch.bool:
+                raise Wave4EContractError("CRITIC_VALID_MASK_BOOL_REQUIRED")
+            if tuple(valid_mask.shape) != tuple(a.shape):
+                raise Wave4EContractError(
+                    f"CRITIC_VALID_MASK_SHAPE: {tuple(valid_mask.shape)} != {tuple(a.shape)}"
+                )
+            vm_b = valid_mask.to(device=a.device)
 
         with _autocast_disabled_ctx(s.device):
             p_dtype = self.critics[0].in_proj.weight.dtype
             s_safe, s_fin = _sanitize_finite_double_where(s.to(dtype=p_dtype))
             a_safe, a_fin = _sanitize_finite_double_where(a.to(dtype=p_dtype))
-            row_ok = torch.all(s_fin, dim=-1) & torch.all(a_fin, dim=-1)
+            a_fin_eff = (a_fin | (~vm_b)) if vm_b is not None else a_fin
+            row_ok = torch.all(s_fin, dim=-1) & torch.all(a_fin_eff, dim=-1)
 
-            qs = torch.stack([c(s_safe, a_safe) for c in self.critics], dim=0)  # [E, B, M]
+            if self.config.use_breadth_invariant_critic:
+                qs = torch.stack(
+                    [c(s_safe, a_safe, valid_mask=vm_b) for c in self.critics], dim=0
+                )  # [E, B, M]
+            else:
+                qs = torch.stack([c(s_safe, a_safe) for c in self.critics], dim=0)  # [E, B, M]
             qs = torch.where(row_ok.view(1, -1, 1), qs, torch.zeros_like(qs))
 
             cvar_e, var_e, mean_e = iterated_cvar_from_quantiles_fp64(
@@ -1325,13 +1497,12 @@ class ImaginedImpactRollout4E(nn.Module):
             nn.LayerNorm(config.state_dim + config.action_dim + 2),
             nn.Linear(config.state_dim + config.action_dim + 2, config.hidden_dim),
             nn.SiLU(),
-            nn.Linear(config.hidden_dim, config.state_dim),
+            nn.Linear(config.hidden_dim, config.state_dim, bias=False),
         )
         # Zero-init last layer so untrained world rollout starts at exact passive identity!
         last_lin = self.transition[-1]
         if isinstance(last_lin, nn.Linear):
             nn.init.zeros_(last_lin.weight)
-            nn.init.zeros_(last_lin.bias)
 
     def rollout(
         self,
@@ -1357,11 +1528,16 @@ class ImaginedImpactRollout4E(nn.Module):
         if sig_in.shape[1] != self.action_dim:
             raise Wave4EContractError("ROLLOUT_ACTION_DIM_MISMATCH")
 
-        c_day = validate_mode_a_day_scalar_4e(cur_day, label="cur_day")
-        m_day = validate_mode_a_day_scalar_4e(mat_day, label="mat_day")
+        pm = self.config.protocol_mode
+        c_day = validate_mode_a_day_scalar_4e(cur_day, label="cur_day", protocol_mode=pm)
+        m_day = validate_mode_a_day_scalar_4e(mat_day, label="mat_day", protocol_mode=pm)
         if m_day >= c_day:
             raise Wave4ETemporalSealError(f"CAUSAL_MATURITY_VIOLATION: mat={m_day} >= cur={c_day}")
-        if m_day < RESERVE_START_DAY and c_day > RESERVE_END_DAY:
+        if (
+            pm == PROTOCOL_MODE_RESERVE_SEALED
+            and m_day < RESERVE_START_DAY
+            and c_day > RESERVE_END_DAY
+        ):
             raise Wave4ETemporalSealError(f"RESERVE_SPANNING_ROLLOUT_FORBIDDEN: {m_day} -> {c_day}")
         h_steps = _req_int(
             self.config.rollout_horizon if horizon is None else horizon, "horizon", lo=1, hi=10
@@ -1485,7 +1661,9 @@ class StandaloneNeuralActorCritic4E(nn.Module):
                 p.requires_grad_(False)
 
             self.kkt_layer = DifferentiableKKTLayer4E(config)
-            self.world_rollout = ImaginedImpactRollout4E(config)
+            self.world_rollout: ImaginedImpactRollout4E | None = (
+                ImaginedImpactRollout4E(config) if config.use_world_rollout else None
+            )
 
     def _family_encode_state(self, state: Tensor, *, dt_eff: Tensor | None = None) -> Tensor:
         """Apply family-native inductive bias without sharing weights across `F1..F5`."""
@@ -1577,7 +1755,8 @@ class StandaloneNeuralActorCritic4E(nn.Module):
             has_signal = (torch.sum(torch.abs(a_safe), dim=-1) > 0.0).to(dtype=a_cal.dtype)
 
             # Epistemic shrinkage from critic ensemble uncertainty evaluated on incumbent book
-            crit_probe = self.critic_ensemble(s, wp)
+            crit_vm = valid_mask if self.config.use_breadth_invariant_critic else None
+            crit_probe = self.critic_ensemble(s, wp, valid_mask=crit_vm)
             epi_std = crit_probe["epistemic_std"].to(dtype=a_cal.dtype)
             g_epi = torch.exp(
                 -float(self.config.epistemic_risk_beta) * torch.clamp(epi_std, min=0.0)
@@ -1643,10 +1822,17 @@ class StandaloneNeuralActorCritic4E(nn.Module):
         ns = _check_fp_tensor(next_state, "next_state", ndim=2)
         dn = _check_fp_tensor(done, "done", ndim=1)
         vref = _check_fp_tensor(v_behavior_ref, "v_behavior_ref", ndim=1)
-        c_day = validate_mode_a_day_scalar_4e(cur_day, label="cur_day")
-        m_day = validate_mode_a_day_scalar_4e(mat_day, label="mat_day")
+        pm = self.config.protocol_mode
+        c_day = validate_mode_a_day_scalar_4e(cur_day, label="cur_day", protocol_mode=pm)
+        m_day = validate_mode_a_day_scalar_4e(mat_day, label="mat_day", protocol_mode=pm)
         if m_day >= c_day:
             raise Wave4ETemporalSealError(f"TRAIN_MATURITY_VIOLATION: mat={m_day} >= cur={c_day}")
+        if (
+            pm == PROTOCOL_MODE_RESERVE_SEALED
+            and m_day < RESERVE_START_DAY
+            and c_day > RESERVE_END_DAY
+        ):
+            raise Wave4ETemporalSealError(f"RESERVE_SPANNING_ROLLOUT_FORBIDDEN: {m_day} -> {c_day}")
 
         if not self.config.enabled:
             z0 = torch.zeros((), dtype=torch.float64, device=s.device)
@@ -1654,10 +1840,12 @@ class StandaloneNeuralActorCritic4E(nn.Module):
                 "critic_loss": z0,
                 "bellman_loss": z0,
                 "cal_ql_loss": z0,
+                "world_model_loss": z0,
                 "actor_loss": z0,
             }
 
         with _autocast_disabled_ctx(s.device):
+            crit_vm = valid_mask if self.config.use_breadth_invariant_critic else None
             # 1. Target Iterated-CVaR quantile Bellman backup (no grad through target ensemble)
             with torch.no_grad():
                 act_nxt = self.act(
@@ -1671,7 +1859,11 @@ class StandaloneNeuralActorCritic4E(nn.Module):
                     adv_usd=adv_usd,
                     drawdown_cur=drawdown_cur,
                 )
-                targ_out = self.target_ensemble(ns, act_nxt["w_target"].to(dtype=ns.dtype))
+                targ_out = self.target_ensemble(
+                    ns,
+                    act_nxt["w_target"].to(dtype=ns.dtype),
+                    valid_mask=crit_vm,
+                )
                 r64, _ = _sanitize_finite_double_where(rew.to(dtype=torch.float64))
                 d64, _ = _sanitize_finite_double_where(dn.to(dtype=torch.float64))
                 q_targ = r64.unsqueeze(-1) + (
@@ -1679,7 +1871,7 @@ class StandaloneNeuralActorCritic4E(nn.Module):
                 ).unsqueeze(-1) * targ_out["quantiles_pessimistic"].to(dtype=torch.float64)
 
             # 2. Critic Quantile Huber loss across all E ensemble members
-            pred_beh = self.critic_ensemble(s, ab)
+            pred_beh = self.critic_ensemble(s, ab, valid_mask=crit_vm)
             q_ebm = pred_beh["quantiles_ebm"]  # [E, B, M]
             q_t_exp = q_targ.unsqueeze(0).expand_as(q_ebm)
             bellman_loss = quantile_huber_loss_fp64(q_ebm, q_t_exp, kappa=self.config.huber_kappa)
@@ -1700,7 +1892,9 @@ class StandaloneNeuralActorCritic4E(nn.Module):
             ood_list = [a_pi_det, -a_pi_det]
             if next_action_ood is not None:
                 ood_list.append(_check_fp_tensor(next_action_ood, "next_action_ood", ndim=2))
-            cvar_ood_cols = [self.critic_ensemble(s, ao)["cvar_min"] for ao in ood_list]
+            cvar_ood_cols = [
+                self.critic_ensemble(s, ao, valid_mask=crit_vm)["cvar_min"] for ao in ood_list
+            ]
             q_ood_mat = torch.stack(cvar_ood_cols, dim=-1)  # [B, K_ood]
             cal_ql_loss = cal_ql_conservative_loss_fp64(
                 q_ood_mat,
@@ -1709,16 +1903,50 @@ class StandaloneNeuralActorCritic4E(nn.Module):
                 alpha_cql=self.config.cal_ql_alpha,
                 temperature=self.config.cal_ql_temp,
             )
-            critic_loss = bellman_loss + cal_ql_loss
+            world_model_loss = torch.zeros((), dtype=torch.float64, device=s.device)
+            if self.world_rollout is not None:
+                wp_in = _check_fp_tensor(w_prev, "w_prev", ndim=2)
+                h_in = _check_fp_tensor(h_diag, "h_diag", ndim=2)
+                adv_in = _check_fp_tensor(adv_usd, "adv_usd", ndim=2)
+                af = ab - wp_in.to(dtype=ab.dtype)
+                sig_v = torch.sqrt(torch.clamp(h_in.to(dtype=torch.float64), min=1e-12))
+                part_phi = torch.clamp(
+                    torch.abs(af.to(dtype=torch.float64))
+                    * 1.0e6
+                    / torch.clamp(adv_in.to(dtype=torch.float64), min=1.0),
+                    min=0.0,
+                    max=0.5,
+                )
+                wr = self.world_rollout.rollout(
+                    z_state=s,
+                    action_flow=af,
+                    sigma_vec=sig_v,
+                    participation_phi=part_phi,
+                    cur_day=c_day,
+                    mat_day=m_day,
+                    horizon=1,
+                )
+                z_pred64 = wr["z_final"].to(dtype=torch.float64)
+                ns64, ns_fin = _sanitize_finite_double_where(ns.to(dtype=torch.float64))
+                sq_err = torch.where(ns_fin, (z_pred64 - ns64) ** 2, torch.zeros_like(ns64))
+                world_model_loss = torch.mean(sq_err)
+                critic_loss = bellman_loss + cal_ql_loss + 0.05 * world_model_loss
+            else:
+                critic_loss = bellman_loss + cal_ql_loss
 
             # 4. Actor loss: maximize pessimistic Iterated-CVaR LCB through DifferentiableKKTLayer
-            crit_pi = self.critic_ensemble(s, act_pi["w_target"].to(dtype=s.dtype))
+            crit_pi = self.critic_ensemble(
+                s,
+                act_pi["w_target"].to(dtype=s.dtype),
+                valid_mask=crit_vm,
+            )
             actor_loss = -torch.mean(crit_pi["cvar_lcb"])
 
             return {
                 "critic_loss": critic_loss,
                 "bellman_loss": bellman_loss,
                 "cal_ql_loss": cal_ql_loss,
+                "world_model_loss": world_model_loss,
                 "actor_loss": actor_loss,
             }
 
@@ -1839,7 +2067,7 @@ def run_wave4e_0femto_rollout_smoke(
     config.validate()
     if config.verify_pins:
         verify_wave4e_upstream_pins()
-    days = validate_mode_a_days_1d_4e(day_ints, "day_ints")
+    days = validate_mode_a_days_1d_4e(day_ints, "day_ints", protocol_mode=config.protocol_mode)
     a_p = _check_np_fp32_fp64(alpha_panel, "alpha_panel", ndim=2).astype(np.float64, copy=False)
     s_p = _check_np_fp32_fp64(sigma_panel, "sigma_panel", ndim=2).astype(np.float64, copy=False)
     t_len, n_a = a_p.shape
@@ -1979,10 +2207,17 @@ def run_wave4e_0femto_rollout_smoke(
                 cost_mult=cost_mult,
                 impact_mult=cost_mult,
                 spread_mult=cost_mult,
+                protocol_mode=config.protocol_mode,
             )
             if config.enabled and accel.is_native_loaded and cost_mult == 1 and (t % 5 == 1):
                 _, _, s_cpp = accel.run_pillar1_state_sha256_parity_step(
-                    acc, assets, bars, dq, session_epoch_day=day_i, session_date=s_date
+                    acc,
+                    assets,
+                    bars,
+                    dq,
+                    session_epoch_day=day_i,
+                    session_date=s_date,
+                    protocol_mode=config.protocol_mode,
                 )
                 sha_checks += 1
                 if s_cpp.state_sha256 != summ.state_sha256:

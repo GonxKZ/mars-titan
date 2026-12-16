@@ -2155,9 +2155,10 @@ inline bool adverse_shr32_i128(i128 prod, int64_t desired, i128 &out) noexcept {
     return true;
 }
 
-// 4B-P1-1 + 5B-P1-1: Detect fresh uninitialized L2 book (has_committed_ts==0 AND either INT64_MIN
-// sentinel or zero-initialized empty book) so negative pre-1970 timestamps work while a committed
-// zero-fill at Unix epoch t=0 rejects subsequent backdated t=-1 ns fail-closed!
+// 4B-P1-1 + 5B-P1-1 + NATIVE-P1-1926-01: Detect fresh uncommitted L2 book (has_committed_ts==0 AND
+// either INT64_MIN sentinel or zero-initialized timestamp/seq/OW/depletion state; static initial
+// bid/ask quote levels carry no timestamp) so pre-1970 (1926+) timestamps work while a committed
+// zero-fill at Unix epoch t=0 (has_committed_ts==1) still rejects backdated t=-1 ns fail-closed!
 inline bool book_is_unset_ts(const V15FlatBookL2 &book) noexcept {
     if (book.has_committed_ts != 0U) {
         return false;
@@ -2169,12 +2170,6 @@ inline bool book_is_unset_ts(const V15FlatBookL2 &book) noexcept {
         book.ow_perm_q32 != 0LL || book.overflow_shadow_depl_i64[0] != 0LL ||
         book.overflow_shadow_depl_i64[1] != 0LL) {
         return false;
-    }
-    for (uint32_t lv = 0U; lv < BOOK_MAX_LEVELS; ++lv) {
-        if (book.bid_px_i64[lv] != 0LL || book.bid_qty_i64[lv] != 0LL ||
-            book.ask_px_i64[lv] != 0LL || book.ask_qty_i64[lv] != 0LL) {
-            return false;
-        }
     }
     for (uint32_t s = 0U; s < DEPL_TABLE_SLOTS; ++s) {
         if (book.depl_key[s] != 0ULL || book.depl_qty_i64[s] != 0LL) {

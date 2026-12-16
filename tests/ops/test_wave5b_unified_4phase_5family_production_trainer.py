@@ -844,7 +844,9 @@ def test_10_multitier_blackwell_autosizing_fsdp2_7b_and_fail_closed_oom() -> Non
         assert p_192.micro_batch_n >= 1
         assert p_192.grad_accum_steps * p_192.micro_batch_n >= 15300
 
-    # 5. Strictly data-driven scaling: larger dataset_rows -> larger model + muP LR 1/D scaling!
+    # 5. Strictly data-driven scaling + exact Spectral muP width-transfer laws!
+    #    - NorMuon: lr_trunk = Theta(1) constant in D, lr_readout = base_lr * (256 / D)
+    #    - AdamW (use_normuon=False): lr_trunk = 3e-3 * (256 / D) strictly decreases with D
     p_small = w5b.autosize_wave5b_for_dataset_and_hardware(
         family="F2",
         hardware_id="g4_pro6000_96g",
@@ -860,7 +862,30 @@ def test_10_multitier_blackwell_autosizing_fsdp2_7b_and_fail_closed_oom() -> Non
         n_assets=500,
     )
     assert p_large.total_params > p_small.total_params
-    assert p_large.lr_trunk < p_small.lr_trunk
+    assert p_large.lr_trunk == pytest.approx(3.0e-3, abs=1e-12)
+    assert p_small.lr_trunk == pytest.approx(3.0e-3, abs=1e-12)
+    assert p_large.lr_readout < p_small.lr_readout
+    assert p_large.lr_readout == pytest.approx(1.0e-3 * (256.0 / p_large.d_model), rel=1e-12)
+    p_small_adam = w5b.autosize_wave5b_for_dataset_and_hardware(
+        family="F2",
+        hardware_id="g4_pro6000_96g",
+        dataset_rows=1_000_000,
+        seq_len=32,
+        n_assets=500,
+        use_normuon=False,
+    )
+    p_large_adam = w5b.autosize_wave5b_for_dataset_and_hardware(
+        family="F2",
+        hardware_id="g4_pro6000_96g",
+        dataset_rows=500_000_000,
+        seq_len=32,
+        n_assets=500,
+        use_normuon=False,
+    )
+    assert p_large_adam.lr_trunk < p_small_adam.lr_trunk
+    assert p_large_adam.lr_trunk == pytest.approx(
+        3.0e-3 * (256.0 / p_large_adam.d_model), rel=1e-12
+    )
 
     # 6. Fail-closed OOM prevention: 7B on 8 GiB RTX 5050 MUST fail closed before allocation!
     with pytest.raises(w5b.Wave5BOomPreventionError):
@@ -1295,3 +1320,684 @@ def test_11_r2_cal_eval_phase4_masks_cross_reserve_and_syncs() -> None:
     )
     with pytest.raises(w5b.Wave5BContractError):
         orch_20.run_phase4_deep_rl(b_1, snap_1)
+
+
+def test_12_carbon_p0_price_scale_mup_role_wd_and_upstream_pins() -> None:
+    """Regression for CARBON-IMP-P0-01 ($100 price scale, not $0.10), MUP-P0-01/04/06,
+    Phase-3 zero-WD on biases/norms/SO2/ODE, and 9/9 PINNED_W5B_UPSTREAM sync.
+    """
+    # 1. All 9/9 upstream pins verified strict
+    pin_rep = w5b.verify_wave5b_upstream_pins(strict=True)
+    assert pin_rep["all_match"] is True
+    assert pin_rep["mismatches"] == []
+    assert len(pin_rep["pins"]) == 9
+
+    # 2. MUP-P0-01 & MUP-P0-06 at 7B D=5128 (head_dim=641 > 128):
+    #    NorMuon lr_trunk=3e-3 (Theta(1)), readout=1e-3*256/5128, QKNorm+softcap ON
+    p_7b = w5b.autosize_wave5b_for_dataset_and_hardware(
+        family="F1",
+        hardware_id="gcp_2x_pro6000_192g",
+        dataset_rows=2_500_000_000,
+        seq_len=64,
+        n_assets=15300,
+        d_in=32,
+        d_model_override=5128,
+        target_params_override=7_000_000_000,
+        use_normuon=True,
+    )
+    assert p_7b.lr_trunk == pytest.approx(3.0e-3, abs=1e-12)
+    assert p_7b.lr_adam == pytest.approx(1.0e-3, abs=1e-12)
+    assert p_7b.lr_readout == pytest.approx(1.0e-3 * (256.0 / 5128.0), rel=1e-12)
+    assert p_7b.use_mup_qknorm_softcap is (p_7b.head_dim > 128)
+
+    # 3. Role-aware _build_phase_optimizer across F1..F5:
+    #    ALL biases/norms/SO2/ODE have WD == 0.0, readouts use 1/D LR & use_muon=False!
+    for fam in w5b.CANONICAL_FAMILIES:
+        m = w5b.build_standalone_family_backbone_5b(
+            family=fam, d_in=12, d_model=32, n_phys_layers=1, l2_passes=2, mhc_lanes=4
+        )
+        for use_nm in (True, False):
+            opt = w5b._build_phase_optimizer(
+                list(m.parameters()),
+                lr=3.0e-3,
+                adam_lr=1.0e-3,
+                weight_decay=1.0e-2,
+                use_normuon=use_nm,
+                d_model=512,
+            )
+            p_to_grp = {id(p): grp for grp in opt.param_groups for p in grp["params"]}
+            for name, p in m.named_parameters():
+                grp = p_to_grp[id(p)]
+                role = getattr(p, "_v15_param_role", None)
+                if role in ("ROLE_NORM_OR_BIAS", "ROLE_SO2_OR_ODE") or p.ndim < 2:
+                    assert grp["weight_decay"] == 0.0, f"{fam}.{name} received nonzero WD!"
+                if role == "ROLE_READOUT_HEAD":
+                    assert grp["lr"] == pytest.approx(1.0e-3 * (256.0 / 512.0), rel=1e-12)
+                    if use_nm:
+                        assert grp["use_muon"] is False
+                if role == "ROLE_ROUTER_OR_GATE":
+                    assert grp["weight_decay"] == 0.0
+                    if use_nm:
+                        assert grp["use_muon"] is False
+
+    # 4. CARBON-IMP-P0-01: Phase 4 0-femto rollout encodes $100.00 at w4c.PRICE_TICK_SCALE (1e9),
+    #    NOT deflated 1,000x to $0.10!
+    bundle = _make_synthetic_mode_a_bundle(domain="US", s_train=6, s_cal=6, s_dev=5, n_assets=6)
+    cfg = w5b.Wave5BConfig(
+        family="F1",
+        domain="US",
+        d_in=bundle.x_train.shape[-1],
+        d_model=16,
+        n_phys_layers=1,
+        n_assets_requested=6,
+        seq_len=bundle.x_train.shape[2],
+        mhc_lanes=4,
+        phase1=w5b.Phase1PretrainConfig5B(epochs=1),
+        phase2=w5b.Phase2SFTConfig5B(lp_warmup_epochs=1, ft_epochs=1),
+        phase3=w5b.Phase3SpecConfig5B(spec_epochs=1, run_l2_comparative_eval=False),
+        phase4=w5b.Phase4RLConfig5B(domain="US", rl_steps=2, verify_zero_femto_smoke=True),
+    )
+    orch = w5b.UnifiedFourPhaseOrchestrator5B(cfg)
+    res = orch.run_full_4phase_curriculum(bundle)
+    assert res.phase4_rl_summary["rolled_out_trained_actor"] is True
+    assert res.phase4_rl_summary["zero_femto_max_residual"] == 0
+    assert res.phase4_rl_summary["rollout_initial_price_usd"] == pytest.approx(100.0, abs=1e-6)
+
+
+def test_13_carbon_p1_adamw_mup_width_transfer_and_phase4_bic_critic_actor_split() -> None:
+    """#1864 [CARBON-1839-P1-1 & P1-2]: AdamW hidden_2d 256/D scaling (no readout double-scale!)
+    + Phase-4 Breadth-Invariant Critic ON & split critic (lr_critic) vs actor (lr_actor) opt_rl.
+    """
+    # 1. Width transfer D = 256 -> 1024 -> 5128 under AdamW (use_normuon=False):
+    #    BOTH hidden_2d ||Delta h||_RMS AND readout_p ||Delta y||_RMS stay flat (< 5% spread)!
+    dh_rms_list: list[float] = []
+    dy_rms_list: list[float] = []
+    base_lr = 1.0e-3
+    for d_m in (256, 1024, 5128):
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(777 + d_m)
+            lin_h = torch.nn.Linear(d_m, d_m, bias=False, dtype=torch.float32)
+            lin_r = torch.nn.Linear(d_m, 1, bias=False, dtype=torch.float32)
+            lin_h.weight._v15_param_role = "ROLE_HIDDEN_2D"  # type: ignore[attr-defined]
+            lin_r.weight._v15_param_role = "ROLE_READOUT_HEAD"  # type: ignore[attr-defined]
+            opt = w5b._build_phase_optimizer(
+                [lin_h.weight, lin_r.weight],
+                lr=base_lr,
+                adam_lr=base_lr,
+                weight_decay=0.0,
+                use_normuon=False,
+                d_model=d_m,
+            )
+            p_grp = {id(p): g for g in opt.param_groups for p in g["params"]}
+            exp_lr = base_lr * (256.0 / float(d_m))
+            assert p_grp[id(lin_h.weight)]["lr"] == pytest.approx(exp_lr, rel=1e-12)
+            assert p_grp[id(lin_r.weight)]["lr"] == pytest.approx(exp_lr, rel=1e-12)
+            # Unit-RMS coherent activation probe
+            x_u = torch.ones((1, d_m), dtype=torch.float32)
+            h0 = lin_h(x_u).detach().clone()
+            y0 = lin_r(x_u).detach().clone()
+            lin_h.weight.grad = torch.ones_like(lin_h.weight)
+            lin_r.weight.grad = torch.ones_like(lin_r.weight)
+            opt.step()
+            dh = lin_h(x_u).detach() - h0
+            dy = lin_r(x_u).detach() - y0
+            dh_rms_list.append(float(dh.pow(2).mean().sqrt().item()))
+            dy_rms_list.append(float(dy.pow(2).mean().sqrt().item()))
+    dh_spread = (max(dh_rms_list) - min(dh_rms_list)) / max(min(dh_rms_list), 1e-12)
+    dy_spread = (max(dy_rms_list) - min(dy_rms_list)) / max(min(dy_rms_list), 1e-12)
+    assert dh_spread < 0.05, f"AdamW hidden_2d ||Delta h||_RMS blew up: {dh_rms_list}"
+    assert dy_spread < 0.05, f"AdamW readout_p ||Delta y||_RMS drifted: {dy_rms_list}"
+
+    # 2. Phase 4 Breadth-Invariant Critic default True + distinct lr_critic vs lr_actor + 0 WD 1D!
+    assert w5b.Phase4RLConfig5B().use_breadth_invariant_critic is True
+    bundle = _make_synthetic_mode_a_bundle(domain="US", s_train=4, s_cal=5, s_dev=4, n_assets=8)
+    cfg = w5b.Wave5BConfig(
+        family="F2",
+        domain="US",
+        d_in=12,
+        d_model=16,
+        n_phys_layers=1,
+        n_assets_requested=8,
+        available_panel_width=8,
+        seq_len=3,
+        verify_upstream_pins=False,
+        phase1=w5b.Phase1PretrainConfig5B(enabled=False),
+        phase2=w5b.Phase2SFTConfig5B(enabled=False),
+        phase3=w5b.Phase3SpecConfig5B(enabled=False, run_l2_comparative_eval=False),
+        phase4=w5b.Phase4RLConfig5B(
+            domain="US",
+            rl_steps=2,
+            lr_actor=3.0e-4,
+            lr_critic=1.0e-3,
+            use_breadth_invariant_critic=True,
+            verify_white_noise_abstention=True,
+            verify_zero_femto_smoke=True,
+        ),
+    )
+    orch = w5b.UnifiedFourPhaseOrchestrator5B(cfg)
+    res = orch.run_full_4phase_curriculum(bundle)
+    assert orch._phase4_agent is not None
+    assert orch._phase4_agent.config.use_breadth_invariant_critic is True
+    assert orch._phase4_opt is not None
+    critic_ids = {id(p) for p in orch._phase4_agent.critic_ensemble.parameters()}
+    p_to_g = {id(p): g for g in orch._phase4_opt.param_groups for p in g["params"]}
+    for p_name, p in orch._phase4_agent.named_parameters():
+        if not p.requires_grad:
+            continue
+        grp = p_to_g[id(p)]
+        if id(p) in critic_ids:
+            assert grp["lr"] == pytest.approx(1.0e-3, rel=1e-12), f"critic {p_name} wrong lr"
+        else:
+            assert grp["lr"] == pytest.approx(3.0e-4, rel=1e-12), f"actor {p_name} wrong lr"
+        if p.ndim < 2 or "bias" in p_name.lower() or "norm" in p_name.lower():
+            assert grp["weight_decay"] == 0.0, f"1D/norm/bias {p_name} got nonzero WD"
+    assert res.phase4_rl_summary["use_breadth_invariant_critic"] is True
+    assert res.phase4_rl_summary["lr_critic"] == pytest.approx(1.0e-3, rel=1e-12)
+    assert res.phase4_rl_summary["lr_actor"] == pytest.approx(3.0e-4, rel=1e-12)
+    assert res.phase4_rl_summary["zero_femto_max_residual"] == 0
+
+
+def test_14_phase2_auto_stop_no_epoch_cap_rollback_and_empty_valid_cal_guard(
+    tmp_path: Path,
+) -> None:
+    """#1868 [1926-P0-01 & P0-02]: ft_epochs=None stops & rolls back with optimizer SF sync,
+    real grad_snr/dormant_pct, and empty valid_cal[-1] produces 0 warnings / 0 NaNs.
+    """
+    bundle = _make_synthetic_mode_a_bundle(domain="US", s_train=4, s_cal=5, s_dev=4, n_assets=8)
+    # 1. True autonomous no-epoch-cap stopping (ft_epochs=None -> itertools.count(0))!
+    t_dir = tmp_path / "telem_auto"
+    cfg = w5b.Wave5BConfig(
+        family="F1",
+        domain="US",
+        d_in=12,
+        d_model=16,
+        n_phys_layers=1,
+        n_assets_requested=8,
+        available_panel_width=8,
+        seq_len=3,
+        telemetry_dir=t_dir,
+        verify_upstream_pins=False,
+        enable_autonomous_stop=True,
+        enable_schedule_free_polyak=True,
+        phase1=w5b.Phase1PretrainConfig5B(enabled=False),
+        phase2=w5b.Phase2SFTConfig5B(
+            enabled=True,
+            lp_warmup_epochs=0,
+            ft_epochs=None,
+            lr_trunk_ft=1.0e-7,
+            lr_head_ft=1.0e-7,
+            cal_jepa_drift_max=0.45,
+        ),
+        phase3=w5b.Phase3SpecConfig5B(enabled=False),
+        phase4=w5b.Phase4RLConfig5B(enabled=False),
+    )
+    orch = w5b.UnifiedFourPhaseOrchestrator5B(cfg)
+    orch.convergence_governor = w5a.AutonomousConvergenceGovernor5A(
+        w5a.AutonomousConvergenceConfig5A(
+            enabled=True,
+            family="F1",
+            cal_end_day=int(bundle.mat_days_cal[-1]),
+            patience=1,
+            min_checks_before_stop=1,
+            min_rel_cal_improvement=0.10,
+            wsd_cooldown_checks=0,
+        )
+    )
+    p2 = orch.run_phase2_lpft_sft(bundle)
+    assert p2["early_stopped"] is True
+    assert p2["ft_epochs"] <= 4
+    assert p2["stop_action"] == "STOP_CONVERGED"
+    assert p2["best_cal_rollback"]["restored"] is True
+    assert p2["best_cal_rollback"]["n_sf_synced"] > 0
+    assert any(bool(d.get("should_stop")) for d in orch._stop_decisions)
+
+    # 2. Empty valid_cal[-1] session handled cleanly with 0 warnings / 0 NaNs!
+    vm_empty_tail = bundle.valid_cal.clone()
+    vm_empty_tail[-1, :] = False
+    b_tail = w5b.FourPhaseDatasetBundle5B(
+        x_train=bundle.x_train,
+        y_train=bundle.y_train,
+        sigma_train=bundle.sigma_train,
+        fm8_train=bundle.fm8_train,
+        valid_train=bundle.valid_train,
+        origin_days_train=bundle.origin_days_train,
+        mat_days_train=bundle.mat_days_train,
+        x_cal=bundle.x_cal,
+        y_cal=bundle.y_cal,
+        sigma_cal=bundle.sigma_cal,
+        fm8_cal=bundle.fm8_cal,
+        valid_cal=vm_empty_tail,
+        origin_days_cal=bundle.origin_days_cal,
+        mat_days_cal=bundle.mat_days_cal,
+        x_dev=bundle.x_dev,
+        y_dev=bundle.y_dev,
+        sigma_dev=bundle.sigma_dev,
+        fm8_dev=bundle.fm8_dev,
+        valid_dev=bundle.valid_dev,
+        origin_days_dev=bundle.origin_days_dev,
+        mat_days_dev=bundle.mat_days_dev,
+    )
+    cfg_t = w5b.Wave5BConfig(
+        family="F1",
+        domain="US",
+        d_in=12,
+        d_model=16,
+        n_phys_layers=1,
+        n_assets_requested=8,
+        available_panel_width=8,
+        seq_len=3,
+        verify_upstream_pins=False,
+        phase1=w5b.Phase1PretrainConfig5B(enabled=False),
+        phase2=w5b.Phase2SFTConfig5B(enabled=True, lp_warmup_epochs=0, ft_epochs=1),
+        phase3=w5b.Phase3SpecConfig5B(enabled=False),
+        phase4=w5b.Phase4RLConfig5B(enabled=False),
+    )
+    p2_tail = w5b.UnifiedFourPhaseOrchestrator5B(cfg_t).run_phase2_lpft_sft(b_tail)
+    assert p2_tail["ft_epochs"] == 1
+
+    # 3. All-empty valid_cal fails closed cleanly!
+    b_all_empty = w5b.FourPhaseDatasetBundle5B(
+        x_train=bundle.x_train,
+        y_train=bundle.y_train,
+        sigma_train=bundle.sigma_train,
+        fm8_train=bundle.fm8_train,
+        valid_train=bundle.valid_train,
+        origin_days_train=bundle.origin_days_train,
+        mat_days_train=bundle.mat_days_train,
+        x_cal=bundle.x_cal,
+        y_cal=bundle.y_cal,
+        sigma_cal=bundle.sigma_cal,
+        fm8_cal=bundle.fm8_cal,
+        valid_cal=torch.zeros_like(bundle.valid_cal),
+        origin_days_cal=bundle.origin_days_cal,
+        mat_days_cal=bundle.mat_days_cal,
+        x_dev=bundle.x_dev,
+        y_dev=bundle.y_dev,
+        sigma_dev=bundle.sigma_dev,
+        fm8_dev=bundle.fm8_dev,
+        valid_dev=bundle.valid_dev,
+        origin_days_dev=bundle.origin_days_dev,
+        mat_days_dev=bundle.mat_days_dev,
+    )
+    with pytest.raises(w5b.Wave5BContractError):
+        w5b.UnifiedFourPhaseOrchestrator5B(cfg_t).run_phase2_lpft_sft(b_all_empty)
+
+
+def test_15_window2_continuous_expanding_and_segmented_ds1_to_ds2_seals(
+    tmp_path: Path,
+) -> None:
+    """#1868 [1926-P0-03] + Window 2 Doctoral Protocol (`continuous_expanding`):
+    - Segmented DS1->DS2 works under mode_a_reserve_sealed (0 Reserve days; unsegmented blocked)
+    - Window 2 allows continuous TRAIN through 2006-2009 (US/CN & CRYPTO CAL<=17896)
+    - Still fails closed on <-16071, EVAL>18627, Mode B>=19723, unknown modes & protocol mismatch!
+    """
+    base = _make_synthetic_mode_a_bundle(domain="US", s_train=6, s_cal=5, s_dev=4, n_assets=6)
+
+    # 1. Segmented DS1->DS2 (1926..2005 TRAIN -> 2017 CAL -> 2018 DEV, 0 Reserve days!)
+    b_ds1_ds2 = w5b.FourPhaseDatasetBundle5B(
+        x_train=base.x_train,
+        y_train=base.y_train,
+        sigma_train=base.sigma_train,
+        fm8_train=base.fm8_train,
+        valid_train=base.valid_train,
+        origin_days_train=np.array([-15890, -1, 0, 1, 13140, 13144], dtype=np.int64),
+        mat_days_train=np.array([-15888, 1, 2, 3, 13142, 13146], dtype=np.int64),
+        x_cal=base.x_cal,
+        y_cal=base.y_cal,
+        sigma_cal=base.sigma_cal,
+        fm8_cal=base.fm8_cal,
+        valid_cal=base.valid_cal,
+        origin_days_cal=np.array([17150, 17153, 17156, 17159, 17162], dtype=np.int64),
+        mat_days_cal=np.array([17152, 17155, 17158, 17161, 17164], dtype=np.int64),
+        x_dev=base.x_dev,
+        y_dev=base.y_dev,
+        sigma_dev=base.sigma_dev,
+        fm8_dev=base.fm8_dev,
+        valid_dev=base.valid_dev,
+        origin_days_dev=np.array([17540, 17543, 17546, 17549], dtype=np.int64),
+        mat_days_dev=np.array([17542, 17545, 17548, 17551], dtype=np.int64),
+        protocol_mode="mode_a_reserve_sealed",
+        allow_segmented_cross_era=True,
+    )
+    v_seg = b_ds1_ds2.validate()
+    assert v_seg["protocol_mode"] == "mode_a_reserve_sealed"
+    assert v_seg["allow_segmented_cross_era"] is True
+
+    # Segmented TRAIN crossing 13144 -> 14615 requires explicit is_segment_start_train[i]=True!
+    b_seg_tr_bad = w5b.FourPhaseDatasetBundle5B(
+        x_train=base.x_train,
+        y_train=base.y_train,
+        sigma_train=base.sigma_train,
+        fm8_train=base.fm8_train,
+        valid_train=base.valid_train,
+        origin_days_train=np.array([-15890, 0, 13140, 13144, 14615, 14620], dtype=np.int64),
+        mat_days_train=np.array([-15888, 2, 13142, 13146, 14617, 14622], dtype=np.int64),
+        x_cal=base.x_cal,
+        y_cal=base.y_cal,
+        sigma_cal=base.sigma_cal,
+        fm8_cal=base.fm8_cal,
+        valid_cal=base.valid_cal,
+        origin_days_cal=b_ds1_ds2.origin_days_cal,
+        mat_days_cal=b_ds1_ds2.mat_days_cal,
+        x_dev=base.x_dev,
+        y_dev=base.y_dev,
+        sigma_dev=base.sigma_dev,
+        fm8_dev=base.fm8_dev,
+        valid_dev=base.valid_dev,
+        origin_days_dev=b_ds1_ds2.origin_days_dev,
+        mat_days_dev=b_ds1_ds2.mat_days_dev,
+        allow_segmented_cross_era=True,
+        is_segment_start_train=np.array([True, False, False, False, False, False], dtype=bool),
+    )
+    with pytest.raises(w5b.Wave5BSealError):
+        b_seg_tr_bad.validate()
+    b_seg_tr_ok = w5b.FourPhaseDatasetBundle5B(
+        x_train=base.x_train,
+        y_train=base.y_train,
+        sigma_train=base.sigma_train,
+        fm8_train=base.fm8_train,
+        valid_train=base.valid_train,
+        origin_days_train=b_seg_tr_bad.origin_days_train,
+        mat_days_train=b_seg_tr_bad.mat_days_train,
+        x_cal=base.x_cal,
+        y_cal=base.y_cal,
+        sigma_cal=base.sigma_cal,
+        fm8_cal=base.fm8_cal,
+        valid_cal=base.valid_cal,
+        origin_days_cal=b_ds1_ds2.origin_days_cal,
+        mat_days_cal=b_ds1_ds2.mat_days_cal,
+        x_dev=base.x_dev,
+        y_dev=base.y_dev,
+        sigma_dev=base.sigma_dev,
+        fm8_dev=base.fm8_dev,
+        valid_dev=base.valid_dev,
+        origin_days_dev=b_ds1_ds2.origin_days_dev,
+        mat_days_dev=b_ds1_ds2.mat_days_dev,
+        allow_segmented_cross_era=True,
+        is_segment_start_train=np.array([True, False, False, False, True, False], dtype=bool),
+    )
+    assert b_seg_tr_ok.validate()["allow_segmented_cross_era"] is True
+
+    # 2. Window 2 ("continuous_expanding"): US continuous through 2006-2009 [13149..14609]!
+    b_w2_us = w5b.FourPhaseDatasetBundle5B(
+        x_train=base.x_train,
+        y_train=base.y_train,
+        sigma_train=base.sigma_train,
+        fm8_train=base.fm8_train,
+        valid_train=base.valid_train,
+        origin_days_train=np.array([-15890, 13145, 13500, 14000, 14609, 16430], dtype=np.int64),
+        mat_days_train=np.array([-15888, 13149, 13502, 14002, 14611, 16432], dtype=np.int64),
+        x_cal=base.x_cal,
+        y_cal=base.y_cal,
+        sigma_cal=base.sigma_cal,
+        fm8_cal=base.fm8_cal,
+        valid_cal=base.valid_cal,
+        origin_days_cal=np.array([16440, 16800, 17150, 17400, 17525], dtype=np.int64),
+        mat_days_cal=np.array([16442, 16802, 17152, 17402, 17527], dtype=np.int64),
+        x_dev=base.x_dev,
+        y_dev=base.y_dev,
+        sigma_dev=base.sigma_dev,
+        fm8_dev=base.fm8_dev,
+        valid_dev=base.valid_dev,
+        origin_days_dev=np.array([17540, 17900, 18200, 18625], dtype=np.int64),
+        mat_days_dev=np.array([17542, 17902, 18202, 18627], dtype=np.int64),
+        protocol_mode="continuous_expanding",
+    )
+    tel_w2 = tmp_path / "telem_w2"
+    cfg_w2_us = w5b.Wave5BConfig(
+        family="F1",
+        domain="US",
+        protocol_mode="continuous_expanding",
+        d_in=12,
+        d_model=16,
+        n_phys_layers=1,
+        n_assets_requested=6,
+        available_panel_width=6,
+        seq_len=3,
+        telemetry_dir=tel_w2,
+        verify_upstream_pins=False,
+        phase1=w5b.Phase1PretrainConfig5B(epochs=1),
+        phase2=w5b.Phase2SFTConfig5B(lp_warmup_epochs=1, ft_epochs=1),
+        phase3=w5b.Phase3SpecConfig5B(spec_epochs=1, run_l2_comparative_eval=False),
+        phase4=w5b.Phase4RLConfig5B(domain="US", rl_steps=2, verify_zero_femto_smoke=True),
+    )
+    res_w2 = w5b.UnifiedFourPhaseOrchestrator5B(cfg_w2_us).run_full_4phase_curriculum(b_w2_us)
+    assert res_w2.protocol_mode == "continuous_expanding"
+    assert res_w2.phase4_rl_summary["protocol_mode"] == "continuous_expanding"
+    assert res_w2.phase4_rl_summary["zero_femto_max_residual"] == 0
+    jfiles = list(tel_w2.glob("*.jsonl"))
+    assert len(jfiles) >= 1
+    first_rec = json.loads(jfiles[0].read_text(encoding="utf-8").splitlines()[0])
+    assert first_rec["protocol_mode"] == "continuous_expanding"
+
+    # 3. Window 2 CRYPTO (CAL = 17150..17896, DEV = 17897..18627)
+    base_cr = _make_synthetic_mode_a_bundle(
+        domain="CRYPTO", s_train=4, s_cal=5, s_dev=4, n_assets=6
+    )
+    b_w2_cr = w5b.FourPhaseDatasetBundle5B(
+        x_train=base_cr.x_train,
+        y_train=base_cr.y_train,
+        sigma_train=base_cr.sigma_train,
+        fm8_train=base_cr.fm8_train,
+        valid_train=base_cr.valid_train,
+        origin_days_train=np.array([16200, 16500, 16900, 17145], dtype=np.int64),
+        mat_days_train=np.array([16202, 16502, 16902, 17147], dtype=np.int64),
+        x_cal=base_cr.x_cal,
+        y_cal=base_cr.y_cal,
+        sigma_cal=base_cr.sigma_cal,
+        fm8_cal=base_cr.fm8_cal,
+        valid_cal=base_cr.valid_cal,
+        origin_days_cal=np.array([17155, 17300, 17550, 17750, 17892], dtype=np.int64),
+        mat_days_cal=np.array([17157, 17302, 17552, 17752, 17894], dtype=np.int64),
+        x_dev=base_cr.x_dev,
+        y_dev=base_cr.y_dev,
+        sigma_dev=base_cr.sigma_dev,
+        fm8_dev=base_cr.fm8_dev,
+        valid_dev=base_cr.valid_dev,
+        origin_days_dev=np.array([17900, 18100, 18400, 18625], dtype=np.int64),
+        mat_days_dev=np.array([17902, 18102, 18402, 18627], dtype=np.int64),
+        protocol_mode="continuous_expanding",
+    )
+    cfg_w2_cr = w5b.Wave5BConfig(
+        family="F3",
+        domain="CRYPTO",
+        protocol_mode="continuous_expanding",
+        d_in=12,
+        d_model=16,
+        n_phys_layers=1,
+        n_assets_requested=6,
+        available_panel_width=6,
+        seq_len=3,
+        verify_upstream_pins=False,
+        phase1=w5b.Phase1PretrainConfig5B(epochs=1),
+        phase2=w5b.Phase2SFTConfig5B(lp_warmup_epochs=1, ft_epochs=1),
+        phase3=w5b.Phase3SpecConfig5B(spec_epochs=1, run_l2_comparative_eval=False),
+        phase4=w5b.Phase4RLConfig5B(domain="CRYPTO", rl_steps=2, verify_zero_femto_smoke=True),
+    )
+    res_cr = w5b.UnifiedFourPhaseOrchestrator5B(cfg_w2_cr).run_full_4phase_curriculum(b_w2_cr)
+    assert res_cr.protocol_mode == "continuous_expanding"
+
+    # 4. Fail-closed Window-2 seals: pre-1926, EVAL>18627, Mode B>=19723, unknown mode, mismatch!
+    for bad_arr in (
+        np.array([-16072, 15000], dtype=np.int64),
+        np.array([18628], dtype=np.int64),
+        np.array([19723], dtype=np.int64),
+    ):
+        with pytest.raises(w5b.Wave5BSealError):
+            w5b.validate_mode_a_epochs_5b(bad_arr, protocol_mode="continuous_expanding")
+    with pytest.raises(w5b.Wave5BSealError):
+        w5b.validate_mode_a_epochs_5b(
+            np.array([15000], dtype=np.int64),
+            protocol_mode="bogus_mode",  # type: ignore[arg-type]
+        )
+    with pytest.raises(w5b.Wave5BSealError):
+        b_w2_us.validate(protocol_mode="mode_a_reserve_sealed")
+
+
+def test_16_mhc_nondegenerate_all_ranks_live_grad_and_zero_unused_params() -> None:
+    """#1875 [AUDIT-P1-01]: Cures BOTH 2D Rank-1 Birkhoff collapse (max|grad(h_logits)| <= 7.8e-21)
+    AND 3D silent mHC bypass across ALL 5/5 families (0 unused DDP/FSDP parameters!).
+    """
+    for fam in w5b.CANONICAL_FAMILIES:
+        model = w5b.build_standalone_family_backbone_5b(
+            family=fam,
+            d_in=12,
+            d_model=16,
+            n_phys_layers=2,
+            l2_passes=2,
+            mhc_lanes=4,
+            init_seed=55,
+            dtype=torch.float32,
+        )
+        for shape in ((8, 12), (6, 3, 12), (2, 5, 3, 12)):
+            model.zero_grad(set_to_none=True)
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(999 + len(shape))
+                x = torch.randn(*shape, dtype=torch.float32)
+            out = model(x)
+            loss = (out["mu"].pow(2) + out["sigma_pred"].pow(2)).mean()
+            loss.backward()
+            unused = [n for n, p in model.named_parameters() if p.grad is None]
+            assert unused == [], f"{fam} rank={len(shape)}D unused DDP/FSDP params: {unused}"
+            for idx, blk in enumerate(model.trunk_blocks):
+                g_hl = blk.mhc.h_logits.grad
+                g_gm = blk.mhc.gamma.grad
+                assert g_hl is not None and torch.isfinite(g_hl).all()
+                assert g_gm is not None and torch.isfinite(g_gm).all()
+                max_hl = float(g_hl.abs().max().item())
+                assert max_hl > 1.0e-5, (
+                    f"{fam} blk[{idx}] rank={len(shape)}D mhc.h_logits collapsed: {max_hl:.3e}"
+                )
+                # Exact Birkhoff doubly-stochastic row/col sums == 1.0
+                h_mat = blk.mhc.mixing_matrix_fp64()
+                assert torch.allclose(
+                    h_mat.sum(dim=0), torch.ones(4, dtype=torch.float64), atol=1e-10
+                )
+                assert torch.allclose(
+                    h_mat.sum(dim=1), torch.ones(4, dtype=torch.float64), atol=1e-10
+                )
+
+
+def test_17_per_family_optimal_profiles_sf_polyak_redo_f4_psgd_kron_and_all_off_0ulp() -> None:
+    """#1868 [1926-P1-01] + Granular Per-Family Optimal Phase Profiles (`F1..F5`):
+    - Distinct per-family profiles exported & validated (`F1..F5`)
+    - Live Schedule-Free Polyak (`eval_params_`/`train_params_`), Live ReDo (`min_step=2`),
+      and Live F4 `PSGD-Kron` (`||Q_L - I||_F > 0`, both dense D<=512 & O(D) diag D>512)
+    - `Wave5BConfig.all_off()` preserves literal 0-ULP bit-exact model identity!
+    """
+    # 1. All 5 canonical profiles present with unique SSL objectives & F4-only PSGD-Kron
+    assert set(w5b.FAMILY_OPTIMAL_PHASE_PROFILES_5B.keys()) == set(w5b.CANONICAL_FAMILIES)
+    ssl_objs = {
+        w5b.get_family_optimal_phase_profile_5b(f).phase1_ssl_objective
+        for f in w5b.CANONICAL_FAMILIES
+    }
+    assert len(ssl_objs) == 5
+    for fam in w5b.CANONICAL_FAMILIES:
+        prof = w5b.get_family_optimal_phase_profile_5b(fam)
+        assert prof.family == fam
+        assert prof.schedule_free_beta > 0.0
+        assert prof.redo_min_step == 2
+        assert prof.enable_psgd_kron is (fam == "F4")
+
+    # 2. Live F4 PSGD-Kron + SF-Polyak swaps end-to-end (Q_L & Q_R genuinely update away from I_D!)
+    bundle = _make_synthetic_mode_a_bundle(domain="US", s_train=4, s_cal=4, s_dev=4, n_assets=6)
+    cfg_f4 = w5b.Wave5BConfig(
+        family="F4",
+        domain="US",
+        d_in=12,
+        d_model=16,
+        n_phys_layers=1,
+        n_assets_requested=6,
+        available_panel_width=6,
+        seq_len=3,
+        verify_upstream_pins=False,
+        apply_family_optimal_profile=True,
+        enable_schedule_free_polyak=True,
+        enable_redo_surgical_reset=True,
+        enable_f4_psgd_kron=True,
+        phase1=w5b.Phase1PretrainConfig5B(epochs=1),
+        phase2=w5b.Phase2SFTConfig5B(lp_warmup_epochs=1, ft_epochs=2),
+        phase3=w5b.Phase3SpecConfig5B(spec_epochs=1, run_l2_comparative_eval=False),
+        phase4=w5b.Phase4RLConfig5B(enabled=False),
+    )
+    orch_f4 = w5b.UnifiedFourPhaseOrchestrator5B(cfg_f4)
+    ql_init = orch_f4.model.psgd_kron_ql.detach().clone()
+    res_f4 = orch_f4.run_full_4phase_curriculum(bundle)
+    assert orch_f4._f4_psgd_kron_steps > 0
+    assert orch_f4._sf_eval_swaps_total >= 2
+    assert res_f4.stage_reports["1_pretrain_linear_probe"].extra["sf_polyak_active"] is True
+    assert res_f4.stage_reports["2_pre_plus_sft"].extra["sf_polyak_active"] is True
+    ql_delta = float((orch_f4.model.psgd_kron_ql.detach() - ql_init).norm().item())
+    assert ql_delta > 1.0e-5, f"F4 PSGD-Kron Q_L stayed stuck at identity: delta={ql_delta}"
+    assert res_f4.family_optimal_profile["family"] == "F4"
+    assert res_f4.family_optimal_profile["enable_psgd_kron"] is True
+
+    # Also verify O(D) diagonal PSGD-Kron path at D > 512 (D = 520, zero OOM!)
+    m_f4_wide = w5b.build_standalone_family_backbone_5b(
+        family="F4", d_in=8, d_model=520, n_phys_layers=1, l2_passes=2, mhc_lanes=4
+    )
+    assert m_f4_wide.psgd_kron_ql.shape == (520,)
+    g_w = torch.randn(520, 520, dtype=torch.float32) * 0.2
+    pre_w = m_f4_wide.precondition_nlin_grad(g_w, update_factors=True)
+    assert torch.isfinite(pre_w).all()
+    assert float((m_f4_wide.psgd_kron_ql - 1.0).abs().max().item()) > 1.0e-5
+
+    # 3. Live ReDo surgical_redo_reset_(min_step=2): step 1 protected, step >= 2 resets dormant row!
+    m_redo = w5b.build_standalone_family_backbone_5b(
+        family="F1", d_in=12, d_model=16, n_phys_layers=1, l2_passes=2, mhc_lanes=4
+    )
+    opt_sf = w5b._build_phase_optimizer(
+        list(m_redo.parameters()),
+        lr=1.0e-3,
+        adam_lr=1.0e-3,
+        weight_decay=1.0e-2,
+        use_normuon=True,
+        d_model=16,
+        schedule_free_beta=0.90,
+        use_wave3n_sf_normuon=True,
+    )
+    fc_dn = m_redo.trunk_blocks[0].fc_down
+    row_sc = torch.ones(16, dtype=torch.float32)
+    row_sc[0] = 0.0
+    # Step 1 -> min_step=2 protects row 0!
+    for step_i in range(2):
+        opt_sf.zero_grad(set_to_none=True)
+        out_r = m_redo(torch.randn(4, 12, dtype=torch.float32))
+        out_r["mu"].pow(2).mean().backward()
+        opt_sf.step()
+        if step_i == 0:
+            w_before_s1 = fc_dn.weight[0].detach().clone()
+            mask_s1 = opt_sf.surgical_redo_reset_(fc_dn.weight, row_sc, min_step=2, seed=42)
+            assert int(mask_s1.sum().item()) == 0
+            assert torch.equal(fc_dn.weight[0], w_before_s1)
+    # Step 2 -> row 0 resets cleanly!
+    w_before_s2 = fc_dn.weight[0].detach().clone()
+    mask_s2 = opt_sf.surgical_redo_reset_(fc_dn.weight, row_sc, min_step=2, seed=42)
+    assert bool(mask_s2[0].item()) is True
+    assert not torch.equal(fc_dn.weight[0], w_before_s2)
+    assert torch.isfinite(fc_dn.weight).all()
+
+    # 4. Wave5BConfig.all_off() 0-ULP bit-exact identity + F4 disabled precondition_nlin_grad -0.0!
+    cfg_off = w5b.Wave5BConfig.all_off(
+        family="F4",
+        domain="US",
+        d_in=12,
+        d_model=16,
+        n_phys_layers=1,
+        n_assets_requested=6,
+        available_panel_width=6,
+        seq_len=3,
+        verify_upstream_pins=False,
+    )
+    orch_off = w5b.UnifiedFourPhaseOrchestrator5B(cfg_off)
+    sha0 = w5b.compute_state_dict_sha256_5b(orch_off.model.state_dict())
+    res_off = orch_off.run_full_4phase_curriculum(bundle)
+    sha1 = w5b.compute_state_dict_sha256_5b(orch_off.model.state_dict())
+    assert res_off.enabled is False
+    assert sha0 == sha1
+    assert orch_off._f4_psgd_kron_steps == 0
+    assert orch_off._sf_eval_swaps_total == 0
+    assert orch_off._redo_resets_total == 0
+    neg0 = torch.tensor([[-0.0, 0.0], [1.0, -2.0]], dtype=torch.float64)
+    pre_off = orch_off.model.precondition_nlin_grad(neg0)
+    assert torch.equal(pre_off.view(torch.int64), neg0.view(torch.int64))

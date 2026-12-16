@@ -35,6 +35,7 @@ _WAVE4_MOD = w4  # Ensures deterministic import order across repo-root and scrat
 from mars_titan.v15.rl_worlds.exact_math_py import (  # noqa: E402
     FEMTO_SCALE,
     I64_MAX,
+    I64_MIN,
     PRICE_TICK_SCALE,
     Q32_ONE,
     QTY_MICRO_SCALE,
@@ -44,6 +45,7 @@ from mars_titan.v15.rl_worlds.exact_math_py import (  # noqa: E402
     TRAD_BIT_SELL_EXEC,
     TRAD_BIT_SHORTABLE,
     V15_EXEC_BANKRUPT_HALT,
+    V15_EXEC_SSR_BLOCKED,
     V15_MARGIN_AUTO,
     V15_MARGIN_CASH,
     V15_MARGIN_PORTFOLIO,
@@ -1207,16 +1209,29 @@ def test_round2_p0_04_ssr_zero_init_pm_impact_cliff_and_uniform_stale_haircut(
     assert c_z.state_sha256 == p_z.state_sha256
     assert c_z.trades[0].exec_qty_micro == -_qty(10)
 
-    # Negative session_id MUST fail closed!
-    bx_neg = w4.CTypesBarInputV3Ex(base=b_z, low_px_i64=_px(99), session_id=-1)
-    assert (
-        native_lib.step_world_v3_wave4(cfg1, [a_z], [b_z], acc, bars_ex=[bx_neg]).status
-        == V15_SIM_INVALID_ARGUMENT
-    )
-    assert (
-        w4.step_world_v3_wave4_py(cfg1, [a_z], [b_z], acc, bars_ex=[bx_neg]).status
-        == V15_SIM_INVALID_ARGUMENT
-    )
+    # NATIVE-P1-1926-02: Valid pre-1970 session_ids (-16071..-1) succeed with 0-bit parity,
+    # while pre-1926 (< -16071) and INT64_MIN sentinels fail closed!
+    for ok_sid in (-16071, -1):
+        bx_pre = w4.CTypesBarInputV3Ex(base=b_z, low_px_i64=_px(99), session_id=ok_sid)
+        c_pre = native_lib.step_world_v3_wave4(
+            cfg1, [a_z], [b_z], acc, prev_assets_ex=[ax_z], bars_ex=[bx_pre]
+        )
+        p_pre = w4.step_world_v3_wave4_py(
+            cfg1, [a_z], [b_z], acc, prev_assets_ex=[ax_z], bars_ex=[bx_pre]
+        )
+        assert c_pre.status == p_pre.status == V15_SIM_OK
+        assert c_pre.state_sha256 == p_pre.state_sha256
+        assert c_pre.trades[0].exec_qty_micro == -_qty(10)
+    for bad_sid in (-16072, I64_MIN):
+        bx_neg = w4.CTypesBarInputV3Ex(base=b_z, low_px_i64=_px(99), session_id=bad_sid)
+        assert (
+            native_lib.step_world_v3_wave4(cfg1, [a_z], [b_z], acc, bars_ex=[bx_neg]).status
+            == V15_SIM_INVALID_ARGUMENT
+        )
+        assert (
+            w4.step_world_v3_wave4_py(cfg1, [a_z], [b_z], acc, bars_ex=[bx_neg]).status
+            == V15_SIM_INVALID_ARGUMENT
+        )
 
     # 9G. Pass 1b PM OW2 impact cliff: q=-100 infeasible, convex ternary+binary recovers >= 60!
     pm_a = [
@@ -1946,3 +1961,172 @@ def test_round4_codex_team5_turn03_all_9_defects(native_lib: w4.Wave4NativeLib) 
         deep = [deep]
     with pytest.raises(w4.Wave4SealError, match="nesting exceeds"):
         w4.validate_wave4_epoch_days_fail_closed(deep)  # type: ignore[arg-type]
+
+
+def test_native_ubsan_1926_day0_clock_sentinel_parity(native_lib: w4.Wave4NativeLib) -> None:
+    """0-bit C++20==Python regressions for NATIVE-P1-1926-01/02, DAY0-03, CLOCK-04, SENTINEL-05."""
+    # 1. NATIVE-P1-DAY0-03 + NATIVE-P1-1926-02: Intraday Rule 201 SSR across -16071, -1, 0
+    # holds on BOTH morning (new_session_day=1) and afternoon (new_session_day=0) of T+1,
+    # and expires cleanly on T+2 with exact 0-bit C++20 == Python SHA-256 parity!
+    day_ns = 86_400_000_000_000
+    for trig_sid in (-16071, -1, 0):
+        a0 = _make_asset(201, V15_MARKET_US_EQ, 0, _px(100))
+        ax0 = w4.CTypesAssetStateV3Ex(base=a0)  # zero-init: ssr_until_session_id == 0
+        acc0 = _make_account(_usd(100_000), V15_MARGIN_REG_T, 2)
+        base_ts = trig_sid * day_ns
+
+        def _mk_ts_cfg(step_idx: int, off_ns: int, _base: int = base_ts) -> CTypesStepConfigV3:
+            c = _make_cfg(1, V15_MARGIN_REG_T, 2, step_idx=step_idx)
+            c.decision_ts_ns = _base + off_ns
+            c.open_ts_ns = c.decision_ts_ns + 1_000_000_000
+            c.close_ts_ns = c.open_ts_ns + 3_600_000_000_000
+            return c
+
+        # Day T: intraday low=89 <= 0.9*100 -> triggers SSR through T+1
+        c0 = _mk_ts_cfg(0, 0)
+        b0 = _make_bar(_px(100), _px(100), _px(98), 0)
+        bx0 = w4.CTypesBarInputV3Ex(base=b0, low_px_i64=_px(89), session_id=trig_sid)
+        cr0 = native_lib.step_world_v3_wave4(
+            c0, [a0], [b0], acc0, prev_assets_ex=[ax0], bars_ex=[bx0]
+        )
+        pr0 = w4.step_world_v3_wave4_py(c0, [a0], [b0], acc0, prev_assets_ex=[ax0], bars_ex=[bx0])
+        assert cr0.status == pr0.status == V15_SIM_OK
+        assert cr0.state_sha256 == pr0.state_sha256
+        assert cr0.next_assets[0].ssr_countdown == 1
+        assert cr0.next_assets_ex is not None
+        assert cr0.next_assets_ex[0].ssr_until_session_id == trig_sid + 1
+
+        # Day T+1 morning (new_session_day=1): downtick short BLOCKED, countdown -> 0
+        c1 = _mk_ts_cfg(1, day_ns)
+        b1 = _make_bar(_px(98), _px(98), _px(98), -_qty(25))
+        b1.uptick_flag = 0
+        b1.new_session_day = 1
+        bx1 = w4.CTypesBarInputV3Ex(base=b1, low_px_i64=_px(97), session_id=trig_sid + 1)
+        cr1 = native_lib.step_world_v3_wave4(
+            c1,
+            cr0.next_assets,
+            [b1],
+            cr0.next_account,
+            prev_ext=cr0.next_ext,
+            prev_assets_ex=cr0.next_assets_ex,
+            bars_ex=[bx1],
+            prev_w4_ext=cr0.next_w4_ext,
+        )
+        pr1 = w4.step_world_v3_wave4_py(
+            c1,
+            pr0.next_assets,
+            [b1],
+            pr0.next_account,
+            prev_ext=pr0.next_ext,
+            prev_assets_ex=pr0.next_assets_ex,
+            bars_ex=[bx1],
+            prev_w4_ext=pr0.next_w4_ext,
+        )
+        assert cr1.status == pr1.status == V15_SIM_OK
+        assert cr1.state_sha256 == pr1.state_sha256
+        assert cr1.trades[0].exec_qty_micro == 0
+        assert cr1.trades[0].reason == V15_EXEC_SSR_BLOCKED
+        assert cr1.next_assets[0].ssr_countdown == 0
+
+        # Day T+1 afternoon (new_session_day=0): STILL BLOCKED via ssr_until_session_id!
+        c2 = _mk_ts_cfg(2, day_ns + 10_000_000_000_000)
+        b2 = _make_bar(_px(98), _px(98), _px(98), -_qty(25))
+        b2.uptick_flag = 0
+        b2.new_session_day = 0
+        bx2 = w4.CTypesBarInputV3Ex(base=b2, low_px_i64=_px(97), session_id=trig_sid + 1)
+        cr2 = native_lib.step_world_v3_wave4(
+            c2,
+            cr1.next_assets,
+            [b2],
+            cr1.next_account,
+            prev_ext=cr1.next_ext,
+            prev_assets_ex=cr1.next_assets_ex,
+            bars_ex=[bx2],
+            prev_w4_ext=cr1.next_w4_ext,
+        )
+        pr2 = w4.step_world_v3_wave4_py(
+            c2,
+            pr1.next_assets,
+            [b2],
+            pr1.next_account,
+            prev_ext=pr1.next_ext,
+            prev_assets_ex=pr1.next_assets_ex,
+            bars_ex=[bx2],
+            prev_w4_ext=pr1.next_w4_ext,
+        )
+        assert cr2.status == pr2.status == V15_SIM_OK
+        assert cr2.state_sha256 == pr2.state_sha256
+        assert cr2.trades[0].exec_qty_micro == 0
+        assert cr2.trades[0].reason == V15_EXEC_SSR_BLOCKED
+
+        # Day T+2 morning: SSR expired -> short executes!
+        c3 = _mk_ts_cfg(3, 2 * day_ns)
+        b3 = _make_bar(_px(98), _px(98), _px(98), -_qty(25))
+        b3.uptick_flag = 0
+        b3.new_session_day = 1
+        bx3 = w4.CTypesBarInputV3Ex(base=b3, low_px_i64=_px(97), session_id=trig_sid + 2)
+        cr3 = native_lib.step_world_v3_wave4(
+            c3,
+            cr2.next_assets,
+            [b3],
+            cr2.next_account,
+            prev_ext=cr2.next_ext,
+            prev_assets_ex=cr2.next_assets_ex,
+            bars_ex=[bx3],
+            prev_w4_ext=cr2.next_w4_ext,
+        )
+        pr3 = w4.step_world_v3_wave4_py(
+            c3,
+            pr2.next_assets,
+            [b3],
+            pr2.next_account,
+            prev_ext=pr2.next_ext,
+            prev_assets_ex=pr2.next_assets_ex,
+            bars_ex=[bx3],
+            prev_w4_ext=pr2.next_w4_ext,
+        )
+        assert cr3.status == pr3.status == V15_SIM_OK
+        assert cr3.state_sha256 == pr3.state_sha256
+        assert cr3.trades[0].exec_qty_micro == -_qty(25)
+
+    # 2. NATIVE-P1-CLOCK-04 & NATIVE-P1-SENTINEL-05: Non-advancing 0->0->0 & committed sentinels
+    a_clk = _make_asset(404, V15_MARKET_US_EQ, 0, _px(100))
+    b_clk = _make_bar(_px(100), _px(100), _px(100), 0)
+    acc_clk = _make_account(_usd(10_000), V15_MARGIN_REG_T, 2)
+    cfg_z0 = _make_cfg(1, V15_MARGIN_REG_T, 2, step_idx=0)
+    cfg_z0.decision_ts_ns = 0
+    cfg_z0.open_ts_ns = 0
+    cfg_z0.close_ts_ns = 0
+    cr_z0 = native_lib.step_world_v3_wave4(cfg_z0, [a_clk], [b_clk], acc_clk)
+    pr_z0 = w4.step_world_v3_wave4_py(cfg_z0, [a_clk], [b_clk], acc_clk)
+    assert cr_z0.status == pr_z0.status == V15_SIM_OK
+    assert cr_z0.state_sha256 == pr_z0.state_sha256
+
+    cfg_z1 = _make_cfg(1, V15_MARGIN_REG_T, 2, step_idx=1)
+    cfg_z1.decision_ts_ns = 0
+    cfg_z1.open_ts_ns = 0
+    cfg_z1.close_ts_ns = 0
+    assert (
+        native_lib.step_world_v3_wave4(
+            cfg_z1, cr_z0.next_assets, [b_clk], cr_z0.next_account
+        ).status
+        == V15_SIM_INVALID_ARGUMENT
+    )
+    assert (
+        w4.step_world_v3_wave4_py(cfg_z1, pr_z0.next_assets, [b_clk], pr_z0.next_account).status
+        == V15_SIM_INVALID_ARGUMENT
+    )
+
+    cfg_ok = _make_cfg(1, V15_MARGIN_REG_T, 2, step_idx=1)
+    for bad_ts in (I64_MIN, I64_MIN + 1):
+        bad_acc = w4.clone_ctype_struct(cr_z0.next_account)
+        bad_acc.has_committed_avail_ts = 1
+        bad_acc.last_committed_avail_ts_ns = bad_ts
+        assert (
+            native_lib.step_world_v3_wave4(cfg_ok, cr_z0.next_assets, [b_clk], bad_acc).status
+            == V15_SIM_INVALID_ARGUMENT
+        )
+        assert (
+            w4.step_world_v3_wave4_py(cfg_ok, pr_z0.next_assets, [b_clk], bad_acc).status
+            == V15_SIM_INVALID_ARGUMENT
+        )

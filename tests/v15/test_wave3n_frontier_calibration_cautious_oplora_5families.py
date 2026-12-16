@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import math
 import pathlib
 import re
 from typing import Any
@@ -614,7 +615,7 @@ def test_06_damped_cautious_normuon_fp32_buf_cwd_kmz_redo_and_sf(
     assert opt32.effective_wd > 1e-2  # KMZ scaling kicked in
     w32.grad = torch.randn_like(w32)
     b32.grad = torch.randn_like(b32)
-    spy = _SyncSpy(monkeypatch)
+    spy = _SyncSpy(monkeypatch, methods=("item", "tolist", "__bool__", "cpu"))
     opt32.step()
     assert spy.calls == []
     monkeypatch.undo()
@@ -650,10 +651,18 @@ def test_06_damped_cautious_normuon_fp32_buf_cwd_kmz_redo_and_sf(
     ).step()
     assert abs(float(w2_cwd.detach()[0, 0]) - float(w2_nowd.detach()[0, 0])) < 1e-12
     assert float(w2_cwd.detach()[1, 1]) < float(w2_nowd.detach()[1, 1]) - 0.05
-    # ReDo surgical reset: resets ONLY dormant row 0 + zeros its buf, preserves active rows 0-ULP
-    w_before = w32.detach().clone()
+    # ReDo surgical reset: Step-1 zero-init guard blocks step < 2, activates at step >= 2
+    w_step1 = w32.detach().clone()
     scores = torch.ones(128, dtype=torch.float32)
     scores[0] = 0.001
+    dormant_s1 = opt32.surgical_redo_reset_(w32, scores, dormant_ratio=0.05, seed=9)
+    assert not bool(dormant_s1.any())
+    assert torch.equal(_bits(w32.detach()), _bits(w_step1))
+    # Advance to step 2 -> ReDo resets ONLY row 0 + zeros buf, preserves rows 1: 0-ULP
+    w32.grad = torch.randn_like(w32)
+    b32.grad = torch.randn_like(b32)
+    opt32.step()
+    w_before = w32.detach().clone()
     dormant = opt32.surgical_redo_reset_(w32, scores, dormant_ratio=0.05, seed=9)
     assert bool(dormant[0]) and not bool(dormant[1:].any())
     assert not torch.equal(w32.detach()[0], w_before[0])
@@ -1108,3 +1117,187 @@ def test_11c_certification_gates_all_pass() -> None:
     res = w3n.run_wave3n_certification_gates(run_z3=True)
     assert res["all_passed"] is True, res["gates"]
     assert len(res["gates"]) == 10 and len(res["z3_proofs"]) == 7
+
+
+def test_12_crc_unspoofable_ess_nan_grad_strict_cwd_mup_eigh_and_qknorm() -> None:
+    """Regression for CARBON/NEON-IMP-P1-01/02, eigh 1e-13, MUP-P0-02/03/06 in Wave 3N."""
+    # 1. CARBON/NEON-IMP-P1-01: Kish ESS>=100 can NEVER be spoofed when w_inf collapses onto r_max!
+    crc_ext = w3n.RegimeWeightedCRC3N(alpha=0.10, bandwidth=0.5)
+    m_pts = 200
+    h_res = torch.full((m_pts,), 0.10, dtype=torch.float64)
+    h_res[-1] = 99.0
+    h_reg = torch.zeros(m_pts, 2, dtype=torch.float64)
+    h_days = torch.arange(16800, 16800 + m_pts, dtype=torch.int64)
+    diag_ext = crc_ext(
+        h_res,
+        h_reg,
+        h_days,
+        torch.tensor([3.0, 3.0], dtype=torch.float64),
+        17050,
+        return_diagnostics=True,
+    )
+    assert isinstance(diag_ext, dict)
+    assert float(diag_ext["w_inf"]) > 0.999999
+    assert float(diag_ext["w_sum"]) < 1e-10
+    assert float(diag_ext["effective_sample_size"]) < 1e-10
+    # Neon #1825 moderate OOD shift (dist_sq=10, bandwidth=1.0 -> w_inf=0.426 >> alpha=0.10)
+    crc_mod = w3n.RegimeWeightedCRC3N(alpha=0.10, bandwidth=1.0)
+    diag_mod = crc_mod(
+        h_res,
+        h_reg,
+        h_days,
+        torch.tensor([math.sqrt(10.0), 0.0], dtype=torch.float64),
+        17050,
+        return_diagnostics=True,
+    )
+    assert isinstance(diag_mod, dict)
+    assert float(diag_mod["w_inf"]) > 0.40
+    assert float(diag_mod["q_hat"]) == pytest.approx(99.0, abs=1e-12)
+    assert float(diag_mod["effective_sample_size"]) < 1.0  # NEVER spoofs ESS >= 100!
+
+    # 2. CARBON/NEON-IMP-P1-02: fail-closed non-finite p.grad + strict > 0.0 CWD
+    p_nan = nn.Parameter(torch.full((4, 4), 1.0, dtype=torch.float64))
+    p_nan_snap = p_nan.detach().clone()
+    opt_nan = w3n.DampedCautiousNorMuonSF3N([p_nan], lr=0.1, weight_decay=0.5, cautious_wd=True)
+    p_nan.grad = torch.full_like(p_nan, float("nan"))
+    with pytest.raises(w3n.Wave3NContractError):
+        opt_nan.step()
+    assert torch.equal(_bits(p_nan.detach()), _bits(p_nan_snap))
+    p_nan.grad = torch.full_like(p_nan, float("inf"))
+    with pytest.raises(w3n.Wave3NContractError):
+        opt_nan.step()
+    assert torch.equal(_bits(p_nan.detach()), _bits(p_nan_snap))
+    # Strict (upd * w64 > 0.0): exact zero grad MUST apply 0.0 decay on BOTH 2D Muon and 1D AdamW!
+    p_z2 = nn.Parameter(torch.full((4, 4), 2.0, dtype=torch.float64))
+    p_z1 = nn.Parameter(torch.full((4,), 2.0, dtype=torch.float64))
+    z2_snap, z1_snap = p_z2.detach().clone(), p_z1.detach().clone()
+    opt_z = w3n.DampedCautiousNorMuonSF3N(
+        [p_z2, p_z1], lr=0.1, adam_lr=0.1, weight_decay=0.5, cautious_wd=True
+    )
+    p_z2.grad = torch.zeros_like(p_z2)
+    p_z1.grad = torch.zeros_like(p_z1)
+    opt_z.step()
+    assert torch.equal(_bits(p_z2.detach()), _bits(z2_snap))
+    assert torch.equal(_bits(p_z1.detach()), _bits(z1_snap))
+
+    # 3. MUP-P0-02 & MUP-P0-03: param_groups dicts + use_muon + exact Spectral muP sqrt(rows/cols)
+    w_hid = nn.Parameter(torch.randn(16, 16, dtype=torch.float64))
+    w_ro = nn.Parameter(torch.randn(4, 64, dtype=torch.float64))
+    opt_pg = w3n.DampedCautiousNorMuonSF3N(
+        [
+            {"params": [w_hid], "lr": 3e-3, "weight_decay": 1e-2, "use_muon": True},
+            {"params": [w_ro], "lr": 1e-4, "weight_decay": 1e-2, "use_muon": False},
+        ],
+        lr=3e-3,
+        adam_lr=1e-3,
+    )
+    w_hid.grad = torch.randn_like(w_hid)
+    w_ro.grad = torch.randn_like(w_ro)
+    opt_pg.step()
+    assert "buf" in opt_pg.state[w_hid]
+    assert "buf" not in opt_pg.state[w_ro] and "m" in opt_pg.state[w_ro]
+    with pytest.raises(w3n.Wave3NPrecisionError):
+        w3n.DampedCautiousNorMuonSF3N(
+            [{"params": [nn.Parameter(torch.zeros(4, 4, dtype=torch.float16))], "use_muon": False}]
+        )
+    # Exact sqrt(rows/cols) invariance across D = 64..1024 for [4, D]
+    rms_list: list[float] = []
+    for width in (64, 256, 1024):
+        ww = nn.Parameter(torch.zeros(4, width, dtype=torch.float64))
+        gu = torch.ones(4, 1, dtype=torch.float64) / 2.0
+        gv = torch.ones(1, width, dtype=torch.float64) / math.sqrt(float(width))
+        ww.grad = gu @ gv
+        w3n.DampedCautiousNorMuonSF3N(
+            [ww], lr=1e-2, momentum=0.0, weight_decay=0.0, spectral_damping=0.0
+        ).step()
+        dy = ww.detach() @ torch.ones(width, dtype=torch.float64)
+        rms_list.append(float(torch.sqrt((dy * dy).mean()).item()))
+    assert max(rms_list) / min(rms_list) < 1.05
+    assert rms_list[-1] < 0.015
+
+    # 4. eigh rank threshold 1e-13: rank-3 matrix with N>=D_in rejects FP64 roundoff noise evecs!
+    torch.manual_seed(123)
+    basis_3 = torch.randn(64, 3, dtype=torch.float64)
+    proj_3 = torch.randn(3, 16, dtype=torch.float64)
+    acts_r3 = basis_3 @ proj_3
+    vr_r3 = w3n.fit_pretrain_subspace_fp64(acts_r3, rank_frac=0.50)
+    assert vr_r3.shape == (16, 3)
+
+    # 5. MUP-P0-06: QKNorm + 8.0/head_dim + softcap(30) when head_dim > 128 in F1 & F3
+    f1_hi = w3n.F1G1GateHopeTTT3N(256, n_heads=1, dtype=torch.float64)
+    f3_hi = w3n.F3OuroTLoopFormerMoE3N(
+        256, n_heads=1, n_experts=2, max_passes=2, dtype=torch.float64
+    )
+    x_hi = torch.randn(1, 8, 256, dtype=torch.float64) * 20.0
+    x_fut = x_hi.clone()
+    x_fut[:, 5:] += 1e4
+    y1_a, y1_b = f1_hi(x_hi), f1_hi(x_fut)
+    assert bool(torch.isfinite(y1_a).all())
+    assert torch.equal(_bits(y1_a[:, :5]), _bits(y1_b[:, :5]))
+    y3_a, y3_b = f3_hi(x_hi)["out"], f3_hi(x_fut)["out"]
+    assert bool(torch.isfinite(y3_a).all())
+    assert torch.equal(_bits(y3_a[:, :5]), _bits(y3_b[:, :5]))
+
+
+def test_w2c_wave3n_window2_continuous_expanding_and_p2_2_adam_lr_wd() -> None:
+    """W2-C: continuous_expanding in wave3n + #1847 P2-2 adam_lr-only param_group WD parity."""
+    # 1. Default mode_a_reserve_sealed unchanged; unknown protocol_mode fails closed
+    with pytest.raises(w3n.Wave3NSealError, match="RESERVE_BREACH"):
+        w3n.validate_mode_a_epochs_3n(np.array([13149, 14609], dtype=np.int64))
+    with pytest.raises(w3n.Wave3NSealError, match="INVALID_PROTOCOL_MODE"):
+        w3n.validate_mode_a_epochs_3n(np.array([17150], dtype=np.int64), protocol_mode="bogus")
+
+    # 2. continuous_expanding allows 1926 -> 2006..2009 -> 2015..2017 -> 2020
+    cont = np.array([-16071, 0, 13148, 13149, 13800, 14609, 14610, 16436, 18627], dtype=np.int64)
+    ep = w3n.validate_mode_a_epochs_3n(
+        cont, require_strictly_increasing=True, protocol_mode="continuous_expanding"
+    )
+    assert np.array_equal(ep, cont)
+    for bad_d in (-16072, 18628, 19723):
+        with pytest.raises(w3n.Wave3NSealError):
+            w3n.validate_mode_a_epochs_3n(
+                np.array([bad_d], dtype=np.int64), protocol_mode="continuous_expanding"
+            )
+
+    # 3. RegimeWeightedCRC3N under continuous_expanding uses pre-2006 & 2006..2009 history
+    crc_w2 = w3n.RegimeWeightedCRC3N(
+        alpha=0.10, bandwidth=1.0, protocol_mode="continuous_expanding"
+    )
+    h_days = torch.tensor([-16071, 13148, 13149, 13800, 14609, 14610, 17531], dtype=torch.int64)
+    h_res = torch.linspace(0.01, 0.07, steps=h_days.numel(), dtype=torch.float64)
+    h_reg = torch.zeros((h_days.numel(), 2), dtype=torch.float64)
+    c_reg = torch.zeros((2,), dtype=torch.float64)
+    q_hat, ess = crc_w2(h_res, h_reg, h_days, c_reg, cur_day=18627)
+    assert bool(torch.isfinite(q_hat))
+    # All 7 matured history points contribute (w_sum == 7.0 -> ess = 7 * 7/8 = 6.125!)
+    assert float(ess.item()) == pytest.approx(7.0 * (7.0 / 8.0), rel=1e-6)
+    with pytest.raises(w3n.Wave3NSealError, match="EVAL_BREACH"):
+        crc_w2(h_res, h_reg, h_days, c_reg, cur_day=18628)
+
+    # 4. #1847 P2-2: param_group with use_muon=False & adam_lr only (no 'lr') mirrors lr=adam_lr
+    #    so AS6-08 adam_wd == wd (NEVER inflated 60x by top-level Muon lr=3e-2)!
+    p_a = torch.nn.Parameter(torch.full((4,), 2.0, dtype=torch.float64))
+    p_b = torch.nn.Parameter(torch.full((4,), 2.0, dtype=torch.float64))
+    opt_only_alr = w3n.DampedCautiousNorMuonSF3N(
+        [{"params": [p_a], "use_muon": False, "adam_lr": 5e-4}],
+        lr=3e-2,
+        adam_lr=1e-3,
+        weight_decay=0.05,
+        cautious_wd=False,
+        schedule_free_beta=0.0,
+    )
+    opt_explicit_both = w3n.DampedCautiousNorMuonSF3N(
+        [{"params": [p_b], "use_muon": False, "lr": 5e-4, "adam_lr": 5e-4}],
+        lr=3e-2,
+        adam_lr=1e-3,
+        weight_decay=0.05,
+        cautious_wd=False,
+        schedule_free_beta=0.0,
+    )
+    assert opt_only_alr.param_groups[0]["lr"] == pytest.approx(5e-4)
+    assert opt_only_alr.param_groups[0]["adam_lr"] == pytest.approx(5e-4)
+    p_a.grad = torch.full((4,), 0.1, dtype=torch.float64)
+    p_b.grad = torch.full((4,), 0.1, dtype=torch.float64)
+    opt_only_alr.step()
+    opt_explicit_both.step()
+    assert torch.equal(_bits(p_a.detach()), _bits(p_b.detach()))

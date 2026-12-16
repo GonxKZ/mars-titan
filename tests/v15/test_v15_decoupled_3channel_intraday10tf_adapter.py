@@ -13,8 +13,8 @@ Covers all `#515`/`#516` invariants on 100% synthetic in-memory / `tmp_path` fix
      `0-ULP` OFF passthrough (`enabled=False`) + `0` RNG advance, and AST `0` host-sync audit.
   5. Hard fail-closed ban on `scaler_train.json` (`PrebuiltScalerLeakError` + open-spy verification)
      and quarantined `intraday_traj_v2` (`QuarantinedArchiveError`).
-  6. Strict Mode-A seal (`< 19723`), role slicing (`train <= 17166` excl. `2006–2009`,
-     `cal 17167..17531`, `dev 17532..18627`), `0`-XOR immunity to poisoned `2006–2009` &
+  6. Strict Mode-A seal (`< 19723`), role slicing (`train <= 17149` excl. `2006–2009`,
+     `cal 17150..17531`, `dev 17532..18627`), `0`-XOR immunity to poisoned `2006–2009` &
      `2021–2023` rows, `gap_reset_flags` across `2005->2010`, and fail-closed `eval`/`reserve`.
   7. Exact 3-channel disjoint extraction from bitpacked `10x16` CSR (`bitorder="little"`), typed
      aux `#483`/`#500` hooks, exact `0`-XOR future-perturbation causality of both `train_only` and
@@ -39,8 +39,11 @@ from mars_titan.v15.data_pipeline.v15_decoupled_3channel_intraday10tf_adapter im
     CAL_END_DAY,
     CAL_START_DAY,
     CHANNEL_A_SPECS,
+    CHANNEL_A_SPECS_CRYPTO_6TF,
     CHANNEL_B_SPECS,
+    CHANNEL_B_SPECS_CRYPTO_6TF,
     CHANNEL_C_SPECS,
+    CHANNEL_C_SPECS_CRYPTO_6TF,
     DEV_END_DAY,
     DEV_START_DAY,
     FEATURES_16,
@@ -48,6 +51,7 @@ from mars_titan.v15.data_pipeline.v15_decoupled_3channel_intraday10tf_adapter im
     QUANTILE_LEVELS_9,
     RESERVE_END_DAY,
     RESERVE_START_DAY,
+    TIMEFRAMES_6_CRYPTO,
     TIMEFRAMES_10,
     TRAIN_END_DAY,
     CausalWelfordChannelScaler,
@@ -777,3 +781,391 @@ def test_3channel_mapping_bitpack_mask_aux_hooks_and_0ulp_causal_welford(
         _tensor_xor_bits(o1.mu_a, o2.mu_a) == 0,
         "End-to-end B/C corruption leaked into head mu_a!",
     )
+
+
+def _build_synthetic_crypto_6tf_block(
+    block_dir: Path,
+    session_epochs: np.ndarray,
+    rows_per_session: int = 3,
+    *,
+    seed: int = 123,
+    features_dtype: np.dtype[Any] | type = np.float32,
+) -> dict[str, Any]:
+    """Create a schema-exact 6x16=96 CRYPTO `intraday_10tf_v2` CSR block on `tmp_path`."""
+    block_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    n_sess = int(session_epochs.shape[0])
+    indptr = np.arange(0, (n_sess + 1) * rows_per_session, rows_per_session, dtype=np.int64)
+    nnz = int(indptr[-1])
+    asset_ids = np.tile(np.arange(rows_per_session, dtype=np.int32), n_sess)
+    n_tfs = len(TIMEFRAMES_6_CRYPTO)
+    features = rng.normal(0.0, 0.25, size=(nnz, n_tfs, len(FEATURES_16))).astype(features_dtype)
+
+    tf_valid = np.ones((nnz, n_tfs), dtype=np.uint8)
+    tf_valid[::5, 0] = 0
+    mask_packed = np.packbits(tf_valid, axis=-1, bitorder="little")
+
+    feature_names = [f"{tf}:{fn}" for tf in TIMEFRAMES_6_CRYPTO for fn in FEATURES_16]
+    manifest = {
+        "block": "intraday_10tf_v2",
+        "bitpack_mask": True,
+        "dtype_features": str(np.dtype(features_dtype)),
+        "feat_shape": [n_tfs, len(FEATURES_16)],
+        "feature_names": feature_names,
+        "market": "CRYPTO",
+        "mask_shape": [n_tfs],
+        "max_session_epoch_day": int(np.max(session_epochs)),
+        "min_session_epoch_day": int(np.min(session_epochs)),
+        "nnz": nnz,
+        "pruned_equity_only_channels": ["1m", "5m", "15m", "30m"],
+    }
+    (block_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    np.save(block_dir / "session_epochs.npy", np.asarray(session_epochs, dtype=np.int64))
+    np.save(block_dir / "indptr.npy", indptr)
+    np.save(block_dir / "asset_ids.npy", asset_ids)
+    np.save(block_dir / "features.npy", features)
+    np.save(block_dir / "mask.npy", mask_packed)
+    return {"features": features, "tf_valid": tf_valid.astype(bool)}
+
+
+def test_v15_5_slice2_crypto_6x16_schema_train_cal_alignment_and_real_disk(tmp_path: Path) -> None:
+    """V15.5 Slice-2: 6x16=96 CRYPTO schema works cleanly, TRAIN<=17149 / CAL>=17150 (0 leak)."""
+    _check(TRAIN_END_DAY == 17149, f"Expected canonical TRAIN_END_DAY=17149; got {TRAIN_END_DAY}")
+    _check(CAL_START_DAY == 17150, f"Expected canonical CAL_START_DAY=17150; got {CAL_START_DAY}")
+    _check(
+        len(CHANNEL_A_SPECS_CRYPTO_6TF) == 9
+        and len(CHANNEL_B_SPECS_CRYPTO_6TF) == 7
+        and len(CHANNEL_C_SPECS_CRYPTO_6TF) == 3,
+        "CRYPTO 6-TF channel widths must match canonical (9, 7, 3)!",
+    )
+
+    # Include boundary sessions 17149 (last train), 17150..17166 (early CAL!), 17532..18627 (dev),
+    # plus 18628 (EVAL, strictly excluded from train/cal/dev!)
+    epochs = np.array([16500, 17149, 17150, 17166, 17531, 17532, 18627, 18628], dtype=np.int64)
+    blk = tmp_path / "blocks" / "CRYPTO" / "intraday_10tf_v2"
+    _build_synthetic_crypto_6tf_block(blk, epochs, rows_per_session=4, seed=2025)
+
+    ext = RawIntraday10tfModeAExtractor(blk)
+    _check(ext.n_timeframes == 6, f"Expected 6 CRYPTO timeframes; got {ext.n_timeframes}")
+    _check(ext.active_timeframes == TIMEFRAMES_6_CRYPTO, "Wrong active_timeframes for CRYPTO 6-TF")
+
+    tr = ext.extract_role_raw("train")
+    cal = ext.extract_role_raw("cal")
+    dev = ext.extract_role_raw("dev")
+
+    _check(
+        np.array_equal(tr.session_epochs, np.array([16500, 17149], dtype=np.int64)),
+        f"Unexpected train epochs (17150..17166 must NOT leak into train!): {tr.session_epochs}",
+    )
+    _check(
+        np.array_equal(cal.session_epochs, np.array([17150, 17166, 17531], dtype=np.int64)),
+        f"Unexpected cal epochs: {cal.session_epochs}",
+    )
+    _check(
+        np.array_equal(dev.session_epochs, np.array([17532, 18627], dtype=np.int64)),
+        f"Unexpected dev epochs: {dev.session_epochs}",
+    )
+    _check(
+        tr.channel_a.shape[1] == 9 and tr.channel_b.shape[1] == 7 and tr.channel_c.shape[1] == 3,
+        "Wrong 6-TF extracted channel widths!",
+    )
+    _check(
+        all(not name.startswith(("1m:", "5m:", "15m:", "30m:")) for name in tr.channel_a_names),
+        "CRYPTO 6-TF channels must not reference pruned equity-only 1m..30m timeframes!",
+    )
+
+    # End-to-end forward through DecoupledThreeChannelHead on extracted 6-TF channels
+    head = DecoupledThreeChannelHead(DecoupledThreeChannelConfig(dim_a=9, dim_b=7, enabled=True))
+    out = head(
+        torch.from_numpy(tr.channel_a),
+        torch.from_numpy(tr.channel_b),
+        x_c=torch.from_numpy(tr.channel_c),
+    )
+    _check(bool(torch.isfinite(out.mu_a).all()), "Non-finite mu_a on CRYPTO 6-TF forward!")
+
+    # Verify real on-disk blocks/CRYPTO/intraday_10tf_v2 if present (read-only memmap!)
+    from mars_titan.v15.contracts.paths import resolve_state_root
+
+    real_crypto_blk = (
+        resolve_state_root()
+        / "dataset_v15_purified_sealed"
+        / "dataset_v14_complete"
+        / "blocks"
+        / "CRYPTO"
+        / "intraday_10tf_v2"
+    )
+    if real_crypto_blk.is_dir():
+        real_ext = RawIntraday10tfModeAExtractor(real_crypto_blk)
+        _check(real_ext.n_timeframes == 6, "Real CRYPTO block must open as 6x16=96!")
+        tr_idx = real_ext.select_role_session_indices("train")
+        cal_idx = real_ext.select_role_session_indices("cal")
+        dev_idx = real_ext.select_role_session_indices("dev")
+        tr_ep = np.asarray(real_ext._session_epochs[tr_idx], dtype=np.int64)
+        cal_ep = np.asarray(real_ext._session_epochs[cal_idx], dtype=np.int64)
+        dev_ep = np.asarray(real_ext._session_epochs[dev_idx], dtype=np.int64)
+        _check(int(tr_ep.max()) <= 17149, f"Real CRYPTO train leaked CAL: max={tr_ep.max()}")
+        _check(int(cal_ep.min()) >= 17150 and int(cal_ep.max()) <= 17531, "Real CRYPTO cal bounds!")
+        _check(int(dev_ep.max()) <= 18627, f"Real CRYPTO dev leaked EVAL: max={dev_ep.max()}")
+        sample_tr = real_ext.extract_role_raw("train", max_sessions=4)
+        _check(
+            sample_tr.channel_a.shape[1] == 9 and sample_tr.max_epoch_day_read <= 17149,
+            "Real CRYPTO extraction failed!",
+        )
+
+
+def test_v15_5_slice2_tier_c_us_cn_ban_eval_cap_and_fp16_features(tmp_path: Path) -> None:
+    """V15.5 Slice-2: Hard-ban Tier-C US/CN 10TF, cap dev_end_day<=18627, reject FP16 features."""
+    epochs = np.array([16500, 17149, 17150, 17532, 18627, 19000], dtype=np.int64)
+
+    # 1. Hard-ban Tier-C survivorship-trapped blocks/{US,CN}/intraday_10tf_v2
+    for banned_mkt in ("US", "CN"):
+        banned_dir = tmp_path / "blocks" / banned_mkt / "intraday_10tf_v2"
+        _build_synthetic_csr_block(
+            banned_dir, session_epochs=epochs, n_assets_per_session=2, seed=11
+        )
+        with pytest.raises(QuarantinedArchiveError, match="TIER_C_SURVIVORSHIP_TRAP_FORBIDDEN"):
+            RawIntraday10tfModeAExtractor(banned_dir)
+
+    # 2. dev_end_day > DEV_END_DAY (18627) with allow_eval_2021_2023=False MUST fail closed!
+    ok_dir = tmp_path / "blocks" / "CRYPTO" / "intraday_10tf_v2"
+    _build_synthetic_crypto_6tf_block(ok_dir, epochs, rows_per_session=2, seed=12)
+    with pytest.raises(RoleSliceViolationError, match="EVAL_2021_2023_FORBIDDEN"):
+        RawIntraday10tfModeAExtractor(ok_dir, dev_end_day=19722, allow_eval_2021_2023=False)
+    with pytest.raises(RoleSliceViolationError, match="EVAL_2021_2023_FORBIDDEN"):
+        RawIntraday10tfModeAExtractor(ok_dir, dev_end_day=18628, allow_eval_2021_2023=False)
+    # Explicit opt-in allow_eval_2021_2023=True permits dev_end_day=19722 (< MODE_B_EPOCH_DAY)
+    ext_opt = RawIntraday10tfModeAExtractor(ok_dir, dev_end_day=19722, allow_eval_2021_2023=True)
+    _check(ext_opt.dev_end_day == 19722, "Explicit allow_eval_2021_2023=True failed!")
+
+    # 3. Non-FP32/FP64 features.npy (float16) MUST raise TypeError fail-closed!
+    fp16_dir = tmp_path / "crypto_fp16"
+    _build_synthetic_crypto_6tf_block(
+        fp16_dir, epochs, rows_per_session=2, seed=13, features_dtype=np.float16
+    )
+    with pytest.raises(TypeError, match="FP32/FP64"):
+        RawIntraday10tfModeAExtractor(fp16_dir)
+
+
+def test_v15_5_slice2_scaler_and_head_strict_fp32_fp64_and_maskedarray(tmp_path: Path) -> None:
+    """V15.5 Slice-2: Strict FP32/FP64 & MaskedArray ban across scaler, aux hooks & Head.forward."""
+    scaler = CausalWelfordChannelScaler(n_features=3, mode="train_only")
+    ok_x = np.ones((4, 3), dtype=np.float32)
+    ok_m = np.ones((4, 3), dtype=bool)
+
+    # 1. CausalWelfordChannelScaler rejects float16, torch.float16, torch.bfloat16, MaskedArray
+    bad_inputs: list[Any] = [
+        np.ones((4, 3), dtype=np.float16),
+        torch.ones((4, 3), dtype=torch.float16),
+        torch.ones((4, 3), dtype=torch.bfloat16),
+        np.ma.masked_array(ok_x, mask=np.zeros((4, 3), dtype=bool)),
+    ]
+    for bad in bad_inputs:
+        with pytest.raises(TypeError):
+            scaler.update_batch(bad, ok_m)
+        with pytest.raises(TypeError):
+            scaler.transform_batch(bad, ok_m)
+
+    bad_mask = np.ma.masked_array(ok_m, mask=np.zeros((4, 3), dtype=bool))
+    with pytest.raises(TypeError, match="MaskedArray"):
+        scaler.update_batch(ok_x, bad_mask)
+    with pytest.raises(TypeError, match="MaskedArray"):
+        scaler.transform_batch(ok_x, bad_mask)
+
+    # 2. _append_aux_features rejects float16 and MaskedArray
+    epochs = np.array([16500, 17149], dtype=np.int64)
+    blk = tmp_path / "aux_check"
+    _build_synthetic_crypto_6tf_block(blk, epochs, rows_per_session=2, seed=99)
+    ext = RawIntraday10tfModeAExtractor(blk)
+    with pytest.raises(TypeError):
+        ext.extract_role_raw("train", aux_channel_a={"bad_fp16": np.ones((4, 1), dtype=np.float16)})
+    with pytest.raises(TypeError, match="MaskedArray"):
+        ext.extract_role_raw(
+            "train",
+            aux_channel_a={"bad_ma": np.ma.masked_array(np.ones((4, 1), dtype=np.float32))},
+        )
+
+    # 3. DecoupledThreeChannelHead.forward (#1934): reject FP16/BF16 on x_c (enabled=True) AND
+    #    on ALL 6+ tensor arguments BEFORE enabled=False passthrough!
+    xa = torch.randn(4, 9, dtype=torch.float32)
+    xb = torch.randn(4, 7, dtype=torch.float32)
+    xc = torch.randn(4, 3, dtype=torch.float32)
+    pmu = torch.randn(4, 1, dtype=torch.float32)
+    psig = torch.ones(4, 1, dtype=torch.float32)
+    pq_t = torch.randn(4, 1, 9, dtype=torch.float32)
+
+    head_on = DecoupledThreeChannelHead(DecoupledThreeChannelConfig(dim_a=9, dim_b=7, enabled=True))
+    head_off = DecoupledThreeChannelHead(
+        DecoupledThreeChannelConfig(dim_a=9, dim_b=7, enabled=False)
+    )
+    for bad_dt in (torch.float16, torch.bfloat16):
+        with pytest.raises(TypeError, match="float32 or float64"):
+            head_on(xa, xb, x_c=xc.to(dtype=bad_dt))
+        with pytest.raises(TypeError, match="float32 or float64"):
+            head_off(
+                xa.to(dtype=bad_dt),
+                xb,
+                x_c=xc,
+                parent_mu=pmu,
+                parent_sigma=psig,
+                parent_quantiles=pq_t,
+            )
+        with pytest.raises(TypeError, match="float32 or float64"):
+            head_off(
+                xa,
+                xb.to(dtype=bad_dt),
+                x_c=xc,
+                parent_mu=pmu,
+                parent_sigma=psig,
+                parent_quantiles=pq_t,
+            )
+        with pytest.raises(TypeError, match="float32 or float64"):
+            head_off(
+                xa,
+                xb,
+                x_c=xc.to(dtype=bad_dt),
+                parent_mu=pmu,
+                parent_sigma=psig,
+                parent_quantiles=pq_t,
+            )
+        with pytest.raises(TypeError, match="float32 or float64"):
+            head_off(
+                xa,
+                xb,
+                x_c=xc,
+                parent_mu=pmu.to(dtype=bad_dt),
+                parent_sigma=psig,
+                parent_quantiles=pq_t,
+            )
+        with pytest.raises(TypeError, match="float32 or float64"):
+            head_off(
+                xa,
+                xb,
+                x_c=xc,
+                parent_mu=pmu,
+                parent_sigma=psig.to(dtype=bad_dt),
+                parent_quantiles=pq_t,
+            )
+        with pytest.raises(TypeError, match="float32 or float64"):
+            head_off(
+                xa,
+                xb,
+                x_c=xc,
+                parent_mu=pmu,
+                parent_sigma=psig,
+                parent_quantiles=pq_t.to(dtype=bad_dt),
+            )
+
+
+def test_v15_5_r3_slice2_reserve_seal_all_roles_and_bounds(tmp_path: Path) -> None:
+    """V15.5 R3 [R2-P0-1]: Sealed Reserve [13149..14609] cannot leak via flag, bound, or role."""
+    epochs = np.array(
+        [13000, 13148, 13149, 13500, 14609, 14610, 17149, 17150, 17531, 17532, 18627, 19000],
+        dtype=np.int64,
+    )
+    blk = tmp_path / "r3_reserve_seal"
+    _build_synthetic_crypto_6tf_block(blk, epochs, rows_per_session=2, seed=777)
+
+    # 1. exclude_reserve_2006_2009=False MUST fail closed!
+    with pytest.raises(RoleSliceViolationError, match="RESERVE_2006_2009_FORBIDDEN"):
+        RawIntraday10tfModeAExtractor(blk, exclude_reserve_2006_2009=False)
+
+    # 2. Shrinking custom reserve window below canonical [13149..14609] MUST fail closed!
+    with pytest.raises(RoleSliceViolationError, match="RESERVE_2006_2009_FORBIDDEN"):
+        RawIntraday10tfModeAExtractor(blk, reserve_start_day=13150, reserve_end_day=14609)
+    with pytest.raises(RoleSliceViolationError, match="RESERVE_2006_2009_FORBIDDEN"):
+        RawIntraday10tfModeAExtractor(blk, reserve_start_day=13149, reserve_end_day=14608)
+
+    # 3. Exact #1844/#1860 repro & all Reserve-overlapping train/cal/dev bounds MUST fail closed
+    #    even with DEFAULT exclude_reserve_2006_2009=True!
+    hostile_bound_cases: list[dict[str, int]] = [
+        # Exact #1844 cal==Reserve repro
+        {
+            "train_end_day": 13148,
+            "cal_start_day": 13149,
+            "cal_end_day": 14609,
+            "dev_start_day": 14610,
+            "dev_end_day": 18627,
+        },
+        # cal partially overlaps Reserve left edge
+        {
+            "train_end_day": 13000,
+            "cal_start_day": 13100,
+            "cal_end_day": 13200,
+            "dev_start_day": 14610,
+            "dev_end_day": 18627,
+        },
+        # cal partially overlaps Reserve right edge
+        {
+            "train_end_day": 13148,
+            "cal_start_day": 14500,
+            "cal_end_day": 15000,
+            "dev_start_day": 17532,
+            "dev_end_day": 18627,
+        },
+        # cal spans strictly across Reserve
+        {
+            "train_end_day": 13000,
+            "cal_start_day": 13100,
+            "cal_end_day": 15000,
+            "dev_start_day": 17532,
+            "dev_end_day": 18627,
+        },
+        # dev inside Reserve
+        {
+            "train_end_day": 13000,
+            "cal_start_day": 13001,
+            "cal_end_day": 13148,
+            "dev_start_day": 13149,
+            "dev_end_day": 14609,
+        },
+        # dev partially overlaps Reserve
+        {
+            "train_end_day": 13000,
+            "cal_start_day": 13001,
+            "cal_end_day": 13148,
+            "dev_start_day": 14609,
+            "dev_end_day": 18627,
+        },
+        # train_end_day inside Reserve
+        {
+            "train_end_day": 13500,
+            "cal_start_day": 17150,
+            "cal_end_day": 17531,
+            "dev_start_day": 17532,
+            "dev_end_day": 18627,
+        },
+    ]
+    for kwargs in hostile_bound_cases:
+        with pytest.raises(RoleSliceViolationError, match="RESERVE_2006_2009_FORBIDDEN"):
+            RawIntraday10tfModeAExtractor(blk, **kwargs)
+
+    # 4. Defense-in-depth: even under hostile post-init tampering, select_role_session_indices
+    #    unconditionally strips canonical [13149..14609] across ALL roles (train/cal/dev/eval)!
+    ext = RawIntraday10tfModeAExtractor(blk, allow_eval_2021_2023=True)
+    ext.exclude_reserve_2006_2009 = False
+    ext.reserve_start_day = 99999
+    ext.reserve_end_day = 99999
+    ext.cal_start_day = 13149
+    ext.cal_end_day = 14609
+    ext.dev_start_day = 13149
+    ext.dev_end_day = 13148
+    for role in ("train", "cal", "dev", "eval"):
+        idx = ext.select_role_session_indices(role)
+        ep_out = np.asarray(ext._session_epochs[idx], dtype=np.int64)
+        leaked = ep_out[(ep_out >= RESERVE_START_DAY) & (ep_out <= RESERVE_END_DAY)]
+        _check(leaked.size == 0, f"Reserve days leaked under role={role!r}: {leaked}")
+
+
+def test_r4_intraday_traj_symlink_quarantine_bypass_blocked(tmp_path: Path) -> None:
+    """[R3-P1-1] Symlink pointing to quarantined intraday_traj_v2 MUST fail closed."""
+    target_traj = tmp_path / "blocks" / "US" / "intraday_traj_v2"
+    target_traj.mkdir(parents=True)
+    benign_link = tmp_path / "benign_crypto_alias"
+    benign_link.symlink_to(target_traj, target_is_directory=True)
+    with pytest.raises(QuarantinedArchiveError, match="FORBIDDEN_QUARANTINED_ARCHIVE"):
+        RawIntraday10tfModeAExtractor(benign_link)
+    # Direct intraday_traj (without _v2 suffix) also fails closed!
+    target_traj2 = tmp_path / "intraday_traj"
+    target_traj2.mkdir(parents=True)
+    with pytest.raises(QuarantinedArchiveError, match="FORBIDDEN_QUARANTINED_ARCHIVE"):
+        RawIntraday10tfModeAExtractor(target_traj2)

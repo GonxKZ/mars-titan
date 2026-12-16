@@ -68,6 +68,7 @@ from torch import Tensor, nn
 _W3C_MOD = importlib.import_module("mars_titan.ops.wave3c_baremetal_turbo_v15b_and_profiler")
 V15BMmapSlab = _W3C_MOD.V15BMmapSlab
 V15BProvenance = _W3C_MOD.V15BProvenance
+V15BSlabProvenance5D = V15BProvenance
 V15BWriteReceipt = _W3C_MOD.V15BWriteReceipt
 write_v15b_slab = _W3C_MOD.write_v15b_slab
 
@@ -87,6 +88,9 @@ __all__ = [
     "MIN_MODE_A_EPOCH_DAY",
     "MODE_B_START_EPOCH_DAY",
     "OPTIMIZER_BYTES_PER_PARAM_5D",
+    "ALLOWED_PROTOCOL_MODES_5D",
+    "PROTOCOL_MODE_CONTINUOUS_EXPANDING_5D",
+    "PROTOCOL_MODE_RESERVE_SEALED_5D",
     "RESERVE_END_EPOCH_DAY",
     "RESERVE_START_EPOCH_DAY",
     "SM120_L2_CACHE_BYTES",
@@ -107,6 +111,7 @@ __all__ = [
     "DoubleBufferedPinnedPrefetcher5D",
     "StrictFP32CUDAGraphAuditor5D",
     "StrictZeroSyncContext5D",
+    "V15BSlabProvenance5D",
     "Wave5DCUDAGraphError",
     "Wave5DContractError",
     "Wave5DPreflightError",
@@ -147,6 +152,12 @@ RESERVE_START_EPOCH_DAY: int = 13_149  # 2006-01-01 UTC
 RESERVE_END_EPOCH_DAY: int = 14_609  # 2009-12-31 UTC
 MAX_MODE_A_EPOCH_DAY: int = 18_627  # 2020-12-31 UTC (Strict Mode-A Discovery Ceiling)
 MODE_B_START_EPOCH_DAY: int = 19_723  # 2024-01-01 UTC (Permanently sealed!)
+PROTOCOL_MODE_RESERVE_SEALED_5D: str = "mode_a_reserve_sealed"
+PROTOCOL_MODE_CONTINUOUS_EXPANDING_5D: str = "continuous_expanding"
+ALLOWED_PROTOCOL_MODES_5D: tuple[str, str] = (
+    PROTOCOL_MODE_RESERVE_SEALED_5D,
+    PROTOCOL_MODE_CONTINUOUS_EXPANDING_5D,
+)
 
 # Strict-FP32 persistent static bytes/param across V15 optimizers:
 #   normuon_fp32:        4B weight + 4B grad + 4B FP32 mom = 12 B/p
@@ -610,6 +621,85 @@ def _coerce_epoch_days_i64(
     return np.asarray([int(x) for x in raw_list], dtype=np.int64).reshape(-1)
 
 
+def _coerce_segment_start_bool(
+    raw: Sequence[bool] | np.ndarray | Tensor,
+    *,
+    expected_len: int,
+    label: str,
+) -> np.ndarray:
+    """Strictly coerce 1D `bool` or `{0, 1}` `uint8` `is_segment_start` flags (fail-closed)."""
+    if isinstance(raw, (bool, np.bool_, int, np.integer, float, np.floating, str, bytes)):
+        raise Wave5DSealError(
+            f"INVALID_SEGMENT_START_TYPE [{label}]: expected 1D bool/uint8 sequence, "
+            f"got scalar {type(raw).__name__}"
+        )
+    if isinstance(raw, np.ma.MaskedArray):
+        raise Wave5DSealError(f"MASKED_ARRAY_SEGMENT_START_FORBIDDEN [{label}]")
+    if isinstance(raw, Tensor):
+        if raw.ndim != 1 or int(raw.shape[0]) != int(expected_len):
+            raise Wave5DSealError(
+                f"INVALID_SEGMENT_START_SHAPE [{label}]: expected ({expected_len},), "
+                f"got {tuple(raw.shape)}"
+            )
+        if raw.dtype == torch.bool:
+            return raw.detach().to(device="cpu", dtype=torch.bool).numpy().copy()
+        if raw.dtype == torch.uint8:
+            u8 = raw.detach().to(device="cpu", dtype=torch.uint8).numpy()
+            if not bool(np.all((u8 == 0) | (u8 == 1))):
+                raise Wave5DSealError(
+                    f"INVALID_SEGMENT_START_VALUES [{label}]: uint8 flags must lie in {{0, 1}}"
+                )
+            return u8.astype(np.bool_, copy=True)
+        raise Wave5DSealError(
+            f"INVALID_SEGMENT_START_DTYPE [{label}]: expected bool or {{0,1}} uint8, "
+            f"got {raw.dtype}"
+        )
+    if isinstance(raw, np.ndarray):
+        if type(raw) is not np.ndarray:
+            raise Wave5DSealError(f"INVALID_NDARRAY_SUBCLASS [{label}]: {type(raw).__name__}")
+        if raw.ndim != 1 or int(raw.shape[0]) != int(expected_len):
+            raise Wave5DSealError(
+                f"INVALID_SEGMENT_START_SHAPE [{label}]: expected ({expected_len},), "
+                f"got {raw.shape}"
+            )
+        if raw.dtype == np.bool_:
+            return np.ascontiguousarray(raw, dtype=np.bool_)
+        if raw.dtype == np.uint8:
+            if not bool(np.all((raw == 0) | (raw == 1))):
+                raise Wave5DSealError(
+                    f"INVALID_SEGMENT_START_VALUES [{label}]: uint8 flags must lie in {{0, 1}}"
+                )
+            return np.ascontiguousarray(raw.astype(np.bool_), dtype=np.bool_)
+        raise Wave5DSealError(
+            f"INVALID_SEGMENT_START_DTYPE [{label}]: expected bool or {{0,1}} uint8, "
+            f"got {raw.dtype}"
+        )
+    raw_list = list(raw)
+    if len(raw_list) != int(expected_len):
+        raise Wave5DSealError(
+            f"INVALID_SEGMENT_START_SHAPE [{label}]: expected ({expected_len},), "
+            f"got ({len(raw_list)},)"
+        )
+    out = np.empty((len(raw_list),), dtype=np.bool_)
+    for i, item in enumerate(raw_list):
+        if not isinstance(item, (bool, np.bool_)):
+            raise Wave5DSealError(
+                f"INVALID_SEGMENT_START_ELEMENT [{label}]: idx={i} got {type(item).__name__}"
+            )
+        out[i] = bool(item)
+    return out
+
+
+def _validate_protocol_mode_5d(protocol_mode: Any, *, label: str = "protocol_mode") -> str:
+    """Fail-closed validation of explicit Wave 5D temporal protocol mode."""
+    if type(protocol_mode) is not str or protocol_mode not in ALLOWED_PROTOCOL_MODES_5D:
+        raise Wave5DSealError(
+            f"INVALID_PROTOCOL_MODE [{label}]: expected one of {ALLOWED_PROTOCOL_MODES_5D}, "
+            f"got {protocol_mode!r}"
+        )
+    return protocol_mode
+
+
 def validate_mode_a_epoch_days_5d(
     epoch_days: Sequence[int] | np.ndarray | Tensor | None,
     *,
@@ -617,11 +707,22 @@ def validate_mode_a_epoch_days_5d(
     label: str = "epoch_days",
     allow_none: bool = False,
     require_strictly_increasing: bool = False,
+    is_segment_start: Sequence[bool] | np.ndarray | Tensor | None = None,
+    mat_days: Sequence[int] | np.ndarray | Tensor | None = None,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5D,
 ) -> dict[str, Any]:
-    """Strict Mode-A `[-16071..13148] U [14610..18627]` + cross-array Reserve-bridging seal."""
+    """Strict Mode-A (`mode_a_reserve_sealed` or Window-2 `continuous_expanding`) temporal seal."""
+    pm = _validate_protocol_mode_5d(protocol_mode, label=f"{label}.protocol_mode")
+    enforce_reserve = pm == PROTOCOL_MODE_RESERVE_SEALED_5D
     if epoch_days is None:
-        if allow_none and other_days is None:
-            return {"present": False, "n_days": 0, "min_day": None, "max_day": None}
+        if allow_none and other_days is None and is_segment_start is None and mat_days is None:
+            return {
+                "present": False,
+                "n_days": 0,
+                "min_day": None,
+                "max_day": None,
+                "protocol_mode": pm,
+            }
         raise Wave5DSealError(f"MISSING_EPOCH_DAYS [{label}]: None is forbidden")
 
     arr = _coerce_epoch_days_i64(epoch_days, label=label)
@@ -630,6 +731,18 @@ def validate_mode_a_epoch_days_5d(
 
     if require_strictly_increasing and arr.size > 1 and bool(np.any(np.diff(arr) <= 0)):
         raise Wave5DSealError(f"NON_MONOTONIC_EPOCH_DAYS [{label}]: days must strictly increase")
+
+    seg_arr: np.ndarray | None = None
+    if is_segment_start is not None:
+        seg_arr = _coerce_segment_start_bool(
+            is_segment_start,
+            expected_len=int(arr.size),
+            label=f"{label}.is_segment_start",
+        )
+        if arr.size > 1 and bool(np.any(np.diff(arr) < 0)):
+            raise Wave5DSealError(
+                f"NON_MONOTONIC_EPOCH_DAYS [{label}]: segmented days must be non-decreasing"
+            )
 
     if other_days is not None:
         other_arr = _coerce_epoch_days_i64(other_days, label=f"{label}.other_days")
@@ -653,25 +766,110 @@ def validate_mode_a_epoch_days_5d(
         raise Wave5DSealError(
             f"SEALED_EVAL_FORBIDDEN [{label}]: max_day={max_d} > {MAX_MODE_A_EPOCH_DAY}"
         )
-    in_res = (combined >= RESERVE_START_EPOCH_DAY) & (combined <= RESERVE_END_EPOCH_DAY)
-    if bool(np.any(in_res)):
-        bad_d = int(combined[in_res][0])
-        raise Wave5DSealError(
-            f"SEALED_RESERVE_FORBIDDEN [{label}]: day={bad_d} in "
-            f"[{RESERVE_START_EPOCH_DAY}, {RESERVE_END_EPOCH_DAY}]"
-        )
-    if min_d < RESERVE_START_EPOCH_DAY and max_d > RESERVE_END_EPOCH_DAY:
-        raise Wave5DSealError(
-            f"RESERVE_BRIDGING_FORBIDDEN [{label}]: span {min_d}..{max_d} bridges sealed "
-            f"Reserve [{RESERVE_START_EPOCH_DAY}..{RESERVE_END_EPOCH_DAY}]"
-        )
+
+    arr_min = int(arr.min())
+    arr_max = int(arr.max())
+    arr_spans_reserve = arr_min < RESERVE_START_EPOCH_DAY and arr_max > RESERVE_END_EPOCH_DAY
+
+    if enforce_reserve:
+        in_res = (combined >= RESERVE_START_EPOCH_DAY) & (combined <= RESERVE_END_EPOCH_DAY)
+        if bool(np.any(in_res)):
+            bad_d = int(combined[in_res][0])
+            raise Wave5DSealError(
+                f"SEALED_RESERVE_FORBIDDEN [{label}]: day={bad_d} in "
+                f"[{RESERVE_START_EPOCH_DAY}, {RESERVE_END_EPOCH_DAY}]"
+            )
+        if seg_arr is None:
+            if min_d < RESERVE_START_EPOCH_DAY and max_d > RESERVE_END_EPOCH_DAY:
+                raise Wave5DSealError(
+                    f"RESERVE_BRIDGING_FORBIDDEN [{label}]: span {min_d}..{max_d} bridges sealed "
+                    f"Reserve [{RESERVE_START_EPOCH_DAY}..{RESERVE_END_EPOCH_DAY}]"
+                )
+        else:
+            if arr_spans_reserve:
+                jump_indices = np.flatnonzero(
+                    (arr[:-1] < RESERVE_START_EPOCH_DAY) & (arr[1:] > RESERVE_END_EPOCH_DAY)
+                )
+                if jump_indices.size == 0:
+                    raise Wave5DSealError(
+                        f"RESERVE_BRIDGING_FORBIDDEN [{label}]: span {arr_min}..{arr_max} lacks "
+                        "valid Reserve-gap transition"
+                    )
+                for j_idx in jump_indices.tolist():
+                    nxt_idx = int(j_idx) + 1
+                    if not bool(seg_arr[nxt_idx]):
+                        raise Wave5DSealError(
+                            f"RESERVE_BRIDGING_FORBIDDEN [{label}]: Reserve-gap jump "
+                            f"{int(arr[j_idx])}->{int(arr[nxt_idx])} at idx={nxt_idx} "
+                            "lacks is_segment_start=True"
+                        )
+            elif min_d < RESERVE_START_EPOCH_DAY and max_d > RESERVE_END_EPOCH_DAY:
+                raise Wave5DSealError(
+                    f"RESERVE_BRIDGING_FORBIDDEN [{label}]: cross-array span {min_d}..{max_d} "
+                    f"bridges sealed Reserve [{RESERVE_START_EPOCH_DAY}..{RESERVE_END_EPOCH_DAY}]"
+                )
+
+    if mat_days is not None:
+        if isinstance(mat_days, (np.ndarray, Tensor)) and mat_days.ndim != 1:
+            raise Wave5DSealError(
+                f"INVALID_MAT_DAYS_SHAPE [{label}.mat_days]: expected 1D ({arr.size},), "
+                f"got {tuple(mat_days.shape)}"
+            )
+        mat_arr = _coerce_epoch_days_i64(mat_days, label=f"{label}.mat_days")
+        if int(mat_arr.size) != int(arr.size):
+            raise Wave5DSealError(
+                f"INVALID_MAT_DAYS_SHAPE [{label}.mat_days]: len={mat_arr.size} != {arr.size}"
+            )
+        mat_min = int(mat_arr.min())
+        mat_max = int(mat_arr.max())
+        if mat_min < MIN_MODE_A_EPOCH_DAY:
+            raise Wave5DSealError(
+                f"PRE_1926_EPOCH_DAY_FORBIDDEN [{label}.mat_days]: "
+                f"min_day={mat_min} < {MIN_MODE_A_EPOCH_DAY}"
+            )
+        if mat_max >= MODE_B_START_EPOCH_DAY:
+            raise Wave5DSealError(
+                f"SEALED_MODE_B_FORBIDDEN [{label}.mat_days]: "
+                f"max_day={mat_max} >= {MODE_B_START_EPOCH_DAY}"
+            )
+        if mat_max > MAX_MODE_A_EPOCH_DAY:
+            raise Wave5DSealError(
+                f"SEALED_EVAL_FORBIDDEN [{label}.mat_days]: "
+                f"max_day={mat_max} > {MAX_MODE_A_EPOCH_DAY}"
+            )
+        if enforce_reserve:
+            mat_in_res = (mat_arr >= RESERVE_START_EPOCH_DAY) & (mat_arr <= RESERVE_END_EPOCH_DAY)
+            if bool(np.any(mat_in_res)):
+                bad_m = int(mat_arr[mat_in_res][0])
+                raise Wave5DSealError(
+                    f"SEALED_RESERVE_FORBIDDEN [{label}.mat_days]: day={bad_m} in "
+                    f"[{RESERVE_START_EPOCH_DAY}, {RESERVE_END_EPOCH_DAY}]"
+                )
+        bad_order = mat_arr < arr
+        if bool(np.any(bad_order)):
+            bad_i = int(np.flatnonzero(bad_order)[0])
+            raise Wave5DSealError(
+                f"MAT_DAY_PRECEDES_ORIGIN_FORBIDDEN [{label}.mat_days]: idx={bad_i} "
+                f"mat_day={int(mat_arr[bad_i])} < origin_day={int(arr[bad_i])}"
+            )
+        if enforce_reserve:
+            cross_res = (arr < RESERVE_START_EPOCH_DAY) & (mat_arr >= RESERVE_START_EPOCH_DAY)
+            if bool(np.any(cross_res)):
+                bad_i = int(np.flatnonzero(cross_res)[0])
+                raise Wave5DSealError(
+                    f"RESERVE_BRIDGING_FORBIDDEN [{label}.mat_days]: idx={bad_i} "
+                    f"origin_day={int(arr[bad_i])} -> mat_day={int(mat_arr[bad_i])} crosses sealed "
+                    f"Reserve [{RESERVE_START_EPOCH_DAY}..{RESERVE_END_EPOCH_DAY}]"
+                )
 
     return {
         "present": True,
         "n_days": int(arr.size),
-        "min_day": int(arr.min()),
-        "max_day": int(arr.max()),
+        "min_day": arr_min,
+        "max_day": arr_max,
         "mode_a_verified": True,
+        "segmented": bool(enforce_reserve and seg_arr is not None and arr_spans_reserve),
+        "protocol_mode": pm,
     }
 
 
@@ -807,6 +1005,7 @@ class ActiveCSRZeroCopyConfig5D:
     fm8_policy: Literal["raise", "mask"] = "raise"
     strict_mode_a: bool = True
     verify_mmap_alignment_64b: bool = True
+    protocol_mode: str | None = None
 
     def __post_init__(self) -> None:
         self.validate()
@@ -826,6 +1025,8 @@ class ActiveCSRZeroCopyConfig5D:
                 "MODE_A_SEAL_CANNOT_BE_DISABLED: strict_mode_a=False is permanently forbidden"
             )
         _require_bool(self.verify_mmap_alignment_64b, "verify_mmap_alignment_64b")
+        if self.protocol_mode is not None:
+            _validate_protocol_mode_5d(self.protocol_mode, label="cfg.protocol_mode")
 
 
 @dataclass(frozen=True)
@@ -942,17 +1143,38 @@ def build_active_csr_v15b_slab_5d(
     source_names: Sequence[str] = ("dataset_v15_mode_a/active_csr/US",),
     extra_gpu_arrays: Mapping[str, np.ndarray] | None = None,
     cpu_eval_tape: Mapping[str, np.ndarray] | None = None,
+    is_segment_start: Sequence[bool] | np.ndarray | None = None,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5D,
 ) -> V15BWriteReceipt:
     """Create a sealed, 64B-aligned Active-CSR `.v15b` slab with zero `[N, N]` dense tensors."""
+    pm = _validate_protocol_mode_5d(protocol_mode, label="protocol_mode")
     out_p = validate_artifact_path_5d(out_path, label="out_path")
     for sn in source_names:
         validate_artifact_path_5d(sn, label="source_name")
+    if (
+        is_segment_start is not None
+        and cpu_eval_tape is not None
+        and "is_segment_start" in cpu_eval_tape
+    ):
+        raise Wave5DContractError(
+            "DUPLICATE_IS_SEGMENT_START: pass is_segment_start either as kwarg or "
+            "cpu_eval_tape['is_segment_start'], not both"
+        )
+    seg_in: Sequence[bool] | np.ndarray | None = (
+        is_segment_start
+        if is_segment_start is not None
+        else (cpu_eval_tape.get("is_segment_start") if cpu_eval_tape is not None else None)
+    )
+    mat_in = cpu_eval_tape.get("mat_day_h4_0") if cpu_eval_tape is not None else None
     other_d = [actual_train_end_day] if actual_train_end_day is not None else None
     day_info = validate_mode_a_epoch_days_5d(
         epoch_days,
         other_days=other_d,
         label="epoch_days",
         require_strictly_increasing=True,
+        is_segment_start=seg_in,
+        mat_days=mat_in,
+        protocol_mode=pm,
     )
     days_arr = np.asarray(epoch_days, dtype=np.int64).reshape(-1)
     n_sessions = int(days_arr.size)
@@ -1021,9 +1243,12 @@ def build_active_csr_v15b_slab_5d(
         days_arr.tobytes() + rp.tobytes() + gpu_map["features"].tobytes()
     ).hexdigest()
     h_code = hashlib.sha256(b"mars_titan_wave5d_active_csr_v1").hexdigest()
-    h_cfg = hashlib.sha256(
-        f"{market}:{era}:{max_active}:{feats.shape[1]}:{nnz}".encode()
-    ).hexdigest()
+    cfg_str = (
+        f"{market}:{era}:{max_active}:{feats.shape[1]}:{nnz}"
+        if pm == PROTOCOL_MODE_RESERVE_SEALED_5D
+        else f"{market}:{era}:{max_active}:{feats.shape[1]}:{nnz}:{pm}"
+    )
+    h_cfg = hashlib.sha256(cfg_str.encode()).hexdigest()
 
     prov = V15BProvenance(
         dataset_sha256=h_ds,
@@ -1031,7 +1256,7 @@ def build_active_csr_v15b_slab_5d(
         market=str(market),
         era=str(era),
         max_epoch_day=max_day,
-        reserve_excluded=True,
+        reserve_excluded=(pm == PROTOCOL_MODE_RESERVE_SEALED_5D),
         dtype_strict_fp32=True,
         breadth=max_active,
         history_mode="active_csr_full",
@@ -1040,15 +1265,29 @@ def build_active_csr_v15b_slab_5d(
         code_sha256=h_code,
         config_sha256=h_cfg,
         source_names=tuple(source_names),
+        protocol_mode=pm,
     )
+    meta_map: dict[str, np.ndarray] = {"row_ptr": rp}
+    if is_segment_start is not None:
+        seg_bool = _coerce_segment_start_bool(
+            is_segment_start,
+            expected_len=n_sessions,
+            label="epoch_days.is_segment_start",
+        )
+        meta_map["is_segment_start"] = np.ascontiguousarray(seg_bool, dtype=np.bool_)
     return write_v15b_slab(
         out_p,
         provenance=prov,
         epoch_days=days_arr,
         gpu_neural=gpu_map,
         cpu_eval_tape=cpu_map,
-        meta_arrays={"row_ptr": rp},
-        metadata={"wave": "5D", "feature_dim": int(feats.shape[1]), "total_nnz": nnz},
+        meta_arrays=meta_map,
+        metadata={
+            "wave": "5D",
+            "feature_dim": int(feats.shape[1]),
+            "total_nnz": nnz,
+            "protocol_mode": pm,
+        },
     )
 
 
@@ -1061,14 +1300,28 @@ class ActiveCSRZeroCopyStreamer5D:
         cfg: ActiveCSRZeroCopyConfig5D | None = None,
         *,
         keys: Sequence[str] | None = None,
+        protocol_mode: str | None = None,
     ) -> None:
         self.cfg = cfg if cfg is not None else ActiveCSRZeroCopyConfig5D()
+        req_pm: str | None = None
+        if protocol_mode is not None:
+            req_pm = _validate_protocol_mode_5d(protocol_mode, label="protocol_mode")
+        if self.cfg.protocol_mode is not None:
+            cfg_pm = _validate_protocol_mode_5d(self.cfg.protocol_mode, label="cfg.protocol_mode")
+            if req_pm is not None and req_pm != cfg_pm:
+                raise Wave5DSealError(
+                    f"PROTOCOL_MODE_CONFLICT: protocol_mode={req_pm!r} != "
+                    f"cfg.protocol_mode={cfg_pm!r}"
+                )
+            req_pm = cfg_pm
         self.slab_path = validate_artifact_path_5d(slab_path, label="slab_path")
         self._slab: V15BMmapSlab | None = None
         self._closed = False
         self._keys: tuple[str, ...] = ()
         self._day_int: np.ndarray = np.empty((0,), dtype=np.int64)
         self._row_ptr: np.ndarray = np.zeros((1,), dtype=np.int64)
+        self._is_segment_start: np.ndarray | None = None
+        self._protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5D
         self._ledger: ActiveCSRByteLedger5D | None = None
 
         slab = V15BMmapSlab(self.slab_path, verify_payload_sha256=True)
@@ -1077,14 +1330,52 @@ class ActiveCSRZeroCopyStreamer5D:
                 raise Wave5DContractError(
                     f"Expected storage_layout='active_csr', got {slab.provenance.storage_layout!r}"
                 )
+            slab_pm = _validate_protocol_mode_5d(
+                slab.provenance.protocol_mode, label="slab.provenance.protocol_mode"
+            )
+            if req_pm is not None and slab_pm != req_pm:
+                raise Wave5DSealError(
+                    f"PROTOCOL_MODE_MISMATCH: expected {req_pm!r}, slab has {slab_pm!r}"
+                )
             day_arr = slab.array("day_int")
-            # Always enforce full Mode-A + Reserve-bridging seal (including provenance train_end!)
+            seg_arr: np.ndarray | None = None
+            if "is_segment_start" in slab.specs:
+                if slab.specs["is_segment_start"].slab == "gpu_neural":
+                    raise Wave5DSealError(
+                        "INVALID_SEGMENT_START_SLAB: is_segment_start must live in "
+                        "meta or cpu_eval_tape, not gpu_neural"
+                    )
+                seg_arr = slab.array("is_segment_start")
+            mat_arr: np.ndarray | None = None
+            if "mat_day_h4_0" in slab.specs:
+                if slab.specs["mat_day_h4_0"].slab == "gpu_neural":
+                    raise Wave5DSealError(
+                        "INVALID_MAT_DAY_SLAB: mat_day_h4_0 must live in "
+                        "meta or cpu_eval_tape, not gpu_neural"
+                    )
+                mat_arr = slab.array("mat_day_h4_0")
+            # Always enforce full Mode-A / Window-2 protocol seal (including provenance train_end,
+            # segmented Pre+Post-Reserve boundary reset flags, and per-session mat_day_h4_0!).
             validate_mode_a_epoch_days_5d(
                 day_arr,
                 other_days=[slab.provenance.actual_train_end_day],
                 label="slab.day_int",
                 require_strictly_increasing=True,
+                is_segment_start=seg_arr,
+                mat_days=mat_arr,
+                protocol_mode=slab_pm,
             )
+            seg_norm = (
+                _coerce_segment_start_bool(
+                    seg_arr,
+                    expected_len=int(day_arr.size),
+                    label="slab.day_int.is_segment_start",
+                )
+                if seg_arr is not None
+                else None
+            )
+            if seg_norm is not None:
+                seg_norm.setflags(write=False)
             rp = slab.array("row_ptr")
             if rp.ndim != 1 or int(rp.size) != int(day_arr.size) + 1:
                 raise Wave5DContractError("slab.row_ptr length must equal len(day_int) + 1")
@@ -1165,6 +1456,8 @@ class ActiveCSRZeroCopyStreamer5D:
         self._keys = sel_keys
         self._day_int = day_arr
         self._row_ptr = rp
+        self._is_segment_start = seg_norm
+        self._protocol_mode = slab_pm
         self._ledger = ledger
 
     @property
@@ -1180,6 +1473,14 @@ class ActiveCSRZeroCopyStreamer5D:
     @property
     def n_sessions(self) -> int:
         return int(self._day_int.size)
+
+    @property
+    def is_segment_start(self) -> np.ndarray | None:
+        return self._is_segment_start
+
+    @property
+    def protocol_mode(self) -> str:
+        return self._protocol_mode
 
     @property
     def ledger(self) -> ActiveCSRByteLedger5D:
@@ -1573,14 +1874,24 @@ class StrictFP32CUDAGraphAuditor5D:
 
     @staticmethod
     def _verify_tf32_disabled_flags() -> bool:
-        mm_allow = getattr(getattr(torch.backends, "cuda", None), "matmul", None)
+        mm_be = getattr(getattr(torch.backends, "cuda", None), "matmul", None)
         cudnn_be = getattr(torch.backends, "cudnn", None)
         mm_ok = True
-        if mm_allow is not None and hasattr(mm_allow, "allow_tf32"):
-            mm_ok = mm_allow.allow_tf32 is False
+        if mm_be is not None:
+            if hasattr(mm_be, "fp32_precision"):
+                mm_ok = str(mm_be.fp32_precision).lower() == "ieee"
+            elif hasattr(mm_be, "allow_tf32"):
+                mm_ok = mm_be.allow_tf32 is False
         cd_ok = True
-        if cudnn_be is not None and hasattr(cudnn_be, "allow_tf32"):
-            cd_ok = cudnn_be.allow_tf32 is False
+        if cudnn_be is not None:
+            if hasattr(cudnn_be, "fp32_precision"):
+                cd_ok = str(cudnn_be.fp32_precision).lower() == "ieee"
+                for sub_name in ("conv", "rnn"):
+                    sub_be = getattr(cudnn_be, sub_name, None)
+                    if sub_be is not None and hasattr(sub_be, "fp32_precision"):
+                        cd_ok = cd_ok and (str(sub_be.fp32_precision).lower() == "ieee")
+            elif hasattr(cudnn_be, "allow_tf32"):
+                cd_ok = cudnn_be.allow_tf32 is False
         return bool(mm_ok and cd_ok)
 
     @staticmethod
@@ -1588,11 +1899,21 @@ class StrictFP32CUDAGraphAuditor5D:
         torch.set_float32_matmul_precision("highest")
         cuda_be = getattr(torch.backends, "cuda", None)
         mm_be = getattr(cuda_be, "matmul", None) if cuda_be is not None else None
-        if mm_be is not None and hasattr(mm_be, "allow_tf32"):
-            mm_be.allow_tf32 = False
+        if mm_be is not None:
+            if hasattr(mm_be, "fp32_precision"):
+                mm_be.fp32_precision = "ieee"
+            elif hasattr(mm_be, "allow_tf32"):
+                mm_be.allow_tf32 = False
         cudnn_be = getattr(torch.backends, "cudnn", None)
-        if cudnn_be is not None and hasattr(cudnn_be, "allow_tf32"):
-            cudnn_be.allow_tf32 = False
+        if cudnn_be is not None:
+            if hasattr(cudnn_be, "fp32_precision"):
+                cudnn_be.fp32_precision = "ieee"
+                for sub_name in ("conv", "rnn"):
+                    sub_be = getattr(cudnn_be, sub_name, None)
+                    if sub_be is not None and hasattr(sub_be, "fp32_precision"):
+                        sub_be.fp32_precision = "ieee"
+            elif hasattr(cudnn_be, "allow_tf32"):
+                cudnn_be.allow_tf32 = False
 
     def audit_callable(
         self,
@@ -1655,9 +1976,18 @@ class StrictFP32CUDAGraphAuditor5D:
             return validate_strict_fp_torch_5d(out, "graph_output")
 
         # 1. Eager reference under strict zero-host-sync auditor (incl. __float__ / __int__)
+        eager_ref: Tensor | None = None
         with StrictZeroSyncContext5D(fail_closed=self.cfg.enforce_zero_host_sync) as sync_aud:
             for _ in range(self.cfg.warmup_steps):
                 eager_ref = _exec_strict(x_in)
+        if eager_ref is None:
+            raise Wave5DCUDAGraphError(
+                f"INVALID_WARMUP_STEPS: warmup_steps={self.cfg.warmup_steps} produced no eager_ref"
+            )
+        if self.cfg.replay_checks < 1:
+            raise Wave5DCUDAGraphError(
+                f"INVALID_REPLAY_CHECKS: replay_checks={self.cfg.replay_checks} must be >= 1"
+            )
         sync_counts = sync_aud.all_counts()
         total_syncs = sync_aud.total_syncs
         if self.cfg.enforce_zero_host_sync and total_syncs > 0:
@@ -1895,6 +2225,7 @@ class BlackwellPreflightConfig5D:
     activation_checkpointing: bool = True
     allocator_frag_frac: float = 0.10
     epoch_day: int | None = None
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5D
 
     def __post_init__(self) -> None:
         self.validate()
@@ -1933,8 +2264,9 @@ class BlackwellPreflightConfig5D:
             raise Wave5DContractError(f"Unknown optimizer_profile={self.optimizer_profile!r}")
         _require_bool(self.activation_checkpointing, "activation_checkpointing")
         _require_float(self.allocator_frag_frac, "allocator_frag_frac", min_val=0.0, max_val=0.5)
+        pm_pf = _validate_protocol_mode_5d(self.protocol_mode, label="preflight.protocol_mode")
         if self.epoch_day is not None:
-            validate_mode_a_epoch_days_5d([self.epoch_day], label="epoch_day")
+            validate_mode_a_epoch_days_5d([self.epoch_day], label="epoch_day", protocol_mode=pm_pf)
 
 
 @dataclass(frozen=True)
@@ -2010,6 +2342,8 @@ class BlackwellPreflightProfilerGate5D:
 
             tmp_dir = Path(tempfile.mkdtemp(prefix="w5d_memray_"))
             bin_path = tmp_dir / "probe.bin"
+            peak_alloc = 0
+            leaked_bytes = 0
             try:
                 gc.collect()
                 with memray.Tracker(bin_path):

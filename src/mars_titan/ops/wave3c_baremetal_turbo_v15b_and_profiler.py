@@ -82,12 +82,20 @@ V15B_FLAG_CSR_PACKED: int = 1 << 0
 V15B_FLAG_DISCOVERY_SEALED_18627: int = 1 << 1
 V15B_FLAG_RESERVE_EXCLUDED: int = 1 << 2
 V15B_FLAG_STRICT_FP32_VERIFIED: int = 1 << 3
+V15B_FLAG_CONTINUOUS_EXPANDING: int = 1 << 4
 
 # Mode-A temporal seals (UTC epoch days)
+MIN_MODE_A_EPOCH_DAY: int = -16071  # 1926-01-01 inclusive
 MODE_A_DISCOVERY_MAX_DAY: int = 18627  # 2020-12-31 inclusive
 RESERVE_2006_START_DAY: int = 13149  # 2006-01-01 inclusive
 RESERVE_2009_END_DAY: int = 14609  # 2009-12-31 inclusive
 MODE_B_EPOCH_DAY: int = 19723  # 2024-01-01 strictly sealed
+
+PROTOCOL_MODE_RESERVE_SEALED: str = "mode_a_reserve_sealed"
+PROTOCOL_MODE_CONTINUOUS_EXPANDING: str = "continuous_expanding"
+ALLOWED_PROTOCOL_MODES: frozenset[str] = frozenset(
+    {PROTOCOL_MODE_RESERVE_SEALED, PROTOCOL_MODE_CONTINUOUS_EXPANDING}
+)
 
 # US Mode-A universe cap (fixes 4*N = 60,000 Titans LRU blowup at N=15,000!)
 US_MODE_A_UNIVERSE_ASSETS: int = 15300
@@ -214,16 +222,34 @@ def assert_bitwise_equal_arrays(a: np.ndarray, b: np.ndarray, *, label: str = "a
 # ---------------------------------------------------------------------------
 
 
-def _validate_day_seal_scalar(day_val: Any, *, label: str) -> int:
-    """Validate a single epoch-day scalar against Mode-B, Discovery EVAL & Reserve seals."""
+def _validate_protocol_mode(protocol_mode: Any, *, label: str = "protocol_mode") -> str:
+    """Fail-closed validation of explicit `.v15b` protocol mode."""
+    if type(protocol_mode) is not str or protocol_mode not in ALLOWED_PROTOCOL_MODES:
+        raise V15BSealError(
+            f"INVALID_PROTOCOL_MODE[{label}]: expected one of "
+            f"{sorted(ALLOWED_PROTOCOL_MODES)}, got {protocol_mode!r}"
+        )
+    return protocol_mode
+
+
+def _validate_day_seal_scalar(
+    day_val: Any,
+    *,
+    label: str,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
+) -> int:
+    """Validate a single epoch-day scalar against pre-1926, Mode-B, EVAL & Reserve seals."""
+    pm = _validate_protocol_mode(protocol_mode, label=f"{label}.protocol_mode")
     if isinstance(day_val, bool) or not isinstance(day_val, (int, np.integer)):
         raise TypeError(f"{label} must be an integer epoch day; got {type(day_val).__name__}")
     d = int(day_val)
+    if d < MIN_MODE_A_EPOCH_DAY:
+        raise V15BSealError(f"PRE_1926_SEAL_BREACH: {label}={d} < {MIN_MODE_A_EPOCH_DAY}")
     if d >= MODE_B_EPOCH_DAY:
         raise V15BSealError(f"MODE_B_SEAL_BREACH: {label}={d} >= {MODE_B_EPOCH_DAY}")
     if d > MODE_A_DISCOVERY_MAX_DAY:
         raise V15BSealError(f"DISCOVERY_SEAL_BREACH: {label}={d} > {MODE_A_DISCOVERY_MAX_DAY}")
-    if RESERVE_2006_START_DAY <= d <= RESERVE_2009_END_DAY:
+    if pm == PROTOCOL_MODE_RESERVE_SEALED and RESERVE_2006_START_DAY <= d <= RESERVE_2009_END_DAY:
         raise V15BSealError(
             f"RESERVE_2006_2009_BREACH: {label}={d} in "
             f"[{RESERVE_2006_START_DAY}, {RESERVE_2009_END_DAY}]"
@@ -287,9 +313,11 @@ def validate_epoch_days_sealed(
     *,
     max_allowed_day: int = MODE_A_DISCOVERY_MAX_DAY,
     require_strictly_increasing: bool = True,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> tuple[int, int]:
-    """Validate Mode-A discovery (`<= 18627`) & Reserve (`13149..14609`) exclusion fail-closed."""
-    cap = _validate_day_seal_scalar(max_allowed_day, label="max_allowed_day")
+    """Validate Mode-A `[-16071..18627]` + optional Reserve `[13149..14609]` exclusion seal."""
+    pm = _validate_protocol_mode(protocol_mode)
+    cap = _validate_day_seal_scalar(max_allowed_day, label="max_allowed_day", protocol_mode=pm)
     raw_days = np.asarray(epoch_days)
     if raw_days.dtype.kind not in ("i", "u"):
         raise V15BFormatError(
@@ -304,17 +332,22 @@ def validate_epoch_days_sealed(
             raise V15BSealError("NON_MONOTONIC_EPOCH_DAYS: day_int must be strictly increasing")
     max_d = int(days.max())
     min_d = int(days.min())
+    if min_d < MIN_MODE_A_EPOCH_DAY:
+        raise V15BSealError(
+            f"PRE_1926_SEAL_BREACH: observed day_int={min_d} < {MIN_MODE_A_EPOCH_DAY}"
+        )
     if max_d >= MODE_B_EPOCH_DAY:
         raise V15BSealError(f"MODE_B_SEAL_BREACH: observed day_int={max_d} >= {MODE_B_EPOCH_DAY}")
     if max_d > cap:
         raise V15BSealError(f"DISCOVERY_SEAL_BREACH: observed day_int={max_d} > {cap}")
-    in_res = (days >= RESERVE_2006_START_DAY) & (days <= RESERVE_2009_END_DAY)
-    if bool(np.any(in_res)):
-        bad_d = int(days[in_res][0])
-        raise V15BSealError(
-            f"RESERVE_2006_2009_BREACH: observed sealed reserve day_int={bad_d} "
-            f"in [{RESERVE_2006_START_DAY}, {RESERVE_2009_END_DAY}]"
-        )
+    if pm == PROTOCOL_MODE_RESERVE_SEALED:
+        in_res = (days >= RESERVE_2006_START_DAY) & (days <= RESERVE_2009_END_DAY)
+        if bool(np.any(in_res)):
+            bad_d = int(days[in_res][0])
+            raise V15BSealError(
+                f"RESERVE_2006_2009_BREACH: observed sealed reserve day_int={bad_d} "
+                f"in [{RESERVE_2006_START_DAY}, {RESERVE_2009_END_DAY}]"
+            )
     return min_d, max_d
 
 
@@ -354,8 +387,10 @@ class V15BProvenance:
     code_sha256: str = ""
     config_sha256: str = ""
     source_names: tuple[str, ...] = ("dataset_v14_complete/panels/US",)
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def validate(self) -> None:
+        pm = _validate_protocol_mode(self.protocol_mode, label="provenance.protocol_mode")
         for digest_name in ("dataset_sha256", "code_sha256", "config_sha256"):
             digest_val = getattr(self, digest_name)
             if type(digest_val) is not str or not _HEX64_RE.fullmatch(digest_val):
@@ -368,13 +403,24 @@ class V15BProvenance:
             raise V15BFormatError("market must be a non-empty str")
         if type(self.era) is not str or not self.era.strip():
             raise V15BFormatError("era must be a non-empty str")
-        if self.reserve_excluded is not True:
-            raise V15BSealError("RESERVE_EXCLUSION_REQUIRED: reserve_excluded must be True")
+        if pm == PROTOCOL_MODE_RESERVE_SEALED:
+            if self.reserve_excluded is not True:
+                raise V15BSealError("RESERVE_EXCLUSION_REQUIRED: reserve_excluded must be True")
+        else:
+            if self.reserve_excluded is not False:
+                raise V15BSealError(
+                    "CONTINUOUS_EXPANDING_RESERVE_FLAG_CONFLICT: "
+                    "protocol_mode='continuous_expanding' requires reserve_excluded=False"
+                )
         if self.dtype_strict_fp32 is not True:
             raise V15BSealError("STRICT_FP32_REQUIRED: dtype_strict_fp32 must be True")
-        max_day = _validate_day_seal_scalar(self.max_epoch_day, label="provenance max_epoch_day")
+        max_day = _validate_day_seal_scalar(
+            self.max_epoch_day, label="provenance max_epoch_day", protocol_mode=pm
+        )
         train_end = _validate_day_seal_scalar(
-            self.actual_train_end_day, label="provenance actual_train_end_day"
+            self.actual_train_end_day,
+            label="provenance actual_train_end_day",
+            protocol_mode=pm,
         )
         if train_end > max_day:
             raise V15BSealError(
@@ -387,8 +433,12 @@ class V15BProvenance:
     def cache_key_sha256(self) -> str:
         """Cryptographic invalidation key changing on any 1-bit provenance/code/config change."""
         self.validate()
+        payload = asdict(self)
+        # Preserve 100% bit-exact cache_key_sha256 compatibility for legacy Reserve-sealed slabs!
+        if self.protocol_mode == PROTOCOL_MODE_RESERVE_SEALED:
+            payload.pop("protocol_mode", None)
         canonical = json.dumps(
-            asdict(self), sort_keys=True, separators=(",", ":"), allow_nan=False
+            payload, sort_keys=True, separators=(",", ":"), allow_nan=False
         ).encode("utf-8")
         return hashlib.sha256(canonical).hexdigest()
 
@@ -581,7 +631,9 @@ def write_v15b_slab(
         _narrow_integer_to_int64(np.asarray(epoch_days), label="epoch_days").reshape(-1).copy()
     )
     _, obs_max_day = validate_epoch_days_sealed(
-        days_arr, max_allowed_day=int(provenance.max_epoch_day)
+        days_arr,
+        max_allowed_day=int(provenance.max_epoch_day),
+        protocol_mode=provenance.protocol_mode,
     )
     if obs_max_day > int(provenance.max_epoch_day):
         raise V15BSealError(
@@ -741,7 +793,10 @@ def write_v15b_slab(
             "seals": {
                 "max_epoch_day_verified": obs_max_day,
                 "discovery_max_day_limit": MODE_A_DISCOVERY_MAX_DAY,
-                "reserve_2006_2009_excluded": True,
+                "protocol_mode": provenance.protocol_mode,
+                "reserve_2006_2009_excluded": (
+                    provenance.protocol_mode == PROTOCOL_MODE_RESERVE_SEALED
+                ),
                 "mode_b_excluded": True,
                 "dtype_strict_fp32_fp64_only": True,
             },
@@ -762,11 +817,11 @@ def write_v15b_slab(
     toc_sha_prefix = bytes.fromhex(toc_sha256[:32])
     total_file_bytes = payload_offset + total_payload_bytes
 
-    flags = (
-        V15B_FLAG_DISCOVERY_SEALED_18627
-        | V15B_FLAG_RESERVE_EXCLUDED
-        | V15B_FLAG_STRICT_FP32_VERIFIED
-    )
+    flags = V15B_FLAG_DISCOVERY_SEALED_18627 | V15B_FLAG_STRICT_FP32_VERIFIED
+    if provenance.protocol_mode == PROTOCOL_MODE_RESERVE_SEALED:
+        flags |= V15B_FLAG_RESERVE_EXCLUDED
+    else:
+        flags |= V15B_FLAG_CONTINUOUS_EXPANDING
     if provenance.storage_layout == "active_csr":
         flags |= V15B_FLAG_CSR_PACKED
 
@@ -847,6 +902,7 @@ class V15BMmapSlab:
         verify_payload_sha256: bool = True,
         expected_cache_key: str | None = None,
         max_allowed_day: int = MODE_A_DISCOVERY_MAX_DAY,
+        protocol_mode: str | None = None,
     ) -> None:
         self.path = Path(path)
         self._closed: bool = False
@@ -861,8 +917,17 @@ class V15BMmapSlab:
         self.open_verify_seconds: float = 0.0
 
         t0 = time.perf_counter()
+        expected_pm = (
+            _validate_protocol_mode(protocol_mode, label="protocol_mode")
+            if protocol_mode is not None
+            else None
+        )
         # Fail-closed temporal seal validation BEFORE touching the filesystem!
-        validated_max_day = _validate_day_seal_scalar(max_allowed_day, label="max_allowed_day")
+        validated_max_day = _validate_day_seal_scalar(
+            max_allowed_day,
+            label="max_allowed_day",
+            protocol_mode=expected_pm or PROTOCOL_MODE_RESERVE_SEALED,
+        )
 
         # Open once, `fstat` the exact file descriptor (0 path-stat TOCTOU!), bind `mmap` to
         # the exact `fstat` byte size, then close the Python FileIO fd immediately!
@@ -883,6 +948,7 @@ class V15BMmapSlab:
                 verify_payload_sha256=verify_payload_sha256,
                 expected_cache_key=expected_cache_key,
                 max_allowed_day=validated_max_day,
+                expected_protocol_mode=expected_pm,
             )
         except Exception:
             self.close()
@@ -896,6 +962,7 @@ class V15BMmapSlab:
         verify_payload_sha256: bool,
         expected_cache_key: str | None,
         max_allowed_day: int,
+        expected_protocol_mode: str | None = None,
     ) -> None:
         if self._mm is None:  # pragma: no cover
             raise V15BIntegrityError("mmap closed")
@@ -918,14 +985,21 @@ class V15BMmapSlab:
             raise V15BFormatError(f"UNSUPPORTED_V15B_VERSION: {fmt_ver}")
         if reserved_u32 != 0:
             raise V15BFormatError(f"NONZERO_RESERVED_HEADER_FIELD: {reserved_u32}")
-        req_flags = (
-            V15B_FLAG_DISCOVERY_SEALED_18627
-            | V15B_FLAG_RESERVE_EXCLUDED
-            | V15B_FLAG_STRICT_FP32_VERIFIED
-        )
-        if (flags & req_flags) != req_flags:
+        base_req_flags = V15B_FLAG_DISCOVERY_SEALED_18627 | V15B_FLAG_STRICT_FP32_VERIFIED
+        if (flags & base_req_flags) != base_req_flags:
             raise V15BSealError(f"MISSING_REQUIRED_SEAL_FLAGS: flags=0x{flags:x}")
-        allowed_flags = req_flags | V15B_FLAG_CSR_PACKED
+        has_reserve_excl_flag = bool(flags & V15B_FLAG_RESERVE_EXCLUDED)
+        has_cont_exp_flag = bool(flags & V15B_FLAG_CONTINUOUS_EXPANDING)
+        if not has_reserve_excl_flag and not has_cont_exp_flag:
+            raise V15BSealError(f"MISSING_REQUIRED_SEAL_FLAGS: flags=0x{flags:x}")
+        if has_reserve_excl_flag and has_cont_exp_flag:
+            raise V15BIntegrityError(f"CONFLICTING_PROTOCOL_HEADER_FLAGS: flags=0x{flags:x}")
+        allowed_flags = (
+            base_req_flags
+            | V15B_FLAG_RESERVE_EXCLUDED
+            | V15B_FLAG_CONTINUOUS_EXPANDING
+            | V15B_FLAG_CSR_PACKED
+        )
         if (flags & ~allowed_flags) != 0:
             raise V15BIntegrityError(f"UNKNOWN_HEADER_FLAGS: flags=0x{flags:x}")
         if total_file_bytes != st_size:
@@ -969,6 +1043,17 @@ class V15BMmapSlab:
             prov_kw["source_names"] = tuple(prov_kw["source_names"])
         prov = V15BProvenance(**prov_kw)
         prov.validate()
+        expected_cont = prov.protocol_mode == PROTOCOL_MODE_CONTINUOUS_EXPANDING
+        if has_cont_exp_flag != expected_cont or has_reserve_excl_flag == expected_cont:
+            raise V15BIntegrityError(
+                f"HEADER_PROTOCOL_FLAG_MISMATCH: flags=0x{flags:x}, "
+                f"protocol_mode={prov.protocol_mode!r}"
+            )
+        if expected_protocol_mode is not None and prov.protocol_mode != expected_protocol_mode:
+            raise V15BSealError(
+                f"PROTOCOL_MODE_MISMATCH: expected={expected_protocol_mode!r}, "
+                f"slab={prov.protocol_mode!r}"
+            )
         header_is_csr = bool(flags & V15B_FLAG_CSR_PACKED)
         if header_is_csr != (prov.storage_layout == "active_csr"):
             raise V15BIntegrityError(
@@ -1007,12 +1092,20 @@ class V15BMmapSlab:
         seals_raw = toc.get("seals")
         if not isinstance(seals_raw, dict):
             raise V15BSealError("TOC missing seals receipt")
+        expected_res_excl = prov.protocol_mode == PROTOCOL_MODE_RESERVE_SEALED
         if (
-            seals_raw.get("reserve_2006_2009_excluded") is not True
+            seals_raw.get("reserve_2006_2009_excluded") is not expected_res_excl
             or seals_raw.get("mode_b_excluded") is not True
             or seals_raw.get("dtype_strict_fp32_fp64_only") is not True
         ):
             raise V15BSealError(f"TOC_SEAL_FLAGS_INVALID: {seals_raw}")
+        if "protocol_mode" in seals_raw:
+            if seals_raw.get("protocol_mode") != prov.protocol_mode:
+                raise V15BSealError(f"TOC_SEAL_PROTOCOL_MODE_MISMATCH: {seals_raw}")
+        elif not expected_res_excl:
+            raise V15BSealError(
+                "TOC_SEAL_PROTOCOL_MODE_MISSING: continuous_expanding requires seals.protocol_mode"
+            )
         arrays_raw = toc.get("arrays")
         if not isinstance(arrays_raw, list) or not arrays_raw:
             raise V15BFormatError("TOC missing non-empty arrays list")
@@ -1080,7 +1173,9 @@ class V15BMmapSlab:
             raise V15BSealError("MISSING_DAY_INT_ARRAY: .v15b slab must include meta['day_int']")
         self.verify_array_sha256("day_int")
         _, obs_max_day = validate_epoch_days_sealed(
-            self._views["day_int"], max_allowed_day=min(max_allowed_day, int(prov.max_epoch_day))
+            self._views["day_int"],
+            max_allowed_day=min(max_allowed_day, int(prov.max_epoch_day)),
+            protocol_mode=prov.protocol_mode,
         )
         if int(prov.actual_train_end_day) > obs_max_day:
             raise V15BSealError(
@@ -1139,12 +1234,14 @@ class V15BMmapSlab:
         verify_payload_sha256: bool = True,
         expected_cache_key: str | None = None,
         max_allowed_day: int = MODE_A_DISCOVERY_MAX_DAY,
+        protocol_mode: str | None = None,
     ) -> V15BMmapSlab:
         return cls(
             path,
             verify_payload_sha256=verify_payload_sha256,
             expected_cache_key=expected_cache_key,
             max_allowed_day=max_allowed_day,
+            protocol_mode=protocol_mode,
         )
 
     def keys(self, *, slab: str | None = None) -> tuple[str, ...]:
@@ -1222,6 +1319,7 @@ def build_v15b_from_sanitizer_bundle(
     source_names: Sequence[str] = ("dataset_v14_complete/panels/US",),
     code_sha256: str = "",
     config_sha256: str = "",
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> V15BWriteReceipt:
     """Clean ingestion hook accepting `DS1_DS2_Sanitizer_V15` output (`#803`) -> `.v15b`.
 
@@ -1233,9 +1331,10 @@ def build_v15b_from_sanitizer_bundle(
     # Pre-materialization seal, receipt & digest checks BEFORE touching `epoch_days`!
     if not isinstance(sanitizer_bundle, Mapping):
         raise V15BFormatError("INVALID_SANITIZER_BUNDLE: expected a Mapping")
+    pm = _validate_protocol_mode(protocol_mode)
     validated_sources = validate_source_names_fail_closed(source_names)
     validated_train_end = _validate_day_seal_scalar(
-        actual_train_end_day, label="actual_train_end_day"
+        actual_train_end_day, label="actual_train_end_day", protocol_mode=pm
     )
     expected_digests = {
         "dataset_sha256": dataset_sha256,
@@ -1256,7 +1355,8 @@ def build_v15b_from_sanitizer_bundle(
             f"INVALID_RECEIPT: sanitizer_receipt must be Mapping or None; got {type(raw_receipt)}"
         )
 
-    resolved_reserve_excluded = True
+    expected_res_excl = pm == PROTOCOL_MODE_RESERVE_SEALED
+    resolved_reserve_excluded = expected_res_excl
     resolved_dtype_strict_fp32 = True
     merged_sources: list[str] = list(validated_sources)
     declared_max_epoch_days: list[tuple[str, int]] = []
@@ -1264,13 +1364,18 @@ def build_v15b_from_sanitizer_bundle(
         ("sanitizer_bundle", sanitizer_bundle),
         ("sanitizer_receipt", receipt_map),
     ):
+        if "protocol_mode" in src and src["protocol_mode"] != pm:
+            raise V15BSealError(
+                f"CONFLICTING_PROTOCOL_MODE in {src_label}: {src['protocol_mode']!r} != {pm!r}"
+            )
         for flag_key in ("reserve_excluded", "dtype_strict_fp32"):
             if flag_key in src:
                 flag_val = src[flag_key]
-                if flag_val is not True:
+                exp_val = expected_res_excl if flag_key == "reserve_excluded" else True
+                if flag_val is not exp_val:
                     raise V15BSealError(
                         f"INVALID_FLAG:{flag_key} in {src_label}: "
-                        f"expected strict True, got {flag_val!r}"
+                        f"expected strict {exp_val!r}, got {flag_val!r}"
                     )
                 if flag_key == "reserve_excluded":
                     resolved_reserve_excluded = flag_val
@@ -1281,10 +1386,11 @@ def build_v15b_from_sanitizer_bundle(
             "mode_b_excluded",
             "dtype_strict_fp32_fp64_only",
         ):
-            if extra_seal in src and src[extra_seal] is not True:
+            exp_seal = expected_res_excl if extra_seal == "reserve_2006_2009_excluded" else True
+            if extra_seal in src and src[extra_seal] is not exp_seal:
                 raise V15BSealError(
                     f"INVALID_FLAG:{extra_seal} in {src_label}: "
-                    f"expected strict True, got {src[extra_seal]!r}"
+                    f"expected strict {exp_seal!r}, got {src[extra_seal]!r}"
                 )
         for d_key, exp_val in expected_digests.items():
             if d_key in src:
@@ -1318,7 +1424,9 @@ def build_v15b_from_sanitizer_bundle(
         # T6D-H-P0-02: Reconcile declared causal dates against caller cutoff & observed max!
         for day_key in ("max_epoch_day", "actual_train_end_day"):
             if day_key in src:
-                dec_day = _validate_day_seal_scalar(src[day_key], label=f"{src_label}.{day_key}")
+                dec_day = _validate_day_seal_scalar(
+                    src[day_key], label=f"{src_label}.{day_key}", protocol_mode=pm
+                )
                 if day_key == "actual_train_end_day":
                     if dec_day != validated_train_end:
                         raise V15BSealError(
@@ -1344,7 +1452,9 @@ def build_v15b_from_sanitizer_bundle(
     days_snap = (
         _narrow_integer_to_int64(np.asarray(days_raw), label="epoch_days").reshape(-1).copy()
     )
-    _, obs_max = validate_epoch_days_sealed(days_snap, max_allowed_day=MODE_A_DISCOVERY_MAX_DAY)
+    _, obs_max = validate_epoch_days_sealed(
+        days_snap, max_allowed_day=MODE_A_DISCOVERY_MAX_DAY, protocol_mode=pm
+    )
     for src_label, dec_max in declared_max_epoch_days:
         if dec_max != obs_max:
             raise V15BSealError(
@@ -1416,6 +1526,7 @@ def build_v15b_from_sanitizer_bundle(
         code_sha256=str(code_sha256),
         config_sha256=str(config_sha256),
         source_names=validated_sources,
+        protocol_mode=pm,
     )
     return write_v15b_slab(
         out_path,

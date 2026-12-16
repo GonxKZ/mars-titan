@@ -60,7 +60,10 @@ __all__ = [
     "MODE_A_MIN_EPOCH_DAY",
     "MODE_B_START_EPOCH_DAY",
     "RESERVE_END_EPOCH_DAY",
+    "PROTOCOL_MODE_CONTINUOUS_EXPANDING",
+    "PROTOCOL_MODE_RESERVE_SEALED",
     "RESERVE_START_EPOCH_DAY",
+    "VALID_PROTOCOL_MODES_3L",
     "STALE_PIT",
     "TRAIN_END_EPOCH_DAY",
     "CausalTwoStratumLag2EBCalibrator3L",
@@ -120,6 +123,12 @@ TRAIN_END_EPOCH_DAY: int = 17149  # 2016-12-14 (Mode-A DS2 TRAIN end)
 CAL_END_EPOCH_DAY: int = 17531  # 2017-12-31 (Mode-A CAL_VAL end)
 DEV_END_EPOCH_DAY: int = 18627  # 2020-12-31 (Mode-A Discovery ceiling)
 MODE_B_START_EPOCH_DAY: int = 19723  # 2024-01-01 (forbidden Mode B start)
+PROTOCOL_MODE_RESERVE_SEALED: str = "mode_a_reserve_sealed"
+PROTOCOL_MODE_CONTINUOUS_EXPANDING: str = "continuous_expanding"
+VALID_PROTOCOL_MODES_3L: tuple[str, ...] = (
+    PROTOCOL_MODE_RESERVE_SEALED,
+    PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+)
 
 ERA_ABSENT: int = -1
 STALE_PIT: int = 0
@@ -446,17 +455,28 @@ def validate_source_firewall_3l(source_names: Sequence[str] | str) -> tuple[str,
     return tuple(validated)
 
 
+def _validate_protocol_mode_3l(protocol_mode: Any) -> str:
+    if not isinstance(protocol_mode, str) or protocol_mode not in VALID_PROTOCOL_MODES_3L:
+        raise Wave3LSealError(
+            f"INVALID_PROTOCOL_MODE: got {protocol_mode!r}; expected {VALID_PROTOCOL_MODES_3L}"
+        )
+    return protocol_mode
+
+
 def validate_mode_a_epochs_3l(
     epochs: Any,
     *,
     require_strictly_increasing: bool = False,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> np.ndarray:
-    """Allow strictly `[-16071, 13148] U [14610, max_allowed_day <= 18627]`, no Reserve bridge."""
+    """Enforce Mode-A epoch seal (`mode_a_reserve_sealed` default or `continuous_expanding`)."""
+    pm = _validate_protocol_mode_3l(protocol_mode)
+    reserve_sealed = pm == PROTOCOL_MODE_RESERVE_SEALED
     mx = _req_int(max_allowed_day, "max_allowed_day")
     if mx > DEV_END_EPOCH_DAY or mx < MODE_A_MIN_EPOCH_DAY:
         raise Wave3LSealError(f"MODE_A_MAX_DAY_BREACH: max_allowed_day={mx}")
-    if RESERVE_START_EPOCH_DAY <= mx <= RESERVE_END_EPOCH_DAY:
+    if reserve_sealed and RESERVE_START_EPOCH_DAY <= mx <= RESERVE_END_EPOCH_DAY:
         raise Wave3LSealError(f"RESERVE_CEILING_BREACH: max_allowed_day={mx}")
 
     if isinstance(epochs, torch.Tensor):
@@ -477,11 +497,12 @@ def validate_mode_a_epochs_3l(
         raise Wave3LSealError(f"MODE_B_BREACH: {max_d} >= {MODE_B_START_EPOCH_DAY}")
     if max_d > mx:
         raise Wave3LSealError(f"EVAL_BREACH: {max_d} > {mx}")
-    in_res = (ep >= RESERVE_START_EPOCH_DAY) & (ep <= RESERVE_END_EPOCH_DAY)
-    if bool(np.any(in_res)):
-        raise Wave3LSealError(f"RESERVE_BREACH: epoch {int(ep[in_res][0])} in [13149, 14609]")
+    if reserve_sealed:
+        in_res = (ep >= RESERVE_START_EPOCH_DAY) & (ep <= RESERVE_END_EPOCH_DAY)
+        if bool(np.any(in_res)):
+            raise Wave3LSealError(f"RESERVE_BREACH: epoch {int(ep[in_res][0])} in [13149, 14609]")
     if ep.size > 1:
-        if min_d < RESERVE_START_EPOCH_DAY and max_d > RESERVE_END_EPOCH_DAY:
+        if reserve_sealed and min_d < RESERVE_START_EPOCH_DAY and max_d > RESERVE_END_EPOCH_DAY:
             raise Wave3LSealError(
                 "RESERVE_SPANNING_SEQUENCE: segment bridges pre-2006 and post-2009"
             )
@@ -888,17 +909,26 @@ class F1TitansCrossClockTransport3L(_BaseCrossChartTransport3L):
             self.out_proj = nn.Linear(latent_dim, latent_dim, bias=True, dtype=dtype)
 
     @staticmethod
-    def validate_maturation_lock(mat_days: Any, cur_days: Any) -> None:
+    def validate_maturation_lock(
+        mat_days: Any,
+        cur_days: Any,
+        *,
+        protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
+    ) -> None:
         """Fail-closed `mat_day < cur_day` lock plus Mode-A & Reserve-bridge checks."""
-        md = validate_mode_a_epochs_3l(mat_days)
-        cd = validate_mode_a_epochs_3l(cur_days)
+        pm = _validate_protocol_mode_3l(protocol_mode)
+        md = validate_mode_a_epochs_3l(mat_days, protocol_mode=pm)
+        cd = validate_mode_a_epochs_3l(cur_days, protocol_mode=pm)
         if md.shape != cd.shape:
             raise Wave3LContractError(f"mat_days {md.shape} != cur_days {cd.shape}")
         if bool(np.any(md >= cd)):
             raise Wave3LSealError("F1_MAT_DAY_CAUSAL_BREACH: requires mat_day < cur_day strictly")
-        bridging = (md < RESERVE_START_EPOCH_DAY) & (cd > RESERVE_END_EPOCH_DAY)
-        if bool(np.any(bridging)):
-            raise Wave3LSealError("F1_RESERVE_BRIDGE_BREACH: mat_day < 13149 and cur_day > 14609")
+        if pm == PROTOCOL_MODE_RESERVE_SEALED:
+            bridging = (md < RESERVE_START_EPOCH_DAY) & (cd > RESERVE_END_EPOCH_DAY)
+            if bool(np.any(bridging)):
+                raise Wave3LSealError(
+                    "F1_RESERVE_BRIDGE_BREACH: mat_day < 13149 and cur_day > 14609"
+                )
 
     def forward(
         self,
@@ -2263,6 +2293,7 @@ class CausalTwoStratumLag2EBCalibrator3L:
         beta_min_shock: float = 0.0,
         beta_max: float = 2.5,
         enabled: bool = True,
+        protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
     ) -> None:
         ld = _req_int(lag_days, "lag_days")
         sq = _req_float(shock_quantile, "shock_quantile")
@@ -2298,9 +2329,10 @@ class CausalTwoStratumLag2EBCalibrator3L:
         self.beta_min_shock = bms
         self.beta_max = bmx
         self.enabled = enabled
+        self.protocol_mode = _validate_protocol_mode_3l(protocol_mode)
         self._frozen = False
-        # Strictly per-FM-8 history: list of (epoch_day, v0, c_cov, q_energy, n_obs)
-        self._history: dict[int, list[tuple[int, float, float, float, float]]] = {
+        # Strictly per-FM-8 history: (epoch_day, v0, c_cov, q_energy, n_obs, mat_day|None)
+        self._history: dict[int, list[tuple[int, float, float, float, float, int | None]]] = {
             code: [] for code in FM8_LEGAL_CODES
         }
 
@@ -2320,13 +2352,27 @@ class CausalTwoStratumLag2EBCalibrator3L:
         c_cov: float,
         q_energy: float,
         n_obs: int,
+        mat_day: int | None = None,
+        protocol_mode: str | None = None,
     ) -> None:
         """Record one matured Mode-A session into per-FM-8 history (strictly sealed)."""
+        pm = (
+            self.protocol_mode
+            if protocol_mode is None
+            else _validate_protocol_mode_3l(protocol_mode)
+        )
         code = _req_int(fm8_code, "fm8_code")
         if code not in FM8_LEGAL_CODES:
             raise Wave3LContractError(f"illegal FM-8 code {code}")
         ep = _req_int(epoch_day, "epoch_day")
-        validate_mode_a_epochs_3l(np.array([ep], dtype=np.int64))
+        md: int | None = None
+        if mat_day is not None:
+            md = _req_int(mat_day, "mat_day")
+            validate_mode_a_epochs_3l(np.array([ep, md], dtype=np.int64), protocol_mode=pm)
+            if md < ep:
+                raise Wave3LSealError(f"EB_MATURITY_BEFORE_ORIGIN: mat_day={md} < epoch_day={ep}")
+        else:
+            validate_mode_a_epochs_3l(np.array([ep], dtype=np.int64), protocol_mode=pm)
         v0_f = _req_float(v0, "v0")
         c_f = _req_float(c_cov, "c_cov")
         q_f = _req_float(q_energy, "q_energy")
@@ -2342,11 +2388,15 @@ class CausalTwoStratumLag2EBCalibrator3L:
                 raise Wave3LSealError(
                     f"EB_NON_MONOTONE_EPOCH: {ep} <= previous {last_day} for FM-8 {code}"
                 )
-            if last_day < RESERVE_START_EPOCH_DAY and ep > RESERVE_END_EPOCH_DAY:
+            if (
+                pm == PROTOCOL_MODE_RESERVE_SEALED
+                and last_day < RESERVE_START_EPOCH_DAY
+                and ep > RESERVE_END_EPOCH_DAY
+            ):
                 raise Wave3LSealError(
                     "EB_RESERVE_BRIDGE_BREACH: cannot bridge Reserve [13149..14609]"
                 )
-        hist.append((ep, v0_f, c_f, q_f, float(n_i)))
+        hist.append((ep, v0_f, c_f, q_f, float(n_i), md))
 
     def compute_causal_beta(
         self,
@@ -2354,13 +2404,20 @@ class CausalTwoStratumLag2EBCalibrator3L:
         fm8_code: int,
         decision_day: int,
         ex_ante_var: float,
+        protocol_mode: str | None = None,
     ) -> tuple[float, int, int]:
         """Compute causal Lag-2 2-Stratum Positive-Part EB slope `(beta, stratum, n_mat)`."""
+        pm = (
+            self.protocol_mode
+            if protocol_mode is None
+            else _validate_protocol_mode_3l(protocol_mode)
+        )
+        reserve_sealed = pm == PROTOCOL_MODE_RESERVE_SEALED
         code = _req_int(fm8_code, "fm8_code")
         if code not in FM8_LEGAL_CODES:
             raise Wave3LContractError(f"illegal FM-8 code {code}")
         dd = _req_int(decision_day, "decision_day")
-        validate_mode_a_epochs_3l(np.array([dd], dtype=np.int64))
+        validate_mode_a_epochs_3l(np.array([dd], dtype=np.int64), protocol_mode=pm)
         eav = _req_float(ex_ante_var, "ex_ante_var")
         if eav <= 0.0:
             raise Wave3LContractError(f"ex_ante_var must be > 0, got {eav}")
@@ -2368,12 +2425,27 @@ class CausalTwoStratumLag2EBCalibrator3L:
         if not self.enabled:
             return 1.0, 0, 0
 
-        # Strictly matured history: m_day + lag_days <= decision_day, zero Reserve-bridge
+        # Strictly matured history:
+        # - When mat_day is provided: require strict mat_day < decision_day (0.0 Fri->Mon,
+        #   CN Golden Week, US holiday, and H >= 5d leakage!) + zero Reserve-bridge when sealed.
+        # - When mat_day is None (legacy compat): require epoch_day + lag_days <= decision_day.
         matured = [
             rec
             for rec in self._history[code]
-            if rec[0] + self.lag_days <= dd
-            and not (rec[0] < RESERVE_START_EPOCH_DAY and dd > RESERVE_END_EPOCH_DAY)
+            if (
+                (rec[5] < dd if rec[5] is not None else (rec[0] + self.lag_days <= dd))
+                and (
+                    not reserve_sealed
+                    or (
+                        not (rec[0] < RESERVE_START_EPOCH_DAY and dd > RESERVE_END_EPOCH_DAY)
+                        and not (
+                            rec[5] is not None
+                            and rec[5] < RESERVE_START_EPOCH_DAY
+                            and dd > RESERVE_END_EPOCH_DAY
+                        )
+                    )
+                )
+            )
         ]
         if len(matured) < 5:
             # Cold start falls back smoothly to calm prior without peek
@@ -2385,7 +2457,7 @@ class CausalTwoStratumLag2EBCalibrator3L:
 
         s_c = 0.0
         s_q = 0.0
-        for _, v0_m, c_m, q_m, n_m in matured:
+        for _, v0_m, c_m, q_m, n_m, _ in matured:
             m_stratum = 1 if v0_m > thresh else 0
             if m_stratum == stratum:
                 w = n_m / max(v0_m, 1e-12)
@@ -2409,12 +2481,42 @@ class CausalTwoStratumLag2EBCalibrator3L:
         targets: Any,
         ex_ante_vars: Any,
         valid_mask: Any | None = None,
+        mat_days: Any = None,
+        protocol_mode: str | None = None,
     ) -> dict[str, np.ndarray]:
-        """Run strictly causal Lag-2 2-Stratum EB over `(T, N)` session panel (zero future peek)."""
+        """Run strictly causal Lag-2 2-Stratum EB over `(T, N)` session panel (zero future peek).
+
+        When `mat_days` is provided (`[T]` Mode-A int64 epoch days), enforces exact strict
+        maturity filtering `mat_day < decision_day` (preventing Fri->Mon, holiday, and multi-day
+        `H >= 5d` leakage). When `mat_days=None`, preserves Lag-2 backward compatibility.
+        """
+        pm = (
+            self.protocol_mode
+            if protocol_mode is None
+            else _validate_protocol_mode_3l(protocol_mode)
+        )
         code = _req_int(fm8_code, "fm8_code")
         if code not in FM8_LEGAL_CODES:
             raise Wave3LContractError(f"illegal FM-8 code {code}")
-        ep = validate_mode_a_epochs_3l(epoch_days, require_strictly_increasing=True)
+        ep = validate_mode_a_epochs_3l(
+            epoch_days, require_strictly_increasing=True, protocol_mode=pm
+        )
+        md_arr: np.ndarray | None = None
+        if mat_days is not None:
+            md_arr = validate_mode_a_epochs_3l(
+                mat_days, require_strictly_increasing=False, protocol_mode=pm
+            )
+            if md_arr.shape != ep.shape:
+                raise Wave3LContractError("calibrate_series_causal mat_days shape mismatch")
+            if bool(np.any(md_arr < ep)):
+                raise Wave3LSealError(
+                    "EB_MATURITY_BEFORE_ORIGIN: mat_days cannot precede epoch_days"
+                )
+            validate_mode_a_epochs_3l(
+                np.concatenate([ep, md_arr]),
+                require_strictly_increasing=False,
+                protocol_mode=pm,
+            )
         pr = _np_float(preds, "preds", 2)
         tg = _np_float(targets, "targets", 2)
         eav = _np_float(ex_ante_vars, "ex_ante_vars", 1)
@@ -2449,7 +2551,10 @@ class CausalTwoStratumLag2EBCalibrator3L:
             for t in range(t_len):
                 day_t = int(ep[t])
                 beta, strat, n_mat = self.compute_causal_beta(
-                    fm8_code=code, decision_day=day_t, ex_ante_var=float(eav[t])
+                    fm8_code=code,
+                    decision_day=day_t,
+                    ex_ante_var=float(eav[t]),
+                    protocol_mode=pm,
                 )
                 betas[t] = beta
                 strata[t] = strat
@@ -2457,7 +2562,7 @@ class CausalTwoStratumLag2EBCalibrator3L:
                 row_vm = vm[t]
                 out_preds[t] = np.where(row_vm, pr[t] * beta, pr[t])
 
-                # Only append AFTER predicting day_t; cannot be read until day >= day_t + lag_days!
+                # Append AFTER predicting day_t; readable only once strictly matured!
                 if not self._frozen and bool(np.any(row_vm)):
                     p_v = pr[t, row_vm]
                     y_v = tg[t, row_vm]
@@ -2477,6 +2582,8 @@ class CausalTwoStratumLag2EBCalibrator3L:
                             c_cov=c_t,
                             q_energy=q_t,
                             n_obs=int(p_v.size),
+                            mat_day=int(md_arr[t]) if md_arr is not None else None,
+                            protocol_mode=pm,
                         )
         finally:
             if self._frozen:
@@ -2806,6 +2913,7 @@ class Wave3LConfig:
     allow_sign_flip: bool = False
     active_fm8_codes: tuple[int, ...] = FM8_LEGAL_CODES
     init_seed: int = 0
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def __post_init__(self) -> None:
         self.validate()
@@ -2860,6 +2968,7 @@ class Wave3LConfig:
             auto_solve=self.auto_solve_drift,
         )
         _validate_codes(self.active_fm8_codes)
+        _validate_protocol_mode_3l(self.protocol_mode)
 
 
 class Wave3LUpgradeModule(nn.Module):
@@ -2909,6 +3018,7 @@ class Wave3LUpgradeModule(nn.Module):
             lag_days=config.lag_days,
             beta_min_shock=config.eb_beta_min_shock,
             enabled=config.enabled,
+            protocol_mode=config.protocol_mode,
         )
 
     def forward(

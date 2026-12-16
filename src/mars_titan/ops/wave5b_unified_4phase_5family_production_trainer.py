@@ -47,6 +47,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import importlib
+import inspect
 import itertools
 import json
 import math
@@ -77,6 +78,8 @@ __all__ = [
     "BLACKWELL_HARDWARE_TIERS_5B",
     "CANONICAL_DOMAINS",
     "CANONICAL_FAMILIES",
+    "CANONICAL_PROTOCOL_MODES_5B",
+    "FAMILY_OPTIMAL_PHASE_PROFILES_5B",
     "DEFAULT_CAL_JEPA_DRIFT_MAX",
     "DOMAIN_FM8_CODES",
     "FM8_LEGAL_CODES",
@@ -87,10 +90,16 @@ __all__ = [
     "PINNED_W5B_UPSTREAM",
     "RESERVE_END_EPOCH_DAY",
     "RESERVE_START_EPOCH_DAY",
+    "WINDOW2_CRYPTO_CAL_END_DAY",
+    "WINDOW2_CRYPTO_TRAIN_END_DAY",
+    "WINDOW2_DEV_MAX_DAY",
+    "WINDOW2_US_CN_CAL_END_DAY",
+    "WINDOW2_US_CN_TRAIN_END_DAY",
     "BlackwellHardwareTier5B",
     "CalibratedPredictiveSnapshot5B",
     "ClassicalRidgeBaseline5B",
     "DataDrivenAutosizePlan5B",
+    "FamilyOptimalPhaseProfile5B",
     "FourPhaseDatasetBundle5B",
     "FourPhaseStageReport5B",
     "FourPhaseTrainingResult5B",
@@ -116,6 +125,7 @@ __all__ = [
     "compute_honest_stage_metrics_fp64_5b",
     "compute_state_dict_sha256_5b",
     "estimate_v15_family_vram_bytes_5b",
+    "get_family_optimal_phase_profile_5b",
     "sign_preserving_add_5b",
     "validate_fm8_ids_5b",
     "validate_mode_a_epochs_5b",
@@ -133,9 +143,14 @@ __all__ = [
 
 FamilyCode = Literal["F1", "F2", "F3", "F4", "F5"]
 DomainCode = Literal["US", "CN", "CRYPTO"]
+ProtocolMode5B = Literal["mode_a_reserve_sealed", "continuous_expanding"]
 
 CANONICAL_FAMILIES: tuple[FamilyCode, ...] = ("F1", "F2", "F3", "F4", "F5")
 CANONICAL_DOMAINS: tuple[DomainCode, ...] = ("US", "CN", "CRYPTO")
+CANONICAL_PROTOCOL_MODES_5B: tuple[ProtocolMode5B, ...] = (
+    "mode_a_reserve_sealed",
+    "continuous_expanding",
+)
 FM8_LEGAL_CODES: tuple[int, ...] = (17, 18, 22, 23, 35, 38, 39, 52, 53)
 _FM8_LEGAL_SET: frozenset[int] = frozenset(FM8_LEGAL_CODES)
 FM8_PADDING_CODE: int = -1
@@ -152,6 +167,12 @@ TRAIN_END_EPOCH_DAY: int = 17149  # 2016-12-14
 CAL_END_EPOCH_DAY: int = 17531  # 2017-12-31
 MODE_A_DEV_MAX_DAY: int = 18627  # 2020-12-31
 MODE_B_MIN_EPOCH_DAY: int = 19723  # 2024-01-01 (ALWAYS SEALED)
+# Window 2 Doctoral Protocol ("continuous_expanding") canonical split boundaries
+WINDOW2_US_CN_TRAIN_END_DAY: int = 16435  # 2014-12-31 (continuous through 2006-2009)
+WINDOW2_US_CN_CAL_END_DAY: int = 17531  # 2017-12-31 (2015-2017 3-yr multi-regime CAL)
+WINDOW2_CRYPTO_TRAIN_END_DAY: int = 17149  # 2016-12-14 (2014-2016)
+WINDOW2_CRYPTO_CAL_END_DAY: int = 17896  # 2018-12-31 (2017-2018 2-yr CAL)
+WINDOW2_DEV_MAX_DAY: int = 18627  # 2020-12-31 (EVAL > 18627 & Mode B >= 19723 sealed)
 DEFAULT_CAL_JEPA_DRIFT_MAX: float = 0.01  # <= +1.0% CAL JEPA drift ceiling!
 
 _INV_SQRT2: float = 1.0 / math.sqrt(2.0)
@@ -177,11 +198,11 @@ PINNED_W5B_UPSTREAM: dict[str, tuple[str, str]] = {
     ),
     "wave3k_frontier": (
         "src/mars_titan/v15/families/wave3k_zero_gap_frontier_5families.py",
-        "490ac4e0785a3c669abce93a8c2e96eaec702ab1c5a335d07890a1e11190f56c",
+        "382402b83acbb3198fa7b6e3449034efacf6212f7fa27beaaf461da621b8ce13",
     ),
     "wave3l_cross_chart": (
         "src/mars_titan/v15/families/wave3l_cross_chart_dual_proto_jepa_5families.py",
-        "9a8ba37c80526d8304e8836099cd44c9590aeb7dd42c3ed447f84389c5c3af18",
+        "92128234af29923fe4b4d14f5ce92d7c17da94e236b455fba4edfab72ed28c26",
     ),
     "wave4d_rl": (
         "src/mars_titan/v15/rl_worlds/wave4d_adaptive_deadzone_and_5family_rl_tuning.py",
@@ -189,11 +210,11 @@ PINNED_W5B_UPSTREAM: dict[str, tuple[str, str]] = {
     ),
     "wave4e_rl": (
         "src/mars_titan/v15/rl_worlds/wave4e_neural_cvar_calql_5family_rl.py",
-        "1ac9ea9d55b939be3cbc1c7089db3898af8b3cf2126802a8e0669844ad6c69eb",
+        "0d0be0d89cc0615724b433a02566f9a1e88b0d54461d7207b642ae2cda0b8986",
     ),
     "wave5a_scale": (
         "src/mars_titan/ops/wave5a_autonomous_scale_trainer_and_monitor.py",
-        "7cc83681f7238caebb553aabfed139370436e8194b57e80fbb3201b804548e9d",
+        "08b3937c1d9ec3598aef6b860c51e1fa723093b825eb15c640b3c1e45c97ece7",
     ),
 }
 
@@ -379,6 +400,140 @@ class Wave5BOomPreventionError(Wave5BContractError):
     """Fail-closed byte-level FP32/FP64 VRAM / OOM guard before allocating GPU memory."""
 
 
+@dataclass(frozen=True)
+class FamilyOptimalPhaseProfile5B:
+    """First-principles per-family optimal 4-phase training, SSL, WD & plasticity profile."""
+
+    family: FamilyCode
+    architecture_signature: str
+    phase1_ssl_objective: str
+    w_jepa_3j: float
+    w_cross_chart_3l: float
+    w_sigreg_3k: float
+    phase1_lr_mult: float
+    phase2_lr_trunk_mult: float
+    phase2_lr_head_mult: float
+    phase3_ewc_lambda_mult: float
+    wd_exempt_roles: tuple[str, ...]
+    wd_exempt_family_params: tuple[str, ...]
+    schedule_free_beta: float
+    redo_dormant_ratio: float
+    redo_min_step: int
+    enable_psgd_kron: bool
+    l2_canonical_passes: int
+    l2_comparative_passes: int
+
+
+FAMILY_OPTIMAL_PHASE_PROFILES_5B: dict[FamilyCode, FamilyOptimalPhaseProfile5B] = {
+    "F1": FamilyOptimalPhaseProfile5B(
+        family="F1",
+        architecture_signature="Titans MAC 3-Mem + Transformer + Modified JEPA",
+        phase1_ssl_objective="modified_jepa_3mem_surprise_sigreg",
+        w_jepa_3j=1.0,
+        w_cross_chart_3l=0.50,
+        w_sigreg_3k=0.20,
+        phase1_lr_mult=1.0,
+        phase2_lr_trunk_mult=1.0,
+        phase2_lr_head_mult=1.0,
+        phase3_ewc_lambda_mult=1.0,
+        wd_exempt_roles=("ROLE_NORM_OR_BIAS", "ROLE_SO2_OR_ODE", "ROLE_ROUTER_OR_GATE"),
+        wd_exempt_family_params=("pass_gates", "mhc", "lane_in_scale", "lane_out_logits"),
+        schedule_free_beta=0.90,
+        redo_dormant_ratio=0.05,
+        redo_min_step=2,
+        enable_psgd_kron=False,
+        l2_canonical_passes=2,
+        l2_comparative_passes=3,
+    ),
+    "F2": FamilyOptimalPhaseProfile5B(
+        family="F2",
+        architecture_signature="Holonic SSM SO(2) + Geodesic JEPA",
+        phase1_ssl_objective="geodesic_so2_volclock_jepa_360",
+        w_jepa_3j=1.0,
+        w_cross_chart_3l=0.65,
+        w_sigreg_3k=0.15,
+        phase1_lr_mult=1.0,
+        phase2_lr_trunk_mult=0.90,
+        phase2_lr_head_mult=1.0,
+        phase3_ewc_lambda_mult=1.15,
+        wd_exempt_roles=("ROLE_NORM_OR_BIAS", "ROLE_SO2_OR_ODE", "ROLE_ROUTER_OR_GATE"),
+        wd_exempt_family_params=("so2_theta", "pass_gates", "mhc"),
+        schedule_free_beta=0.90,
+        redo_dormant_ratio=0.05,
+        redo_min_step=2,
+        enable_psgd_kron=False,
+        l2_canonical_passes=2,
+        l2_comparative_passes=3,
+    ),
+    "F3": FamilyOptimalPhaseProfile5B(
+        family="F3",
+        architecture_signature="Looped L//2 Transformer + MoE + JEPA",
+        phase1_ssl_objective="looped_l2_moe_depth_entropy_jepa",
+        w_jepa_3j=1.0,
+        w_cross_chart_3l=0.45,
+        w_sigreg_3k=0.25,
+        phase1_lr_mult=1.0,
+        phase2_lr_trunk_mult=1.0,
+        phase2_lr_head_mult=1.0,
+        phase3_ewc_lambda_mult=1.0,
+        wd_exempt_roles=("ROLE_NORM_OR_BIAS", "ROLE_ROUTER_OR_GATE", "ROLE_SO2_OR_ODE"),
+        wd_exempt_family_params=("moe_router", "pass_gates", "mhc"),
+        schedule_free_beta=0.90,
+        redo_dormant_ratio=0.05,
+        redo_min_step=2,
+        enable_psgd_kron=False,
+        l2_canonical_passes=2,
+        l2_comparative_passes=3,
+    ),
+    "F4": FamilyOptimalPhaseProfile5B(
+        family="F4",
+        architecture_signature="Liquid Neural ODE + 32 Tools + PSGD-Kron + JEPA",
+        phase1_ssl_objective="liquid_ode_cfc_etd4rk_jepa_360",
+        w_jepa_3j=1.0,
+        w_cross_chart_3l=0.60,
+        w_sigreg_3k=0.15,
+        phase1_lr_mult=0.90,
+        phase2_lr_trunk_mult=0.85,
+        phase2_lr_head_mult=1.0,
+        phase3_ewc_lambda_mult=1.25,
+        wd_exempt_roles=("ROLE_NORM_OR_BIAS", "ROLE_SO2_OR_ODE", "ROLE_ROUTER_OR_GATE"),
+        wd_exempt_family_params=("liquid_log_tau", "pass_gates", "mhc"),
+        schedule_free_beta=0.90,
+        redo_dormant_ratio=0.05,
+        redo_min_step=2,
+        enable_psgd_kron=True,
+        l2_canonical_passes=2,
+        l2_comparative_passes=3,
+    ),
+    "F5": FamilyOptimalPhaseProfile5B(
+        family="F5",
+        architecture_signature="CAT-TabM + 3-Mem + Holo SO(2) + MoE + Trust-TTC + JEPA",
+        phase1_ssl_objective="cat_tabm_epistemic_mmr_holo_jepa",
+        w_jepa_3j=1.0,
+        w_cross_chart_3l=0.55,
+        w_sigreg_3k=0.20,
+        phase1_lr_mult=1.0,
+        phase2_lr_trunk_mult=0.95,
+        phase2_lr_head_mult=1.0,
+        phase3_ewc_lambda_mult=1.10,
+        wd_exempt_roles=("ROLE_NORM_OR_BIAS", "ROLE_SO2_OR_ODE", "ROLE_ROUTER_OR_GATE"),
+        wd_exempt_family_params=("tabm_r", "pass_gates", "mhc"),
+        schedule_free_beta=0.90,
+        redo_dormant_ratio=0.05,
+        redo_min_step=2,
+        enable_psgd_kron=False,
+        l2_canonical_passes=2,
+        l2_comparative_passes=3,
+    ),
+}
+
+
+def get_family_optimal_phase_profile_5b(family: Any) -> FamilyOptimalPhaseProfile5B:
+    """Return canonical First-Principles per-family optimal 4-phase profile (`F1..F5`)."""
+    fam = _validate_family_code(family, "family")
+    return FAMILY_OPTIMAL_PHASE_PROFILES_5B[fam]
+
+
 BlackwellTierCode = Literal[
     "rtx5050_8g_dual_mps",
     "g4_pro6000_96g",
@@ -546,6 +701,9 @@ class DataDrivenAutosizePlan5B:
     fsdp2_plan_only_on_single_process: bool = True
     hardcoded_epoch_limit: None = None
     autonomous_governor: str = "AutonomousConvergenceGovernor5A"
+    lr_readout: float = 1.0e-3
+    lr_router: float = 5.0e-4
+    use_mup_qknorm_softcap: bool = False
 
 
 def _validate_d_model_mhc_5b(
@@ -615,33 +773,30 @@ def estimate_v15_family_vram_bytes_5b(
         raise Wave5BContractError(f"Invalid arch_mode={arch_mode!r}")
 
     s_bytes = 4 if dtype == torch.float32 else 8
-    mhc_params = ml * ml + ml * dm
+    mhc_params = ml * ml + 3 * ml * dm + ml
     if arch_mode == "v15_production":
         c2d = _FAMILY_BLOCK_2D_MULT[fam]
-        in_2d = di * dm if di >= 2 else 0
-        in_1d = 0 if di >= 2 else di * dm
-        params_2d = nl * c2d * dm * dm + in_2d
-        rows_2d = nl * c2d * dm + (dm if di >= 2 else 0)
-        params_1d = nl * (6 * dm + lp + mhc_params) + 5 * dm + 2 + in_1d
+        # Under Spectral muP, input embedding (di * dm) routes to AdamW, hidden 2D to NorMuon
+        params_2d = nl * c2d * dm * dm
+        rows_2d = nl * c2d * dm
+        params_1d = nl * (6 * dm + lp + mhc_params) + 5 * dm + 2 + di * dm
     else:
-        # Exact match to StandaloneFamilyBackbone5B & NorMuonSpectralOptimizer3K 2D/1D split!
-        in_2d = di * dm if di >= 2 else 0
-        in_rows = dm if di >= 2 else 0
-        in_1d = 0 if di >= 2 else di * dm
-        mhc_2d = mhc_params if ml >= 2 else 0
-        mhc_rows = (2 * ml) if ml >= 2 else 0
-        mhc_1d = 0 if ml >= 2 else mhc_params
-        if fam in ("F1", "F4"):
+        # Exact match to StandaloneFamilyBackbone5B Spectral muP NorMuon vs AdamW role split!
+        # Input embed, mHC lanes, routers, SO(2)/ODE, norms/biases, and readouts use AdamW;
+        # hidden trunk 2D matrices (fc_up, fc_down, F1 fam_adapter, F3 moe_experts) use NorMuon!
+        if fam == "F1":
             fam_2d, fam_rows, fam_1d = dm * dm, dm, dm
         elif fam == "F2":
             fam_2d, fam_rows, fam_1d = 0, 0, dm // 2
         elif fam == "F3":
-            fam_2d, fam_rows, fam_1d = 8 * dm, 8, 4
-        else:  # F5 tabm_r [4, D]
-            fam_2d, fam_rows, fam_1d = 4 * dm, 4, 0
-        params_2d = nl * (3 * dm * dm + mhc_2d) + in_2d + fam_2d
-        rows_2d = nl * (3 * dm + mhc_rows) + in_rows + fam_rows
-        params_1d = nl * (5 * dm + lp + mhc_1d) + 5 * dm + 2 + in_1d + fam_1d
+            fam_2d, fam_rows, fam_1d = 4 * dm, 4, 4 * dm + 4
+        elif fam == "F4":
+            fam_2d, fam_rows, fam_1d = 0, 0, dm * dm + dm
+        else:  # F5 tabm_r [4, D] (ROLE_SO2_OR_ODE -> AdamW)
+            fam_2d, fam_rows, fam_1d = 0, 0, 4 * dm
+        params_2d = nl * (3 * dm * dm) + fam_2d
+        rows_2d = nl * (3 * dm) + fam_rows
+        params_1d = nl * (5 * dm + lp + mhc_params) + 5 * dm + 2 + di * dm + fam_1d
 
     total_params = params_2d + params_1d
     w_fsdp = tier.fsdp_world_size
@@ -898,9 +1053,15 @@ def autosize_wave5b_for_dataset_and_hardware(
                 f"{chosen['safe_vram_cap_gib_per_gpu']:.2f}"
             )
 
-    # Exact muP width-transfer LR & data-driven weight decay
-    lr_trunk = 3.0e-3 * (256.0 / float(dm))
-    lr_adam = 1.0e-3 * math.sqrt(256.0 / float(dm))
+    # Exact Spectral muP width-transfer LRs (Yang et al. 2023 arXiv:2310.17813):
+    # - NorMuon polar updates have unit spectral norm -> lr_trunk = Theta(1) constant in D!
+    # - AdamW hidden 2D matrices scale as 1/D -> lr_trunk = 3e-3 * (256/D) ONLY when not NorMuon!
+    # - 1D norms/biases/embeddings scale as Theta(1); readouts/routers scale strictly as 1/D!
+    lr_trunk = 3.0e-3 if use_normuon else (3.0e-3 * (256.0 / float(dm)))
+    lr_adam = 1.0e-3
+    lr_readout = 1.0e-3 * (256.0 / float(dm))
+    lr_router = 5.0e-4 * (256.0 / float(dm))
+    use_mup_qknorm_softcap = int(hgeo["head_dim"]) > 128
     wd = min(
         0.10,
         max(1.0e-4, 0.01 * math.sqrt(float(chosen["total_params"]) / float(toks))),
@@ -957,6 +1118,9 @@ def autosize_wave5b_for_dataset_and_hardware(
         headroom_gib_per_gpu=float(
             chosen["safe_vram_cap_gib_per_gpu"] - chosen["total_vram_gib_per_gpu"]
         ),
+        lr_readout=lr_readout,
+        lr_router=lr_router,
+        use_mup_qknorm_softcap=use_mup_qknorm_softcap,
     )
 
 
@@ -1092,6 +1256,18 @@ def _validate_domain_code(domain: Any, name: str = "domain") -> DomainCode:
             f"W5B_INVALID_DOMAIN {name}={domain!r} not in {CANONICAL_DOMAINS}",
         )
     return domain  # type: ignore[return-value]
+
+
+def _validate_protocol_mode_5b(
+    protocol_mode: Any,
+    name: str = "protocol_mode",
+) -> ProtocolMode5B:
+    if type(protocol_mode) is not str or protocol_mode not in CANONICAL_PROTOCOL_MODES_5B:
+        raise Wave5BSealError(
+            f"UNKNOWN_PROTOCOL_MODE ({name}): expected {CANONICAL_PROTOCOL_MODES_5B}, "
+            f"got {protocol_mode!r}",
+        )
+    return protocol_mode  # type: ignore[return-value]
 
 
 def validate_strict_fp_numpy_5b(
@@ -1247,9 +1423,18 @@ def validate_mode_a_epochs_5b(
     max_allowed_day: int = MODE_A_DEV_MAX_DAY,
     require_monotone: bool = False,
     forbid_sequence_reserve_bridge: bool = True,
+    protocol_mode: ProtocolMode5B = "mode_a_reserve_sealed",
     name: str = "origin_days",
 ) -> tuple[np.ndarray, np.ndarray | None]:
-    """Strict Mode-A seal blocking pre-1926, Reserve, EVAL, Mode-B, and Reserve-bridging."""
+    """Strict Mode-A/Window-2 temporal seal blocking pre-1926, EVAL (>18627), and Mode-B (>=19723).
+
+    Under `protocol_mode="mode_a_reserve_sealed"` (default), blocks Reserve `[13149..14609]`
+    and Reserve-bridging. Under `protocol_mode="continuous_expanding"` (Window 2 Doctoral Protocol),
+    allows continuous history through `[13149..14609]` while still strictly blocking `< -16071`,
+    `EVAL > 18627`, `Mode B >= 19723`, and `mat_day < origin_day`.
+    """
+    eff_mode = _validate_protocol_mode_5b(protocol_mode, "protocol_mode")
+    reserve_sealed = eff_mode == "mode_a_reserve_sealed"
     cap = _req_int(
         max_allowed_day,
         "max_allowed_day",
@@ -1279,7 +1464,7 @@ def validate_mode_a_epochs_5b(
             raise Wave5BSealError(
                 f"MIN_EPOCH_FLOOR_BREACH ({lbl}) < {MODE_A_MIN_EPOCH_DAY}",
             )
-        if bool(
+        if reserve_sealed and bool(
             np.any((arr >= RESERVE_START_EPOCH_DAY) & (arr <= RESERVE_END_EPOCH_DAY)),
         ):
             raise Wave5BSealError(f"RESERVE_2006_2009_SEAL_BREACH ({lbl})")
@@ -1293,9 +1478,11 @@ def validate_mode_a_epochs_5b(
     _check_1d(od, name)
     if require_monotone and od.size > 1 and bool(np.any(np.diff(od) < 0)):
         raise Wave5BSealError(f"NON_MONOTONE_EPOCHS ({name})")
-    # Full-sequence Reserve-bridging rejection (catches pre-2006 & post-2009 mixed in sequence!)
-    if forbid_sequence_reserve_bridge and bool(
-        np.any(od < RESERVE_START_EPOCH_DAY) and np.any(od > RESERVE_END_EPOCH_DAY)
+    # Full-sequence Reserve-bridging rejection (active under mode_a_reserve_sealed!)
+    if (
+        reserve_sealed
+        and forbid_sequence_reserve_bridge
+        and bool(np.any(od < RESERVE_START_EPOCH_DAY) and np.any(od > RESERVE_END_EPOCH_DAY))
     ):
         raise Wave5BSealError(
             f"FULL_SEQUENCE_RESERVE_BRIDGING_BREACH ({name}): mixes pre-2006 and post-2009"
@@ -1315,10 +1502,14 @@ def validate_mode_a_epochs_5b(
             raise Wave5BSealError(
                 f"NEGATIVE_MATURITY_BREACH ({name}): mat_day < origin_day",
             )
-        if bool(np.any((od < RESERVE_START_EPOCH_DAY) & (md > RESERVE_END_EPOCH_DAY))):
+        if reserve_sealed and bool(
+            np.any((od < RESERVE_START_EPOCH_DAY) & (md > RESERVE_END_EPOCH_DAY))
+        ):
             raise Wave5BSealError(f"RESERVE_SPANNING_MATURITY_BREACH ({name})")
-        if forbid_sequence_reserve_bridge and bool(
-            np.any(md < RESERVE_START_EPOCH_DAY) and np.any(md > RESERVE_END_EPOCH_DAY)
+        if (
+            reserve_sealed
+            and forbid_sequence_reserve_bridge
+            and bool(np.any(md < RESERVE_START_EPOCH_DAY) and np.any(md > RESERVE_END_EPOCH_DAY))
         ):
             raise Wave5BSealError(f"FULL_SEQUENCE_MAT_RESERVE_BRIDGING_BREACH ({name})")
     return od, md
@@ -1476,6 +1667,13 @@ class SharedWeightL2RecurrentBlock5B(nn.Module):
                 init_g = torch.zeros(self.n_passes, dtype=dtype)
                 init_g[0] = 0.25
                 self.pass_gates = nn.Parameter(init_g)
+                self.norm.weight._v15_param_role = "ROLE_NORM_OR_BIAS"  # type: ignore[attr-defined]
+                self.norm.bias._v15_param_role = "ROLE_NORM_OR_BIAS"  # type: ignore[attr-defined]
+                self.fc_up.weight._v15_param_role = "ROLE_HIDDEN_2D"  # type: ignore[attr-defined]
+                self.fc_up.bias._v15_param_role = "ROLE_NORM_OR_BIAS"  # type: ignore[attr-defined]
+                self.fc_down.weight._v15_param_role = "ROLE_HIDDEN_2D"  # type: ignore[attr-defined]
+                self.fc_down.bias._v15_param_role = "ROLE_NORM_OR_BIAS"  # type: ignore[attr-defined]
+                self.pass_gates._v15_param_role = "ROLE_NORM_OR_BIAS"  # type: ignore[attr-defined]
                 self.mhc = w3k.ManifoldHyperConnection3K(
                     self.d_model,
                     n_lanes=self.mhc_lanes,
@@ -1483,6 +1681,26 @@ class SharedWeightL2RecurrentBlock5B(nn.Module):
                     enabled=True,
                     dtype=dtype,
                 )
+                for _mp in self.mhc.parameters():
+                    _mp._v15_param_role = "ROLE_NORM_OR_BIAS"  # type: ignore[attr-defined]
+                # Non-degenerate semantic lane modulators + non-uniform convex readout weights:
+                # Cures both Rank-1 Birkhoff collapse (1^T H = 1^T) AND 3D mHC bypass!
+                d_idx = torch.arange(self.d_model, dtype=torch.float64)
+                c_idx = torch.arange(self.mhc_lanes, dtype=torch.float64)
+                phase = (
+                    (c_idx[:, None] + 1.0)
+                    * (d_idx[None, :] + 1.0)
+                    * (math.pi / float(max(2, self.mhc_lanes + 1)))
+                )
+                in_sc = 1.0 + 0.35 * torch.cos(phase)
+                dl_sc = 1.0 + 0.35 * torch.sin(phase)
+                out_lo = torch.linspace(0.6, -0.6, self.mhc_lanes, dtype=torch.float64)
+                self.lane_in_scale = nn.Parameter(in_sc.to(dtype=dtype))
+                self.lane_delta_scale = nn.Parameter(dl_sc.to(dtype=dtype))
+                self.lane_out_logits = nn.Parameter(out_lo.to(dtype=dtype))
+                self.lane_in_scale._v15_param_role = "ROLE_NORM_OR_BIAS"  # type: ignore[attr-defined]
+                self.lane_delta_scale._v15_param_role = "ROLE_NORM_OR_BIAS"  # type: ignore[attr-defined]
+                self.lane_out_logits._v15_param_role = "ROLE_NORM_OR_BIAS"  # type: ignore[attr-defined]
 
     def shared_weight_data_ptrs(self) -> tuple[int, ...]:
         """Return physical `data_ptr()` addresses proving shared weights across L//2 passes."""
@@ -1515,8 +1733,12 @@ class SharedWeightL2RecurrentBlock5B(nn.Module):
             if not self.enabled:
                 return h_in.clone()
             dt = h_in.dtype
-            cur = h_in
+            mhc_dt = next(self.mhc.parameters()).dtype
+            # Carry genuine non-degenerate [..., C, D] residual stream across ALL ranks (2D/3D/4D)
+            lanes = h_in.unsqueeze(-2) * self.lane_in_scale.to(dtype=dt)
+            w_out = torch.softmax(self.lane_out_logits.to(dtype=dt), dim=0)
             for p_idx in range(passes):
+                cur = torch.einsum("c,...cd->...d", w_out, lanes)
                 z = nn.functional.layer_norm(
                     cur,
                     (self.d_model,),
@@ -1535,20 +1757,15 @@ class SharedWeightL2RecurrentBlock5B(nn.Module):
                     self.fc_down.bias.to(dtype=dt),
                 )
                 scaled = delta * self.pass_gates[p_idx].to(dtype=dt)
-                if cur.ndim == 2:
-                    # 4-lane Birkhoff mHC routing on 2D [N, D]
-                    lanes = cur.unsqueeze(1).expand(-1, self.mhc_lanes, -1)
-                    d_lanes = scaled.unsqueeze(1).expand(-1, self.mhc_lanes, -1)
-                    mhc_dt = next(self.mhc.parameters()).dtype
-                    mixed = (
-                        self.mhc(lanes.to(dtype=mhc_dt), d_lanes.to(dtype=mhc_dt))
-                        .to(dtype=dt)
-                        .mean(dim=1)
-                    )
-                    cur = sign_preserving_add_5b(cur, mixed - cur)
-                else:
-                    cur = sign_preserving_add_5b(cur, scaled)
-            return cur
+                d_lanes = scaled.unsqueeze(-2) * self.lane_delta_scale.to(dtype=dt)
+                routed = self.mhc(
+                    lanes.to(dtype=mhc_dt),
+                    d_lanes.to(dtype=mhc_dt),
+                ).to(dtype=dt)
+                # Direct lane residual keeps Step-0 grads live on FFN while mhc.gamma starts at 0!
+                lanes = sign_preserving_add_5b(routed, d_lanes)
+            out = torch.einsum("c,...cd->...d", w_out, lanes)
+            return sign_preserving_add_5b(h_in, out - h_in)
 
 
 class StandaloneFamilyBackbone5B(nn.Module):
@@ -1598,6 +1815,8 @@ class StandaloneFamilyBackbone5B(nn.Module):
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(int(init_seed) + CANONICAL_FAMILIES.index(fam) * 997)
             self.input_proj = nn.Linear(self.d_in, self.d_model, bias=True, dtype=dtype)
+            self.input_proj.weight._v15_param_role = "ROLE_EMBED_INPUT"  # type: ignore[attr-defined]
+            self.input_proj.bias._v15_param_role = "ROLE_NORM_OR_BIAS"  # type: ignore[attr-defined]
             self.trunk_blocks = nn.ModuleList(
                 [
                     SharedWeightL2RecurrentBlock5B(
@@ -1619,16 +1838,22 @@ class StandaloneFamilyBackbone5B(nn.Module):
                     bias=True,
                     dtype=dtype,
                 )
+                self.fam_adapter.weight._v15_param_role = "ROLE_HIDDEN_2D"  # type: ignore[attr-defined]
+                self.fam_adapter.bias._v15_param_role = "ROLE_NORM_OR_BIAS"  # type: ignore[attr-defined]
             elif fam == "F2":
                 # SO(2) planar complex-pair phase rotation parameter (D // 2 pairs!)
                 self.so2_theta = nn.Parameter(
                     torch.zeros(self.d_model // 2, dtype=dtype),
                 )
+                self.so2_theta._v15_param_role = "ROLE_SO2_OR_ODE"  # type: ignore[attr-defined]
             elif fam == "F3":
                 self.moe_router = nn.Linear(self.d_model, 4, bias=True, dtype=dtype)
+                self.moe_router.weight._v15_param_role = "ROLE_ROUTER_OR_GATE"  # type: ignore[attr-defined]
+                self.moe_router.bias._v15_param_role = "ROLE_NORM_OR_BIAS"  # type: ignore[attr-defined]
                 self.moe_experts = nn.Parameter(
                     torch.randn(4, self.d_model, dtype=dtype) * 0.02,
                 )
+                self.moe_experts._v15_param_role = "ROLE_HIDDEN_2D"  # type: ignore[attr-defined]
             elif fam == "F4":
                 self.liquid_log_tau = nn.Linear(
                     self.d_model,
@@ -1636,13 +1861,33 @@ class StandaloneFamilyBackbone5B(nn.Module):
                     bias=True,
                     dtype=dtype,
                 )
+                self.liquid_log_tau.weight._v15_param_role = "ROLE_SO2_OR_ODE"  # type: ignore[attr-defined]
+                self.liquid_log_tau.bias._v15_param_role = "ROLE_NORM_OR_BIAS"  # type: ignore[attr-defined]
+                # Live PSGD-Kron curvature factors (dense [D,D] for D<=512, O(D) diag for D>512!)
+                if self.d_model <= 512:
+                    self.register_buffer(
+                        "psgd_kron_ql", torch.eye(self.d_model, dtype=dtype), persistent=True
+                    )
+                    self.register_buffer(
+                        "psgd_kron_qr", torch.eye(self.d_model, dtype=dtype), persistent=True
+                    )
+                else:
+                    self.register_buffer(
+                        "psgd_kron_ql", torch.ones(self.d_model, dtype=dtype), persistent=True
+                    )
+                    self.register_buffer(
+                        "psgd_kron_qr", torch.ones(self.d_model, dtype=dtype), persistent=True
+                    )
             else:  # F5 TabM rank-1 multiplicative ensemble adapters
                 self.tabm_r = nn.Parameter(
                     torch.ones(self.k_tabm_members, self.d_model, dtype=dtype)
                     + 0.02 * torch.randn(self.k_tabm_members, self.d_model, dtype=dtype)
                 )
+                self.tabm_r._v15_param_role = "ROLE_SO2_OR_ODE"  # type: ignore[attr-defined]
 
             self.final_norm = nn.LayerNorm(self.d_model, dtype=dtype)
+            self.final_norm.weight._v15_param_role = "ROLE_NORM_OR_BIAS"  # type: ignore[attr-defined]
+            self.final_norm.bias._v15_param_role = "ROLE_NORM_OR_BIAS"  # type: ignore[attr-defined]
             # Supervised readout heads (STRICTLY untouched & zero-grad during Phase 1 Pretrain!)
             self.head_mu = nn.Linear(self.d_model, 1, bias=True, dtype=dtype)
             self.head_log_sigma = nn.Linear(self.d_model, 1, bias=True, dtype=dtype)
@@ -1668,6 +1913,73 @@ class StandaloneFamilyBackbone5B(nn.Module):
 
     def readout_parameters(self) -> list[nn.Parameter]:
         return [p for m in self.readout_modules() for p in m.parameters()]
+
+    @torch.no_grad()
+    def precondition_nlin_grad(
+        self,
+        grad: Tensor,
+        *,
+        update_factors: bool = True,
+        lr_kron: float = 0.05,
+        damping: float = 1e-3,
+    ) -> Tensor:
+        """Live F4 `PSGD-Kron` SPD curvature preconditioning in strict FP64 (0 host syncs!)."""
+        g_in = validate_strict_fp_torch_5b(grad, "grad", ndim=2)
+        if self.family != "F4" or not self.enabled:
+            return g_in.clone()
+        ql_buf = getattr(self, "psgd_kron_ql", None)
+        qr_buf = getattr(self, "psgd_kron_qr", None)
+        if not isinstance(ql_buf, Tensor) or not isinstance(qr_buf, Tensor):
+            return g_in.clone()
+        with _autocast_off_ctx(g_in.device):
+            g64 = torch.where(
+                torch.isfinite(g_in),
+                g_in.to(torch.float64),
+                torch.zeros_like(g_in, dtype=torch.float64),
+            )
+            d_f = float(max(1, g64.shape[0]))
+            if ql_buf.ndim == 2 and qr_buf.ndim == 2:
+                w3n = _load_upstream(
+                    "mars_titan.v15.families.wave3n_frontier_calibration_cautious_oplora_5families"
+                )
+                ql64 = ql_buf.to(device=g_in.device, dtype=torch.float64)
+                qr64 = qr_buf.to(device=g_in.device, dtype=torch.float64)
+                if update_factors:
+                    eye_d = torch.eye(g64.shape[0], dtype=torch.float64, device=g_in.device)
+                    pg = ql64 @ g64 @ qr64.T
+                    err_l = (pg @ pg.T) / d_f - eye_d
+                    err_r = (pg.T @ pg) / d_f - eye_d
+                    n_l = torch.linalg.vector_norm(err_l).clamp_min(1.0)
+                    n_r = torch.linalg.vector_norm(err_r).clamp_min(1.0)
+                    ql_new = (eye_d - lr_kron * (err_l / (n_l + damping))) @ ql64
+                    qr_new = (eye_d - lr_kron * (err_r / (n_r + damping))) @ qr64
+                    ql_new = ql_new.clamp(-4.0, 4.0)
+                    qr_new = qr_new.clamp(-4.0, 4.0)
+                    ql_buf.copy_(
+                        torch.where(torch.isfinite(ql_new), ql_new, ql64).to(dtype=ql_buf.dtype)
+                    )
+                    qr_buf.copy_(
+                        torch.where(torch.isfinite(qr_new), qr_new, qr64).to(dtype=qr_buf.dtype)
+                    )
+                return w3n.apply_kronecker_precondition_fp64(g_in, ql_buf, qr_buf)
+            # O(D) diagonal Kronecker path for ultra-wide 7B models (D > 512)
+            ql64 = ql_buf.to(device=g_in.device, dtype=torch.float64)
+            qr64 = qr_buf.to(device=g_in.device, dtype=torch.float64)
+            if update_factors:
+                pg = (ql64[:, None] * g64) * qr64[None, :]
+                el = (pg * pg).mean(dim=1) - 1.0
+                er = (pg * pg).mean(dim=0) - 1.0
+                ql_new = (ql64 * (1.0 - lr_kron * el / (el.abs() + 1.0 + damping))).clamp(0.25, 4.0)
+                qr_new = (qr64 * (1.0 - lr_kron * er / (er.abs() + 1.0 + damping))).clamp(0.25, 4.0)
+                ql_buf.copy_(
+                    torch.where(torch.isfinite(ql_new), ql_new, ql64).to(dtype=ql_buf.dtype)
+                )
+                qr_buf.copy_(
+                    torch.where(torch.isfinite(qr_new), qr_new, qr64).to(dtype=qr_buf.dtype)
+                )
+                ql64, qr64 = ql_new, qr_new
+            pre = ((ql64 * ql64)[:, None] * g64) * (qr64 * qr64)[None, :]
+            return pre.to(dtype=g_in.dtype)
 
     def encode(
         self,
@@ -2370,6 +2682,7 @@ class Phase4RLConfig5B:
     cost_mult: int = 2
     max_rl_assets: int | None = None
     allow_rl_cap: bool = False
+    use_breadth_invariant_critic: bool = True
     verify_white_noise_abstention: bool = True
     verify_zero_femto_smoke: bool = True
 
@@ -2409,6 +2722,10 @@ class Phase4RLConfig5B:
             _req_int(self.max_rl_assets, "phase4.max_rl_assets", lo=2)
         _req_bool(self.allow_rl_cap, "phase4.allow_rl_cap")
         _req_bool(
+            self.use_breadth_invariant_critic,
+            "phase4.use_breadth_invariant_critic",
+        )
+        _req_bool(
             self.verify_white_noise_abstention,
             "phase4.verify_white_noise_abstention",
         )
@@ -2422,6 +2739,7 @@ class Wave5BConfig:
     enabled: bool = True
     family: FamilyCode = "F1"
     domain: DomainCode = "US"
+    protocol_mode: ProtocolMode5B = "mode_a_reserve_sealed"
     hardware_id: str = "g4_pro6000_96g"
     d_in: int = 16
     d_model: int = 32
@@ -2436,6 +2754,10 @@ class Wave5BConfig:
     normuon_state_dtype: Literal["float64", "float32"] = "float64"
     use_activation_checkpointing: bool = False
     enable_autonomous_stop: bool = True
+    apply_family_optimal_profile: bool = True
+    enable_schedule_free_polyak: bool = True
+    enable_redo_surgical_reset: bool = True
+    enable_f4_psgd_kron: bool = True
     telemetry_dir: Path | str | None = None
     checkpoint_dir: Path | str | None = None
     source_paths: tuple[str, ...] = ("sealed_v15_mode_a_wave5b_unified",)
@@ -2452,6 +2774,7 @@ class Wave5BConfig:
         _req_bool(self.enabled, "config.enabled")
         _validate_family_code(self.family, "config.family")
         _validate_domain_code(self.domain, "config.domain")
+        _validate_protocol_mode_5b(self.protocol_mode, "config.protocol_mode")
         _resolve_blackwell_tier_5b(self.hardware_id)
         _req_int(self.d_in, "config.d_in", lo=1)
         _validate_d_model_mhc_5b(self.d_model, self.mhc_lanes, prefix="config")
@@ -2472,6 +2795,10 @@ class Wave5BConfig:
             "config.use_activation_checkpointing",
         )
         _req_bool(self.enable_autonomous_stop, "config.enable_autonomous_stop")
+        _req_bool(self.apply_family_optimal_profile, "config.apply_family_optimal_profile")
+        _req_bool(self.enable_schedule_free_polyak, "config.enable_schedule_free_polyak")
+        _req_bool(self.enable_redo_surgical_reset, "config.enable_redo_surgical_reset")
+        _req_bool(self.enable_f4_psgd_kron, "config.enable_f4_psgd_kron")
         _req_bool(self.verify_upstream_pins, "config.verify_upstream_pins")
         if not isinstance(self.source_paths, tuple) or len(self.source_paths) == 0:
             raise Wave5BSealError(
@@ -2491,6 +2818,24 @@ class Wave5BConfig:
             raise Wave5BContractError(
                 f"config.domain={self.domain!r} != phase4.domain={self.phase4.domain!r}"
             )
+
+    @classmethod
+    def all_off(cls, **overrides: Any) -> Wave5BConfig:
+        """Construct master-disabled config with all optional upgrades OFF (`0-ULP` parity)."""
+        base: dict[str, Any] = {
+            "enabled": False,
+            "apply_family_optimal_profile": False,
+            "enable_schedule_free_polyak": False,
+            "enable_redo_surgical_reset": False,
+            "enable_f4_psgd_kron": False,
+            "enable_autonomous_stop": False,
+            "phase1": Phase1PretrainConfig5B(enabled=False),
+            "phase2": Phase2SFTConfig5B(enabled=False),
+            "phase3": Phase3SpecConfig5B(enabled=False, run_l2_comparative_eval=False),
+            "phase4": Phase4RLConfig5B(enabled=False),
+        }
+        base.update(overrides)
+        return cls(**base)
 
 
 @dataclass(frozen=True)
@@ -2529,10 +2874,36 @@ class FourPhaseDatasetBundle5B:
     valid_dev: Tensor
     origin_days_dev: np.ndarray
     mat_days_dev: np.ndarray
+    protocol_mode: ProtocolMode5B = "mode_a_reserve_sealed"
+    allow_segmented_cross_era: bool = False
+    is_segment_start_train: np.ndarray | None = None
 
-    def validate(self, *, require_finite_labels: bool = True) -> dict[str, Any]:
-        """Validate `#1934`, Mode-A, Reserve-bridging, FM-8, and strict split causality seals."""
+    def validate(
+        self,
+        *,
+        require_finite_labels: bool = True,
+        protocol_mode: ProtocolMode5B | None = None,
+    ) -> dict[str, Any]:
+        """Validate `#1934`, Mode-A/Window-2, segmented DS1->DS2, FM-8, and split causality."""
         _req_bool(require_finite_labels, "require_finite_labels")
+        b_mode = _validate_protocol_mode_5b(self.protocol_mode, "bundle.protocol_mode")
+        if protocol_mode is not None:
+            exp_mode = _validate_protocol_mode_5b(protocol_mode, "protocol_mode")
+            if b_mode != exp_mode:
+                raise Wave5BSealError(
+                    f"PROTOCOL_MODE_MISMATCH: bundle={b_mode!r} != expected={exp_mode!r}"
+                )
+        eff_mode = b_mode
+        _req_bool(self.allow_segmented_cross_era, "allow_segmented_cross_era")
+        seg_tr: np.ndarray | None = None
+        if self.is_segment_start_train is not None:
+            if type(self.is_segment_start_train) is not np.ndarray:
+                raise Wave5BSealError("is_segment_start_train must be exact np.ndarray")
+            if self.is_segment_start_train.dtype != np.bool_ or (
+                self.is_segment_start_train.ndim != 1
+            ):
+                raise Wave5BSealError("is_segment_start_train must be 1D bool ndarray")
+            seg_tr = self.is_segment_start_train
         splits = (
             (
                 "train",
@@ -2592,20 +2963,42 @@ class FourPhaseDatasetBundle5B:
                 raise Wave5BContractError(
                     f"{nm}: feature/seq dim mismatch across splits",
                 )
+            if nm == "train" and seg_tr is not None and seg_tr.size != s_len:
+                raise Wave5BContractError(
+                    f"is_segment_start_train length {seg_tr.size} != S_train={s_len}"
+                )
+            allow_tr_seg = (
+                nm == "train"
+                and eff_mode == "mode_a_reserve_sealed"
+                and self.allow_segmented_cross_era
+                and seg_tr is not None
+            )
+            forbid_split_bridge = (eff_mode == "mode_a_reserve_sealed") and (not allow_tr_seg)
             od64, md64 = validate_mode_a_epochs_5b(
                 od,
                 mat_days=md,
                 require_monotone=True,
-                forbid_sequence_reserve_bridge=True,
+                forbid_sequence_reserve_bridge=forbid_split_bridge,
+                protocol_mode=eff_mode,
                 name=f"origin_days_{nm}",
             )
             if md64 is None or od64.size != s_len:
                 raise Wave5BContractError(
                     f"{nm}: origin_days/mat_days length != S={s_len}",
                 )
+            if allow_tr_seg and seg_tr is not None:
+                for ti in range(1, s_len):
+                    if int(od64[ti - 1]) < RESERVE_START_EPOCH_DAY and (
+                        int(od64[ti]) > RESERVE_END_EPOCH_DAY
+                    ):
+                        if not bool(seg_tr[ti]):
+                            raise Wave5BSealError(
+                                f"UNSEGMENTED_TRAIN_RESERVE_BRIDGE at idx={ti}: "
+                                f"{int(od64[ti - 1])} -> {int(od64[ti])}"
+                            )
             bounds[nm] = (int(od64[0]), int(od64[-1]), int(md64[-1]))
 
-        # Cross-split full-bundle Reserve-bridging rejection across TRAIN + CAL + DEV!
+        # Cross-split Reserve-bridging rejection (default) vs segmented DS1->DS2 / Window 2!
         all_days = np.concatenate(
             [
                 self.origin_days_train,
@@ -2616,10 +3009,14 @@ class FourPhaseDatasetBundle5B:
                 self.mat_days_dev,
             ]
         )
+        forbid_bundle_bridge = (eff_mode == "mode_a_reserve_sealed") and (
+            not self.allow_segmented_cross_era
+        )
         validate_mode_a_epochs_5b(
             all_days,
             require_monotone=False,
-            forbid_sequence_reserve_bridge=True,
+            forbid_sequence_reserve_bridge=forbid_bundle_bridge,
+            protocol_mode=eff_mode,
             name="bundle_all_splits",
         )
 
@@ -2646,7 +3043,13 @@ class FourPhaseDatasetBundle5B:
                 f"CAL_TO_DEV_CAUSALITY_BREACH: cal_max_mat={bounds['cal'][2]} >= "
                 f"dev_min_origin={bounds['dev'][0]}"
             )
-        return {"d_in": d_in_ref, "seq_len": seq_ref, "bounds": bounds}
+        return {
+            "d_in": d_in_ref,
+            "seq_len": seq_ref,
+            "bounds": bounds,
+            "protocol_mode": eff_mode,
+            "allow_segmented_cross_era": self.allow_segmented_cross_era,
+        }
 
 
 @dataclass(frozen=True)
@@ -2698,6 +3101,8 @@ class FourPhaseTrainingResult5B:
     autonomous_stop_decisions: list[dict[str, Any]]
     telemetry_events_written: int
     elapsed_sec: float
+    protocol_mode: ProtocolMode5B = "mode_a_reserve_sealed"
+    family_optimal_profile: dict[str, Any] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -2712,14 +3117,120 @@ def _build_phase_optimizer(
     adam_lr: float,
     weight_decay: float,
     use_normuon: bool,
+    lr_readout: float | None = None,
+    d_model: int | None = None,
+    schedule_free_beta: float = 0.0,
+    use_wave3n_sf_normuon: bool = False,
 ) -> torch.optim.Optimizer:
     active = [p for p in params if p.requires_grad]
     if not active:
         raise Wave5BContractError("Optimizer requires at least one trainable parameter")
+    sfb = _req_float(schedule_free_beta, "schedule_free_beta", lo=0.0, hi=0.9999)
+    _req_bool(use_wave3n_sf_normuon, "use_wave3n_sf_normuon")
+    if lr_readout is not None:
+        eff_ro = float(lr_readout)
+    elif d_model is not None and d_model > 0:
+        eff_ro = float(adam_lr) * (256.0 / float(d_model))
+    else:
+        eff_ro = float(adam_lr)
+    eff_rt = 0.5 * eff_ro
+    # Spectral muP width scaling for AdamW hidden_2d (1/D); NorMuon stays Theta(1) via NS!
+    # readout_p is scaled ONCE via eff_ro (never double-scaled as (256/D)^2!).
+    if not use_normuon and d_model is not None and d_model > 0:
+        eff_h2d_adam = float(lr) * (256.0 / float(d_model))
+    else:
+        eff_h2d_adam = float(lr)
+
+    hidden_2d: list[nn.Parameter] = []
+    readout_p: list[nn.Parameter] = []
+    router_p: list[nn.Parameter] = []
+    embed_p: list[nn.Parameter] = []
+    no_wd_p: list[nn.Parameter] = []
+    for p in active:
+        role = getattr(p, "_v15_param_role", None)
+        if role == "ROLE_READOUT_HEAD":
+            readout_p.append(p)
+        elif role == "ROLE_ROUTER_OR_GATE":
+            router_p.append(p)
+        elif role == "ROLE_EMBED_INPUT":
+            embed_p.append(p)
+        elif role in ("ROLE_NORM_OR_BIAS", "ROLE_SO2_OR_ODE"):
+            no_wd_p.append(p)
+        elif p.ndim == 2 and min(p.shape) >= 2:
+            hidden_2d.append(p)
+        else:
+            no_wd_p.append(p)
+
     if use_normuon:
+        muon_groups: list[dict[str, Any]] = []
+        if hidden_2d:
+            muon_groups.append(
+                {
+                    "params": hidden_2d,
+                    "lr": lr,
+                    "adam_lr": adam_lr,
+                    "weight_decay": weight_decay,
+                    "use_muon": True,
+                }
+            )
+        if readout_p:
+            muon_groups.append(
+                {
+                    "params": readout_p,
+                    "lr": eff_ro,
+                    "adam_lr": eff_ro,
+                    "weight_decay": weight_decay,
+                    "use_muon": False,
+                }
+            )
+        if router_p:
+            muon_groups.append(
+                {
+                    "params": router_p,
+                    "lr": eff_rt,
+                    "adam_lr": eff_rt,
+                    "weight_decay": 0.0,
+                    "use_muon": False,
+                }
+            )
+        if embed_p:
+            muon_groups.append(
+                {
+                    "params": embed_p,
+                    "lr": adam_lr,
+                    "adam_lr": adam_lr,
+                    "weight_decay": weight_decay,
+                    "use_muon": False,
+                }
+            )
+        if no_wd_p:
+            muon_groups.append(
+                {
+                    "params": no_wd_p,
+                    "lr": adam_lr,
+                    "adam_lr": adam_lr,
+                    "weight_decay": 0.0,
+                    "use_muon": False,
+                }
+            )
+        if use_wave3n_sf_normuon or sfb > 0.0:
+            w3n = _load_upstream(
+                "mars_titan.v15.families.wave3n_frontier_calibration_cautious_oplora_5families"
+            )
+            return w3n.DampedCautiousNorMuonSF3N(
+                muon_groups,
+                lr=lr,
+                adam_lr=adam_lr,
+                weight_decay=weight_decay,
+                cautious_wd=True,
+                ns_steps=5,
+                spectral_damping=0.01,
+                schedule_free_beta=sfb,
+                enabled=True,
+            )
         w3k = _load_upstream("wave3k_zero_gap_frontier_5families")
         return w3k.NorMuonSpectralOptimizer3K(
-            active,
+            muon_groups,
             lr=lr,
             adam_lr=adam_lr,
             weight_decay=weight_decay,
@@ -2727,7 +3238,19 @@ def _build_phase_optimizer(
             spectral_damping=0.01,
             enabled=True,
         )
-    return torch.optim.AdamW(active, lr=adam_lr, weight_decay=weight_decay)
+
+    adam_groups: list[dict[str, Any]] = []
+    if hidden_2d:
+        adam_groups.append({"params": hidden_2d, "lr": eff_h2d_adam, "weight_decay": weight_decay})
+    if readout_p:
+        adam_groups.append({"params": readout_p, "lr": eff_ro, "weight_decay": weight_decay})
+    if router_p:
+        adam_groups.append({"params": router_p, "lr": eff_rt, "weight_decay": 0.0})
+    if embed_p:
+        adam_groups.append({"params": embed_p, "lr": adam_lr, "weight_decay": weight_decay})
+    if no_wd_p:
+        adam_groups.append({"params": no_wd_p, "lr": adam_lr, "weight_decay": 0.0})
+    return torch.optim.AdamW(adam_groups, lr=adam_lr, weight_decay=weight_decay)
 
 
 class UnifiedFourPhaseOrchestrator5B:
@@ -2765,6 +3288,7 @@ class UnifiedFourPhaseOrchestrator5B:
             raise Wave5BPrecisionError(f"#1934 forbidden dtype: {dtype}")
         self.config = config
         self.dtype = dtype
+        self.family_profile = get_family_optimal_phase_profile_5b(config.family)
 
         self._pins_ok = False
         if config.verify_upstream_pins:
@@ -2930,10 +3454,16 @@ class UnifiedFourPhaseOrchestrator5B:
             family=config.family,
             enabled=config.enabled and config.phase4.enabled,
         )
+        gov_cal_end = (
+            WINDOW2_CRYPTO_CAL_END_DAY
+            if (config.protocol_mode == "continuous_expanding" and config.domain == "CRYPTO")
+            else CAL_END_EPOCH_DAY
+        )
         self.convergence_governor = w5a.AutonomousConvergenceGovernor5A(
             w5a.AutonomousConvergenceConfig5A(
                 enabled=config.enabled and config.enable_autonomous_stop,
                 family=config.family,
+                cal_end_day=gov_cal_end,
                 checkpoint_dir=config.checkpoint_dir,
             )
         )
@@ -2952,6 +3482,10 @@ class UnifiedFourPhaseOrchestrator5B:
         self._telemetry_count: int = 0
         self._stop_decisions: list[dict[str, Any]] = []
         self._phase4_agent: Any = None
+        self._phase4_opt: torch.optim.Optimizer | None = None
+        self._f4_psgd_kron_steps: int = 0
+        self._redo_resets_total: int = 0
+        self._sf_eval_swaps_total: int = 0
 
     def _emit_telemetry(
         self,
@@ -2966,10 +3500,14 @@ class UnifiedFourPhaseOrchestrator5B:
         stop_state: str,
         epoch_day: int,
         event: str,
+        dormant_pct: float = 0.0,
         extra: Mapping[str, Any] | None = None,
     ) -> None:
         if self.telemetry_streamer is None or not self.config.enabled:
             return
+        tel_extra: dict[str, Any] = {"protocol_mode": self.config.protocol_mode}
+        if extra is not None:
+            tel_extra.update(extra)
         self.telemetry_streamer.emit(
             step=step,
             epoch=epoch,
@@ -2978,7 +3516,7 @@ class UnifiedFourPhaseOrchestrator5B:
             cal_r2=cal_r2,
             grad_snr=grad_snr,
             srank=srank,
-            dormant_pct=0.0,
+            dormant_pct=dormant_pct,
             vram_mib=float(self.geometry_plan.vram_est_mib),
             sm_pct=0.0,
             micro_batch_n=int(self.geometry_plan.micro_batch_n),
@@ -2988,9 +3526,99 @@ class UnifiedFourPhaseOrchestrator5B:
             best_cal_sha256=compute_state_dict_sha256_5b(self.model.state_dict()),
             epoch_day=epoch_day,
             event=event,
-            extra=extra,
+            extra=tel_extra,
         )
         self._telemetry_count += 1
+
+    def _apply_f4_psgd_kron_if_enabled(self) -> bool:
+        if not (
+            self.config.enabled
+            and self.config.family == "F4"
+            and self.config.enable_f4_psgd_kron
+            and self.family_profile.enable_psgd_kron
+        ):
+            return False
+        lin = getattr(self.model, "liquid_log_tau", None)
+        if not isinstance(lin, nn.Linear) or lin.weight.grad is None:
+            return False
+        with torch.no_grad():
+            pre_g = self.model.precondition_nlin_grad(
+                lin.weight.grad.detach(),
+                update_factors=True,
+            )
+            lin.weight.grad.copy_(pre_g)
+        self._f4_psgd_kron_steps += 1
+        return True
+
+    @staticmethod
+    def _compute_dormant_stats_5b(
+        h_mat: Tensor,
+        valid_mask: Tensor,
+        dormant_ratio: float = 0.05,
+    ) -> tuple[float, Tensor]:
+        """Compute real Sokar-et-al. ReDo unit scores `[D]` and dormant % in [0, 100]."""
+        with torch.no_grad():
+            h_f = h_mat.detach().to(dtype=torch.float32)
+            vm = valid_mask.detach().to(device=h_f.device, dtype=torch.bool).reshape(-1)
+            h_2d = h_f.reshape(-1, h_f.shape[-1])
+            if bool(vm.any().item()):
+                scores = h_2d[vm].abs().mean(dim=0)
+            else:
+                scores = h_2d.abs().mean(dim=0)
+            scores = torch.where(torch.isfinite(scores), scores, torch.zeros_like(scores))
+            mean_s = float(scores.mean().detach().cpu().item())
+            if mean_s <= 1e-12:
+                return 0.0, scores
+            dorm_frac = (scores < (float(dormant_ratio) * mean_s)).to(torch.float32).mean()
+            dorm_pct = float(dorm_frac.detach().cpu().item() * 100.0)
+            return dorm_pct, scores
+
+    @staticmethod
+    def _sync_sf_primal_keys_after_load_(
+        model: nn.Module,
+        optimizer: torch.optim.Optimizer | None,
+    ) -> int:
+        if optimizer is None:
+            return 0
+        n_synced = 0
+        with torch.no_grad():
+            for p in model.parameters():
+                st = optimizer.state.get(p)
+                if isinstance(st, dict):
+                    for k in ("z", "x", "x_polyak", "y_train_backup"):
+                        if k in st and isinstance(st[k], Tensor):
+                            st[k].copy_(p.detach().to(device=st[k].device, dtype=st[k].dtype))
+                            n_synced += 1
+        return n_synced
+
+    def _apply_surgical_redo_reset_5b(
+        self,
+        optimizer: torch.optim.Optimizer,
+        row_scores: Tensor,
+        *,
+        seed: int,
+    ) -> int:
+        if not (self.config.enabled and self.config.enable_redo_surgical_reset):
+            return 0
+        redo_fn = getattr(optimizer, "surgical_redo_reset_", None)
+        if not callable(redo_fn):
+            return 0
+        n_rows_reset = 0
+        for idx, blk in enumerate(self.model.trunk_blocks):
+            fc_dn = getattr(blk, "fc_down", None)
+            if isinstance(fc_dn, nn.Linear) and fc_dn.weight.shape[0] == row_scores.shape[0]:
+                res_mask = redo_fn(
+                    fc_dn.weight,
+                    row_scores.to(device=fc_dn.weight.device, dtype=fc_dn.weight.dtype),
+                    dormant_ratio=self.family_profile.redo_dormant_ratio,
+                    min_step=self.family_profile.redo_min_step,
+                    seed=int(seed) + 31 * idx,
+                )
+                if isinstance(res_mask, Tensor):
+                    n_rows_reset += int(res_mask.sum().detach().cpu().item())
+        if n_rows_reset > 0:
+            self._redo_resets_total += 1
+        return n_rows_reset
 
     def _compute_jepa_ssl_loss_session(
         self,
@@ -3021,10 +3649,21 @@ class UnifiedFourPhaseOrchestrator5B:
         z_target = h_last_t.unsqueeze(2).expand(
             1, n_a, len(w3j.JEPA_HORIZONS_DAYS), self.config.d_model
         )
-        # Ensure target_mat_day stays strictly within Mode-A cutoff (mat_day <= cutoff_day)
+        # Window 2 (continuous_expanding): real days already validated against [-16071..18627];
+        # map 2006-2009 days into order-preserving pre-2006 proxy strictly for pinned wave3j seal.
+        jepa_od = int(origin_day)
+        jepa_md = int(mat_day)
+        if self.config.protocol_mode == "continuous_expanding" and (
+            (RESERVE_START_EPOCH_DAY <= jepa_od <= RESERVE_END_EPOCH_DAY)
+            or (RESERVE_START_EPOCH_DAY <= jepa_md <= RESERVE_END_EPOCH_DAY)
+            or (jepa_od < RESERVE_START_EPOCH_DAY and jepa_md > RESERVE_END_EPOCH_DAY)
+        ):
+            delta_m = max(0, jepa_md - jepa_od)
+            jepa_md = RESERVE_START_EPOCH_DAY - 2
+            jepa_od = max(MODE_A_MIN_EPOCH_DAY, jepa_md - delta_m)
         t_mat = torch.full(
             (1, n_a, len(w3j.JEPA_HORIZONS_DAYS)),
-            int(mat_day),
+            jepa_md,
             dtype=torch.int64,
             device=x_sess.device,
         )
@@ -3032,11 +3671,11 @@ class UnifiedFourPhaseOrchestrator5B:
             h_seq=h_seq_stud,
             z_target=z_target,
             target_mat_day=t_mat,
-            cutoff_day=int(mat_day),
+            cutoff_day=jepa_md,
             valid_mask=valid_sess.unsqueeze(0),
             fm8_partition_ids=fm8_sess.unsqueeze(0),
             sigma=sigma_sess.unsqueeze(0),
-            cur_day=int(origin_day),
+            cur_day=jepa_od,
         )
         out_3j = self.jepa_head_3j.pretrain_loss(batch)
         loss_3j = out_3j["total"]
@@ -3069,11 +3708,17 @@ class UnifiedFourPhaseOrchestrator5B:
             fm8_partition_ids=fm8_sess.unsqueeze(0),
         ).to(dtype=loss_3j.dtype)
 
-        total = (
-            self.config.phase1.w_jepa_3j * loss_3j
-            + self.config.phase1.w_cross_chart_3l * loss_3l
-            + self.config.phase1.w_sigreg_3k * loss_sigreg
-        )
+        if self.config.apply_family_optimal_profile:
+            eff_w_jepa = self.config.phase1.w_jepa_3j * self.family_profile.w_jepa_3j
+            eff_w_3l = self.config.phase1.w_cross_chart_3l * (
+                self.family_profile.w_cross_chart_3l / 0.50
+            )
+            eff_w_sig = self.config.phase1.w_sigreg_3k * (self.family_profile.w_sigreg_3k / 0.15)
+        else:
+            eff_w_jepa = self.config.phase1.w_jepa_3j
+            eff_w_3l = self.config.phase1.w_cross_chart_3l
+            eff_w_sig = self.config.phase1.w_sigreg_3k
+        total = eff_w_jepa * loss_3j + eff_w_3l * loss_3l + eff_w_sig * loss_sigreg
         return {
             "total": total,
             "jepa_3j": loss_3j,
@@ -3203,12 +3848,18 @@ class UnifiedFourPhaseOrchestrator5B:
         if apply_eb and self.eb_calibrator_3l.enabled:
             # Fresh causal 2-stratum Lag-2 EB per independent stage (zero cross-stage leakage!)
             w3l = _load_upstream("wave3l_cross_chart_dual_proto_jepa_5families")
-            stage_eb = w3l.CausalTwoStratumLag2EBCalibrator3L(
-                lag_days=self.config.phase2.eb_lag_days,
-                beta_min_shock=self.config.phase2.eb_beta_min_shock,
-                beta_max=self.config.phase2.eb_beta_max,
-                enabled=True,
-            )
+            eb_kw: dict[str, Any] = {
+                "lag_days": self.config.phase2.eb_lag_days,
+                "beta_min_shock": self.config.phase2.eb_beta_min_shock,
+                "beta_max": self.config.phase2.eb_beta_max,
+                "enabled": True,
+            }
+            if (
+                "protocol_mode"
+                in inspect.signature(w3l.CausalTwoStratumLag2EBCalibrator3L.__init__).parameters
+            ):
+                eb_kw["protocol_mode"] = self.config.protocol_mode
+            stage_eb = w3l.CausalTwoStratumLag2EBCalibrator3L(**eb_kw)
             dom_code = int(DOMAIN_FM8_CODES[self.config.domain][0])
             all_days = np.concatenate([bundle.origin_days_cal, bundle.origin_days_dev])
             all_preds = np.concatenate([mu_cal, mu_dev], axis=0)
@@ -3222,6 +3873,7 @@ class UnifiedFourPhaseOrchestrator5B:
                 ],
             )
             all_valid = np.concatenate([v_cal_np, v_dev_np], axis=0)
+            all_mat_days = np.concatenate([bundle.mat_days_cal, bundle.mat_days_dev])
             eb_out = stage_eb.calibrate_series_causal(
                 fm8_code=dom_code,
                 epoch_days=all_days,
@@ -3229,6 +3881,7 @@ class UnifiedFourPhaseOrchestrator5B:
                 targets=all_tgts,
                 ex_ante_vars=all_vars,
                 valid_mask=all_valid,
+                mat_days=all_mat_days,
             )
             n_cal = bundle.origin_days_cal.size
             mu_cal_eff = eb_out["calibrated_preds"][:n_cal]
@@ -3270,7 +3923,10 @@ class UnifiedFourPhaseOrchestrator5B:
         supervised return targets `y_*`!
         """
         # Explicitly validate ONLY non-label inputs & temporal seals so y_ret can even be all-NaN!
-        bundle.validate(require_finite_labels=False)
+        bundle.validate(
+            require_finite_labels=False,
+            protocol_mode=self.config.protocol_mode,
+        )
         l2_p = self.config.phase3.l2_passes_canonical
         if not self.config.enabled or not self.config.phase1.enabled:
             cal_jepa = self._eval_cal_jepa_loss(bundle, l2_passes=l2_p)
@@ -3296,13 +3952,29 @@ class UnifiedFourPhaseOrchestrator5B:
             + list(self.jepa_head_3j.parameters())
             + list(self.cross_chart_3l.parameters())
         )
+        p1_lr_mult = (
+            self.family_profile.phase1_lr_mult if self.config.apply_family_optimal_profile else 1.0
+        )
+        p1_sfb = (
+            self.family_profile.schedule_free_beta
+            if (self.config.use_normuon and self.config.enable_schedule_free_polyak)
+            else 0.0
+        )
+        p1_use_sf = bool(
+            self.config.use_normuon
+            and (self.config.enable_schedule_free_polyak or self.config.enable_redo_surgical_reset)
+        )
         opt = _build_phase_optimizer(
             ssl_params,
-            lr=self.config.phase1.lr,
-            adam_lr=self.config.phase1.adam_lr,
+            lr=self.config.phase1.lr * p1_lr_mult,
+            adam_lr=self.config.phase1.adam_lr * p1_lr_mult,
             weight_decay=self.config.phase1.weight_decay,
             use_normuon=self.config.use_normuon,
+            d_model=self.model.d_model,
+            schedule_free_beta=p1_sfb,
+            use_wave3n_sf_normuon=p1_use_sf,
         )
+        p1_sf_active = p1_sfb > 0.0 and hasattr(opt, "eval_params_")
         self.model.train()
         n_s = int(bundle.x_train.shape[0])
         last_loss = 0.0
@@ -3323,7 +3995,19 @@ class UnifiedFourPhaseOrchestrator5B:
             ep_loss_t = torch.zeros((), dtype=self.dtype, device=bundle.x_train.device)
             for si in range(n_s):
                 opt.zero_grad(set_to_none=True)
-                x_nxt = bundle.x_train[si + 1] if (si + 1 < n_s) else None
+                cross_seg = False
+                if si + 1 < n_s:
+                    if bundle.is_segment_start_train is not None and bool(
+                        bundle.is_segment_start_train[si + 1]
+                    ):
+                        cross_seg = True
+                    elif (
+                        self.config.protocol_mode == "mode_a_reserve_sealed"
+                        and int(bundle.origin_days_train[si]) < RESERVE_START_EPOCH_DAY
+                        and int(bundle.origin_days_train[si + 1]) > RESERVE_END_EPOCH_DAY
+                    ):
+                        cross_seg = True
+                x_nxt = bundle.x_train[si + 1] if (si + 1 < n_s and not cross_seg) else None
                 out = self._compute_jepa_ssl_loss_session(
                     x_sess=bundle.x_train[si],
                     sigma_sess=bundle.sigma_train[si],
@@ -3335,6 +4019,7 @@ class UnifiedFourPhaseOrchestrator5B:
                     x_next_sess=x_nxt,
                 )
                 out["total"].backward()
+                self._apply_f4_psgd_kron_if_enabled()
                 torch.nn.utils.clip_grad_norm_(ssl_params, max_norm=2.0)
                 opt.step()
                 # EMA update teacher trunk (0 hot host syncs!)
@@ -3351,7 +4036,18 @@ class UnifiedFourPhaseOrchestrator5B:
                     last_srank = self._compute_srank(out["h_student"])
             p1_epochs_run += 1
             last_loss = float(ep_loss_t.detach().cpu().item()) / max(n_s, 1)
-            cal_j = self._eval_cal_jepa_loss(bundle, l2_passes=l2_p)
+            if p1_sf_active:
+                sf_ev = getattr(opt, "eval_params_", None)
+                if callable(sf_ev):
+                    sf_ev()
+                self._sf_eval_swaps_total += 1
+            try:
+                cal_j = self._eval_cal_jepa_loss(bundle, l2_passes=l2_p)
+            finally:
+                if p1_sf_active:
+                    sf_tr = getattr(opt, "train_params_", None)
+                    if callable(sf_tr):
+                        sf_tr()
             self._emit_telemetry(
                 step=step_idx,
                 epoch=ep + 1,
@@ -3372,6 +4068,13 @@ class UnifiedFourPhaseOrchestrator5B:
                 prev_cal_j = cal_j
                 if flat_patience >= 2:
                     break
+
+        # Commit verified Schedule-Free Polyak average before Fisher capture & Phase 2 entry!
+        if p1_sf_active and p1_epochs_run > 0:
+            sf_ev_fin = getattr(opt, "eval_params_", None)
+            if callable(sf_ev_fin):
+                sf_ev_fin()
+            self._sf_eval_swaps_total += 1
 
         # Estimate SSL diagonal Fisher on TRAIN (strictly zero return labels!) for Phase-2 anchor
         fisher_acc: dict[str, Tensor] = {
@@ -3413,10 +4116,14 @@ class UnifiedFourPhaseOrchestrator5B:
         )
         return {
             "enabled": True,
+            "protocol_mode": self.config.protocol_mode,
+            "ssl_objective": self.family_profile.phase1_ssl_objective,
             "epochs_run": p1_epochs_run,
             "final_train_jepa": last_loss,
             "cal_jepa_loss": cal_jepa_base,
             "srank": last_srank,
+            "sf_polyak_active": p1_sf_active,
+            "f4_psgd_kron_steps": self._f4_psgd_kron_steps,
             "pretrain_sha256": cap_rec["pretrain_sha256"],
         }
 
@@ -3522,13 +4229,19 @@ class UnifiedFourPhaseOrchestrator5B:
             mse_loss = ((((y_s - mu_s) / sc_s) ** 2) * w).sum() / w_sum
 
             # Wave 3H PolarRDVolRnC Contrastive-MTL auxiliary
+            cmtl_day: int | None = origin_day
+            if (
+                self.config.protocol_mode == "continuous_expanding"
+                and RESERVE_START_EPOCH_DAY <= origin_day <= RESERVE_END_EPOCH_DAY
+            ):
+                cmtl_day = None
             c_out = self.contrastive_rnc_3h(
                 h_cur,
                 y_s,
                 sc_s,
                 fm8_ids=fm8_sess,
                 valid_mask=v_ok,
-                epoch_day=origin_day,
+                epoch_day=cmtl_day,
             )
             cmtl_loss = c_out["loss"].to(dtype=mu.dtype)
 
@@ -3575,7 +4288,10 @@ class UnifiedFourPhaseOrchestrator5B:
         bundle: FourPhaseDatasetBundle5B,
     ) -> dict[str, Any]:
         """Phase 2: LP-FT warmup (frozen trunk!) -> full SFT with <= +1.0% CAL JEPA drift guard."""
-        bundle.validate(require_finite_labels=True)
+        bundle.validate(
+            require_finite_labels=True,
+            protocol_mode=self.config.protocol_mode,
+        )
         l2_p = self.config.phase3.l2_passes_canonical
         if not self.config.enabled or not self.config.phase2.enabled:
             return {
@@ -3604,10 +4320,13 @@ class UnifiedFourPhaseOrchestrator5B:
         for p in self.model.readout_parameters():
             p.requires_grad_(True)
         if self.config.phase2.lp_warmup_epochs > 0:
-            opt_lp = torch.optim.AdamW(
+            opt_lp = _build_phase_optimizer(
                 self.model.readout_parameters(),
                 lr=self.config.phase2.lr_head_lp,
+                adam_lr=self.config.phase2.lr_head_lp,
                 weight_decay=self.config.phase2.weight_decay,
+                use_normuon=False,
+                d_model=self.model.d_model,
             )
             self.model.train()
             for _ep in range(self.config.phase2.lp_warmup_epochs):
@@ -3655,16 +4374,43 @@ class UnifiedFourPhaseOrchestrator5B:
         ft_params = list(self.model.parameters()) + list(
             self.contrastive_rnc_3h.parameters(),
         )
+        p2_tr_mult = (
+            self.family_profile.phase2_lr_trunk_mult
+            if self.config.apply_family_optimal_profile
+            else 1.0
+        )
+        p2_hd_mult = (
+            self.family_profile.phase2_lr_head_mult
+            if self.config.apply_family_optimal_profile
+            else 1.0
+        )
+        p2_sfb = (
+            self.family_profile.schedule_free_beta
+            if (self.config.use_normuon and self.config.enable_schedule_free_polyak)
+            else 0.0
+        )
+        p2_use_sf = bool(
+            self.config.use_normuon
+            and (self.config.enable_schedule_free_polyak or self.config.enable_redo_surgical_reset)
+        )
         opt_ft = _build_phase_optimizer(
             ft_params,
-            lr=self.config.phase2.lr_trunk_ft,
-            adam_lr=self.config.phase2.lr_head_ft,
+            lr=self.config.phase2.lr_trunk_ft * p2_tr_mult,
+            adam_lr=self.config.phase2.lr_head_ft * p2_hd_mult,
             weight_decay=self.config.phase2.weight_decay,
             use_normuon=self.config.use_normuon,
+            d_model=self.model.d_model,
+            schedule_free_beta=p2_sfb,
+            use_wave3n_sf_normuon=p2_use_sf,
         )
+        p2_sf_active = p2_sfb > 0.0 and hasattr(opt_ft, "eval_params_")
 
         ft_epochs_run = 0
         drift_rollback = False
+        early_stopped = False
+        stop_action = "COMPLETE"
+        best_cal_rollback: dict[str, Any] = {"restored": False, "n_sf_synced": 0}
+        redo_rows_reset_ep = 0
         # Autonomous CAL-governed loop when ft_epochs=None (zero hardcoded epoch cap!)
         ft_iter = (
             range(self.config.phase2.ft_epochs)
@@ -3674,6 +4420,16 @@ class UnifiedFourPhaseOrchestrator5B:
         for ep in ft_iter:
             self.model.train()
             last_srank = 1.0
+            last_dorm_pct = 0.0
+            last_row_scores = torch.ones(
+                self.model.d_model,
+                dtype=self.dtype,
+                device=bundle.x_train.device,
+            )
+            # Bounded O(1)-VRAM streaming gradient SNR sketch across epoch sessions!
+            g_sum_sketch: Tensor | None = None
+            g_sq_sum = 0.0
+            g_cnt = 0
             for si in range(n_s):
                 opt_ft.zero_grad(set_to_none=True)
                 out = self._sft_supervised_loss_session(
@@ -3687,100 +4443,198 @@ class UnifiedFourPhaseOrchestrator5B:
                     include_anchor=True,
                 )
                 out["total"].backward()
+                self._apply_f4_psgd_kron_if_enabled()
                 torch.nn.utils.clip_grad_norm_(ft_params, max_norm=1.5)
+                with torch.no_grad():
+                    g_parts = [
+                        p.grad.detach().reshape(-1)[:4096].to(dtype=torch.float64)
+                        for p in self.model.trunk_parameters()
+                        if p.grad is not None and bool(torch.isfinite(p.grad).all().item())
+                    ]
+                    if g_parts:
+                        gv = torch.cat(g_parts)[:16384]
+                        g_sum_sketch = gv.clone() if g_sum_sketch is None else (g_sum_sketch + gv)
+                        g_sq_sum += float((gv * gv).sum().detach().cpu().item())
+                        g_cnt += 1
                 opt_ft.step()
                 step_idx += 1
                 if si == n_s - 1:
                     last_srank = self._compute_srank(out["h_cur"])
+                    last_dorm_pct, last_row_scores = self._compute_dormant_stats_5b(
+                        out["h_cur"],
+                        bundle.valid_train[si],
+                        dormant_ratio=self.family_profile.redo_dormant_ratio,
+                    )
             ft_epochs_run += 1
 
-            # Evaluate CAL JEPA drift + CAL loss/CRPS series for Wave 5A Autonomous Governor
-            cal_jepa = self._eval_cal_jepa_loss(bundle, l2_passes=l2_p)
-            drift_rep = self.zero_forget_anchor.check_cal_jepa_drift(cal_jepa)
-            if not drift_rep["within_budget"]:
-                # Atomic zero-forgetting rollback to last <= +1.0% CAL JEPA state!
-                self.model.load_state_dict(safe_state, strict=True)
-                if compute_state_dict_sha256_5b(self.model.state_dict()) != safe_sha:
-                    raise Wave5BIntegrityError("ZERO_FORGETTING_ROLLBACK_SHA_MISMATCH")
-                drift_rollback = True
+            # Real First-Principles gradient SNR = ||mean(g)|| / sqrt(Var(g) + eps)
+            if g_sum_sketch is not None and g_cnt >= 2:
+                mean_sq_norm = float(
+                    ((g_sum_sketch / float(g_cnt)) ** 2).sum().detach().cpu().item()
+                )
+                var_g = max(0.0, (g_sq_sum / float(g_cnt)) - mean_sq_norm)
+                real_grad_snr = float(math.sqrt(max(mean_sq_norm, 0.0)) / math.sqrt(var_g + 1e-12))
+            elif g_sum_sketch is not None and g_cnt == 1:
+                nrm1 = float(torch.linalg.vector_norm(g_sum_sketch).detach().cpu().item())
+                real_grad_snr = 1.0 if nrm1 > 1e-12 else 0.0
+            else:
+                real_grad_snr = 0.0
+
+            # Switch to Schedule-Free Polyak average for CAL drift + governor evaluation!
+            if p2_sf_active:
+                sf_ev2 = getattr(opt_ft, "eval_params_", None)
+                if callable(sf_ev2):
+                    sf_ev2()
+                self._sf_eval_swaps_total += 1
+
+            dec: Any = None
+            try:
+                cal_jepa = self._eval_cal_jepa_loss(bundle, l2_passes=l2_p)
+                drift_rep = self.zero_forget_anchor.check_cal_jepa_drift(cal_jepa)
+                if not drift_rep["within_budget"]:
+                    # Atomic zero-forgetting rollback to last <= +1.0% CAL JEPA state!
+                    if p2_sf_active:
+                        sf_tr2 = getattr(opt_ft, "train_params_", None)
+                        if callable(sf_tr2):
+                            sf_tr2()
+                    self.model.load_state_dict(safe_state, strict=True)
+                    if compute_state_dict_sha256_5b(self.model.state_dict()) != safe_sha:
+                        raise Wave5BIntegrityError("ZERO_FORGETTING_ROLLBACK_SHA_MISMATCH")
+                    self._sync_sf_primal_keys_after_load_(self.model, opt_ft)
+                    drift_rollback = True
+                    stop_action = "ROLLBACK_JEPA_DRIFT"
+                    self._emit_telemetry(
+                        step=step_idx,
+                        epoch=ep + 1,
+                        cal_loss=cal_jepa,
+                        cal_crps=cal_jepa,
+                        cal_r2=0.0,
+                        grad_snr=real_grad_snr,
+                        srank=last_srank,
+                        dormant_pct=last_dorm_pct,
+                        stop_state="ROLLBACK_JEPA_DRIFT",
+                        epoch_day=int(bundle.origin_days_cal[-1]),
+                        event="phase2_drift_rollback",
+                        extra=drift_rep,
+                    )
+                    break
+
+                # Safe epoch -> update CPU-offloaded atomic rollback checkpoint (Polyak if SF ON!)
+                sd_ep = self.model.state_dict()
+                safe_state = {k: v.detach().cpu().clone() for k, v in sd_ep.items()}
+                safe_sha = compute_state_dict_sha256_5b(safe_state)
+
+                # Build per-session CAL loss & CRPS arrays (skipping empty valid_cal sessions!)
+                mu_cal, sig_cal, _ = self._predict_panel_flat(
+                    bundle.x_cal, bundle.sigma_cal, bundle.valid_cal, l2_passes=l2_p
+                )
+                y_cal_np = bundle.y_cal.detach().cpu().numpy().astype(np.float64)
+                v_cal_np = bundle.valid_cal.detach().cpu().numpy().astype(bool)
+                n_c = int(bundle.origin_days_cal.size)
+                valid_cal_idx: list[int] = []
+                cal_mse_list: list[float] = []
+                cal_crps_list: list[float] = []
+                for ci in range(n_c):
+                    vm_c = v_cal_np[ci]
+                    if not bool(np.any(vm_c)):
+                        continue
+                    yt_c = y_cal_np[ci, vm_c]
+                    mp_c = mu_cal[ci, vm_c]
+                    sp_c = np.maximum(sig_cal[ci, vm_c], 1e-4)
+                    valid_cal_idx.append(ci)
+                    cal_mse_list.append(float(np.mean((yt_c - mp_c) ** 2)))
+                    cal_crps_list.append(
+                        float(np.mean(compute_crps_gaussian_fp64_5b(yt_c, mp_c, sp_c))),
+                    )
+                if not valid_cal_idx:
+                    raise Wave5BContractError(
+                        "NO_VALID_CAL_SESSIONS: all valid_cal sessions are empty"
+                    )
+                cal_mse_s = np.asarray(cal_mse_list, dtype=np.float64)
+                cal_crps_s = np.asarray(cal_crps_list, dtype=np.float64)
+                cal_od_v = bundle.origin_days_cal[valid_cal_idx]
+                cal_md_v = bundle.mat_days_cal[valid_cal_idx]
+                yc_all = y_cal_np[v_cal_np]
+                mc_all = mu_cal[v_cal_np]
+                ss_res_c = float(np.sum((yc_all - mc_all) ** 2))
+                ss_tot_c = max(float(np.sum(yc_all**2)), 1e-12)
+                cal_r2_val = float(1.0 - ss_res_c / ss_tot_c)
+
+                dec = self.convergence_governor.observe_cal_checkpoint(
+                    epoch=ep + 1,
+                    model=self.model,
+                    cal_loss_series=cal_mse_s,
+                    cal_crps_series=cal_crps_s,
+                    cal_origin_days=cal_od_v,
+                    cal_mat_days=cal_md_v,
+                    grad_snr=real_grad_snr,
+                    srank=last_srank,
+                    dormant_pct=last_dorm_pct,
+                )
+                self._stop_decisions.append(asdict(dec))
                 self._emit_telemetry(
                     step=step_idx,
                     epoch=ep + 1,
-                    cal_loss=cal_jepa,
-                    cal_crps=cal_jepa,
-                    cal_r2=0.0,
-                    grad_snr=0.0,
+                    cal_loss=float(np.mean(cal_mse_s)),
+                    cal_crps=float(np.mean(cal_crps_s)),
+                    cal_r2=cal_r2_val,
+                    grad_snr=real_grad_snr,
                     srank=last_srank,
-                    stop_state="ROLLBACK_JEPA_DRIFT",
-                    epoch_day=int(bundle.origin_days_cal[-1]),
-                    event="phase2_drift_rollback",
-                    extra=drift_rep,
+                    dormant_pct=last_dorm_pct,
+                    stop_state=str(dec.action),
+                    epoch_day=int(cal_od_v[-1]),
+                    event="phase2_sft",
                 )
-                break
+            finally:
+                if p2_sf_active:
+                    sf_tr3 = getattr(opt_ft, "train_params_", None)
+                    if callable(sf_tr3):
+                        sf_tr3()
 
-            # Safe epoch -> update CPU-offloaded atomic rollback checkpoint
-            sd_ep = self.model.state_dict()
-            safe_state = {k: v.detach().cpu().clone() for k, v in sd_ep.items()}
-            safe_sha = compute_state_dict_sha256_5b(safe_state)
-
-            # Build per-session CAL loss & CRPS arrays for Wave 5A Autonomous Convergence Governor
-            mu_cal, sig_cal, _ = self._predict_panel_flat(
-                bundle.x_cal, bundle.sigma_cal, bundle.valid_cal, l2_passes=l2_p
-            )
-            y_cal_np = bundle.y_cal.detach().cpu().numpy().astype(np.float64)
-            v_cal_np = bundle.valid_cal.detach().cpu().numpy().astype(bool)
-            n_c = int(bundle.origin_days_cal.size)
-            cal_mse_s = np.empty(n_c, dtype=np.float64)
-            cal_crps_s = np.empty(n_c, dtype=np.float64)
-            for ci in range(n_c):
-                vm_c = v_cal_np[ci]
-                yt_c = y_cal_np[ci, vm_c]
-                mp_c = mu_cal[ci, vm_c]
-                sp_c = np.maximum(sig_cal[ci, vm_c], 1e-4)
-                cal_mse_s[ci] = float(np.mean((yt_c - mp_c) ** 2))
-                cal_crps_s[ci] = float(
-                    np.mean(compute_crps_gaussian_fp64_5b(yt_c, mp_c, sp_c)),
+            if dec is None:
+                continue
+            # Execute Wave 5A Autonomous Convergence Governor actions in train mode!
+            if dec.action == "WSD_COOLDOWN":
+                for grp in opt_ft.param_groups:
+                    grp["lr"] = max(1e-7, float(grp["lr"]) * 0.5)
+                    if "adam_lr" in grp:
+                        grp["adam_lr"] = max(1e-7, float(grp["adam_lr"]) * 0.5)
+            elif dec.action == "SURGICAL_RESET":
+                redo_rows_reset_ep += self._apply_surgical_redo_reset_5b(
+                    opt_ft,
+                    last_row_scores,
+                    seed=self.config.seed + ep,
                 )
-
-            dec = self.convergence_governor.observe_cal_checkpoint(
-                epoch=ep + 1,
-                model=self.model,
-                cal_loss_series=cal_mse_s,
-                cal_crps_series=cal_crps_s,
-                cal_origin_days=bundle.origin_days_cal,
-                cal_mat_days=bundle.mat_days_cal,
-                grad_snr=0.8,
-                srank=last_srank,
-                dormant_pct=0.0,
-            )
-            self._stop_decisions.append(asdict(dec))
-            self._emit_telemetry(
-                step=step_idx,
-                epoch=ep + 1,
-                cal_loss=float(np.mean(cal_mse_s)),
-                cal_crps=float(np.mean(cal_crps_s)),
-                cal_r2=0.0,
-                grad_snr=0.8,
-                srank=last_srank,
-                stop_state=str(dec.action),
-                epoch_day=int(bundle.origin_days_cal[-1]),
-                event="phase2_sft",
-            )
-            if dec.action == "STOP_AND_ROLLBACK":
-                self.convergence_governor.rollback_to_best_cal_atomic_(
+            if bool(dec.should_stop):
+                best_cal_rollback = self.convergence_governor.rollback_to_best_cal_atomic_(
                     self.model,
+                    optimizer=opt_ft,
                     from_disk_weights_only=self.config.checkpoint_dir is not None,
                 )
+                early_stopped = True
+                stop_action = str(dec.action)
                 break
+
+        # Commit last verified Polyak-averaged safe state if loop ended normally under SF!
+        if p2_sf_active and ft_epochs_run > 0 and not drift_rollback and not early_stopped:
+            self.model.load_state_dict(safe_state, strict=True)
+            self._sync_sf_primal_keys_after_load_(self.model, opt_ft)
 
         final_cal_jepa = self._eval_cal_jepa_loss(bundle, l2_passes=l2_p)
         final_drift = self.zero_forget_anchor.check_cal_jepa_drift(final_cal_jepa)
         return {
             "enabled": True,
+            "protocol_mode": self.config.protocol_mode,
             "lp_epochs": self.config.phase2.lp_warmup_epochs,
             "ft_epochs": ft_epochs_run,
             "lp_trunk_frozen_exact": trunk_sha_before_lp == trunk_sha_after_lp,
             "drift_rollback_triggered": drift_rollback,
+            "early_stopped": early_stopped,
+            "stop_action": stop_action,
+            "best_cal_rollback": best_cal_rollback,
+            "sf_polyak_active": p2_sf_active,
+            "redo_rows_reset": redo_rows_reset_ep,
+            "f4_psgd_kron_steps": self._f4_psgd_kron_steps,
             "drift_report": final_drift,
         }
 
@@ -3793,7 +4647,10 @@ class UnifiedFourPhaseOrchestrator5B:
         bundle: FourPhaseDatasetBundle5B,
     ) -> dict[str, Any]:
         """Phase 3: `Wave 3H` EWC + causal `WiSE-FT` + `Wave 3E` Vol-Std Conformal + `L//2`."""
-        bundle.validate(require_finite_labels=True)
+        bundle.validate(
+            require_finite_labels=True,
+            protocol_mode=self.config.protocol_mode,
+        )
         l2_p = self.config.phase3.l2_passes_canonical
         if not self.config.enabled or not self.config.phase3.enabled:
             return {
@@ -3813,10 +4670,14 @@ class UnifiedFourPhaseOrchestrator5B:
                 fisher_map[n] = torch.ones_like(p.detach().cpu())
 
         # Specialize on high-volatility / domain-matched TRAIN sessions with EWC anchor
-        opt_sp = torch.optim.AdamW(
-            self.model.parameters(),
+        # Strict Spectral muP role separation: zero WD on biases/norms/SO(2)/ODE + 1/D readout LR!
+        opt_sp = _build_phase_optimizer(
+            list(self.model.parameters()),
             lr=self.config.phase3.lr_spec,
+            adam_lr=self.config.phase3.lr_spec,
             weight_decay=self.config.phase2.weight_decay,
+            use_normuon=False,
+            d_model=self.model.d_model,
         )
         self.model.train()
         n_s = int(bundle.x_train.shape[0])
@@ -3833,11 +4694,17 @@ class UnifiedFourPhaseOrchestrator5B:
                     l2_passes=l2_p,
                     include_anchor=True,
                 )
+                ewc_mult = (
+                    self.family_profile.phase3_ewc_lambda_mult
+                    if self.config.apply_family_optimal_profile
+                    else 1.0
+                )
                 ewc_pen = self.specializer_3h.compute_ewc_penalty(
                     self.model, generalist_state, fisher_map
-                )
+                ) * float(ewc_mult)
                 loss = out["total"] + ewc_pen.to(dtype=out["total"].dtype)
                 loss.backward()
+                self._apply_f4_psgd_kron_if_enabled()
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
                 opt_sp.step()
 
@@ -3850,6 +4717,8 @@ class UnifiedFourPhaseOrchestrator5B:
         alpha_scores: dict[str, float] = {}
         y_cal_np = bundle.y_cal.detach().cpu().numpy().astype(np.float64)
         v_cal_np = bundle.valid_cal.detach().cpu().numpy().astype(bool)
+        if not bool(np.any(v_cal_np)):
+            raise Wave5BContractError("NO_VALID_CAL_SESSIONS: Phase 3 CAL has zero valid entries")
 
         for a_val in self.config.phase3.wise_ft_alpha_grid:
             self.specializer_3h.apply_wise_ft_interpolation_atomic_(
@@ -3931,6 +4800,7 @@ class UnifiedFourPhaseOrchestrator5B:
 
         return {
             "enabled": True,
+            "protocol_mode": self.config.protocol_mode,
             "wise_ft_alpha": best_alpha,
             "wise_ft_cal_mse_grid": alpha_scores,
             "conformal_mean_width": conf_mean_w,
@@ -3952,7 +4822,10 @@ class UnifiedFourPhaseOrchestrator5B:
         Freezes and cryptographically seals the Phase-3 model (`FrozenSFTPredictorGuard3E`)
         before RL training so RL updates can NEVER corrupt calibrated predictive moments!
         """
-        bundle.validate(require_finite_labels=True)
+        bundle.validate(
+            require_finite_labels=True,
+            protocol_mode=self.config.protocol_mode,
+        )
         if not self.config.enabled or not self.config.phase4.enabled:
             return {
                 "enabled": False,
@@ -3999,23 +4872,27 @@ class UnifiedFourPhaseOrchestrator5B:
         pred_seal_sha = self.frozen_guard_3e.freeze_and_seal([self.model])
         state_dim = max(8, min(32, self.config.d_model))
 
-        rl_cfg = w4e.Wave4EConfig(
-            family=self.config.family,
-            domain=self.config.domain,
-            state_dim=state_dim,
-            action_dim=action_dim,
-            hidden_dim=32,
-            n_ensemble=self.config.phase4.n_ensemble,
-            n_quantiles=self.config.phase4.n_quantiles,
-            cvar_alpha=self.config.phase4.cvar_alpha,
-            cal_ql_alpha=self.config.phase4.cal_ql_alpha,
-            gross_leverage_cap=self.config.phase4.gross_leverage_cap,
-            max_abs_weight=self.config.phase4.max_abs_weight,
-            max_adv_participation=self.config.phase4.max_adv_participation,
-            seed=self.config.seed,
-            enabled=True,
-            verify_pins=self.config.verify_upstream_pins,
-        )
+        rl_cfg_kw: dict[str, Any] = {
+            "family": self.config.family,
+            "domain": self.config.domain,
+            "state_dim": state_dim,
+            "action_dim": action_dim,
+            "hidden_dim": 32,
+            "n_ensemble": self.config.phase4.n_ensemble,
+            "n_quantiles": self.config.phase4.n_quantiles,
+            "cvar_alpha": self.config.phase4.cvar_alpha,
+            "cal_ql_alpha": self.config.phase4.cal_ql_alpha,
+            "gross_leverage_cap": self.config.phase4.gross_leverage_cap,
+            "max_abs_weight": self.config.phase4.max_abs_weight,
+            "max_adv_participation": self.config.phase4.max_adv_participation,
+            "use_breadth_invariant_critic": self.config.phase4.use_breadth_invariant_critic,
+            "seed": self.config.seed,
+            "enabled": True,
+            "verify_pins": self.config.verify_upstream_pins,
+        }
+        if "protocol_mode" in inspect.signature(w4e.Wave4EConfig).parameters:
+            rl_cfg_kw["protocol_mode"] = self.config.protocol_mode
+        rl_cfg = w4e.Wave4EConfig(**rl_cfg_kw)
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(int(self.config.seed) + 404)
             agent = w4e.StandaloneNeuralActorCritic4E(rl_cfg)
@@ -4053,9 +4930,67 @@ class UnifiedFourPhaseOrchestrator5B:
         idx_nxt = idx_t + 1
         b_sz = len(matured_idx)
 
-        opt_rl = torch.optim.AdamW(
-            agent.parameters(), lr=self.config.phase4.lr_actor, weight_decay=1e-4
-        )
+        # Distinct critic (lr_critic) vs actor (lr_actor) param groups with WD=0 on 1D norms/biases!
+        critic_ids = {id(p) for p in agent.critic_ensemble.parameters()}
+        crit_decay: list[nn.Parameter] = []
+        crit_no_wd: list[nn.Parameter] = []
+        act_decay: list[nn.Parameter] = []
+        act_no_wd: list[nn.Parameter] = []
+        for p_name, p in agent.named_parameters():
+            if not p.requires_grad:
+                continue
+            low_n = p_name.lower()
+            is_no_wd = (
+                p.ndim < 2
+                or "bias" in low_n
+                or "norm" in low_n
+                or ".ln." in low_n
+                or low_n.endswith(".ln")
+                or getattr(p, "_v15_param_role", None) in ("ROLE_NORM_OR_BIAS", "ROLE_SO2_OR_ODE")
+            )
+            if id(p) in critic_ids:
+                (crit_no_wd if is_no_wd else crit_decay).append(p)
+            else:
+                (act_no_wd if is_no_wd else act_decay).append(p)
+        rl_groups: list[dict[str, Any]] = []
+        if crit_decay:
+            rl_groups.append(
+                {
+                    "params": crit_decay,
+                    "lr": self.config.phase4.lr_critic,
+                    "weight_decay": 1e-4,
+                    "role": "critic_decay",
+                }
+            )
+        if crit_no_wd:
+            rl_groups.append(
+                {
+                    "params": crit_no_wd,
+                    "lr": self.config.phase4.lr_critic,
+                    "weight_decay": 0.0,
+                    "role": "critic_no_wd",
+                }
+            )
+        if act_decay:
+            rl_groups.append(
+                {
+                    "params": act_decay,
+                    "lr": self.config.phase4.lr_actor,
+                    "weight_decay": 1e-4,
+                    "role": "actor_decay",
+                }
+            )
+        if act_no_wd:
+            rl_groups.append(
+                {
+                    "params": act_no_wd,
+                    "lr": self.config.phase4.lr_actor,
+                    "weight_decay": 0.0,
+                    "role": "actor_no_wd",
+                }
+            )
+        opt_rl = torch.optim.AdamW(rl_groups, lr=self.config.phase4.lr_actor, weight_decay=1e-4)
+        self._phase4_opt = opt_rl
         agent.train()
         last_rl_loss = 0.0
         for _step_i in range(self.config.phase4.rl_steps):
@@ -4204,6 +5139,7 @@ class UnifiedFourPhaseOrchestrator5B:
         # Live 0-femto OW3+Bucci rollout driven by the ACTUAL TRAINED self._phase4_agent!
         zf_max_resid = 0
         rolled_out_trained = False
+        rollout_initial_price_usd = 0.0
         if self.config.phase4.verify_zero_femto_smoke and n_dev_s >= 3:
             w4c = _load_upstream("wave4c_microstructure_and_cvar_rl")
             dom_code = int(DOMAIN_FM8_CODES[self.config.domain][0])
@@ -4211,7 +5147,11 @@ class UnifiedFourPhaseOrchestrator5B:
             px = np.full((n_dev_s, action_dim), 100.0, dtype=np.float64)
             for ti in range(1, n_dev_s):
                 px[ti] = px[ti - 1] * np.exp(r_clip[ti - 1])
-            px_i64 = np.maximum(np.round(px * 1.0e6).astype(np.int64), 1000)
+            px_i64 = np.maximum(
+                np.round(px * float(w4c.PRICE_TICK_SCALE)).astype(np.int64),
+                1_000_000,
+            )
+            rollout_initial_price_usd = float(px_i64[0, 0]) / float(w4c.PRICE_TICK_SCALE)
             adv_micro = np.full((n_dev_s, action_dim), 500_000_000_000, dtype=np.int64)
             init_nav_usd = 1_000_000.0
             init_nav_f = round(init_nav_usd * w4c.FEMTO_SCALE)
@@ -4357,8 +5297,12 @@ class UnifiedFourPhaseOrchestrator5B:
 
         return {
             "enabled": True,
+            "protocol_mode": self.config.protocol_mode,
             "family": self.config.family,
             "domain": self.config.domain,
+            "use_breadth_invariant_critic": self.config.phase4.use_breadth_invariant_critic,
+            "lr_actor": float(self.config.phase4.lr_actor),
+            "lr_critic": float(self.config.phase4.lr_critic),
             "action_dim": action_dim,
             "n_matured_cal_transitions": b_sz,
             "rl_steps": self.config.phase4.rl_steps,
@@ -4370,6 +5314,7 @@ class UnifiedFourPhaseOrchestrator5B:
             "white_noise_turnover": wn_turnover,
             "zero_femto_max_residual": zf_max_resid,
             "rolled_out_trained_actor": rolled_out_trained,
+            "rollout_initial_price_usd": rollout_initial_price_usd,
             "frozen_predictor_seal_sha256": pred_seal_sha,
             "frozen_predictor_verified": bool(ver.get("unmodified", True)),
         }
@@ -4384,7 +5329,10 @@ class UnifiedFourPhaseOrchestrator5B:
     ) -> FourPhaseTrainingResult5B:
         """Execute all 4 strictly separated phases + honest per-stage OOS evaluation."""
         t0 = time.perf_counter()
-        bundle.validate(require_finite_labels=True)
+        bundle.validate(
+            require_finite_labels=True,
+            protocol_mode=self.config.protocol_mode,
+        )
         validate_model_family_419_5b(self.model, self.config.family)
 
         l2_canon = self.config.phase3.l2_passes_canonical
@@ -4558,6 +5506,8 @@ class UnifiedFourPhaseOrchestrator5B:
             autonomous_stop_decisions=list(self._stop_decisions),
             telemetry_events_written=self._telemetry_count,
             elapsed_sec=round(time.perf_counter() - t0, 3),
+            protocol_mode=self.config.protocol_mode,
+            family_optimal_profile=asdict(self.family_profile),
         )
 
 

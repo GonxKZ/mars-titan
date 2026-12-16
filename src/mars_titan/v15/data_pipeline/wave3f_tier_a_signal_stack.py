@@ -65,7 +65,8 @@ H_O2O_OPEN_CUTOFF_OFFSET_NS: int = 13 * 3600 * 1_000_000_000
 
 INT64_MIN: int = -(1 << 63)
 INT64_MAX: int = (1 << 63) - 1
-DEFAULT_MAX_PREFLIGHT_ELEMENTS: int = 32_000_000
+DEFAULT_MAX_PREFLIGHT_ELEMENTS: int = 536_870_912
+_PREFLIGHT_CHUNK_ELEMENTS: int = 8_388_608
 _MAX_CONTAINER_DEPTH: int = 8
 _EWM_DEN_FLOOR: float = 1e-100
 _GAP_RESET_DEFAULT_DAYS: int = 30
@@ -82,6 +83,13 @@ _FORBIDDEN_DTYPE_TOKENS: tuple[str, ...] = (
 )
 _STRICT_ASCII_SOURCE_RE = re.compile(r"^[A-Za-z0-9_.:/-]+$")
 _TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_FORBIDDEN_SEALED_YEAR_RE = re.compile(
+    r"(?<![a-z0-9])(200[6-9]|202[1-9])(?:(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])?)?(?![0-9])"
+)
+_COMPACT_SEALED_YYYYMMDD_RE = re.compile(
+    r"(?<!\d)(?:200[6-9]|202[1-9])(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?!\d)"
+)
+_FIVE_DIGIT_EPOCH_RE = re.compile(r"(?<![0-9])([1-9][0-9]{4})(?![0-9])")
 
 CHANNEL_A_BASE_15_NAMES: tuple[str, ...] = tuple(f"sym_cha_base_{i:02d}" for i in range(15))
 
@@ -190,10 +198,28 @@ _BANNED_SOURCE_SUBSTRINGS: tuple[tuple[str, str], ...] = (
     ("us_revised_proxy_macro_non_pit", "TIER_C_NON_PIT_MACRO_BANNED"),
     ("em_cn_buybacks_outcome", "TIER_C_BUYBACK_OUTCOME_LEAK_BANNED"),
     ("delisting_post_exit_sec_followups", "TIER_C_POST_EXIT_LABEL_ONLY_BANNED"),
+    # Unsealed / proprietary / non-PIT external feeds
+    ("optionmetrics", "TIER_C_OPTIONMETRICS_NON_PIT_BANNED"),
+    ("polygon", "TIER_C_POLYGON_UNVERIFIED_SOURCE_BANNED"),
+    ("bloomberg", "TIER_C_BLOOMBERG_PROPRIETARY_BANNED"),
+    ("taq", "TIER_C_TAQ_UNSEALED_BANNED"),
 )
 
 _BANNED_EXACT_TOKENS: frozenset[str] = frozenset(
-    {"amex", "eval", "finra", "gics", "modeb", "omni", "sic"}
+    {
+        "amex",
+        "bloomberg",
+        "eval",
+        "finra",
+        "gics",
+        "modeb",
+        "omni",
+        "optionmetrics",
+        "polygon",
+        "reserve",
+        "sic",
+        "taq",
+    }
 )
 
 __all__ = [
@@ -453,6 +479,39 @@ def _as_strict_fp64(
     return arr.astype(np.float64, copy=False)
 
 
+def _chunked_uint64_exceeds_int64_max(arr: np.ndarray) -> bool:
+    """Bounded-RAM `8M`-element chunked uint64 range check (`<= INT64_MAX`)."""
+    flat = arr.ravel()
+    n = int(flat.size)
+    for start in range(0, n, _PREFLIGHT_CHUNK_ELEMENTS):
+        chunk = flat[start : start + _PREFLIGHT_CHUNK_ELEMENTS]
+        if chunk.size > 0 and int(np.max(chunk)) > INT64_MAX:
+            return True
+    return False
+
+
+def _chunked_has_non_binary_uint8(arr: np.ndarray) -> bool:
+    """Bounded-RAM `8M`-element chunked check that uint8 mask lies strictly in `{0, 1}`."""
+    flat = arr.ravel()
+    n = int(flat.size)
+    for start in range(0, n, _PREFLIGHT_CHUNK_ELEMENTS):
+        chunk = flat[start : start + _PREFLIGHT_CHUNK_ELEMENTS]
+        if chunk.size > 0 and bool(np.any(chunk > 1)):
+            return True
+    return False
+
+
+def _chunked_any_nonfinite(arr: np.ndarray) -> bool:
+    """Bounded-RAM `8M`-element chunked non-finite detector for full Mode-A panels."""
+    flat = arr.ravel()
+    n = int(flat.size)
+    for start in range(0, n, _PREFLIGHT_CHUNK_ELEMENTS):
+        chunk = flat[start : start + _PREFLIGHT_CHUNK_ELEMENTS]
+        if chunk.size > 0 and not bool(np.all(np.isfinite(chunk))):
+            return True
+    return False
+
+
 def _as_strict_int64(
     raw: Any,
     name: str,
@@ -464,7 +523,7 @@ def _as_strict_int64(
     arr = clean if type(clean) is np.ndarray else np.asarray(clean, dtype=np.int64)
     if arr.dtype.kind not in ("i", "u"):
         raise Wave3FSignalContractError(f"INTEGER_ARRAY_REQUIRED[{name}]: got {arr.dtype}")
-    if arr.dtype == np.dtype(np.uint64) and arr.size > 0 and int(np.max(arr)) > INT64_MAX:
+    if arr.dtype == np.dtype(np.uint64) and _chunked_uint64_exceeds_int64_max(arr):
         raise Wave3FSignalSealError(f"INT64_OVERFLOW[{name}]: uint64 value exceeds INT64_MAX")
     if expected_ndim is not None and arr.ndim != expected_ndim:
         raise Wave3FSignalContractError(
@@ -487,7 +546,7 @@ def _as_strict_bool(
     clean = _normalize_closed_input_tree(raw, name, mode="bool")
     arr = clean if type(clean) is np.ndarray else np.asarray(clean)
     if arr.dtype == np.dtype(np.uint8):
-        if arr.size > 0 and bool(np.any((arr != 0) & (arr != 1))):
+        if _chunked_has_non_binary_uint8(arr):
             raise Wave3FSignalContractError(
                 f"NON_BINARY_UINT8_MASK[{name}]: values outside {{0, 1}}"
             )
@@ -532,6 +591,8 @@ def _canonicalize_ascii_source(raw: Any, label: str) -> str:
             raise Wave3FSignalSealError(
                 f"FORBIDDEN_UNICODE_CONTROL_OR_COMBINING[{label}]: U+{ord(ch):04X}"
             )
+    if "~" in cur:
+        raise Wave3FSignalSealError(f"HOME_TILDE_PATH_BANNED[{label}]: {cur!r}")
     if not _STRICT_ASCII_SOURCE_RE.fullmatch(cur):
         raise Wave3FSignalSealError(f"NON_ASCII_OR_UNSAFE_SOURCE_NAME[{label}]: {cur!r}")
     if ".." in cur:
@@ -567,6 +628,21 @@ def validate_wave3f_source_names(source_names: Sequence[str] | tuple[str, ...]) 
                 raise Wave3FSignalSealError(
                     f"BANNED_EXACT_SOURCE_TOKEN[{tok.upper()}]: banned source {canon!r}"
                 )
+        if _COMPACT_SEALED_YYYYMMDD_RE.search(low):
+            raise Wave3FSignalSealError(f"BANNED_COMPACT_SEALED_DATE: banned source {canon!r}")
+        yr_m = _FORBIDDEN_SEALED_YEAR_RE.search(low)
+        if yr_m is not None:
+            raise Wave3FSignalSealError(
+                f"BANNED_SEALED_YEAR_SOURCE[{yr_m.group(1)}]: banned source {canon!r}"
+            )
+        for ep_m in _FIVE_DIGIT_EPOCH_RE.finditer(low):
+            ep_val = int(ep_m.group(1))
+            if (RESERVE_START_EPOCH_DAY <= ep_val <= RESERVE_END_EPOCH_DAY) or (
+                ep_val > DEV_END_EPOCH_DAY
+            ):
+                raise Wave3FSignalSealError(
+                    f"BANNED_SEALED_EPOCH_SOURCE[{ep_val}]: banned source {canon!r}"
+                )
         cleaned.append(canon)
     return tuple(cleaned)
 
@@ -576,10 +652,12 @@ def validate_mode_a_epochs(
     *,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
     forbid_reserve: bool = True,
+    forbid_reserve_bridging: bool = True,
 ) -> np.ndarray:
     """Validate strictly increasing Mode-A days (`[-16071..18627]`, `0` Reserve/EVAL/Mode B)."""
     max_d = _require_strict_int(max_allowed_day, "max_allowed_day")
     forbid_res = _require_strict_bool(forbid_reserve, "forbid_reserve")
+    forbid_bridge = _require_strict_bool(forbid_reserve_bridging, "forbid_reserve_bridging")
     if not forbid_res:
         raise Wave3FSignalSealError("RESERVE_SEAL_CANNOT_BE_DISABLED: forbid_reserve must be True")
     if max_d < MIN_MODE_A_EPOCH_DAY:
@@ -616,6 +694,15 @@ def validate_mode_a_epochs(
         raise Wave3FSignalSealError(f"MODE_A_CAP_BREACH: max day {max_obs} > {max_d}")
     if bool(np.any((ep >= RESERVE_START_EPOCH_DAY) & (ep <= RESERVE_END_EPOCH_DAY))):
         raise Wave3FSignalSealError("RESERVE_2006_2009_SEAL_BREACH: forbidden Reserve epoch")
+    if (
+        forbid_bridge
+        and bool(np.any(ep < RESERVE_START_EPOCH_DAY))
+        and bool(np.any(ep > RESERVE_END_EPOCH_DAY))
+    ):
+        raise Wave3FSignalSealError(
+            "RESERVE_BRIDGING_SEAL_BREACH: epochs bridge across sealed Reserve "
+            "[13149..14609] without explicit gap-reset handling"
+        )
     return ep
 
 
@@ -948,13 +1035,20 @@ def _sanitize_and_standardize_1m_overlays(
     min_train_obs: int,
     avail_ts_ns_by_key: Mapping[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
-    """Validate PIT + Astra B10 support and apply TRAIN-only robust median/MAD scaling."""
+    """Validate PIT + Astra B10 support and apply causal expanding-Welford TRAIN scaling.
+
+    Inside `session_epochs <= train_cutoff_day`, each session `t` uses strictly causal FP64
+    expanding Welford statistics accumulated over `0..t` (resetting cleanly across any
+    pre-Reserve -> post-Reserve jump), guaranteeing `0-ULP` prefix causality inside `TRAIN`!
+    After `train_cutoff_day`, end-of-`TRAIN` `(mean, scale)` remain frozen (`0` DEV leak).
+    """
     if not isinstance(market_1m_overlays, Mapping):
         raise Wave3FSignalContractError(
             f"market_1m_overlays must be a Mapping, got {type(market_1m_overlays).__name__}"
         )
     n_t = int(session_epochs.size)
-    tr_mask = session_epochs <= int(train_cutoff_day)
+    tc_i = int(train_cutoff_day)
+    tr_mask = session_epochs <= tc_i
     n_tr_days = int(tr_mask.sum())
     if n_tr_days < min_train_obs:
         raise Wave3FSignalSealError(
@@ -973,6 +1067,7 @@ def _sanitize_and_standardize_1m_overlays(
     b10_counts: dict[str, int] = {}
     train_stats: dict[str, dict[str, float]] = {}
     pit_keys_verified = 0
+    ep_list = session_epochs.tolist()
 
     for col_i, key in enumerate(WAVE3F_MKT_1M_7_NAMES):
         if key not in market_1m_overlays:
@@ -1009,15 +1104,59 @@ def _sanitize_and_standardize_1m_overlays(
                 f"{train_cutoff_day} (required >= {min_train_obs})"
             )
         b10_counts[key] = n_tr_fin
-        tr_vals = vec[tr_fin]
-        med = float(np.median(tr_vals))
-        mad = float(np.median(np.abs(tr_vals - med))) * 1.4826
-        scale = mad if mad > 1e-9 else (float(np.std(tr_vals)) + 1e-9)
-        if not (math.isfinite(med) and math.isfinite(scale) and scale > 0.0):
+
+        # Strictly causal FP64 expanding Welford inside TRAIN; frozen end-of-TRAIN on CAL/DEV!
+        count = 0
+        mean = 0.0
+        m2 = 0.0
+        tr_count = 0
+        tr_mean = 0.0
+        tr_m2 = 0.0
+        for t in range(n_t):
+            day_t = int(ep_list[t])
+            val = float(vec[t])
+            if day_t <= tc_i:
+                if (
+                    t > 0
+                    and int(ep_list[t - 1]) < RESERVE_START_EPOCH_DAY
+                    and day_t > RESERVE_END_EPOCH_DAY
+                ):
+                    count = 0
+                    mean = 0.0
+                    m2 = 0.0
+                if math.isfinite(val):
+                    count += 1
+                    delta = val - mean
+                    mean += delta / float(count)
+                    delta2 = val - mean
+                    m2 += delta * delta2
+                    if count >= 2:
+                        sd_t = math.sqrt(max(m2 / float(count - 1), 0.0)) + 1e-9
+                        z_t = (val - mean) / sd_t
+                        out_7[t, col_i] = min(4.0, max(-4.0, z_t))
+                    else:
+                        out_7[t, col_i] = 0.0
+                else:
+                    out_7[t, col_i] = 0.0
+                tr_count = count
+                tr_mean = mean
+                tr_m2 = m2
+            else:
+                if math.isfinite(val) and tr_count >= 2:
+                    sd_tr = math.sqrt(max(tr_m2 / float(tr_count - 1), 0.0)) + 1e-9
+                    z_t = (val - tr_mean) / sd_tr
+                    out_7[t, col_i] = min(4.0, max(-4.0, z_t))
+                else:
+                    out_7[t, col_i] = 0.0
+
+        sd_final = math.sqrt(max(tr_m2 / float(tr_count - 1), 0.0)) + 1e-9 if tr_count >= 2 else 1.0
+        if not (math.isfinite(tr_mean) and math.isfinite(sd_final) and sd_final > 0.0):
             raise Wave3FSignalContractError(f"NON_FINITE_TRAIN_STATS[{key}]")
-        z = np.where(np.isfinite(vec), (vec - med) / scale, 0.0)
-        out_7[:, col_i] = np.clip(z, -4.0, 4.0)
-        train_stats[key] = {"median": med, "scale": scale}
+        train_stats[key] = {
+            "mean": tr_mean,
+            "scale": sd_final,
+            "count": float(tr_count),
+        }
 
     out_7_fp32 = np.ascontiguousarray(out_7, dtype=np.float32)
     head_5_fp32 = np.ascontiguousarray(out_7_fp32[:, :5], dtype=np.float32)
@@ -1026,6 +1165,7 @@ def _sanitize_and_standardize_1m_overlays(
         "train_stats": train_stats,
         "train_cutoff_day": int(train_cutoff_day),
         "pit_verified": bool(pit_keys_verified == len(WAVE3F_MKT_1M_7_NAMES)),
+        "standardization_mode": "causal_expanding_welford_train_frozen_dev",
     }
     return head_5_fp32, out_7_fp32, meta
 
@@ -1050,7 +1190,10 @@ def load_tier_a_1m_market_overlays_mode_a(
     import pyarrow.parquet as pq
 
     ep = validate_mode_a_epochs(
-        session_epochs, max_allowed_day=max_allowed_day, forbid_reserve=forbid_reserve
+        session_epochs,
+        max_allowed_day=max_allowed_day,
+        forbid_reserve=forbid_reserve,
+        forbid_reserve_bridging=False,
     )
     tc = _require_strict_int(train_cutoff_day, "train_cutoff_day")
     mt = _require_strict_int(min_train_obs, "min_train_obs")
@@ -1088,8 +1231,55 @@ def load_tier_a_1m_market_overlays_mode_a(
         k: np.zeros(n_t, dtype=np.int64) for k in WAVE3F_MKT_1M_7_NAMES
     }
 
-    # 1. market_session_1m_rescued_fp64.parquet (DNF filter: 0 Reserve rows ever materialized!)
+    # 0. Optional close-window sentinel repair table (US 1996-01-08 -1 sentinel guard)
+    ord_epoch = date(1970, 1, 1).toordinal()
+    min_iso = date.fromordinal(ord_epoch + MIN_MODE_A_EPOCH_DAY).isoformat()
+    res_start_iso = date.fromordinal(ord_epoch + RESERVE_START_EPOCH_DAY).isoformat()
+    res_end_iso = date.fromordinal(ord_epoch + RESERVE_END_EPOCH_DAY).isoformat()
     max_d_int = int(max_allowed_day)
+    max_iso = date.fromordinal(ord_epoch + max_d_int).isoformat()
+    if max_d_int < RESERVE_START_EPOCH_DAY:
+        filters_date_us: list[list[tuple[str, str, Any]]] = [
+            [
+                ("market", "==", "US"),
+                ("session_date", ">=", min_iso),
+                ("session_date", "<=", max_iso),
+            ]
+        ]
+    else:
+        filters_date_us = [
+            [
+                ("market", "==", "US"),
+                ("session_date", ">=", min_iso),
+                ("session_date", "<", res_start_iso),
+            ],
+            [
+                ("market", "==", "US"),
+                ("session_date", ">", res_end_iso),
+                ("session_date", "<=", max_iso),
+            ],
+        ]
+    unsafe_cw_days: set[int] = set()
+    rel_cw_guard = "wave2_overlays/repairs/intraday_1m_close_window_guard_modeA.parquet"
+    p_cw_guard = root / rel_cw_guard
+    if p_cw_guard.is_file():
+        validate_wave3f_source_names((rel_cw_guard,))
+        tcw = pq.read_table(
+            p_cw_guard,
+            columns=["market", "session_date", "close_window_safe_flag"],
+            filters=filters_date_us,
+        )
+        cw_dates = tcw["session_date"].to_pylist()
+        cw_safes = np.asarray(
+            tcw["close_window_safe_flag"].to_numpy(zero_copy_only=False), dtype=np.bool_
+        )
+        for ds_cw, is_safe in zip(cw_dates, cw_safes.tolist(), strict=True):
+            if not is_safe:
+                day_cw = date.fromisoformat(str(ds_cw)[:10]).toordinal() - ord_epoch
+                if not (RESERVE_START_EPOCH_DAY <= day_cw <= RESERVE_END_EPOCH_DAY):
+                    unsafe_cw_days.add(int(day_cw))
+
+    # 1. market_session_1m_rescued_fp64.parquet (DNF filter: 0 Reserve rows ever materialized!)
     if max_d_int < RESERVE_START_EPOCH_DAY:
         filters_1m: list[list[tuple[str, str, Any]]] = [
             [
@@ -1111,29 +1301,43 @@ def load_tier_a_1m_market_overlays_mode_a(
                 ("session_epoch_day", "<=", max_d_int),
             ],
         ]
-    t1m = pq.read_table(
-        p_1m,
-        columns=[
-            "market",
-            "session_epoch_day",
-            "avail_ts_ns",
-            "intraday_1m_avail",
-            "mean_bv_1m",
-            "mean_rs_neg",
-        ],
-        filters=filters_1m,
-    )
+    pf_1m_cols = set(pq.ParquetFile(p_1m).schema_arrow.names)
+    read_1m_cols = [
+        "market",
+        "session_epoch_day",
+        "avail_ts_ns",
+        "intraday_1m_avail",
+        "mean_bv_1m",
+        "mean_rs_neg",
+    ]
+    has_cw_ts = "close_window_avail_ts_ns" in pf_1m_cols
+    has_cw_flag = "close_window_avail_flag" in pf_1m_cols
+    if has_cw_ts:
+        read_1m_cols.append("close_window_avail_ts_ns")
+    if has_cw_flag:
+        read_1m_cols.append("close_window_avail_flag")
+    t1m = pq.read_table(p_1m, columns=read_1m_cols, filters=filters_1m)
     d_1m = t1m["session_epoch_day"].to_numpy().astype(np.int64)
     av_1m = t1m["avail_ts_ns"].to_numpy().astype(np.int64)
     flag_1m = t1m["intraday_1m_avail"].to_numpy().astype(np.int64)
     bv_1m = t1m["mean_bv_1m"].to_numpy().astype(np.float64)
     rsn_1m = t1m["mean_rs_neg"].to_numpy().astype(np.float64)
+    cw_ts_1m = t1m["close_window_avail_ts_ns"].to_numpy().astype(np.int64) if has_cw_ts else None
+    cw_flag_1m = t1m["close_window_avail_flag"].to_numpy().astype(np.int64) if has_cw_flag else None
     for idx_r in range(d_1m.size):
         day_r = int(d_1m[idx_r])
         if RESERVE_START_EPOCH_DAY <= day_r <= RESERVE_END_EPOCH_DAY:
             continue
+        if cw_ts_1m is not None and int(cw_ts_1m[idx_r]) <= 0:
+            unsafe_cw_days.add(day_r)
+            continue
+        if cw_flag_1m is not None and int(cw_flag_1m[idx_r]) <= 0:
+            unsafe_cw_days.add(day_r)
+            continue
+        if day_r in unsafe_cw_days:
+            continue
         pos = ep_to_pos.get(day_r)
-        if pos is None or int(flag_1m[idx_r]) <= 0:
+        if pos is None or int(flag_1m[idx_r]) <= 0 or int(av_1m[idx_r]) <= 0:
             continue
         vals_out["mean_bv_1m"][pos] = float(bv_1m[idx_r])
         vals_out["mean_rs_neg"][pos] = float(rsn_1m[idx_r])
@@ -1141,32 +1345,7 @@ def load_tier_a_1m_market_overlays_mode_a(
         av_out["mean_rs_neg"][pos] = int(av_1m[idx_r])
 
     # 2. w2_us_equity_physics_intraday.parquet (DNF filter: 0 Reserve rows ever materialized!)
-    ord_epoch = date(1970, 1, 1).toordinal()
-    min_iso = date.fromordinal(ord_epoch + MIN_MODE_A_EPOCH_DAY).isoformat()
-    res_start_iso = date.fromordinal(ord_epoch + RESERVE_START_EPOCH_DAY).isoformat()
-    res_end_iso = date.fromordinal(ord_epoch + RESERVE_END_EPOCH_DAY).isoformat()
-    max_iso = date.fromordinal(ord_epoch + max_d_int).isoformat()
-    if max_d_int < RESERVE_START_EPOCH_DAY:
-        filters_w2: list[list[tuple[str, str, Any]]] = [
-            [
-                ("market", "==", "US"),
-                ("session_date", ">=", min_iso),
-                ("session_date", "<=", max_iso),
-            ]
-        ]
-    else:
-        filters_w2 = [
-            [
-                ("market", "==", "US"),
-                ("session_date", ">=", min_iso),
-                ("session_date", "<", res_start_iso),
-            ],
-            [
-                ("market", "==", "US"),
-                ("session_date", ">", res_end_iso),
-                ("session_date", "<=", max_iso),
-            ],
-        ]
+    filters_w2 = filters_date_us
     w2_cols = [
         "w2_us_1m_jv_share",
         "w2_us_1m_ofi",
@@ -1192,7 +1371,14 @@ def load_tier_a_1m_market_overlays_mode_a(
         if pos is None:
             continue
         av_val = int(av_w2[idx_r])
+        if av_val <= 0:
+            continue
+        is_unsafe_cw = day_r in unsafe_cw_days
         for c in w2_cols:
+            # Mask ALL 1m-derived columns on unsafe close-window sessions (e.g. US 1996-01-08 9503)
+            # while preserving daily-bar `w2_us_mkt_dd_252`!
+            if is_unsafe_cw and c.startswith("w2_us_1m_"):
+                continue
             vals_out[c][pos] = float(arrs_w2[c][idx_r])
             av_out[c][pos] = av_val
 
@@ -1339,87 +1525,113 @@ def _compute_wave3f_micro5_and_inter2(
                 seg_start = t
                 has_basis = False
             seg_age = t - seg_start
-            if (
-                seg_age >= pw
-                and n_anc >= max(10, pk + 2)
-                and (not has_basis or ((seg_age - pw) % pstride == 0))
-            ):
-                # Strictly lagged anchor window [t - pw : t] (ZERO Tail contamination & ZERO leak!)
-                w_anc = zc_p[t - pw : t][:, anchor_idx]
-                w_anc = w_anc - np.mean(w_anc, axis=1, keepdims=True)
-                gram = w_anc @ w_anc.T  # (pw, pw)
-                evals, evecs = np.linalg.eigh(gram)
-                k_eff = min(pk, pw - 1, n_anc - 1)
-                idx_top = np.argsort(evals)[::-1][:k_eff]
-                ev_top = evals[idx_top]
-                # Guard degenerate all-zero / rank-deficient windows
-                if float(ev_top[0]) > 1e-12:
-                    ev_pos = np.maximum(ev_top, 1e-12)
-                    v_mat = (w_anc.T @ evecs[:, idx_top]) / np.sqrt(ev_pos)[None, :]
-                    q_mat, _ = np.linalg.qr(v_mat, mode="reduced")
-                    # Canonical eigenvector sign lock (largest-abs entry positive)
-                    for kk in range(q_mat.shape[1]):
-                        col_k = q_mat[:, kk]
-                        pivot = int(np.argmax(np.abs(col_k)))
-                        if col_k[pivot] < 0.0:
-                            q_mat[:, kk] = -col_k
-                    u_anc = q_mat
-                    has_basis = True
-                    # Infer Tail loadings strictly from lagged Core factor series (0 Core feedback!)
-                    if use_core_split and tail_l_idx.size > 0:
-                        f_lag = w_anc @ u_anc  # (pw, k_eff)
-                        f_norm2 = np.sum(f_lag * f_lag, axis=0) + 1e-6  # (k_eff,)
-                        w_tail = zc_p[t - pw : t][:, tail_l_idx]
-                        # Demean Tail against anchor mean only (0-ULP Core isolation!)
-                        w_tail = w_tail - np.mean(zc_p[t - pw : t][:, anchor_idx], axis=1)[:, None]
-                        u_tail = (w_tail.T @ f_lag) / f_norm2[None, :]
-                        # Bound Tail loading norm to prevent leverage blow-up on thin stocks
-                        tn2 = np.sum(u_tail * u_tail, axis=1, keepdims=True)
-                        u_tail = np.where(
-                            tn2 > 0.75, u_tail * np.sqrt(0.75 / np.maximum(tn2, 1e-12)), u_tail
-                        )
+            if seg_age >= pw and (not has_basis or ((seg_age - pw) % pstride == 0)):
+                # Strictly lagged anchor window [t - pw : t] stripped to active-only columns:
+                # 0-ULP invariant to inactive future-IPO columns AND 0-ULP Core/Tail isolated!
+                m_anc_win = m_c_p[t - pw : t][:, anchor_idx]
+                active_anc_local = np.flatnonzero(np.any(m_anc_win, axis=0))
+                n_anc_act = int(active_anc_local.size)
+                if n_anc_act >= max(10, pk + 2):
+                    m_act_win = m_anc_win[:, active_anc_local]
+                    z_act_raw = zc_p[t - pw : t][:, anchor_idx[active_anc_local]]
+                    cnt_row = np.sum(m_act_win, axis=1, keepdims=True)
+                    sum_row = np.sum(np.where(m_act_win, z_act_raw, 0.0), axis=1, keepdims=True)
+                    mean_anc = np.where(cnt_row > 0, sum_row / np.maximum(cnt_row, 1), 0.0)
+                    w_act = np.where(m_act_win, z_act_raw - mean_anc, 0.0)
+                    gram = w_act @ w_act.T  # (pw, pw)
+                    evals, evecs = np.linalg.eigh(gram)
+                    k_eff = min(pk, pw - 1, n_anc_act - 1)
+                    idx_top = np.argsort(evals)[::-1][:k_eff]
+                    ev_top = evals[idx_top]
+                    # Guard degenerate all-zero / rank-deficient windows
+                    if float(ev_top[0]) > 1e-12:
+                        ev_pos = np.maximum(ev_top, 1e-12)
+                        v_act = (w_act.T @ evecs[:, idx_top]) / np.sqrt(ev_pos)[None, :]
+                        q_act, _ = np.linalg.qr(v_act, mode="reduced")
+                        # Canonical eigenvector sign lock (largest-abs entry positive)
+                        for kk in range(q_act.shape[1]):
+                            col_k = q_act[:, kk]
+                            pivot = int(np.argmax(np.abs(col_k)))
+                            if col_k[pivot] < 0.0:
+                                q_act[:, kk] = -col_k
+                        u_anc = np.zeros((n_anc, q_act.shape[1]), dtype=np.float64)
+                        u_anc[active_anc_local, :] = q_act
+                        has_basis = True
+                        # Infer Tail loadings strictly from lagged Core factors (0 Core feedback!)
+                        if use_core_split and tail_l_idx.size > 0:
+                            f_lag = w_act @ q_act  # (pw, k_eff)
+                            f_norm2 = np.sum(f_lag * f_lag, axis=0) + 1e-6  # (k_eff,)
+                            m_tail_win = m_c_p[t - pw : t][:, tail_l_idx]
+                            w_tail_raw = zc_p[t - pw : t][:, tail_l_idx]
+                            # Active-only masked demeaning against anchor mean (0-ULP Core/IPO!)
+                            w_tail = np.where(m_tail_win, w_tail_raw - mean_anc, 0.0)
+                            u_tail = (w_tail.T @ f_lag) / f_norm2[None, :]
+                            # Bound Tail loading norm to prevent leverage blow-up on thin stocks
+                            tn2 = np.sum(u_tail * u_tail, axis=1, keepdims=True)
+                            u_tail = np.where(
+                                tn2 > 0.75,
+                                u_tail * np.sqrt(0.75 / np.maximum(tn2, 1e-12)),
+                                u_tail,
+                            )
 
             mc_anc = m_c_p[t, anchor_idx]
             moc_anc = m_oc_p[t, anchor_idx]
-            if int(mc_anc.sum()) >= min_anc_obs:
-                mkt_c = float(np.mean(zc_p[t, anchor_idx[mc_anc]]))
-                zc_anc = np.where(mc_anc, zc_p[t, anchor_idx] - mkt_c, 0.0)
+            act_c_pos = np.flatnonzero(mc_anc)
+            if int(act_c_pos.size) >= min_anc_obs:
+                mkt_c = float(np.mean(zc_p[t, anchor_idx[act_c_pos]]))
+                zc_act = zc_p[t, anchor_idx[act_c_pos]] - mkt_c
                 if has_basis:
-                    fk_c = u_anc.T @ zc_anc
-                    u2_a = np.sum(u_anc * u_anc, axis=1)
-                    denom_a = np.maximum(1.0 - u2_a, 0.25)
-                    sec_a = (u_anc @ fk_c - u2_a * zc_anc) / denom_a
-                    e_a = zc_anc - sec_a
+                    # Slice strictly to active anchor columns so BLAS dgemv is 0-ULP IPO-invariant!
+                    u_act = u_anc[act_c_pos, :]
+                    fk_c = u_act.T @ zc_act
+                    u2_act = np.sum(u_act * u_act, axis=1)
+                    denom_act = np.maximum(1.0 - u2_act, 0.25)
+                    sec_act = (u_act @ fk_c - u2_act * zc_act) / denom_act
+                    e_act = zc_act - sec_act
                 else:
                     fk_c = None
-                    e_a = zc_anc
-                e_c2c[t, p_idx[anchor_idx]] = np.where(mc_anc, e_a, np.nan)
+                    e_act = zc_act
+                e_c2c[t, p_idx[anchor_idx[act_c_pos]]] = e_act
 
                 if use_core_split and tail_l_idx.size > 0:
                     mc_tail = m_c_p[t, tail_l_idx]
-                    zc_tail = np.where(mc_tail, zc_p[t, tail_l_idx] - mkt_c, 0.0)
-                    sec_t = (u_tail @ fk_c) if (has_basis and fk_c is not None) else 0.0
-                    e_c2c[t, p_idx[tail_l_idx]] = np.where(mc_tail, zc_tail - sec_t, np.nan)
+                    act_t_pos = np.flatnonzero(mc_tail)
+                    if act_t_pos.size > 0:
+                        zc_tail_act = zc_p[t, tail_l_idx[act_t_pos]] - mkt_c
+                        sec_t_act = (
+                            (u_tail[act_t_pos, :] @ fk_c)
+                            if (has_basis and fk_c is not None)
+                            else 0.0
+                        )
+                        e_c2c[t, p_idx[tail_l_idx[act_t_pos]]] = zc_tail_act - sec_t_act
 
-            if int(moc_anc.sum()) >= min_anc_obs:
-                mkt_oc = float(np.mean(zoc_p[t, anchor_idx[moc_anc]]))
-                zoc_anc = np.where(moc_anc, zoc_p[t, anchor_idx] - mkt_oc, 0.0)
+            act_oc_pos = np.flatnonzero(moc_anc)
+            if int(act_oc_pos.size) >= min_anc_obs:
+                mkt_oc = float(np.mean(zoc_p[t, anchor_idx[act_oc_pos]]))
+                zoc_act = zoc_p[t, anchor_idx[act_oc_pos]] - mkt_oc
                 if has_basis:
-                    fk_oc = u_anc.T @ zoc_anc
-                    u2_a = np.sum(u_anc * u_anc, axis=1)
-                    denom_a = np.maximum(1.0 - u2_a, 0.25)
-                    sec_oc_a = (u_anc @ fk_oc - u2_a * zoc_anc) / denom_a
-                    e_oc_a = zoc_anc - sec_oc_a
+                    u_act = u_anc[act_oc_pos, :]
+                    fk_oc = u_act.T @ zoc_act
+                    u2_act = np.sum(u_act * u_act, axis=1)
+                    denom_act = np.maximum(1.0 - u2_act, 0.25)
+                    sec_oc_act = (u_act @ fk_oc - u2_act * zoc_act) / denom_act
+                    e_oc_act = zoc_act - sec_oc_act
                 else:
                     fk_oc = None
-                    e_oc_a = zoc_anc
-                e_oc[t, p_idx[anchor_idx]] = np.where(moc_anc, e_oc_a, np.nan)
+                    e_oc_act = zoc_act
+                e_oc[t, p_idx[anchor_idx[act_oc_pos]]] = e_oc_act
 
                 if use_core_split and tail_l_idx.size > 0:
                     moc_tail = m_oc_p[t, tail_l_idx]
-                    zoc_tail = np.where(moc_tail, zoc_p[t, tail_l_idx] - mkt_oc, 0.0)
-                    sec_oc_t = (u_tail @ fk_oc) if (has_basis and fk_oc is not None) else 0.0
-                    e_oc[t, p_idx[tail_l_idx]] = np.where(moc_tail, zoc_tail - sec_oc_t, np.nan)
+                    act_toc_pos = np.flatnonzero(moc_tail)
+                    if act_toc_pos.size > 0:
+                        zoc_tail_act = zoc_p[t, tail_l_idx[act_toc_pos]] - mkt_oc
+                        sec_oc_t_act = (
+                            (u_tail[act_toc_pos, :] @ fk_oc)
+                            if (has_basis and fk_oc is not None)
+                            else 0.0
+                        )
+                        e_oc[t, p_idx[tail_l_idx[act_toc_pos]]] = zoc_tail_act - sec_oc_t_act
 
     raw_sec_idio_oc_1d = -e_oc
     raw_sec_idio_rev_5d = -_rolling_sum_gap_safe(
@@ -1602,6 +1814,7 @@ def build_wave3f_tier_a_signal_stack(
             session_epochs,
             max_allowed_day=cfg.max_allowed_day,
             forbid_reserve=cfg.forbid_reserve,
+            forbid_reserve_bridging=False,
         )
         base_out = None
         fnames_off: tuple[str, ...] = ()
@@ -1644,7 +1857,10 @@ def build_wave3f_tier_a_signal_stack(
         )
 
     ep = validate_mode_a_epochs(
-        session_epochs, max_allowed_day=cfg.max_allowed_day, forbid_reserve=cfg.forbid_reserve
+        session_epochs,
+        max_allowed_day=cfg.max_allowed_day,
+        forbid_reserve=cfg.forbid_reserve,
+        forbid_reserve_bridging=False,
     )
     n_t = int(ep.size)
     op = _as_strict_fp64(open_adj, "open_adj", expected_ndim=2)
@@ -1776,6 +1992,7 @@ def build_wave3f_tier_a_signal_stack(
         "b10_verified": True,
         "b10_train_counts": ov_meta["b10_train_counts"],
         "pit_verified": ov_meta["pit_verified"],
+        "overlay_standardization_mode": ov_meta["standardization_mode"],
         "zero_surv_verified": True,
         "inv85_ready": True,
         "sources_verified": clean_sources,
@@ -1892,6 +2109,7 @@ def enrich_splits_with_wave3f_tier_a_signals(
         panel_ohlc_by_day["session_epochs"],
         max_allowed_day=cfg.max_allowed_day,
         forbid_reserve=cfg.forbid_reserve,
+        forbid_reserve_bridging=False,
     )
     ov_vals = market_1m_overlays
     ov_av = avail_ts_ns_by_key
@@ -1932,7 +2150,7 @@ def enrich_splits_with_wave3f_tier_a_signals(
             panel_ohlc_by_day["asset_ids"], "panel_ohlc_by_day[asset_ids]", expected_ndim=1
         )
         if "asset_ids" in panel_ohlc_by_day
-        else np.arange(1, int(stack_res.wave3f_extra_7.shape[1]) + 1, dtype=np.int64)
+        else np.arange(0, int(stack_res.wave3f_extra_7.shape[1]), dtype=np.int64)
     )
     uid_to_u = {int(u): idx for idx, u in enumerate(panel_uids.tolist())}
     w3c_21_arr = None

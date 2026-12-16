@@ -1,6 +1,6 @@
 """V15 Full-Dataset Streaming Read-Only Auditor & Zero-Duplication Overlay Builder.
 
-Covers 100% of every real dataset on disk under ``/home/gpic/.local/state/mars-titan/``
+Covers 100% of every real dataset on disk under ``<STATE_ROOT>/``
 without duplicating a single raw dataset and strictly obeying:
   1. Zero-duplication disk budget: all overlays + manifests written under
      ``v15_clean_data_layer/full_dataset_overlays/`` stay strictly ``< 300 MiB``.
@@ -157,7 +157,10 @@ __all__ = [
     "audit_quantmind_full_disk_antiflood_and_saturation",
     "audit_stale_close_overlay_roundtrip_reader",
     "audit_v14_complete_172_chunks",
+    "DS1_US_CRSP_PORTFOLIO_ID_MAX",
+    "DS1_US_CRSP_PORTFOLIO_ID_MIN",
     "build_canonical_asset_uid_master_map",
+    "classify_us_century_asset_descriptor",
     "build_shifted_h1y_real_calendars",
     "build_us_delisting_quarantine_overlay",
     "discover_crypto_um_perp_only_symbols",
@@ -173,6 +176,10 @@ DEFAULT_OVERLAY_BUDGET_BYTES: int = 300 * 1024 * 1024  # 300 MiB strict ceiling
 
 EPOCH_ORIGIN: dt.date = dt.date(1970, 1, 1)
 DAY_1962_01_01: int = (dt.date(1962, 1, 1) - EPOCH_ORIGIN).days
+# All 74 Ken French CRSP portfolios in US 1926 Century carry legacy_asset_id in [15400, 15473],
+# including the 6 post-1962 portfolios 15468..15473 (1963/1965/1969 inceptions; FM-8=18).
+DS1_US_CRSP_PORTFOLIO_ID_MIN: int = 15_400
+DS1_US_CRSP_PORTFOLIO_ID_MAX: int = 15_473
 NS_PER_DAY: int = 86_400 * 1_000_000_000
 US_TO_NS: int = 1_000
 
@@ -1820,6 +1827,38 @@ def _sanitize_legacy_extra_symbol(raw_sym: str) -> str:
     return re.sub(r"[\s:]+", "_", str(raw_sym).strip().upper())
 
 
+def classify_us_century_asset_descriptor(
+    legacy_asset_id: int,
+    first_seen_epoch_day: int,
+) -> AssetDescriptor:
+    """Classify a US 1926 Century asset into CRSP_PORTFOLIO_1926 (FM-8=18) vs US_HIST equity.
+
+    All 74 Ken French CRSP portfolios carry ``legacy_asset_id`` in ``[15400, 15473]`` (including
+    the 6 post-1962 portfolios ``15468..15473`` with 1963/1965/1969 inceptions) and MUST classify
+    as ``InstrumentType.CRSP_PORTFOLIO_1926`` (``is_crsp_portfolio_1926=True``, ``FM-8=18``),
+    matching ``wave3f_ds1_ds2`` and ``wave5e``.
+    """
+    aid = int(legacy_asset_id)
+    fd = int(first_seen_epoch_day)
+    fd_iso = _epoch_day_to_iso(fd)
+    if fd < DAY_1962_01_01 or (DS1_US_CRSP_PORTFOLIO_ID_MIN <= aid <= DS1_US_CRSP_PORTFOLIO_ID_MAX):
+        return build_equity_asset_descriptor(
+            "US",
+            f"KF_PORT_{aid}",
+            listing_date_iso=fd_iso,
+            is_crsp_portfolio_1926=True,
+            legacy_asset_id=aid,
+        )
+    return build_equity_asset_descriptor(
+        "US",
+        f"HIST_{aid}",
+        listing_date_iso=fd_iso,
+        exchange_code="US_HIST",
+        is_crsp_portfolio_1926=False,
+        legacy_asset_id=aid,
+    )
+
+
 def build_canonical_asset_uid_master_map(
     config: FullDatasetAuditConfig,
     *,
@@ -1985,23 +2024,7 @@ def build_canonical_asset_uid_master_map(
     for aid, (fd, ld, cnt) in us_cen_life.items():
         fd_iso = _epoch_day_to_iso(fd)
         ld_iso = _epoch_day_to_iso(ld)
-        if fd < DAY_1962_01_01:
-            desc = build_equity_asset_descriptor(
-                "US",
-                f"KF_PORT_{aid}",
-                listing_date_iso=fd_iso,
-                is_crsp_portfolio_1926=True,
-                legacy_asset_id=aid,
-            )
-        else:
-            desc = build_equity_asset_descriptor(
-                "US",
-                f"HIST_{aid}",
-                listing_date_iso=fd_iso,
-                exchange_code="US_HIST",
-                is_crsp_portfolio_1926=False,
-                legacy_asset_id=aid,
-            )
+        desc = classify_us_century_asset_descriptor(aid, fd)
         uid = _register_descriptor(
             desc,
             universe="US_1926_CENTURY",

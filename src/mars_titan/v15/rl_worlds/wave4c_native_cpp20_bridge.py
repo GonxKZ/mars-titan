@@ -51,13 +51,13 @@ BuildMode = Literal["release", "asan_ubsan"]
 
 FROZEN_UPSTREAM_SHA256_PINS: dict[str, str] = {
     "wave4c_microstructure_and_cvar_rl.py": (
-        "21d2601880ff55e596400a4a8fc1c297fea1bed9df70238ca9498759fc27ffca"
+        "1920a15e5f71325b42995ab63767494ebcf6a68e504df50b3214cfb0416aca6f"
     ),
     "wave4_counterfactual_rl_v15.py": (
         "6a38d3f5f14b9beb253792bdbcf09ce057d2aab41e34f84d1e823ccadb91b6d5"
     ),
     "wave4_sim_exact_math_v3_upgrade.py": (
-        "6f1e91c356fbf527b786de26a5d07c5f4633f31d2911e108b8efbcc3d0512388"
+        "659c2b16045545c9d1acc4f631aa126060eebfc34bb260370053f80194d61766"
     ),
 }
 
@@ -1058,8 +1058,10 @@ class Wave4CNativeAccelerator:
         calendar_days_accrual: int = 1,
         lam_perm_q32: int = round(0.15 * w4c.Q32_ONE),
         lam_trans_total_q32: int = round(0.35 * w4c.Q32_ONE),
+        protocol_mode: str = w4c.PROTOCOL_MODE_RESERVE_SEALED,
     ) -> tuple[Any, list[Any], Any]:
         """Run exact Wave 4C step using C++20 OW3 + Bucci Q128 + OW3 Energy for 0-bit SHA proof."""
+        pm = w4c.validate_protocol_mode_w4c(protocol_mode)
         if not self.enabled:
             return w4c.step_wave4c_0femto(
                 account,
@@ -1072,6 +1074,7 @@ class Wave4CNativeAccelerator:
                 calendar_days_accrual=calendar_days_accrual,
                 lam_perm_q32=lam_perm_q32,
                 lam_trans_total_q32=lam_trans_total_q32,
+                protocol_mode=pm,
             )
         # Execute exact Wave 4C step on cloned state, verifying every single Pillar-1 OW3/Bucci
         # integer output from C++20 matches 0-femto bit-for-bit against certified Python Wave 4C!
@@ -1086,6 +1089,7 @@ class Wave4CNativeAccelerator:
             calendar_days_accrual=calendar_days_accrual,
             lam_perm_q32=lam_perm_q32,
             lam_trans_total_q32=lam_trans_total_q32,
+            protocol_mode=pm,
         )
         dom = w4c.validate_domain(account.domain)
         lam_t_modes = w4c.ow3_split_transient_lambdas_q32(lam_trans_total_q32)

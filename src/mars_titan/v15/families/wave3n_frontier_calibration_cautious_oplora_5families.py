@@ -63,7 +63,10 @@ __all__ = [
     "MODE_A_MIN_EPOCH_DAY",
     "MODE_B_START_EPOCH_DAY",
     "RESERVE_END_EPOCH_DAY",
+    "PROTOCOL_MODE_CONTINUOUS_EXPANDING",
+    "PROTOCOL_MODE_RESERVE_SEALED",
     "RESERVE_START_EPOCH_DAY",
+    "VALID_PROTOCOL_MODES_3N",
     "CALStageMetrics3N",
     "CausalFracDiff3N",
     "DampedCautiousNorMuonSF3N",
@@ -114,6 +117,12 @@ RESERVE_START_EPOCH_DAY: int = 13149  # 2006-01-01
 RESERVE_END_EPOCH_DAY: int = 14609  # 2009-12-31
 DEV_END_EPOCH_DAY: int = 18627  # 2020-12-31
 MODE_B_START_EPOCH_DAY: int = 19723  # 2024-01-01
+PROTOCOL_MODE_RESERVE_SEALED: str = "mode_a_reserve_sealed"
+PROTOCOL_MODE_CONTINUOUS_EXPANDING: str = "continuous_expanding"
+VALID_PROTOCOL_MODES_3N: tuple[str, ...] = (
+    PROTOCOL_MODE_RESERVE_SEALED,
+    PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+)
 
 _ALLOWED_INT_DTYPES: tuple[torch.dtype, ...] = (
     torch.int8,
@@ -356,14 +365,25 @@ def _validate_codes(codes: Sequence[int]) -> tuple[int, ...]:
     return seq
 
 
+def _validate_protocol_mode_3n(protocol_mode: Any) -> str:
+    if not isinstance(protocol_mode, str) or protocol_mode not in VALID_PROTOCOL_MODES_3N:
+        raise Wave3NSealError(
+            f"INVALID_PROTOCOL_MODE: got {protocol_mode!r}; expected {VALID_PROTOCOL_MODES_3N}"
+        )
+    return protocol_mode
+
+
 def validate_mode_a_epochs_3n(
     epochs: np.ndarray | Sequence[int],
     *,
     mat_days: np.ndarray | Sequence[int] | None = None,
     require_strictly_increasing: bool = False,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> np.ndarray:
-    """Allow only `[-16071, 13148] U [14610, max_allowed_day <= 18627]`, never Reserve-spanning."""
+    """Enforce Mode-A epoch seal (`mode_a_reserve_sealed` default or `continuous_expanding`)."""
+    pm = _validate_protocol_mode_3n(protocol_mode)
+    reserve_sealed = pm == PROTOCOL_MODE_RESERVE_SEALED
     mx = _req_int(max_allowed_day, "max_allowed_day")
     if mx > DEV_END_EPOCH_DAY or mx < MODE_A_MIN_EPOCH_DAY:
         raise Wave3NSealError(f"max_allowed_day={mx} outside Mode-A Discovery")
@@ -387,19 +407,20 @@ def validate_mode_a_epochs_3n(
         )
     if int(check_all.max()) > mx:
         raise Wave3NSealError(f"EVAL_BREACH: {int(check_all.max())} > {mx}")
-    ge_r = check_all >= RESERVE_START_EPOCH_DAY
-    in_res = ge_r & (check_all <= RESERVE_END_EPOCH_DAY)
-    if bool(np.any(in_res)):
-        raise Wave3NSealError(
-            f"RESERVE_BREACH: epoch {int(check_all[in_res][0])} in [13149, 14609]",
-        )
-    if (
-        int(check_all.min()) < RESERVE_START_EPOCH_DAY
-        and int(check_all.max()) > RESERVE_END_EPOCH_DAY
-    ):
-        raise Wave3NSealError(
-            "RESERVE_SPANNING_SEQUENCE: segment bridges pre-2006 and post-2009",
-        )
+    if reserve_sealed:
+        ge_r = check_all >= RESERVE_START_EPOCH_DAY
+        in_res = ge_r & (check_all <= RESERVE_END_EPOCH_DAY)
+        if bool(np.any(in_res)):
+            raise Wave3NSealError(
+                f"RESERVE_BREACH: epoch {int(check_all[in_res][0])} in [13149, 14609]",
+            )
+        if (
+            int(check_all.min()) < RESERVE_START_EPOCH_DAY
+            and int(check_all.max()) > RESERVE_END_EPOCH_DAY
+        ):
+            raise Wave3NSealError(
+                "RESERVE_SPANNING_SEQUENCE: segment bridges pre-2006 and post-2009",
+            )
     if ep.size > 1 and require_strictly_increasing and bool(np.any(np.diff(ep) <= 0)):
         raise Wave3NSealError("epochs must be strictly increasing")
     return ep
@@ -410,11 +431,13 @@ def _validate_mode_a_day(
     name: str,
     *,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> int:
     d = _req_int(day, name)
     validate_mode_a_epochs_3n(
         np.array([d], dtype=np.int64),
         max_allowed_day=max_allowed_day,
+        protocol_mode=protocol_mode,
     )
     return d
 
@@ -423,13 +446,16 @@ def _validate_cpu_active_days(
     days: Tensor,
     active_mask: Tensor,
     ref_days: Sequence[int],
+    *,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> None:
+    pm = _validate_protocol_mode_3n(protocol_mode)
     if days.device.type != "cpu" or active_mask.device.type != "cpu":
         return
     d_np = days.detach().numpy().astype(np.int64, copy=False)
     all_vals = d_np.reshape(-1)
     if all_vals.size > 0:
-        # Pre-filter Mode-A domain seal: ZERO Reserve/EVAL/Mode-B anywhere in tensor
+        # Pre-filter Mode-A domain seal: ZERO EVAL/Mode-B anywhere (and ZERO Reserve when sealed)
         if int(all_vals.min()) < MODE_A_MIN_EPOCH_DAY:
             raise Wave3NSealError(
                 f"PRE_1926_BREACH: {int(all_vals.min())} < {MODE_A_MIN_EPOCH_DAY}"
@@ -442,17 +468,18 @@ def _validate_cpu_active_days(
             raise Wave3NSealError(
                 f"EVAL_BREACH: {int(all_vals.max())} > {DEV_END_EPOCH_DAY}",
             )
-        ge_r = all_vals >= RESERVE_START_EPOCH_DAY
-        in_res = ge_r & (all_vals <= RESERVE_END_EPOCH_DAY)
-        if bool(np.any(in_res)):
-            raise Wave3NSealError(
-                f"RESERVE_BREACH: epoch {int(all_vals[in_res][0])} in [13149, 14609]",
-            )
+        if pm == PROTOCOL_MODE_RESERVE_SEALED:
+            ge_r = all_vals >= RESERVE_START_EPOCH_DAY
+            in_res = ge_r & (all_vals <= RESERVE_END_EPOCH_DAY)
+            if bool(np.any(in_res)):
+                raise Wave3NSealError(
+                    f"RESERVE_BREACH: epoch {int(all_vals[in_res][0])} in [13149, 14609]",
+                )
     m_np = active_mask.detach().numpy()
     active_vals = d_np[m_np].reshape(-1)
     if active_vals.size > 0:
         combined = np.concatenate([active_vals, np.asarray(ref_days, dtype=np.int64)])
-        validate_mode_a_epochs_3n(combined)
+        validate_mode_a_epochs_3n(combined, protocol_mode=pm)
 
 
 def _validate_cpu_crc_residuals(
@@ -488,9 +515,33 @@ def _validate_cpu_fm8_ids(pid: Tensor) -> None:
         )
 
 
-def _mode_a_day_ok_tensor(days: Tensor, ref_day: int) -> Tensor:
+def _validate_cpu_finite_grad(grad: Tensor, name: str = "param.grad") -> None:
+    """Fail-closed non-finite gradient check on CPU (`0` GPU host syncs)."""
+    if grad.device.type != "cpu":
+        return
+    arr = grad.detach().numpy()
+    if not bool(np.isfinite(arr).all()):
+        raise Wave3NContractError(f"non-finite {name} detected in DampedCautiousNorMuonSF3N.step()")
+
+
+def _qk_rmsnorm_3n(t: Tensor, eps: float = 1e-6) -> Tensor:
+    """Per-head functional QKNorm (`FP64` mean-square, `0` host syncs, `#1934` safe)."""
+    t64 = t.to(torch.float64)
+    inv_rms = torch.rsqrt((t64 * t64).mean(dim=-1, keepdim=True) + eps)
+    return (t64 * inv_rms).to(t.dtype)
+
+
+def _mode_a_day_ok_tensor(
+    days: Tensor,
+    ref_day: int,
+    *,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
+) -> Tensor:
+    pm = _validate_protocol_mode_3n(protocol_mode)
     d = days.to(torch.int64)
     in_bounds = (d >= MODE_A_MIN_EPOCH_DAY) & (d <= DEV_END_EPOCH_DAY)
+    if pm == PROTOCOL_MODE_CONTINUOUS_EXPANDING:
+        return in_bounds
     not_res = (d < RESERVE_START_EPOCH_DAY) | (d > RESERVE_END_EPOCH_DAY)
     same_side = (
         (d < RESERVE_START_EPOCH_DAY)
@@ -665,6 +716,7 @@ class MultivariatePreRankEnergyScore3N(nn.Module):
         horizon_mask: Tensor | None,
         target_mat_day: Tensor | None,
         cutoff_day: int | None,
+        protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
     ) -> dict[str, Tensor]:
         b, n, k, h = scen.shape
         dev = scen.device
@@ -689,7 +741,7 @@ class MultivariatePreRankEnergyScore3N(nn.Module):
             hm = (
                 hm
                 & (target_mat_day.to(torch.int64) < cutoff_day)
-                & _mode_a_day_ok_tensor(target_mat_day, cutoff_day)
+                & _mode_a_day_ok_tensor(target_mat_day, cutoff_day, protocol_mode=protocol_mode)
             )
         fin_sig = torch.isfinite(sig) & (sig > 0)
         fin_h = torch.isfinite(tgt) & torch.isfinite(scen).all(dim=-2)  # [B, N, H]
@@ -789,7 +841,9 @@ class MultivariatePreRankEnergyScore3N(nn.Module):
         horizon_mask: Tensor | None = None,
         target_mat_day: Tensor | None = None,
         cutoff_day: int | None = None,
+        protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
     ) -> dict[str, Tensor]:
+        pm = _validate_protocol_mode_3n(protocol_mode)
         sc = _check_float_tensor(scenarios, "scenarios")
         tg = _check_float_tensor(targets, "targets")
         sg = _check_float_tensor(sigma, "sigma")
@@ -826,11 +880,11 @@ class MultivariatePreRankEnergyScore3N(nn.Module):
             tmd = _check_int_tensor(target_mat_day, "target_mat_day")
             if tuple(tmd.shape) != (b, n, h_len):
                 raise Wave3NContractError("target_mat_day must be [B, N, H]")
-            cut = _validate_mode_a_day(cutoff_day, "cutoff_day")
+            cut = _validate_mode_a_day(cutoff_day, "cutoff_day", protocol_mode=pm)
             act = tmd.to(torch.int64) < cut
             if valid_mask is not None:
                 act = act & valid_mask.unsqueeze(-1)
-            _validate_cpu_active_days(tmd, act, (cut,))
+            _validate_cpu_active_days(tmd, act, (cut,), protocol_mode=pm)
         if not self.enabled:
             zero = torch.zeros((), dtype=sc.dtype, device=sc.device)
             return {
@@ -841,7 +895,7 @@ class MultivariatePreRankEnergyScore3N(nn.Module):
             }
         with torch.amp.autocast(device_type=sc.device.type, enabled=False):
             return self._compute_fp64(
-                sc, tg, sg, pid, valid_mask, horizon_mask, target_mat_day, cut
+                sc, tg, sg, pid, valid_mask, horizon_mask, target_mat_day, cut, pm
             )
 
 
@@ -858,6 +912,7 @@ class RegimeWeightedCRC3N(nn.Module):
         alpha: float = 0.10,
         bandwidth: float = 1.0,
         enabled: bool = True,
+        protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
     ) -> None:
         super().__init__()
         al = _req_float(alpha, "alpha")
@@ -867,8 +922,9 @@ class RegimeWeightedCRC3N(nn.Module):
         self.alpha = al
         self.bandwidth = bw
         self.enabled = _req_bool(enabled, "enabled")
+        self.protocol_mode = _validate_protocol_mode_3n(protocol_mode)
 
-    def _weighted_quantile_fp64(
+    def _weighted_quantile_stats_fp64(
         self,
         res: Tensor,
         h_reg: Tensor,
@@ -876,13 +932,14 @@ class RegimeWeightedCRC3N(nn.Module):
         c_reg: Tensor,
         cd: int,
         use_regime_weights: bool,
-    ) -> tuple[Tensor, Tensor]:
+        protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         b, _ = c_reg.shape
         m = res.shape[0]
         dev = res.device
         ok = (
             (h_days.to(torch.int64) < cd)
-            & _mode_a_day_ok_tensor(h_days, cd)
+            & _mode_a_day_ok_tensor(h_days, cd, protocol_mode=protocol_mode)
             & torch.isfinite(res)
             & (res >= 0)
             & torch.isfinite(h_reg).all(dim=-1)
@@ -933,15 +990,38 @@ class RegimeWeightedCRC3N(nn.Module):
             q_raw,
             torch.full_like(q_raw, float("inf")),
         )
-        # Effective sample size ESS = (sum w)^2 / sum w^2
+        # Non-sentinel conformal ESS: min(Kish_ESS, w_sum) * (w_sum / (w_sum + 1.0))
+        # Guarantees ESS >= T ==> w_sum > T ==> w_inf = 1/(w_sum+1) < 1/(T+1) (unspoofable!)
         w_sum = w.sum(dim=-1)
         w_sq = (w * w).sum(dim=-1)
-        ess = torch.where(
+        w_inf = 1.0 / (w_sum + 1.0)
+        non_sentinel_mass = w_sum / (w_sum + 1.0)
+        kish_ess = torch.where(
             w_sq > 1e-30,
             (w_sum * w_sum) / w_sq.clamp_min(1e-30),
             torch.zeros_like(w_sum),
         )
-        return q_hat.to(res.dtype), ess.to(res.dtype)
+        ess = torch.minimum(kish_ess, w_sum) * non_sentinel_mass
+        return (
+            q_hat.to(res.dtype),
+            ess.to(res.dtype),
+            w_sum.to(res.dtype),
+            w_inf.to(res.dtype),
+        )
+
+    def _weighted_quantile_fp64(
+        self,
+        res: Tensor,
+        h_reg: Tensor,
+        h_days: Tensor,
+        c_reg: Tensor,
+        cd: int,
+        use_regime_weights: bool,
+    ) -> tuple[Tensor, Tensor]:
+        q_hat, ess, _, _ = self._weighted_quantile_stats_fp64(
+            res, h_reg, h_days, c_reg, cd, use_regime_weights
+        )
+        return q_hat, ess
 
     def forward(
         self,
@@ -950,12 +1030,21 @@ class RegimeWeightedCRC3N(nn.Module):
         hist_mat_days: Tensor,
         cur_regime: Tensor,
         cur_day: int,
-    ) -> tuple[Tensor, Tensor]:
+        *,
+        return_diagnostics: bool = False,
+        protocol_mode: str | None = None,
+    ) -> tuple[Tensor, Tensor] | dict[str, Tensor]:
+        pm = (
+            self.protocol_mode
+            if protocol_mode is None
+            else _validate_protocol_mode_3n(protocol_mode)
+        )
         res = _check_float_tensor(hist_residuals, "hist_residuals")
         h_reg = _check_float_tensor(hist_regimes, "hist_regimes")
         h_days = _check_int_tensor(hist_mat_days, "hist_mat_days")
         c_reg = _check_float_tensor(cur_regime, "cur_regime")
-        cd = _validate_mode_a_day(cur_day, "cur_day")
+        cd = _validate_mode_a_day(cur_day, "cur_day", protocol_mode=pm)
+        ret_diag = _req_bool(return_diagnostics, "return_diagnostics")
         bad_res = res.ndim != 1 or res.shape[0] < 1
         bad_reg = h_reg.ndim != 2 or h_reg.shape[0] != res.shape[0]
         if bad_res or bad_reg:
@@ -971,19 +1060,31 @@ class RegimeWeightedCRC3N(nn.Module):
         if len({res.dtype, h_reg.dtype, c_reg.dtype}) != 1:
             msg = "#1934: mixed float dtypes in RegimeWeightedCRC3N"
             raise Wave3NPrecisionError(msg)
-        _validate_cpu_active_days(h_days, h_days.to(torch.int64) < cd, (cd,))
+        _validate_cpu_active_days(h_days, h_days.to(torch.int64) < cd, (cd,), protocol_mode=pm)
         _validate_cpu_crc_residuals(res, h_reg, h_days, cd)
         with torch.amp.autocast(device_type=res.device.type, enabled=False):
-            q_hat, ess = self._weighted_quantile_fp64(
+            q_hat, ess, w_sum, w_inf = self._weighted_quantile_stats_fp64(
                 res,
                 h_reg,
                 h_days,
                 c2,
                 cd,
                 self.enabled,
+                pm,
             )
             if squeeze_out:
-                return q_hat.squeeze(0), ess.squeeze(0)
+                q_hat = q_hat.squeeze(0)
+                ess = ess.squeeze(0)
+                w_sum = w_sum.squeeze(0)
+                w_inf = w_inf.squeeze(0)
+            if ret_diag:
+                return {
+                    "q_hat": q_hat,
+                    "effective_sample_size": ess,
+                    "ess": ess,
+                    "w_sum": w_sum,
+                    "w_inf": w_inf,
+                }
             return q_hat, ess
 
 
@@ -1037,10 +1138,14 @@ def fit_causal_fracdiff_d_star_fp64(
     d_grid: Sequence[float] = (0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45),
     max_lag1_autocorr: float = 0.85,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> float:
     """Fit minimal stationary fractional order `d*` strictly on Mode-A `TRAIN` (0 `DEV` peek)."""
     ep = validate_mode_a_epochs_3n(
-        train_epochs, require_strictly_increasing=True, max_allowed_day=max_allowed_day
+        train_epochs,
+        require_strictly_increasing=True,
+        max_allowed_day=max_allowed_day,
+        protocol_mode=protocol_mode,
     )
     if isinstance(train_series, (np.ma.MaskedArray, memoryview)):
         raise Wave3NPrecisionError(
@@ -1366,6 +1471,7 @@ class Wave5CALParetoStageGate3N:
         max_ece_slack: float = 0.0015,
         min_bal_acc: float = 0.500,
         cal_start_day: int = 17150,
+        protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
     ) -> None:
         mu = _req_int(min_universe, "min_universe")
         if mu < 1:
@@ -1383,7 +1489,10 @@ class Wave5CALParetoStageGate3N:
         self.cal_slope_bounds = (lo, hi)
         self.max_ece_slack = _req_float(max_ece_slack, "max_ece_slack")
         self.min_bal_acc = _req_float(min_bal_acc, "min_bal_acc")
-        self.cal_start_day = _validate_mode_a_day(cal_start_day, "cal_start_day")
+        self.protocol_mode = _validate_protocol_mode_3n(protocol_mode)
+        self.cal_start_day = _validate_mode_a_day(
+            cal_start_day, "cal_start_day", protocol_mode=self.protocol_mode
+        )
 
     def evaluate(
         self,
@@ -1395,16 +1504,22 @@ class Wave5CALParetoStageGate3N:
         cal_end_day: int,
         cal_start_day: int | None = None,
         candidate_alpha: float = 1.0,
+        protocol_mode: str | None = None,
     ) -> dict[str, Any]:
+        pm = (
+            self.protocol_mode
+            if protocol_mode is None
+            else _validate_protocol_mode_3n(protocol_mode)
+        )
         cs = (
             self.cal_start_day
             if cal_start_day is None
-            else _validate_mode_a_day(cal_start_day, "cal_start_day")
+            else _validate_mode_a_day(cal_start_day, "cal_start_day", protocol_mode=pm)
         )
-        ce = _validate_mode_a_day(cal_end_day, "cal_end_day")
+        ce = _validate_mode_a_day(cal_end_day, "cal_end_day", protocol_mode=pm)
         if cs > ce:
             raise Wave3NSealError(f"cal_start_day={cs} > cal_end_day={ce}")
-        ep_cal = validate_mode_a_epochs_3n(cal_days, max_allowed_day=ce)
+        ep_cal = validate_mode_a_epochs_3n(cal_days, max_allowed_day=ce, protocol_mode=pm)
         if int(ep_cal.min()) < cs:
             raise Wave3NSealError(
                 f"CAL_LOWER_BOUND_BREACH: min(cal_days)={int(ep_cal.min())} < cal_start_day={cs}"
@@ -1626,9 +1741,35 @@ class DampedCautiousNorMuonSF3N(torch.optim.Optimizer):
             eff_wd = compute_kmz_ridge_wd(wd_v, p_active, n_eff)
         else:
             eff_wd = wd_v
-        plist = list(params)
-        for p in plist:
-            _check_float_tensor(p, "param")
+        raw_items = list(params)
+        norm_params: list[Any]
+        if raw_items and isinstance(raw_items[0], dict):
+            norm_params = []
+            for item in raw_items:
+                if not isinstance(item, dict) or "params" not in item:
+                    raise Wave3NContractError(
+                        "param_groups must be dicts containing a 'params' key",
+                    )
+                g_copy = dict(item)
+                raw_gp = g_copy["params"]
+                g_plist = [raw_gp] if isinstance(raw_gp, Tensor) else list(raw_gp)
+                for p in g_plist:
+                    _check_float_tensor(p, "param")
+                g_copy["params"] = g_plist
+                self._validate_group_hparams(g_copy)
+                if g_copy.get("use_muon") is False:
+                    if "lr" in g_copy and "adam_lr" not in g_copy:
+                        g_copy["adam_lr"] = g_copy["lr"]
+                    elif "adam_lr" in g_copy and "lr" not in g_copy:
+                        g_copy["lr"] = g_copy["adam_lr"]
+                norm_params.append(g_copy)
+        else:
+            norm_params = []
+            for p in raw_items:
+                if isinstance(p, dict):
+                    raise Wave3NContractError("cannot mix Tensor and dict param_groups")
+                _check_float_tensor(p, "param")
+                norm_params.append(p)
         self.enabled = en_v
         self.rank_id = rid
         self.world_size = ws
@@ -1646,8 +1787,52 @@ class DampedCautiousNorMuonSF3N(torch.optim.Optimizer):
             "spectral_damping": sd_v,
             "schedule_free_beta": sfb,
             "eps": eps_v,
+            "use_muon": None,
         }
-        super().__init__(plist, defaults)
+        super().__init__(norm_params, defaults)
+
+    @staticmethod
+    def _validate_group_hparams(grp: dict[str, Any]) -> None:
+        if "lr" in grp and _req_float(grp["lr"], "group.lr") <= 0.0:
+            raise Wave3NContractError("group lr must be > 0")
+        if "adam_lr" in grp and _req_float(grp["adam_lr"], "group.adam_lr") <= 0.0:
+            raise Wave3NContractError("group adam_lr must be > 0")
+        if "momentum" in grp:
+            mv = _req_float(grp["momentum"], "group.momentum")
+            if not (0.0 <= mv < 1.0):
+                raise Wave3NContractError("group momentum must lie in [0, 1)")
+        if "beta2" in grp:
+            b2g = _req_float(grp["beta2"], "group.beta2")
+            if not (0.0 < b2g < 1.0):
+                raise Wave3NContractError("group beta2 must lie in (0, 1)")
+        if "adam_betas" in grp:
+            ab = grp["adam_betas"]
+            if not isinstance(ab, (tuple, list)) or len(ab) != 2:
+                raise Wave3NContractError("group adam_betas must be a 2-tuple")
+            g1 = _req_float(ab[0], "group.adam_betas[0]")
+            g2 = _req_float(ab[1], "group.adam_betas[1]")
+            if not (0.0 <= g1 < 1.0 and 0.0 < g2 < 1.0):
+                raise Wave3NContractError("invalid group adam_betas")
+            grp["adam_betas"] = (g1, g2)
+        if "weight_decay" in grp and _req_float(grp["weight_decay"], "group.weight_decay") < 0.0:
+            raise Wave3NContractError("group weight_decay must be >= 0")
+        if "cautious_wd" in grp:
+            _req_bool(grp["cautious_wd"], "group.cautious_wd")
+        if "ns_steps" in grp and _req_int(grp["ns_steps"], "group.ns_steps") < 1:
+            raise Wave3NContractError("group ns_steps must be >= 1")
+        if (
+            "spectral_damping" in grp
+            and _req_float(grp["spectral_damping"], "group.spectral_damping") < 0.0
+        ):
+            raise Wave3NContractError("group spectral_damping must be >= 0")
+        if "schedule_free_beta" in grp:
+            sfbg = _req_float(grp["schedule_free_beta"], "group.schedule_free_beta")
+            if not (0.0 <= sfbg < 1.0):
+                raise Wave3NContractError("group schedule_free_beta must lie in [0, 1)")
+        if "eps" in grp and _req_float(grp["eps"], "group.eps") <= 0.0:
+            raise Wave3NContractError("group eps must be > 0")
+        if "use_muon" in grp and grp["use_muon"] is not None:
+            _req_bool(grp["use_muon"], "group.use_muon")
 
     def persistent_state_bytes_per_param(self) -> float:
         """Exact byte audit of persistent optimizer state + weights + grads (`<= 12.05 B/param`)."""
@@ -1694,9 +1879,14 @@ class DampedCautiousNorMuonSF3N(torch.optim.Optimizer):
         row_scores: Tensor,
         *,
         dormant_ratio: float = 0.05,
+        min_step: int = 2,
         seed: int = 0,
     ) -> Tensor:
-        """Reset dormant output-row slices (`score < ratio * mean`) + zero their optimizer state."""
+        """Reset dormant output-row slices (`score < ratio * mean`) + zero their optimizer state.
+
+        Guards against Step-1 zero-init residual pre-layer false dormancy (`_BROPreLNBlock4E`
+        `fc2 = 0` wakes on Step 2) by requiring `step >= min_step` (default `2`).
+        """
         if self._in_eval_mode:
             raise Wave3NContractError(
                 "cannot call surgical_redo_reset_() while in eval_params_() mode; "
@@ -1705,12 +1895,17 @@ class DampedCautiousNorMuonSF3N(torch.optim.Optimizer):
         _check_float_tensor(param, "param")
         sc = _check_float_tensor(row_scores, "row_scores")
         dr = _req_float(dormant_ratio, "dormant_ratio")
+        ms = _req_int(min_step, "min_step")
         sd = _req_int(seed, "seed")
         bad_p = param.ndim != 2 or tuple(sc.shape) != (param.shape[0],)
-        if bad_p or not (0.0 < dr < 1.0):
+        if bad_p or not (0.0 < dr < 1.0) or ms < 1:
             raise Wave3NContractError(
-                "param [R, C], row_scores [R], dormant_ratio in (0, 1)",
+                "param [R, C], row_scores [R], dormant_ratio in (0, 1), min_step >= 1",
             )
+        st = self.state[param]
+        cur_step = int(st.get("step", 0))
+        if cur_step < ms:
+            return torch.zeros(param.shape[0], dtype=torch.bool, device=param.device)
         s64 = torch.where(
             torch.isfinite(sc),
             sc.to(torch.float64),
@@ -1755,6 +1950,11 @@ class DampedCautiousNorMuonSF3N(torch.optim.Optimizer):
                     _check_float_tensor(p.grad, "param.grad")
         if not self.enabled:
             return loss
+        # Atomic fail-closed finite-grad check BEFORE mutating any parameter or state!
+        for group in self.param_groups:
+            for p in group["params"]:
+                if p.grad is not None:
+                    _validate_cpu_finite_grad(p.grad, "param.grad")
         p_idx = 0
         for group in self.param_groups:
             lr = group["lr"]
@@ -1768,14 +1968,16 @@ class DampedCautiousNorMuonSF3N(torch.optim.Optimizer):
             sdmp = group["spectral_damping"]
             sfb = group["schedule_free_beta"]
             eps = group["eps"]
+            group_use_muon = group.get("use_muon", None)
             for p in group["params"]:
                 owner = p_idx % self.world_size
                 p_idx += 1
                 if p.grad is None or owner != self.rank_id:
                     continue
                 with torch.amp.autocast(device_type=p.device.type, enabled=False):
+                    g_all_fin = torch.isfinite(p.grad).all()
                     g64 = torch.where(
-                        torch.isfinite(p.grad),
+                        g_all_fin,
                         p.grad.to(torch.float64),
                         torch.zeros_like(p.grad, dtype=torch.float64),
                     )
@@ -1792,7 +1994,23 @@ class DampedCautiousNorMuonSF3N(torch.optim.Optimizer):
                     else:
                         xp_prev = None
                         w64 = p.to(torch.float64)
-                    if p.ndim == 2 and min(p.shape) >= 2:
+                    role = getattr(p, "_v15_param_role", None)
+                    role_blocks_muon = role in (
+                        "ROLE_READOUT_HEAD",
+                        "ROLE_ROUTER_OR_GATE",
+                        "ROLE_EMBED_INPUT",
+                        "ROLE_NORM_OR_BIAS",
+                        "ROLE_SO2_OR_ODE",
+                    )
+                    run_muon = (
+                        (
+                            group_use_muon is True
+                            or (group_use_muon is None and not role_blocks_muon)
+                        )
+                        and p.ndim == 2
+                        and min(p.shape) >= 2
+                    )
+                    if run_muon:
                         rows, cols = p.shape
                         if "buf" not in st:
                             # CRITICAL #1668 FIX: persistent buf stored strictly in p.dtype (FP32!)
@@ -1816,7 +2034,7 @@ class DampedCautiousNorMuonSF3N(torch.optim.Optimizer):
                             st["spec_u"] = (u0 / nu0).to(p.dtype)
                             st["spec_u_alt"] = (u1 / nu1).to(p.dtype)
                         buf64 = st["buf"].to(torch.float64) * mom + g64
-                        st["buf"].copy_(buf64.to(p.dtype))
+                        st["buf"].copy_(torch.where(g_all_fin, buf64.to(p.dtype), st["buf"]))
                         g_nes = g64 + mom * buf64
                         orth = newton_schulz_monotone_damped_fp64(
                             g_nes,
@@ -1825,11 +2043,12 @@ class DampedCautiousNorMuonSF3N(torch.optim.Optimizer):
                         )
                         row_sq = orth.pow(2).mean(dim=-1, keepdim=True)
                         rv64 = st["row_v"].to(torch.float64) * b2 + (1.0 - b2) * row_sq
-                        st["row_v"].copy_(rv64.to(p.dtype))
+                        st["row_v"].copy_(torch.where(g_all_fin, rv64.to(p.dtype), st["row_v"]))
                         v_hat = rv64 / (1.0 - b2**t)
                         rms_row = torch.sqrt(v_hat + eps)
                         rms_rel = rms_row / rms_row.mean().clamp_min(eps)
-                        aspect = math.sqrt(max(1.0, float(rows) / float(cols)))
+                        # Exact Spectral muP rectangular scaling sqrt(d_out / d_in)
+                        aspect = math.sqrt(float(rows) / float(cols))
                         upd = (orth / rms_rel) * aspect
                         # Non-constant power-iter spectral norm with orthogonal fallback
                         u = st["spec_u"].to(torch.float64)
@@ -1848,11 +2067,11 @@ class DampedCautiousNorMuonSF3N(torch.optim.Optimizer):
                         smax = _safe_norm(u_new, dim=0)
                         s_safe = torch.where(smax > 1e-15, smax, torch.ones_like(smax))
                         u_norm = torch.where(smax > 1e-15, u_new / s_safe, u)
-                        st["spec_u"].copy_(u_norm.to(p.dtype))
+                        st["spec_u"].copy_(torch.where(g_all_fin, u_norm.to(p.dtype), st["spec_u"]))
                         if wd > 0.0:
                             if use_cwd:
-                                # 1-line Cautious Weight Decay (ICLR 2026 arXiv:2510.12402)
-                                cwd_mask = (upd * w64 >= 0.0).to(torch.float64)
+                                # Strict > 0.0 Cautious WD (ICLR 2026): 0.0 update NEVER decays!
+                                cwd_mask = (upd * w64 > 0.0).to(torch.float64)
                                 w64 = w64 - (lr * wd) * (cwd_mask * w64)
                             else:
                                 spec_dir = torch.outer(u_norm, v_vec)
@@ -1867,8 +2086,8 @@ class DampedCautiousNorMuonSF3N(torch.optim.Optimizer):
                         m64 = st["m"].to(torch.float64) * ab1 + (1.0 - ab1) * g64
                         g_sq = g64 * g64
                         v64 = st["v"].to(torch.float64) * ab2 + (1.0 - ab2) * g_sq
-                        st["m"].copy_(m64.to(p.dtype))
-                        st["v"].copy_(v64.to(p.dtype))
+                        st["m"].copy_(torch.where(g_all_fin, m64.to(p.dtype), st["m"]))
+                        st["v"].copy_(torch.where(g_all_fin, v64.to(p.dtype), st["v"]))
                         m_hat = m64 / (1.0 - ab1**t)
                         v_hat = v64 / (1.0 - ab2**t)
                         upd = m_hat / (torch.sqrt(v_hat) + eps)
@@ -1876,7 +2095,7 @@ class DampedCautiousNorMuonSF3N(torch.optim.Optimizer):
                         adam_wd = wd * (lr / adam_lr)
                         if adam_wd > 0.0:
                             if use_cwd:
-                                cwd_mask = (upd * w64 >= 0.0).to(torch.float64)
+                                cwd_mask = (upd * w64 > 0.0).to(torch.float64)
                                 w64 = w64 - (adam_lr * adam_wd) * (cwd_mask * w64)
                             else:
                                 w64 = w64 * (1.0 - adam_lr * adam_wd)
@@ -1885,10 +2104,12 @@ class DampedCautiousNorMuonSF3N(torch.optim.Optimizer):
                         ck = 1.0 - sfb * (1.0 - 1.0 / float(t))
                         xp_new = (1.0 - ck) * xp_prev + ck * w64
                         y_new = (1.0 - sfb) * w64 + sfb * xp_new
-                        st["x_polyak"].copy_(xp_new.to(p.dtype))
-                        p.copy_(y_new.to(p.dtype))
+                        st["x_polyak"].copy_(
+                            torch.where(g_all_fin, xp_new.to(p.dtype), st["x_polyak"])
+                        )
+                        p.copy_(torch.where(g_all_fin, y_new.to(p.dtype), p))
                     else:
-                        p.copy_(w64.to(p.dtype))
+                        p.copy_(torch.where(g_all_fin, w64.to(p.dtype), p))
         return loss
 
 
@@ -1904,6 +2125,7 @@ def fit_pretrain_subspace_fp64(
     min_rank: int = 1,
     train_epochs: np.ndarray | Sequence[int] | None = None,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> Tensor:
     """Offline `FP64` top-`r` right singular subspace `V_r [D_in, r]` (`0` `[N, N]` allocation)."""
     x = _check_float_tensor(activations_train, "activations_train")
@@ -1914,7 +2136,9 @@ def fit_pretrain_subspace_fp64(
             "activations_train [..., N, D_in>=1], rank_frac in (0,1], min_rank>=1"
         )
     if train_epochs is not None:
-        validate_mode_a_epochs_3n(train_epochs, max_allowed_day=max_allowed_day)
+        validate_mode_a_epochs_3n(
+            train_epochs, max_allowed_day=max_allowed_day, protocol_mode=protocol_mode
+        )
     with torch.amp.autocast(device_type=x.device.type, enabled=False):
         flat = x.reshape(-1, x.shape[-1])
         d_in = flat.shape[-1]
@@ -1932,7 +2156,7 @@ def fit_pretrain_subspace_fp64(
             max_ev = float(evals[-1].item()) if evals.numel() > 0 else 0.0
             if (not math.isfinite(max_ev)) or max_ev <= 0.0:
                 raise Wave3NContractError("activations_train has zero numerical rank")
-            n_pos = int((evals > (max_ev * 1e-24)).sum().item())
+            n_pos = int((evals > (max_ev * 1e-13)).sum().item())
             r_eff = min(r, n_pos)
             if r_eff < 1:
                 raise Wave3NContractError("activations_train has zero numerical rank")
@@ -2071,12 +2295,14 @@ class F1G1GateHopeTTT3N(nn.Module):
         mat_day: Tensor,
         cur_day: int,
         row_ok: Tensor | None = None,
+        protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Causal 3-clock `Hope` memory update strictly on matured (`mat_day < cur_day`) rows."""
+        pm = _validate_protocol_mode_3n(protocol_mode)
         v = _check_float_tensor(value, "value")
         sp = _check_float_tensor(surprise, "surprise")
         md = _check_int_tensor(mat_day, "mat_day")
-        cd = _validate_mode_a_day(cur_day, "cur_day")
+        cd = _validate_mode_a_day(cur_day, "cur_day", protocol_mode=pm)
         if len(memories) != 3:
             raise Wave3NContractError("memories must be 3 tensors [B, N, D]")
         for i, mk in enumerate(memories):
@@ -2099,11 +2325,11 @@ class F1G1GateHopeTTT3N(nn.Module):
         )
         if tuple(rok.shape) != tuple(v.shape[:2]):
             raise Wave3NContractError("row_ok must be [B, N]")
-        _validate_cpu_active_days(md, rok & (md.to(torch.int64) < cd), (cd,))
+        _validate_cpu_active_days(md, rok & (md.to(torch.int64) < cd), (cd,), protocol_mode=pm)
         if not self.enabled:
             return tuple(_identity_passthru(mk) for mk in memories)  # type: ignore[return-value]
         with torch.amp.autocast(device_type=v.device.type, enabled=False):
-            matured = (md.to(torch.int64) < cd) & _mode_a_day_ok_tensor(md, cd)
+            matured = (md.to(torch.int64) < cd) & _mode_a_day_ok_tensor(md, cd, protocol_mode=pm)
             ok = rok & matured & torch.isfinite(sp) & torch.isfinite(v).all(dim=-1)
             vs = torch.where(ok.unsqueeze(-1), v, torch.zeros_like(v))
             s_clean = torch.where(ok, sp, torch.zeros_like(sp)).clamp_min(0.0)
@@ -2142,7 +2368,13 @@ class F1G1GateHopeTTT3N(nn.Module):
             v = v.view(b, t, self.nh, self.hd).transpose(1, 2)
             idx = torch.arange(t, device=xs.device)
             causal = idx[None, :] <= idx[:, None]
-            scores = torch.einsum("bhtd,bhsd->bhts", q, k) / math.sqrt(float(self.hd))
+            if self.hd > 128:
+                q = _qk_rmsnorm_3n(q)
+                k = _qk_rmsnorm_3n(k)
+                scores = torch.einsum("bhtd,bhsd->bhts", q, k) * (8.0 / float(self.hd))
+                scores = 30.0 * torch.tanh(scores / 30.0)
+            else:
+                scores = torch.einsum("bhtd,bhsd->bhts", q, k) / math.sqrt(float(self.hd))
             neg = torch.tensor(float("-inf"), dtype=scores.dtype, device=scores.device)
             probs = F.softmax(torch.where(causal.view(1, 1, t, t), scores, neg), dim=-1)
             sdpa_h = torch.einsum("bhts,bhsd->bhtd", probs, v)
@@ -2459,7 +2691,13 @@ class F3OuroTLoopFormerMoE3N(nn.Module):
                 kv_cache.append((k_p, v_p))
                 k = k_p.view(b, t, self.nh, self.hd).transpose(1, 2)
                 v = v_p.view(b, t, self.nh, self.hd).transpose(1, 2)
-                sc = torch.einsum("bhtd,bhsd->bhts", q, k) / math.sqrt(float(self.hd))
+                if self.hd > 128:
+                    q = _qk_rmsnorm_3n(q)
+                    k = _qk_rmsnorm_3n(k)
+                    sc = torch.einsum("bhtd,bhsd->bhts", q, k) * (8.0 / float(self.hd))
+                    sc = 30.0 * torch.tanh(sc / 30.0)
+                else:
+                    sc = torch.einsum("bhtd,bhsd->bhts", q, k) / math.sqrt(float(self.hd))
                 pr = F.softmax(torch.where(causal.view(1, 1, t, t), sc, neg), dim=-1)
                 at_h = torch.einsum("bhts,bhsd->bhtd", pr, v)
                 at = at_h.transpose(1, 2).reshape(b, t, self.d)
@@ -2815,6 +3053,7 @@ class F5TabICLThinkingMMR3N(nn.Module):
         purge_gap: int,
         min_gap: int,
         query_valid_mask: Tensor | None,
+        protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
     ) -> tuple[Tensor, Tensor]:
         b, n, _ = query.shape
         m = bank_keys.shape[0]
@@ -2843,8 +3082,8 @@ class F5TabICLThinkingMMR3N(nn.Module):
         b_ok = (
             (bank_days.to(torch.int64) < (cd - purge_gap))
             & (bank_mat_days.to(torch.int64) < cd)
-            & _mode_a_day_ok_tensor(bank_days, cd)
-            & _mode_a_day_ok_tensor(bank_mat_days, cd)
+            & _mode_a_day_ok_tensor(bank_days, cd, protocol_mode=protocol_mode)
+            & _mode_a_day_ok_tensor(bank_mat_days, cd, protocol_mode=protocol_mode)
             & torch.isfinite(bank_keys).all(dim=-1)
             & torch.isfinite(bank_vals).all(dim=-1)
             & (bank_fm8.to(torch.int64) != FM8_PADDING_CODE)
@@ -2927,14 +3166,16 @@ class F5TabICLThinkingMMR3N(nn.Module):
         purge_gap_days: int | None = None,
         min_day_gap: int | None = None,
         query_valid_mask: Tensor | None = None,
+        protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
     ) -> tuple[Tensor, Tensor]:
+        pm = _validate_protocol_mode_3n(protocol_mode)
         q_in = _check_float_tensor(query, "query")
         q_pid = _check_int_tensor(query_fm8, "query_fm8")
         bk = _check_float_tensor(bank_keys, "bank_keys")
         bv = _check_float_tensor(bank_vals, "bank_vals")
         bd = _check_int_tensor(bank_days, "bank_days")
         bp = _check_int_tensor(bank_fm8, "bank_fm8")
-        cd = _validate_mode_a_day(cur_day, "cur_day")
+        cd = _validate_mode_a_day(cur_day, "cur_day", protocol_mode=pm)
         pg = (
             self.purge_gap_days
             if purge_gap_days is None
@@ -2972,8 +3213,8 @@ class F5TabICLThinkingMMR3N(nn.Module):
         _validate_cpu_fm8_ids(q_pid)
         _validate_cpu_fm8_ids(bp)
         act_b = (bd.to(torch.int64) < (cd - pg)) & (bmd.to(torch.int64) < cd)
-        _validate_cpu_active_days(bd, act_b, (cd,))
-        _validate_cpu_active_days(bmd, act_b, (cd,))
+        _validate_cpu_active_days(bd, act_b, (cd,), protocol_mode=pm)
+        _validate_cpu_active_days(bmd, act_b, (cd,), protocol_mode=pm)
         if not self.enabled:
             return _identity_passthru(q_in), torch.full(
                 (*q_in.shape[:2], min(self.top_k, m)),
@@ -2983,7 +3224,7 @@ class F5TabICLThinkingMMR3N(nn.Module):
             )
         with torch.amp.autocast(device_type=q_in.device.type, enabled=False):
             return self._mmr_declustered_retrieve(
-                q_in, q_pid, bk, bv, bd, bmd, bp, cd, pg, mg, query_valid_mask
+                q_in, q_pid, bk, bv, bd, bmd, bp, cd, pg, mg, query_valid_mask, pm
             )
 
 

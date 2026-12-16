@@ -893,3 +893,194 @@ def test_08b_hypothesis_f2_torus_and_proto_tangent_invariants(seed: int, n_pairs
     assert hs.grad is not None
     rad = float((hs.grad[:5] * hs.detach()[:5]).sum(dim=-1).abs().max().item())
     assert rad < 1e-12
+
+
+def test_09_causal_two_stratum_eb_mat_days_zero_weekend_holiday_multiday_leakage() -> None:
+    """Regression for CARBON-IMP-P0-02: strict mat_day < decision_day eliminates Fri->Mon,
+    CN Golden Week, and H >= 5d unmatured target leakage while keeping mat_days=None compat.
+    """
+    rng = np.random.default_rng(2026)
+
+    # 1. Exact CN Golden Week counterexample (16340 -> 16351, mat_day=16352, calendar gap=11 >= 2!)
+    days_gw = np.array(
+        list(range(16325, 16341)) + [16351],
+        dtype=np.int64,
+    )
+    mats_gw = days_gw + 2
+    mats_gw[-2] = 16352  # Pre-holiday session 16340 matures on 16352 (> decision_day 16351!)
+    mats_gw[-1] = 16353
+    preds_gw = rng.normal(0.0, 0.01, size=(days_gw.size, 16))
+    tgts_gw = 0.8 * preds_gw + rng.normal(0.0, 0.01, size=(days_gw.size, 16))
+    eav_gw = np.full(days_gw.size, 0.0002, dtype=np.float64)
+
+    eb1 = W3L.CausalTwoStratumLag2EBCalibrator3L(lag_days=2, prior_strength=1.0)
+    out1 = eb1.calibrate_series_causal(
+        fm8_code=35,
+        epoch_days=days_gw,
+        preds=preds_gw,
+        targets=tgts_gw,
+        ex_ante_vars=eav_gw,
+        mat_days=mats_gw,
+    )
+    tgts_gw_mut = tgts_gw.copy()
+    tgts_gw_mut[-2] += 1e4  # Mutate unmatured pre-Golden-Week target!
+    eb2 = W3L.CausalTwoStratumLag2EBCalibrator3L(lag_days=2, prior_strength=1.0)
+    out2 = eb2.calibrate_series_causal(
+        fm8_code=35,
+        epoch_days=days_gw,
+        preds=preds_gw,
+        targets=tgts_gw_mut,
+        ex_ante_vars=eav_gw,
+        mat_days=mats_gw,
+    )
+    assert np.array_equal(
+        out1["calibrated_preds"][-1].view(np.int64),
+        out2["calibrated_preds"][-1].view(np.int64),
+    )
+
+    # 2. Regular Fri -> Mon weekend (Fri 16340 -> Mon 16343, H_O2O matures Tue 16344!)
+    days_wk = np.array(list(range(16325, 16341)) + [16343], dtype=np.int64)
+    mats_wk = days_wk + 2
+    mats_wk[-2] = 16344  # Friday O2O matures Tuesday (> Monday 16343!)
+    mats_wk[-1] = 16345
+    tgts_wk_mut = tgts_gw.copy()
+    tgts_wk_mut[-2] -= 1e4
+    o_wk1 = W3L.CausalTwoStratumLag2EBCalibrator3L(
+        lag_days=2, prior_strength=1.0
+    ).calibrate_series_causal(
+        fm8_code=17,
+        epoch_days=days_wk,
+        preds=preds_gw,
+        targets=tgts_gw,
+        ex_ante_vars=eav_gw,
+        mat_days=mats_wk,
+    )
+    o_wk2 = W3L.CausalTwoStratumLag2EBCalibrator3L(
+        lag_days=2, prior_strength=1.0
+    ).calibrate_series_causal(
+        fm8_code=17,
+        epoch_days=days_wk,
+        preds=preds_gw,
+        targets=tgts_wk_mut,
+        ex_ante_vars=eav_gw,
+        mat_days=mats_wk,
+    )
+    assert np.array_equal(
+        o_wk1["calibrated_preds"][-1].view(np.int64),
+        o_wk2["calibrated_preds"][-1].view(np.int64),
+    )
+
+    # 3. Multi-day H = 5d (mat_days = epoch_days + 7): mutating t>=43 keeps t<=50 0-ULP!
+    t_len = 60
+    days_h5 = np.arange(17533, 17533 + t_len, dtype=np.int64)
+    mats_h5 = days_h5 + 7
+    p_h5 = rng.normal(0.0, 0.01, size=(t_len, 12))
+    y_h5 = 0.7 * p_h5 + rng.normal(0.0, 0.01, size=(t_len, 12))
+    e_h5 = np.full(t_len, 0.0002, dtype=np.float64)
+    y_h5_mut = y_h5.copy()
+    y_h5_mut[43:] += 1e4  # mat_days[43] == days[50], so t>=43 are NOT < days[50]!
+    r_h5_a = W3L.CausalTwoStratumLag2EBCalibrator3L(
+        lag_days=2, prior_strength=1.0
+    ).calibrate_series_causal(
+        fm8_code=17,
+        epoch_days=days_h5,
+        preds=p_h5,
+        targets=y_h5,
+        ex_ante_vars=e_h5,
+        mat_days=mats_h5,
+    )
+    r_h5_b = W3L.CausalTwoStratumLag2EBCalibrator3L(
+        lag_days=2, prior_strength=1.0
+    ).calibrate_series_causal(
+        fm8_code=17,
+        epoch_days=days_h5,
+        preds=p_h5,
+        targets=y_h5_mut,
+        ex_ante_vars=e_h5,
+        mat_days=mats_h5,
+    )
+    assert np.array_equal(
+        r_h5_a["calibrated_preds"][:51].view(np.int64),
+        r_h5_b["calibrated_preds"][:51].view(np.int64),
+    )
+
+    # 4. Fail-closed mat_days seals (mat < origin, Mode-B, Reserve-bridge) even when enabled=False!
+    eb_off = W3L.CausalTwoStratumLag2EBCalibrator3L(enabled=False)
+    with pytest.raises(W3L.Wave3LSealError):
+        eb_off.calibrate_series_causal(
+            fm8_code=17,
+            epoch_days=np.array([17535, 17536], dtype=np.int64),
+            preds=np.zeros((2, 3), dtype=np.float64),
+            targets=np.zeros((2, 3), dtype=np.float64),
+            ex_ante_vars=np.ones(2, dtype=np.float64),
+            mat_days=np.array([17534, 17537], dtype=np.int64),
+        )
+    with pytest.raises(W3L.Wave3LSealError):
+        eb_off.calibrate_series_causal(
+            fm8_code=17,
+            epoch_days=np.array([17535, 17536], dtype=np.int64),
+            preds=np.zeros((2, 3), dtype=np.float64),
+            targets=np.zeros((2, 3), dtype=np.float64),
+            ex_ante_vars=np.ones(2, dtype=np.float64),
+            mat_days=np.array([17537, 19725], dtype=np.int64),
+        )
+
+
+def test_w2c_wave3l_window2_continuous_expanding_protocol_mode() -> None:
+    """W2-C: continuous_expanding spans 1926->2006..2009->2020 while sealing EVAL/Mode B."""
+    # 1. Default mode_a_reserve_sealed unchanged (strictly rejects Reserve & Reserve-spanning)
+    with pytest.raises(W3L.Wave3LSealError, match="RESERVE_BREACH"):
+        W3L.validate_mode_a_epochs_3l(np.array([13149, 13500, 14609], dtype=np.int64))
+    with pytest.raises(W3L.Wave3LSealError, match="INVALID_PROTOCOL_MODE"):
+        W3L.validate_mode_a_epochs_3l(
+            np.array([17150], dtype=np.int64), protocol_mode="unknown_mode"
+        )
+
+    # 2. continuous_expanding allows 1926 -> 2006..2009 -> 2015..2017 -> 2020
+    cont_days = np.array(
+        [-16071, 0, 13148, 13149, 13800, 14609, 14610, 16436, 17531, 18627], dtype=np.int64
+    )
+    ep = W3L.validate_mode_a_epochs_3l(
+        cont_days, require_strictly_increasing=True, protocol_mode="continuous_expanding"
+    )
+    assert np.array_equal(ep, cont_days)
+
+    # Still strictly fails closed on < -16071, EVAL 18628, Mode B 19723!
+    for bad_d in (-16072, 18628, 19723):
+        with pytest.raises(W3L.Wave3LSealError):
+            W3L.validate_mode_a_epochs_3l(
+                np.array([bad_d], dtype=np.int64), protocol_mode="continuous_expanding"
+            )
+
+    # 3. CausalTwoStratumLag2EBCalibrator3L continuous_expanding across Reserve -> 2020
+    eb = W3L.CausalTwoStratumLag2EBCalibrator3L(lag_days=2, protocol_mode="continuous_expanding")
+    rng = np.random.default_rng(2026)
+    days_eb = np.array(
+        [13140, 13145, 13148, 13149, 13500, 14609, 14610, 16436, 17531, 18625], dtype=np.int64
+    )
+    mats_eb = days_eb + 2
+    res = eb.calibrate_series_causal(
+        fm8_code=17,
+        epoch_days=days_eb,
+        preds=rng.normal(0.0, 0.02, size=(days_eb.size, 4)),
+        targets=rng.normal(0.0, 0.02, size=(days_eb.size, 4)),
+        ex_ante_vars=np.full(days_eb.size, 4e-4, dtype=np.float64),
+        mat_days=mats_eb,
+    )
+    assert bool(np.all(np.isfinite(res["calibrated_preds"])))
+    assert int(res["matured_counts"][-1]) >= 8
+
+    # Maturation before origin & EVAL 18628 STILL blocked in continuous_expanding!
+    with pytest.raises(W3L.Wave3LSealError, match="EB_MATURITY_BEFORE_ORIGIN"):
+        eb.record_matured_session(
+            fm8_code=17, epoch_day=18626, v0=1e-3, c_cov=1e-4, q_energy=1e-4, n_obs=5, mat_day=18625
+        )
+    with pytest.raises(W3L.Wave3LSealError, match="EVAL_BREACH"):
+        eb.record_matured_session(
+            fm8_code=17, epoch_day=18628, v0=1e-3, c_cov=1e-4, q_energy=1e-4, n_obs=5
+        )
+    # Wave3LConfig wires protocol_mode cleanly & rejects unknown protocol_mode
+    cfg_w2 = W3L.Wave3LConfig(protocol_mode="continuous_expanding")
+    assert cfg_w2.protocol_mode == "continuous_expanding"
+    with pytest.raises(W3L.Wave3LSealError, match="INVALID_PROTOCOL_MODE"):
+        W3L.Wave3LConfig(protocol_mode="bad")

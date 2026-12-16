@@ -37,6 +37,7 @@ import contextlib
 import hashlib
 import importlib
 import math
+import os
 import re
 import unicodedata
 from collections.abc import Mapping, Sequence
@@ -99,6 +100,12 @@ RESERVE_END_DAY: int = 14609  # 2009-12-31 UTC (Reserve Vault — STRICTLY FORBI
 MODE_A_DEV_MAX_DAY: int = 18627  # 2020-12-31 UTC (Mode-A Dev ceiling)
 EVAL_START_DAY: int = 18628  # 2021-01-01 UTC (2021-2023 Eval Vault — FORBIDDEN in Dev)
 MODE_B_START_DAY: int = 19723  # 2024-01-01 UTC (Mode-B Vault — STRICTLY FORBIDDEN)
+PROTOCOL_MODE_RESERVE_SEALED: str = "mode_a_reserve_sealed"
+PROTOCOL_MODE_CONTINUOUS_EXPANDING: str = "continuous_expanding"
+VALID_PROTOCOL_MODES_4F: tuple[str, ...] = (
+    PROTOCOL_MODE_RESERVE_SEALED,
+    PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+)
 
 FEMTO_SCALE: int = 10**15
 PRICE_TICK_SCALE: int = 10**9
@@ -115,9 +122,26 @@ MAX_STATE_DIM_4F: int = 32768
 MAX_HIDDEN_DIM_4F: int = 16384
 MAX_ACTION_DIM_4F: int = 65536
 
-REPO_ROOT: Path = Path("/home/gonzalo/mars-titan")
 
-# Exact SHA-256 locks of promoted V15 upstream modules in `/home/gonzalo/mars-titan`.
+def _resolve_wave4f_repo_root() -> Path:
+    """Resolve repository root portably across checkouts, containers, and standalone copies."""
+    env_root = os.environ.get("MARS_TITAN_REPO_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).expanduser().resolve()
+    here = Path(__file__).resolve()
+    for cand in here.parents:
+        if (cand / "src" / "mars_titan").is_dir() and (cand / "native" / "src").is_dir():
+            return cand
+    cwd = Path.cwd().resolve()
+    for cand in (cwd, *cwd.parents):
+        if (cand / "src" / "mars_titan").is_dir() and (cand / "native" / "src").is_dir():
+            return cand
+    return here.parents[4] if len(here.parents) > 4 else here.parent
+
+
+REPO_ROOT: Path = _resolve_wave4f_repo_root()
+
+# Exact SHA-256 locks of promoted V15 upstream modules resolved relative to REPO_ROOT.
 PINNED_W4F_UPSTREAM: dict[str, tuple[str, str]] = {
     "wave4c_native_cpp20_accel": (
         "native/src/wave4c_native_cpp20_accel.cpp",
@@ -125,7 +149,7 @@ PINNED_W4F_UPSTREAM: dict[str, tuple[str, str]] = {
     ),
     "wave4c_native_cpp20_bridge": (
         "src/mars_titan/v15/rl_worlds/wave4c_native_cpp20_bridge.py",
-        "090ae4f726abd4129817c6c3ce99a8cfd53b6d88c23c0d8eeb0976dc30a178a7",
+        "e3fee9dd8fc49d5ec3f5511209b79ad6a49eddaa0da1502d66ba110d648a043e",
     ),
     "wave4d_adaptive_deadzone": (
         "src/mars_titan/v15/rl_worlds/wave4d_adaptive_deadzone_and_5family_rl_tuning.py",
@@ -133,7 +157,7 @@ PINNED_W4F_UPSTREAM: dict[str, tuple[str, str]] = {
     ),
     "wave4e_neural_cvar_calql": (
         "src/mars_titan/v15/rl_worlds/wave4e_neural_cvar_calql_5family_rl.py",
-        "1ac9ea9d55b939be3cbc1c7089db3898af8b3cf2126802a8e0669844ad6c69eb",
+        "0d0be0d89cc0615724b433a02566f9a1e88b0d54461d7207b642ae2cda0b8986",
     ),
     "double_entry_ledger": (
         "src/mars_titan/v15/rl_worlds/double_entry_ledger.py",
@@ -450,13 +474,23 @@ def validate_fm8_domain_ids_4f(
     return out
 
 
+def _validate_protocol_mode_4f(protocol_mode: Any) -> str:
+    if not isinstance(protocol_mode, str) or protocol_mode not in VALID_PROTOCOL_MODES_4F:
+        raise Wave4FTemporalSealError(
+            f"INVALID_PROTOCOL_MODE: got {protocol_mode!r}; expected {VALID_PROTOCOL_MODES_4F}"
+        )
+    return protocol_mode
+
+
 def validate_mode_a_day_scalar_4f(
     day_int: Any,
     *,
     label: str = "day_int",
     max_allowed_day: int = MODE_A_DEV_MAX_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> int:
-    """Enforce Mode-A seal (`[-16071..13148] U [14610..18627]`, `0` Reserve/Eval/Mode B)."""
+    """Enforce Mode-A seal (`mode_a_reserve_sealed` default or `continuous_expanding`)."""
+    pm = _validate_protocol_mode_4f(protocol_mode)
     cap = require_strict_int(
         max_allowed_day,
         "max_allowed_day",
@@ -468,7 +502,7 @@ def validate_mode_a_day_scalar_4f(
         raise Wave4FTemporalSealError(
             f"PRE_DS1_EPOCH_DAY: {label}={d} < {MIN_VALID_EPOCH_DAY}",
         )
-    if RESERVE_START_DAY <= d <= RESERVE_END_DAY:
+    if pm == PROTOCOL_MODE_RESERVE_SEALED and RESERVE_START_DAY <= d <= RESERVE_END_DAY:
         raise Wave4FTemporalSealError(
             f"RESERVE_2006_2009_FORBIDDEN: {label}={d} in [{RESERVE_START_DAY}, {RESERVE_END_DAY}]"
         )
@@ -489,8 +523,10 @@ def validate_mode_a_days_1d_4f(
     *,
     require_strictly_increasing: bool = True,
     max_allowed_day: int = MODE_A_DEV_MAX_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> np.ndarray:
-    """Validate 1D Mode-A day array with full-sequence Reserve-bridging rejection."""
+    """Validate 1D Mode-A day array (`mode_a_reserve_sealed` or `continuous_expanding`)."""
+    pm = _validate_protocol_mode_4f(protocol_mode)
     if isinstance(days, np.ma.MaskedArray):
         raise Wave4FPrecisionError(f"MASKED_ARRAY_FORBIDDEN: {label}")
     arr = np.asarray(days)
@@ -504,7 +540,10 @@ def validate_mode_a_days_1d_4f(
     d_max = int(out[0])
     for idx, raw_d in enumerate(out.tolist()):
         d = validate_mode_a_day_scalar_4f(
-            int(raw_d), label=f"{label}[{idx}]", max_allowed_day=max_allowed_day
+            int(raw_d),
+            label=f"{label}[{idx}]",
+            max_allowed_day=max_allowed_day,
+            protocol_mode=pm,
         )
         if require_strictly_increasing and prev is not None and d <= prev:
             raise Wave4FTemporalSealError(
@@ -513,7 +552,7 @@ def validate_mode_a_days_1d_4f(
         prev = d
         d_min = min(d_min, d)
         d_max = max(d_max, d)
-    if d_min < RESERVE_START_DAY and d_max > RESERVE_END_DAY:
+    if pm == PROTOCOL_MODE_RESERVE_SEALED and d_min < RESERVE_START_DAY and d_max > RESERVE_END_DAY:
         raise Wave4FTemporalSealError(
             f"RESERVE_BRIDGING_FORBIDDEN: {label} spans [{d_min}..{d_max}] across "
             f"[{RESERVE_START_DAY}..{RESERVE_END_DAY}]"
@@ -526,23 +565,27 @@ def validate_mode_a_pair_4f(
     mat_day: Any,
     *,
     max_allowed_day: int = MODE_A_DEV_MAX_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> tuple[int, int]:
-    """Validate causal `(cur_day, mat_day)` pair with Reserve-bridging seal."""
+    """Validate causal `(cur_day, mat_day)` pair under Mode-A protocol_mode."""
+    pm = _validate_protocol_mode_4f(protocol_mode)
     c = validate_mode_a_day_scalar_4f(
         cur_day,
         label="cur_day",
         max_allowed_day=max_allowed_day,
+        protocol_mode=pm,
     )
     m = validate_mode_a_day_scalar_4f(
         mat_day,
         label="mat_day",
         max_allowed_day=max_allowed_day,
+        protocol_mode=pm,
     )
     if m < c:
         raise Wave4FTemporalSealError(
             f"CAUSAL_MATURITY_INVERTED: mat_day={m} < cur_day={c}",
         )
-    if c < RESERVE_START_DAY and m > RESERVE_END_DAY:
+    if pm == PROTOCOL_MODE_RESERVE_SEALED and c < RESERVE_START_DAY and m > RESERVE_END_DAY:
         raise Wave4FTemporalSealError(
             f"RESERVE_BRIDGING_PAIR_FORBIDDEN: [{c}, {m}] bridges Reserve"
         )
@@ -758,12 +801,12 @@ def validate_module_strict_fp32_fp64_4f(
 
 def verify_wave4f_upstream_pins(
     *,
-    repo_root: Path = REPO_ROOT,
+    repo_root: Path | None = None,
     expected_pins: Mapping[str, tuple[str, str]] = PINNED_W4F_UPSTREAM,
 ) -> dict[str, str]:
     """Fail-closed SHA-256 verification of all promoted V15 upstream modules."""
     verified: dict[str, str] = {}
-    root = Path(repo_root)
+    root = Path(repo_root) if repo_root is not None else _resolve_wave4f_repo_root()
     for key, (rel_path, expected_hex) in expected_pins.items():
         full = root / rel_path
         if not full.is_file():
@@ -873,6 +916,9 @@ class Wave4FConfig:
     ic_z_crit: float = 1.645
     ic_min_cal_steps: int = 5
 
+    # Temporal protocol mode ("mode_a_reserve_sealed" default or "continuous_expanding")
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
+
     # Reversible attach attribute name
     attach_attr_name: str = "_wave4f_arena_handle"
 
@@ -889,6 +935,7 @@ class Wave4FConfig:
         require_strict_int(self.seed, "seed", lo=0, hi=(1 << 31) - 1)
         require_strict_bool(self.enabled, "enabled")
         require_strict_bool(self.verify_pins, "verify_pins")
+        _validate_protocol_mode_4f(self.protocol_mode)
 
         require_strict_float(self.mm_absorb_frac, "mm_absorb_frac", lo=0.0, hi=1.0)
         require_strict_int(
@@ -1553,6 +1600,7 @@ class CNYFXNormalizer4F:
         rel_tol: float = 0.05,
         fx_day: int | None = None,
         session_day: int | None = None,
+        protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
     ) -> NormalizedCNAdvUSD4F:
         """Convert CN ADV to USD and fail closed on unit confusion, partial args, or future FX."""
         arr = validate_strict_fp32_fp64_array_4f(
@@ -1578,7 +1626,7 @@ class CNYFXNormalizer4F:
                 "CNY_FX_PARTIAL_DAY_ARGS: supply both fx_day and session_day",
             )
         if fx_day is not None and session_day is not None:
-            validate_mode_a_pair_4f(fx_day, session_day)
+            validate_mode_a_pair_4f(fx_day, session_day, protocol_mode=protocol_mode)
 
         # Fail closed on partial physical cross-check arguments!
         if (close_px_cny_i64 is None) != (adv_micro is None):
@@ -2248,7 +2296,7 @@ class Wave4FMultiAgentArena:
         """Execute 1 exact `0-femto` multi-agent step with C++20 SHA-256 parity."""
         cfg = self.config
         n = cfg.action_dim
-        d = validate_mode_a_day_scalar_4f(day_int, label="day_int")
+        d = validate_mode_a_day_scalar_4f(day_int, label="day_int", protocol_mode=cfg.protocol_mode)
         if self._last_day_int is not None:
             if new_session_day and d <= self._last_day_int:
                 raise Wave4FTemporalSealError(
@@ -2258,7 +2306,11 @@ class Wave4FMultiAgentArena:
                 raise Wave4FTemporalSealError(
                     f"ARENA_INTRADAY_BACKWARD: {d} < {self._last_day_int}"
                 )
-            if self._last_day_int < RESERVE_START_DAY and d > RESERVE_END_DAY:
+            if (
+                cfg.protocol_mode == PROTOCOL_MODE_RESERVE_SEALED
+                and self._last_day_int < RESERVE_START_DAY
+                and d > RESERVE_END_DAY
+            ):
                 raise Wave4FTemporalSealError(
                     f"RESERVE_BRIDGING_STEP_FORBIDDEN: {self._last_day_int} -> {d}"
                 )
@@ -2404,6 +2456,7 @@ class Wave4FMultiAgentArena:
             ),
             lam_perm_q32=lam_p,
             lam_trans_total_q32=lam_t,
+            protocol_mode=cfg.protocol_mode,
         )
 
         agg_exec = [int(x) for x in summary.exec_qty_micro]
@@ -2468,6 +2521,7 @@ class Wave4FMultiAgentArena:
                     calendar_days_accrual=0,
                     lam_perm_q32=lam_p,
                     lam_trans_total_q32=lam_t,
+                    protocol_mode=cfg.protocol_mode,
                 )
                 max_step_resid = max(
                     max_step_resid,
@@ -3363,7 +3417,9 @@ def run_arena_episode_4f(
     """Run full live `0-femto` C++20 multi-agent arena rollout with exact forensic telemetry."""
     config.validate()
     st = validate_stage_4f(stage)
-    day_ints = validate_mode_a_days_1d_4f(panel["day_ints"], "panel.day_ints")
+    day_ints = validate_mode_a_days_1d_4f(
+        panel["day_ints"], "panel.day_ints", protocol_mode=config.protocol_mode
+    )
     fm8_ids = validate_fm8_domain_ids_4f(
         panel["fm8_partition_ids"], domain=config.domain, expected_n=config.action_dim
     )
@@ -4446,6 +4502,8 @@ __all__ = [
     "MODE_A_DEV_MAX_DAY",
     "MODE_B_START_DAY",
     "PINNED_W4F_UPSTREAM",
+    "PROTOCOL_MODE_CONTINUOUS_EXPANDING",
+    "PROTOCOL_MODE_RESERVE_SEALED",
     "PRICE_TICK_SCALE",
     "Q32_ONE",
     "QTY_MICRO_SCALE",
@@ -4453,6 +4511,7 @@ __all__ = [
     "REPO_ROOT",
     "RESERVE_END_DAY",
     "RESERVE_START_DAY",
+    "VALID_PROTOCOL_MODES_4F",
     "AntiHackForensicAuditor4F",
     "ArenaStepReceipt4F",
     "CNBoardName",

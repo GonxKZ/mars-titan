@@ -2,7 +2,8 @@
 
 Provides three tightly integrated components built read-only on locked Tier A exact math:
 1. Bit-exact Python mirror + zero-copy naturally 8-byte aligned `ctypes` bridge over
-   `native/src/v15_multiagent_sim.cpp` (compiled strictly into `/tmp/v15_native_build/`),
+   `native/src/v15_multiagent_sim.cpp` (compiled strictly into a private UID-scoped `0o700`
+   temporary build directory with `lstat`/ELF verification prior to `dlopen`),
    guaranteeing literal 0-bit SHA-256 parity across 5 reactive counterparty populations:
    `POP_MM`, `POP_PREDATOR`, `POP_MOMENTUM`, `POP_MEANREV`, `POP_LIQUIDATOR`.
 2. `SelfPlayLeagueManager`: strictly causal Elo + Prioritized Fictitious Self-Play (PFSP)
@@ -24,9 +25,11 @@ import hashlib
 import inspect
 import math
 import os
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import types
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -176,7 +179,85 @@ class InfeasiblePortfolioProjectionError(ValueError):
 
 MAX_BREAKOUT_EXCESS_PPB: int = 500_000_000
 MIN_TOTAL_ADJ_PPB: int = -990_000_000
-DEFAULT_MA_BUILD_DIR: Path = Path("/tmp/v15_native_build")
+
+
+def _default_ma_build_dir() -> Path:
+    return Path(tempfile.gettempdir()) / f"v15_native_build_uid_{os.getuid()}"
+
+
+DEFAULT_MA_BUILD_DIR: Path = _default_ma_build_dir()
+
+
+def _verify_existing_secure_dir(path: Path) -> None:
+    """Fail closed if directory is a symlink, wrong UID, or group/world-writable."""
+    uid = os.getuid()
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        raise PermissionError(f"Refusing symlink native build directory: {path}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise PermissionError(f"Native build path is not a directory: {path}")
+    if st.st_uid != uid:
+        raise PermissionError(
+            f"Refusing native build directory not owned by uid={uid}: {path} (uid={st.st_uid})"
+        )
+    if (st.st_mode & 0o022) != 0:
+        raise PermissionError(
+            f"Refusing group/world-writable native build directory: {path} "
+            f"(mode={oct(st.st_mode & 0o777)})"
+        )
+
+
+def _ensure_secure_dir(path: Path) -> None:
+    """Create private 0o700 directory if absent and verify lstat ownership/mode invariants."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        try:
+            parent_st = os.lstat(path.parent)
+            if stat.S_ISLNK(parent_st.st_mode):
+                raise PermissionError(f"Refusing symlink parent directory: {path.parent}")
+        except FileNotFoundError:
+            pass
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.mkdir(path, 0o700)
+            os.chmod(path, 0o700)
+        except FileExistsError:
+            pass
+    _verify_existing_secure_dir(path)
+
+
+def _verify_secure_so_file(so_path: Path) -> None:
+    """Verify parent dir, lstat/fstat owner+mode, non-symlink, and ELF header before dlopen."""
+    uid = os.getuid()
+    _verify_existing_secure_dir(so_path.parent)
+    st = os.lstat(so_path)
+    if stat.S_ISLNK(st.st_mode):
+        raise PermissionError(f"Refusing symlink shared library: {so_path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise PermissionError(f"Refusing non-regular shared library: {so_path}")
+    if st.st_uid != uid:
+        raise PermissionError(
+            f"Refusing shared library not owned by uid={uid}: {so_path} (uid={st.st_uid})"
+        )
+    if (st.st_mode & 0o022) != 0:
+        raise PermissionError(
+            f"Refusing group/world-writable shared library: {so_path} "
+            f"(mode={oct(st.st_mode & 0o777)})"
+        )
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(so_path, flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_uid != uid or (fst.st_mode & 0o022) != 0:
+            raise PermissionError(f"TOCTOU metadata violation on shared library: {so_path}")
+        magic = os.read(fd, 4)
+        if magic != b"\x7fELF":
+            raise PermissionError(
+                f"Refusing non-ELF shared library payload before dlopen: {so_path}"
+            )
+    finally:
+        os.close(fd)
 
 
 # ---------------------------------------------------------------------------
@@ -1628,7 +1709,7 @@ def build_v15_multiagent_library(
     force_rebuild: bool = False,
     sanitize_ubsan: bool = False,
 ) -> Path:
-    """Compile `native/src/v15_multiagent_sim.cpp` strictly inside `/tmp/v15_native_build/`."""
+    """Compile `native/src/v15_multiagent_sim.cpp` strictly in a UID-scoped `0o700` build dir."""
     root = _repo_root()
     inc_dir = root / "native" / "include"
     exact_hdr = inc_dir / "v15_exact_math.hpp"
@@ -1638,7 +1719,8 @@ def build_v15_multiagent_library(
         if not p.exists():
             raise FileNotFoundError(f"Missing V15 multi-agent native source: {p}")
 
-    build_dir.mkdir(parents=True, exist_ok=True)
+    build_dir = Path(build_dir)
+    _ensure_secure_dir(build_dir)
     suffix = "_ubsan" if sanitize_ubsan else ""
     src_hash = hashlib.sha256(
         exact_hdr.read_bytes()
@@ -1649,6 +1731,7 @@ def build_v15_multiagent_library(
     # P2-B4-New2: Content-addressed .so filename eliminates cross-worktree publication races!
     so_path = build_dir / f"libv15_multiagent_sim{suffix}_{src_hash[:16]}.so"
     if not force_rebuild and so_path.exists():
+        _verify_secure_so_file(so_path)
         return so_path
 
     # P2-B4-New2: Per-invocation unique staging filename prevents intra-process thread collisions!
@@ -1704,7 +1787,9 @@ def build_v15_multiagent_library(
         if tmp_so.exists():
             tmp_so.unlink(missing_ok=True)
         raise RuntimeError(f"Failed compiling {so_path.name}:\n{res.stderr}\n{res.stdout}")
+    os.chmod(tmp_so, 0o700)
     os.replace(tmp_so, so_path)
+    _verify_secure_so_file(so_path)
     return so_path
 
 
@@ -1836,12 +1921,13 @@ class V15MultiAgentNativeBridge:
         sanitize_ubsan: bool = False,
     ) -> None:
         self.so_path = (
-            so_path
+            Path(so_path)
             if so_path is not None
             else build_v15_multiagent_library(
                 force_rebuild=force_rebuild, sanitize_ubsan=sanitize_ubsan
             )
         )
+        _verify_secure_so_file(self.so_path)
         self.lib = ct.CDLL(str(self.so_path))
         self._bind_signatures()
         self.abi_layout = self.verify_abi_layout()

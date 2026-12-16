@@ -1766,3 +1766,117 @@ def test_w4c_hypothesis_4_drgrpo_exact_positive_homogeneity(scale: float) -> Non
     )
     assert np.allclose(as_, scale * a1, rtol=1e-12, atol=1e-15)
     assert abs(float(np.sum(as_))) < 1e-12 * max(1.0, scale)
+
+
+def test_w2_d_protocol_mode_continuous_expanding_2006_2009_and_seals() -> None:
+    """Window-2 (W2-D): continuous_expanding permits 2006..2009 GFC with 0-femto & hard seals."""
+    from datetime import date, timedelta
+
+    # 1. Fail-closed on unknown/non-string protocol_mode & forbid_reserve=False!
+    for bad_pm in ("", "unknown_mode", "mode_b", None, 123):
+        with pytest.raises(w4c.Wave4CSealViolationError, match="INVALID_PROTOCOL_MODE"):
+            w4c.validate_epoch_days_sealed([17000], protocol_mode=bad_pm)  # type: ignore[arg-type]
+    with pytest.raises(w4c.Wave4CSealViolationError, match="forbid_reserve"):
+        w4c.validate_epoch_days_sealed(
+            [13880], forbid_reserve=False, protocol_mode=w4c.PROTOCOL_MODE_CONTINUOUS_EXPANDING
+        )
+
+    # 2. Default mode_a_reserve_sealed STILL blocks 2006..2009 Reserve [13149..14609]
+    for gfc_day in (13149, 13880, 14137, 14609):
+        with pytest.raises(w4c.Wave4CSealViolationError, match="sealed Reserve"):
+            w4c.validate_epoch_days_sealed([gfc_day])
+
+    # 3. continuous_expanding allows [-16071..18627] incl. 2006..2009, blocks pre-1926/EVAL/Mode-B!
+    ok_days = w4c.validate_epoch_days_sealed(
+        [-16071, 0, 13148, 13149, 13880, 14137, 14609, 14610, 18627],
+        protocol_mode=w4c.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+    )
+    assert ok_days.tolist() == [-16071, 0, 13148, 13149, 13880, 14137, 14609, 14610, 18627]
+    for bad_day in (-16072, 18628, 19723):
+        with pytest.raises(w4c.Wave4CSealViolationError):
+            w4c.validate_epoch_days_sealed(
+                [bad_day], protocol_mode=w4c.PROTOCOL_MODE_CONTINUOUS_EXPANDING
+            )
+
+    # 4. step_wave4c_0femto on 2008 GFC (13880 & Lehman 14137) achieves exact 0-femto under W2,
+    # while default mode_a_reserve_sealed fails closed and continuous_expanding rejects EVAL/Mode-B!
+    acc0 = w4c.Wave4CAccountState(
+        domain="US",
+        cash_femto=1_000_000 * w4c.FEMTO_SCALE,
+        nav_femto=1_000_000 * w4c.FEMTO_SCALE,
+        peak_nav_femto=1_000_000 * w4c.FEMTO_SCALE,
+    )
+    ass0 = [
+        w4c.Wave4CAssetState(
+            asset_uid=1,
+            fm8_partition_id=17,
+            qty_micro=0,
+            lot_size_micro=w4c.QTY_MICRO_SCALE,
+            min_order_micro=w4c.QTY_MICRO_SCALE,
+            last_market_mark_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        )
+    ]
+    bar = w4c.Wave4CBarMicro(
+        prev_close_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        open_px_i64=98 * w4c.PRICE_TICK_SCALE,
+        low_px_i64=92 * w4c.PRICE_TICK_SCALE,
+        close_px_i64=95 * w4c.PRICE_TICK_SCALE,
+        adv_micro=500_000 * w4c.QTY_MICRO_SCALE,
+        sigma_q32=round(0.04 * w4c.Q32_ONE),
+        half_spread_ppb=1_000_000,
+    )
+    d_13880 = date(1970, 1, 1) + timedelta(days=13880)
+    with pytest.raises(w4c.Wave4CSealViolationError, match="sealed Reserve"):
+        w4c.step_wave4c_0femto(
+            acc0,
+            ass0,
+            [bar],
+            [50 * w4c.QTY_MICRO_SCALE],
+            session_epoch_day=13880,
+            session_date=d_13880,
+        )
+
+    acc1, ass1, summ1 = w4c.step_wave4c_0femto(
+        acc0,
+        ass0,
+        [bar],
+        [50 * w4c.QTY_MICRO_SCALE],
+        session_epoch_day=13880,
+        session_date=d_13880,
+        protocol_mode=w4c.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+    )
+    assert summ1.dual_ledger_residual_femto == 0
+    assert ass1[0].qty_micro == 50 * w4c.QTY_MICRO_SCALE
+    assert acc1.nav_femto > 0
+
+    for forbidden_d in (18628, 19723):
+        with pytest.raises(w4c.Wave4CSealViolationError):
+            w4c.step_wave4c_0femto(
+                acc1,
+                ass1,
+                [bar],
+                [0],
+                session_epoch_day=forbidden_d,
+                session_date=date(1970, 1, 1) + timedelta(days=forbidden_d),
+                protocol_mode=w4c.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+            )
+
+    # 5. MaturedOriginLagQueueW4C & run_paired_g6_crn_oracle_rollouts across 2008 GFC
+    q = w4c.MaturedOriginLagQueueW4C(protocol_mode=w4c.PROTOCOL_MODE_CONTINUOUS_EXPANDING)
+    q.advance_session(13880)
+    q.push_origin(13880, 13882, {"day": 13880})
+    q.advance_session(13881)
+    assert q.pop_matured(13881) == []
+    q.advance_session(13882)
+    assert len(q.pop_matured(13882)) == 1
+
+    g6 = w4c.run_paired_g6_crn_oracle_rollouts(
+        acc0,
+        ass0,
+        [[bar], [bar]],
+        [13880, 13881],
+        [d_13880, d_13880 + timedelta(days=1)],
+        [50 * w4c.QTY_MICRO_SCALE],
+        protocol_mode=w4c.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+    )
+    assert g6["max_dual_ledger_residual_femto"] == 0

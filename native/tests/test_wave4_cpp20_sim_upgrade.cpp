@@ -1877,6 +1877,194 @@ void test_round4_codex_team5_turn03_9defect_closures() {
     std::printf("[PASS] test_round4_codex_team5_turn03_9defect_closures\n");
 }
 
+// ---------------------------------------------------------------------------
+// Test 8: NATIVE-P1-1926-02 / DAY0-03 / CLOCK-04 / SENTINEL-05 Regressions
+// ---------------------------------------------------------------------------
+void test_native_1926_day0_clock_sentinel_regressions() {
+    constexpr int64_t I64_MIN_V = std::numeric_limits<int64_t>::min();
+
+    // 8A. NATIVE-P1-1926-02: Negative pre-1970 session_id >= -16071 succeeds with 0 phantom SSR,
+    // while pre-1926 (-16072) and INT64_MIN fail closed!
+    {
+        V15AssetStateV3 a = make_asset(1926LL, V15_MARKET_US_EQ, 0LL, PX(100LL));
+        V15AssetStateV3Ex ax_z{};
+        std::memset(&ax_z, 0, sizeof(ax_z));  // zero-init: ssr_until_session_id == 0
+        ax_z.base = a;
+        V15AccountStateV3 acc =
+            make_account(USD(100'000LL), V15_MARGIN_REG_T, 2U, V15_OW_IMPACT_GATHERAL_Q64_OW2);
+        V15StepConfigV3 cfg =
+            make_cfg(1U, V15_MARGIN_REG_T, 2U, V15_OW_IMPACT_GATHERAL_Q64_OW2, 0LL);
+        cfg.decision_ts_ns = -16071LL * 86'400'000'000'000LL;
+        cfg.open_ts_ns = cfg.decision_ts_ns + 1'000'000'000LL;
+        cfg.close_ts_ns = cfg.open_ts_ns + 23'400'000'000'000LL;
+        V15BarInputV3 b = make_bar(PX(100LL), PX(100LL), PX(100LL), -QTY(10LL));
+        V15AssetStateV3 na{};
+        V15AssetStateV3Ex nax{};
+        V15AccountStateV3 nacc{};
+        V15TradeOutputV3 tr{};
+
+        for (int64_t ok_sid : {-16071LL, -1LL, 0LL}) {
+            V15BarInputV3Ex bx{};
+            bx.base = b;
+            bx.low_px_i64 = PX(99LL);
+            bx.session_id = ok_sid;
+            CHECK(v15_step_world_v3_wave4(&cfg, &a, &b, nullptr, &acc, nullptr, nullptr, &na, &nacc,
+                                          nullptr, &tr, nullptr, &ax_z, &bx, nullptr, &nax,
+                                          nullptr) == V15_SIM_OK);
+            CHECK(tr.exec_qty_micro == -QTY(10LL));  // Zero phantom SSR on 1926/-1/0!
+            CHECK(nax.ssr_until_session_id == I64_MIN_V);
+        }
+        for (int64_t bad_sid : std::array<int64_t, 2>{int64_t{-16072}, I64_MIN_V}) {
+            V15BarInputV3Ex bx_bad{};
+            bx_bad.base = b;
+            bx_bad.low_px_i64 = PX(99LL);
+            bx_bad.session_id = bad_sid;
+            CHECK(v15_step_world_v3_wave4(&cfg, &a, &b, nullptr, &acc, nullptr, nullptr, &na, &nacc,
+                                          nullptr, &tr, nullptr, &ax_z, &bx_bad, nullptr, &nax,
+                                          nullptr) == V15_SIM_INVALID_ARGUMENT);
+        }
+    }
+
+    // 8B. NATIVE-P1-DAY0-03: Intraday Rule 201 SSR triggered on session_id in {-16071, -1, 0}
+    // enforces V15_EXEC_SSR_BLOCKED on BOTH morning (new_session_day=1) AND afternoon
+    // (new_session_day=0) of T+1, and expires cleanly on T+2!
+    for (int64_t trig_sid : {-16071LL, -1LL, 0LL}) {
+        V15AssetStateV3 a0 = make_asset(201LL, V15_MARKET_US_EQ, 0LL, PX(100LL));
+        V15AssetStateV3Ex ax0{};
+        std::memset(&ax0, 0, sizeof(ax0));
+        ax0.base = a0;
+        V15AccountStateV3 acc0 =
+            make_account(USD(100'000LL), V15_MARGIN_REG_T, 2U, V15_OW_IMPACT_GATHERAL_Q64_OW2);
+        const int64_t base_ts = trig_sid * 86'400'000'000'000LL;
+        auto mk_ts_cfg = [&](int64_t step_idx, int64_t offset_ns) {
+            V15StepConfigV3 c =
+                make_cfg(1U, V15_MARGIN_REG_T, 2U, V15_OW_IMPACT_GATHERAL_Q64_OW2, step_idx);
+            c.decision_ts_ns = base_ts + offset_ns;
+            c.open_ts_ns = c.decision_ts_ns + 1'000'000'000LL;
+            c.close_ts_ns = c.open_ts_ns + 3'600'000'000'000LL;
+            return c;
+        };
+
+        // Step 0 (Day T): intraday low=89 <= 0.9*100 -> triggers SSR through T+1!
+        V15StepConfigV3 c0 = mk_ts_cfg(0LL, 0LL);
+        V15BarInputV3 b0 = make_bar(PX(100LL), PX(100LL), PX(98LL), 0LL);
+        V15BarInputV3Ex bx0{};
+        bx0.base = b0;
+        bx0.low_px_i64 = PX(89LL);
+        bx0.session_id = trig_sid;
+        V15AssetStateV3 na0{};
+        V15AssetStateV3Ex nax0{};
+        V15AccountStateV3 nacc0{};
+        V15TradeOutputV3 tr0{};
+        CHECK(v15_step_world_v3_wave4(&c0, &a0, &b0, nullptr, &acc0, nullptr, nullptr, &na0, &nacc0,
+                                      nullptr, &tr0, nullptr, &ax0, &bx0, nullptr, &nax0,
+                                      nullptr) == V15_SIM_OK);
+        CHECK(na0.ssr_countdown == 1U);
+        CHECK(nax0.ssr_until_session_id == trig_sid + 1LL);
+
+        // Step 1 (Day T+1 morning, new_session_day=1): downtick short BLOCKED; countdown -> 0
+        V15StepConfigV3 c1 = mk_ts_cfg(1LL, 86'400'000'000'000LL);
+        V15BarInputV3 b1 = make_bar(PX(98LL), PX(98LL), PX(98LL), -QTY(25LL));
+        b1.uptick_flag = 0U;
+        b1.new_session_day = 1U;
+        V15BarInputV3Ex bx1{};
+        bx1.base = b1;
+        bx1.low_px_i64 = PX(97LL);
+        bx1.session_id = trig_sid + 1LL;
+        V15AssetStateV3 na1{};
+        V15AssetStateV3Ex nax1{};
+        V15AccountStateV3 nacc1{};
+        V15TradeOutputV3 tr1{};
+        CHECK(v15_step_world_v3_wave4(&c1, &na0, &b1, nullptr, &nacc0, nullptr, nullptr, &na1,
+                                      &nacc1, nullptr, &tr1, nullptr, &nax0, &bx1, nullptr, &nax1,
+                                      nullptr) == V15_SIM_OK);
+        CHECK(tr1.exec_qty_micro == 0LL && tr1.reason == V15_EXEC_SSR_BLOCKED);
+        CHECK(na1.ssr_countdown == 0U && nax1.ssr_until_session_id == trig_sid + 1LL);
+
+        // Step 2 (Day T+1 afternoon, new_session_day=0): STILL BLOCKED via ssr_until_session_id!
+        V15StepConfigV3 c2 = mk_ts_cfg(2LL, 86'400'000'000'000LL + 10'000'000'000'000LL);
+        V15BarInputV3 b2 = make_bar(PX(98LL), PX(98LL), PX(98LL), -QTY(25LL));
+        b2.uptick_flag = 0U;
+        b2.new_session_day = 0U;
+        V15BarInputV3Ex bx2{};
+        bx2.base = b2;
+        bx2.low_px_i64 = PX(97LL);
+        bx2.session_id = trig_sid + 1LL;
+        V15AssetStateV3 na2{};
+        V15AssetStateV3Ex nax2{};
+        V15AccountStateV3 nacc2{};
+        V15TradeOutputV3 tr2{};
+        CHECK(v15_step_world_v3_wave4(&c2, &na1, &b2, nullptr, &nacc1, nullptr, nullptr, &na2,
+                                      &nacc2, nullptr, &tr2, nullptr, &nax1, &bx2, nullptr, &nax2,
+                                      nullptr) == V15_SIM_OK);
+        CHECK(tr2.exec_qty_micro == 0LL && tr2.reason == V15_EXEC_SSR_BLOCKED);
+
+        // Step 3 (Day T+2 morning): SSR expired -> short executes!
+        V15StepConfigV3 c3 = mk_ts_cfg(3LL, 2LL * 86'400'000'000'000LL);
+        V15BarInputV3 b3 = make_bar(PX(98LL), PX(98LL), PX(98LL), -QTY(25LL));
+        b3.uptick_flag = 0U;
+        b3.new_session_day = 1U;
+        V15BarInputV3Ex bx3{};
+        bx3.base = b3;
+        bx3.low_px_i64 = PX(97LL);
+        bx3.session_id = trig_sid + 2LL;
+        V15AssetStateV3 na3{};
+        V15AssetStateV3Ex nax3{};
+        V15AccountStateV3 nacc3{};
+        V15TradeOutputV3 tr3{};
+        CHECK(v15_step_world_v3_wave4(&c3, &na2, &b3, nullptr, &nacc2, nullptr, nullptr, &na3,
+                                      &nacc3, nullptr, &tr3, nullptr, &nax2, &bx3, nullptr, &nax3,
+                                      nullptr) == V15_SIM_OK);
+        CHECK(tr3.exec_qty_micro == -QTY(25LL));
+    }
+
+    // 8C. NATIVE-P1-CLOCK-04 & NATIVE-P1-SENTINEL-05:
+    // Non-advancing close_ts_ns <= last_committed_avail_ts_ns (0->0->0) & committed INT64_MIN
+    // / INT64_MIN+1 timestamp sentinels MUST fail closed with V15_SIM_INVALID_ARGUMENT!
+    {
+        V15AssetStateV3 a = make_asset(404LL, V15_MARKET_US_EQ, 0LL, PX(100LL));
+        V15BarInputV3 b = make_bar(PX(100LL), PX(100LL), PX(100LL), 0LL);
+        V15AccountStateV3 acc =
+            make_account(USD(10'000LL), V15_MARGIN_REG_T, 2U, V15_OW_IMPACT_GATHERAL_Q64_OW2);
+        V15StepConfigV3 cfg0 =
+            make_cfg(1U, V15_MARGIN_REG_T, 2U, V15_OW_IMPACT_GATHERAL_Q64_OW2, 0LL);
+        cfg0.decision_ts_ns = 0LL;
+        cfg0.open_ts_ns = 0LL;
+        cfg0.close_ts_ns = 0LL;
+        V15AssetStateV3 na0{};
+        V15AccountStateV3 nacc0{};
+        V15TradeOutputV3 tr0{};
+        CHECK(v15_step_world_v3_wave4(&cfg0, &a, &b, nullptr, &acc, nullptr, nullptr, &na0, &nacc0,
+                                      nullptr, &tr0, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                      nullptr) == V15_SIM_OK);
+        CHECK(nacc0.has_committed_avail_ts == 1U && nacc0.last_committed_avail_ts_ns == 0LL);
+
+        // Step 1 with close_ts_ns == 0 == last_committed_avail_ts_ns MUST fail closed!
+        V15StepConfigV3 cfg1 = cfg0;
+        cfg1.step_idx = 1LL;
+        V15AssetStateV3 na1{};
+        V15AccountStateV3 nacc1{};
+        V15TradeOutputV3 tr1{};
+        CHECK(v15_step_world_v3_wave4(&cfg1, &na0, &b, nullptr, &nacc0, nullptr, nullptr, &na1,
+                                      &nacc1, nullptr, &tr1, nullptr, nullptr, nullptr, nullptr,
+                                      nullptr, nullptr) == V15_SIM_INVALID_ARGUMENT);
+
+        // Committed INT64_MIN / INT64_MIN+1 last_committed_avail_ts_ns MUST fail closed!
+        for (int64_t bad_ts : std::array<int64_t, 2>{I64_MIN_V, I64_MIN_V + int64_t{1}}) {
+            V15AccountStateV3 bad_acc = nacc0;
+            bad_acc.has_committed_avail_ts = 1U;
+            bad_acc.last_committed_avail_ts_ns = bad_ts;
+            V15StepConfigV3 cfg_ok =
+                make_cfg(1U, V15_MARGIN_REG_T, 2U, V15_OW_IMPACT_GATHERAL_Q64_OW2, 1LL);
+            CHECK(v15_step_world_v3_wave4(&cfg_ok, &na0, &b, nullptr, &bad_acc, nullptr, nullptr,
+                                          &na1, &nacc1, nullptr, &tr1, nullptr, nullptr, nullptr,
+                                          nullptr, nullptr, nullptr) == V15_SIM_INVALID_ARGUMENT);
+        }
+    }
+
+    std::printf("[PASS] test_native_1926_day0_clock_sentinel_regressions\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1887,6 +2075,7 @@ int main() {
     test_lock4_realism_and_soa();
     test_round2_neon_and_carbon_p0_closures();
     test_round4_codex_team5_turn03_9defect_closures();
+    test_native_1926_day0_clock_sentinel_regressions();
     if (g_failures != 0) {
         std::fprintf(stderr, "WAVE4 C++20 TEST SUITE FAILED (%d failures)\n", g_failures);
         return 1;

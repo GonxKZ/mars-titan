@@ -955,3 +955,44 @@ def test_21_r2_canonical_fm8_firewall_ib_dof_asof_off_and_mutant_kills() -> None
     # First post-Reserve day (idx=24, day=14610) has only 1 session since reset (< t_win=12) -> 0.0!
     assert float(np.abs(res_rmt.shell3_market[24]).max()) == 0.0
     assert float(np.abs(res_rmt.shell3_market[23]).max()) > 0.0
+
+
+def test_static_p1_04_gaussian_crps_0d_ndarray_exact_fp64() -> None:
+    """[STATIC-P1-04]: compute_gaussian_crps_fp64 handles valid 0-D ndarrays with 0-ULP parity."""
+    import math
+
+    expected_std_zero = (math.sqrt(2.0) - 1.0) / math.sqrt(math.pi)
+    for dt in (np.float64, np.float32):
+        c_0d = w3h_ctx.compute_gaussian_crps_fp64(
+            np.array(0.0, dtype=dt),
+            np.array(1.0, dtype=dt),
+            np.array(0.0, dtype=dt),
+        )
+        c_1d = w3h_ctx.compute_gaussian_crps_fp64(
+            np.array([0.0], dtype=dt),
+            np.array([1.0], dtype=dt),
+            np.array([0.0], dtype=dt),
+        )
+        assert np.isfinite(c_0d)
+        assert abs(c_0d - expected_std_zero) < 1e-15
+        assert c_0d == c_1d
+
+    c_shift_0d = w3h_ctx.compute_gaussian_crps_fp64(
+        np.array(1.5, dtype=np.float64),
+        np.array(2.0, dtype=np.float64),
+        np.array(0.5, dtype=np.float64),
+    )
+    c_shift_1d = w3h_ctx.compute_gaussian_crps_fp64(
+        np.array([1.5], dtype=np.float64),
+        np.array([2.0], dtype=np.float64),
+        np.array([0.5], dtype=np.float64),
+    )
+    assert np.isfinite(c_shift_0d) and c_shift_0d == c_shift_1d
+
+    # Subnormal 0-D sigma still returns exact |y - mu| without AttributeError or warnings
+    c_sub_0d = w3h_ctx.compute_gaussian_crps_fp64(
+        np.array(0.0, dtype=np.float64),
+        np.array(1e-320, dtype=np.float64),
+        np.array(1.25, dtype=np.float64),
+    )
+    assert np.isfinite(c_sub_0d) and abs(c_sub_0d - 1.25) < 1e-15

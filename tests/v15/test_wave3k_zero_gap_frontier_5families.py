@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import math
 import pathlib
 import re
 from typing import Any
@@ -881,3 +882,73 @@ def test_13c_certification_gates_all_pass() -> None:
     res = w3k.run_wave3k_certification_gates(run_z3=True)
     assert res["all_passed"] is True, res["gates"]
     assert len(res["gates"]) == 10 and len(res["z3_proofs"]) == 8
+
+
+def test_14_spectral_mup_param_groups_exact_aspect_and_high_hd_qknorm_softcap() -> None:
+    """Regression for MUP-P0-02, MUP-P0-03, and MUP-P0-06 in Wave 3K."""
+    torch.manual_seed(14)
+    # 1. MUP-P0-03: standard PyTorch per-role param_groups dicts with explicit use_muon + #1934
+    w_hid = nn.Parameter(torch.randn(16, 16, dtype=torch.float64))
+    w_ro = nn.Parameter(torch.randn(4, 64, dtype=torch.float64))
+    b_1d = nn.Parameter(torch.randn(16, dtype=torch.float64))
+    opt = w3k.NorMuonSpectralOptimizer3K(
+        [
+            {"params": [w_hid], "lr": 3e-3, "weight_decay": 1e-2, "use_muon": True},
+            {"params": [w_ro], "lr": 1e-4, "weight_decay": 1e-2, "use_muon": False},
+            {"params": [b_1d], "lr": 1e-3, "weight_decay": 0.0, "use_muon": False},
+        ],
+        lr=3e-3,
+        adam_lr=1e-3,
+    )
+    w_hid.grad = torch.randn_like(w_hid)
+    w_ro.grad = torch.randn_like(w_ro)
+    b_1d.grad = torch.randn_like(b_1d)
+    opt.step()
+    assert "buf" in opt.state[w_hid]
+    assert "buf" not in opt.state[w_ro] and "m" in opt.state[w_ro]
+    assert "buf" not in opt.state[b_1d] and "m" in opt.state[b_1d]
+    # #1934 strictly enforced inside param_groups dicts
+    with pytest.raises(w3k.Wave3KPrecisionError):
+        w3k.NorMuonSpectralOptimizer3K(
+            [{"params": [nn.Parameter(torch.zeros(4, 4, dtype=torch.float16))], "use_muon": False}]
+        )
+
+    # 2. MUP-P0-02: exact Spectral muP sqrt(rows/cols) without max(1.0, ...) clamp!
+    #    For wide [4, 64], sqrt(4/64) = 0.25 -> 4x smaller step than old clamped 1.0!
+    rms_deltas: list[float] = []
+    for width in (64, 256, 1024):
+        w_wide = nn.Parameter(torch.zeros(4, width, dtype=torch.float64))
+        g_u = torch.ones(4, 1, dtype=torch.float64) / 2.0
+        g_v = torch.ones(1, width, dtype=torch.float64) / math.sqrt(float(width))
+        w_wide.grad = g_u @ g_v
+        opt_m = w3k.NorMuonSpectralOptimizer3K(
+            [w_wide], lr=1e-2, momentum=0.0, weight_decay=0.0, spectral_damping=0.0
+        )
+        opt_m.step()
+        x_in = torch.ones(width, dtype=torch.float64)
+        dy = w_wide.detach() @ x_in
+        rms_deltas.append(float(torch.sqrt((dy * dy).mean()).item()))
+    # Width-invariant ||Delta y||_RMS across D=64..1024 (flat to < 5%, not 4x blowing up!)
+    assert max(rms_deltas) / min(rms_deltas) < 1.05
+    assert rms_deltas[-1] < 0.015
+
+    # 3. MUP-P0-06: eff_hd > 128 activates QKNorm + 8.0/eff_hd + softcap(30) with 0-ULP causality
+    nsa_hi = w3k.MLANSACausalAttention3K(
+        latent_dim=192,
+        n_heads=1,
+        rope_dim=16,
+        block_size=2,
+        topk=2,
+        local_window=3,
+        dtype=torch.float64,
+    )
+    x_hi = torch.randn(1, 8, 192, dtype=torch.float64, requires_grad=True)
+    x_big = (x_hi * 25.0).detach().requires_grad_(True)
+    y_hi = nsa_hi(x_big)
+    assert bool(torch.isfinite(y_hi).all())
+    y_hi.sum().backward()
+    assert x_big.grad is not None and bool(torch.isfinite(x_big.grad).all())
+    x_fut = x_big.detach().clone()
+    x_fut[:, 5:] += 1e4
+    y_fut = nsa_hi(x_fut)
+    assert torch.equal(_bits(y_hi.detach()[:, :5]), _bits(y_fut[:, :5]))

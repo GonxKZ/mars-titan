@@ -780,3 +780,60 @@ def test_09_hypothesis_arbitrary_scale_vram_and_chunk_invariants(
     assert plan.chunks[0][0] == 0 and plan.chunks[-1][1] == n_assets
     for idx in range(len(plan.chunks) - 1):
         assert plan.chunks[idx][1] == plan.chunks[idx + 1][0]
+
+
+def test_10_str_path_coercion_checkpoint_dir_and_telemetry_out_dir(tmp_path: Path) -> None:
+    """[1926-P1-06]: str paths in checkpoint_dir and out_dir coerce safely without crash."""
+    ckpt_dir_str = str(tmp_path / "ckpt_str_dir")
+    conv_cfg = w5a.AutonomousConvergenceConfig5A(
+        family="F1",
+        checkpoint_dir=ckpt_dir_str,
+    )
+    # Explicitly force raw str attribute to prove runtime Path(...) guards at L1297!
+    object.__setattr__(conv_cfg, "checkpoint_dir", ckpt_dir_str)
+    gov = w5a.AutonomousConvergenceGovernor5A(conv_cfg)
+    model = _ToyStandaloneModel("F1", d_h=16)
+    dec = gov.observe_cal_checkpoint(
+        epoch=0,
+        model=model,
+        cal_loss_series=np.array([0.05, 0.05, 0.05, 0.05], dtype=np.float64),
+        cal_crps_series=np.array([0.02, 0.02, 0.02, 0.02], dtype=np.float64),
+        cal_origin_days=[17200, 17201, 17202, 17203],
+        cal_mat_days=[17202, 17203, 17204, 17205],
+        grad_snr=1.5,
+        srank=4.0,
+        dormant_pct=1.0,
+    )
+    assert dec.is_new_best_cal is True
+    assert gov.best_ckpt_path is not None and gov.best_ckpt_path.is_file()
+
+    telem_dir_str = str(tmp_path / "telem_str_dir")
+    telem_cfg = w5a.ProductionTelemetryConfig5A(
+        enabled=True,
+        run_id="str_path_run",
+        family="F2",
+        out_dir=telem_dir_str,
+    )
+    # Explicitly force raw str attribute to prove runtime Path(...) guards at L1522 & L1626!
+    object.__setattr__(telem_cfg, "out_dir", telem_dir_str)
+    streamer = w5a.ProductionTelemetryStreamer5A(telem_cfg)
+    rec = streamer.emit(
+        step=1,
+        epoch=0,
+        cal_loss=0.04,
+        cal_crps=0.02,
+        cal_r2=0.1,
+        grad_snr=1.0,
+        srank=4.0,
+        dormant_pct=2.0,
+        vram_mib=256.0,
+        sm_pct=50.0,
+        micro_batch_n=16,
+        d_model=64,
+        n_assets=16,
+        stop_state="CONTINUE",
+        best_cal_sha256="abc123",
+        epoch_day=17200,
+    )
+    assert rec["step"] == 1
+    assert streamer.jsonl_path.is_file() and streamer.summary_path.is_file()

@@ -907,12 +907,27 @@ class MLANSACausalAttention3K(nn.Module):
         self.gamma = nn.Parameter(torch.full((d,), 0.25, dtype=dtype))
 
     @staticmethod
+    def _qk_rmsnorm(t: Tensor, eps: float = 1e-6) -> Tensor:
+        """Per-head functional QKNorm (`FP64` mean-square, `0` host syncs, `#1934` safe)."""
+        t64 = t.to(torch.float64)
+        inv_rms = torch.rsqrt((t64 * t64).mean(dim=-1, keepdim=True) + eps)
+        return (t64 * inv_rms).to(t.dtype)
+
+    @staticmethod
     def _masked_causal_attn(
-        q: Tensor, k: Tensor, v: Tensor, allowed: Tensor, scale: float
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        allowed: Tensor,
+        scale: float,
+        *,
+        softcap: float | None = None,
     ) -> Tensor:
         """Exact masked attention `[B, H, T, S]` with zero-value null key for empty rows."""
         b, h, t, _ = q.shape
         scores = torch.einsum("bhtd,bhsd->bhts", q, k) * scale
+        if softcap is not None:
+            scores = softcap * torch.tanh(scores / softcap)
         neg = torch.tensor(float("-inf"), dtype=scores.dtype, device=scores.device)
         scores = torch.where(allowed.unsqueeze(1), scores, neg)
         null_col = torch.zeros(b, h, t, 1, dtype=scores.dtype, device=scores.device)
@@ -947,7 +962,16 @@ class MLANSACausalAttention3K(nn.Module):
             )
             k = torch.cat([kc, kr], dim=-1)
             v = _lin(c_kv, self.v_up).view(b, t, self.nh, self.hd).transpose(1, 2)
-            scale = 1.0 / math.sqrt(float(self.hd + self.rope_dim))
+            eff_hd = self.hd + self.rope_dim
+            if eff_hd > 128:
+                # MUP-P0-06: QKNorm + 8.0/head_dim + softcap(30) prevents high-hd entropy collapse
+                q = self._qk_rmsnorm(q)
+                k = self._qk_rmsnorm(k)
+                scale = 8.0 / float(eff_hd)
+                softcap: float | None = 30.0
+            else:
+                scale = 1.0 / math.sqrt(float(eff_hd))
+                softcap = None
             idx = torch.arange(t, device=xs.device)
             causal = idx[None, :] <= idx[:, None]  # [T, T], j <= i
             # Branch 1: NSA coarse complete past blocks (block_end = (p+1)*B_c - 1 <= i)
@@ -958,7 +982,9 @@ class MLANSACausalAttention3K(nn.Module):
                 v_blk = v[:, :, :t_cut].view(b, self.nh, n_blk, self.block_size, -1).mean(dim=3)
                 blk_end = (torch.arange(n_blk, device=xs.device) + 1) * self.block_size - 1
                 allow_b = (blk_end[None, :] <= idx[:, None]).unsqueeze(0).expand(b, t, n_blk)
-                out_coarse = self._masked_causal_attn(q, k_blk, v_blk, allow_b, scale)
+                out_coarse = self._masked_causal_attn(
+                    q, k_blk, v_blk, allow_b, scale, softcap=softcap
+                )
             else:
                 out_coarse = torch.zeros_like(v)
             # Branch 2: NSA top-k causal shock/high-vol token selection (strictly j <= i)
@@ -975,10 +1001,12 @@ class MLANSACausalAttention3K(nn.Module):
             sel_mask = torch.zeros(b, t, t, dtype=torch.bool, device=xs.device)
             sel_mask.scatter_(2, top_idx, True)
             allow_sel = sel_mask & causal.unsqueeze(0)
-            out_sel = self._masked_causal_attn(q, k, v, allow_sel, scale)
+            out_sel = self._masked_causal_attn(q, k, v, allow_sel, scale, softcap=softcap)
             # Branch 3: NSA local causal sliding window (i - W < j <= i)
             local = causal & ((idx[:, None] - idx[None, :]) < self.local_window)
-            out_loc = self._masked_causal_attn(q, k, v, local.unsqueeze(0).expand(b, t, t), scale)
+            out_loc = self._masked_causal_attn(
+                q, k, v, local.unsqueeze(0).expand(b, t, t), scale, softcap=softcap
+            )
             # Per-token learned convex gate across 3 branches
             g = F.softmax(_lin(xn, self.branch_gate), dim=-1)  # [B, T, 3]
             g0 = g[..., 0].unsqueeze(1).unsqueeze(-1)
@@ -1368,9 +1396,49 @@ class NorMuonSpectralOptimizer3K(torch.optim.Optimizer):
     parameters to exact decoupled AdamW. Strict `#1934` FP32/FP64, `0` host syncs.
     """
 
+    @staticmethod
+    def _validate_group_hparams(grp: dict[str, Any]) -> None:
+        if "lr" in grp:
+            if _req_float(grp["lr"], "group.lr") <= 0.0:
+                raise Wave3KContractError("group lr must be > 0")
+        if "adam_lr" in grp:
+            if _req_float(grp["adam_lr"], "group.adam_lr") <= 0.0:
+                raise Wave3KContractError("group adam_lr must be > 0")
+        if "momentum" in grp:
+            mv = _req_float(grp["momentum"], "group.momentum")
+            if not (0.0 <= mv < 1.0):
+                raise Wave3KContractError("group momentum must lie in [0, 1)")
+        if "beta2" in grp:
+            b2g = _req_float(grp["beta2"], "group.beta2")
+            if not (0.0 < b2g < 1.0):
+                raise Wave3KContractError("group beta2 must lie in (0, 1)")
+        if "adam_betas" in grp:
+            ab = grp["adam_betas"]
+            if not isinstance(ab, (tuple, list)) or len(ab) != 2:
+                raise Wave3KContractError("group adam_betas must be a 2-tuple")
+            g1 = _req_float(ab[0], "group.adam_betas[0]")
+            g2 = _req_float(ab[1], "group.adam_betas[1]")
+            if not (0.0 <= g1 < 1.0 and 0.0 < g2 < 1.0):
+                raise Wave3KContractError("invalid group adam_betas")
+            grp["adam_betas"] = (g1, g2)
+        if "weight_decay" in grp:
+            if _req_float(grp["weight_decay"], "group.weight_decay") < 0.0:
+                raise Wave3KContractError("group weight_decay must be >= 0")
+        if "ns_steps" in grp:
+            if _req_int(grp["ns_steps"], "group.ns_steps") < 1:
+                raise Wave3KContractError("group ns_steps must be >= 1")
+        if "spectral_damping" in grp:
+            if _req_float(grp["spectral_damping"], "group.spectral_damping") < 0.0:
+                raise Wave3KContractError("group spectral_damping must be >= 0")
+        if "eps" in grp:
+            if _req_float(grp["eps"], "group.eps") <= 0.0:
+                raise Wave3KContractError("group eps must be > 0")
+        if "use_muon" in grp and grp["use_muon"] is not None:
+            _req_bool(grp["use_muon"], "group.use_muon")
+
     def __init__(
         self,
-        params: Iterable[nn.Parameter],
+        params: Iterable[nn.Parameter] | Iterable[dict[str, Any]],
         *,
         lr: float = 1e-2,
         adam_lr: float = 1e-3,
@@ -1381,6 +1449,7 @@ class NorMuonSpectralOptimizer3K(torch.optim.Optimizer):
         ns_steps: int = 5,
         spectral_damping: float = 1e-2,
         eps: float = 1e-8,
+        use_muon: bool | None = None,
         enabled: bool = True,
     ) -> None:
         lr_v = _req_float(lr, "lr")
@@ -1393,6 +1462,7 @@ class NorMuonSpectralOptimizer3K(torch.optim.Optimizer):
         ns_v = _req_int(ns_steps, "ns_steps")
         sd_v = _req_float(spectral_damping, "spectral_damping")
         eps_v = _req_float(eps, "eps")
+        um_v = None if use_muon is None else _req_bool(use_muon, "use_muon")
         en_v = _req_bool(enabled, "enabled")
         if lr_v <= 0 or alr_v <= 0 or not (0.0 <= mom_v < 1.0) or not (0.0 < b2_v < 1.0):
             raise Wave3KContractError("invalid NorMuon learning rate / momentum / beta2")
@@ -1406,9 +1476,33 @@ class NorMuonSpectralOptimizer3K(torch.optim.Optimizer):
             raise Wave3KContractError(
                 "invalid AdamW betas / weight_decay / ns_steps / spectral_damping / eps"
             )
-        plist = list(params)
-        for p in plist:
-            _check_float_tensor(p, "param")
+        raw_items = list(params)
+        norm_params: list[Any]
+        if raw_items and isinstance(raw_items[0], dict):
+            norm_params = []
+            for item in raw_items:
+                if not isinstance(item, dict) or "params" not in item:
+                    raise Wave3KContractError(
+                        "param_groups must be dicts containing a 'params' key"
+                    )
+                g_copy = dict(item)
+                raw_gp = g_copy["params"]
+                g_plist = [raw_gp] if isinstance(raw_gp, Tensor) else list(raw_gp)
+                for p in g_plist:
+                    _check_float_tensor(p, "param")
+                g_copy["params"] = g_plist
+                self._validate_group_hparams(g_copy)
+                # Standard PyTorch convention: AdamW-only group with explicit lr uses lr as adam_lr
+                if g_copy.get("use_muon") is False and "lr" in g_copy and "adam_lr" not in g_copy:
+                    g_copy["adam_lr"] = g_copy["lr"]
+                norm_params.append(g_copy)
+        else:
+            norm_params = []
+            for p in raw_items:
+                if isinstance(p, dict):
+                    raise Wave3KContractError("cannot mix Tensor and dict param_groups")
+                _check_float_tensor(p, "param")
+                norm_params.append(p)
         self.enabled = en_v
         defaults = {
             "lr": lr_v,
@@ -1420,8 +1514,9 @@ class NorMuonSpectralOptimizer3K(torch.optim.Optimizer):
             "ns_steps": ns_v,
             "spectral_damping": sd_v,
             "eps": eps_v,
+            "use_muon": um_v,
         }
-        super().__init__(plist, defaults)
+        super().__init__(norm_params, defaults)
 
     @torch.no_grad()
     def step(self, closure: Any = None) -> Any:
@@ -1446,6 +1541,7 @@ class NorMuonSpectralOptimizer3K(torch.optim.Optimizer):
             ns_steps = group["ns_steps"]
             sdmp = group["spectral_damping"]
             eps = group["eps"]
+            group_use_muon = group.get("use_muon", None)
             for p in group["params"]:
                 if p.grad is None:
                     continue
@@ -1460,7 +1556,23 @@ class NorMuonSpectralOptimizer3K(torch.optim.Optimizer):
                         st["step"] = 0
                     st["step"] += 1
                     t = int(st["step"])
-                    if p.ndim == 2 and min(p.shape) >= 2:
+                    role = getattr(p, "_v15_param_role", None)
+                    role_blocks_muon = role in (
+                        "ROLE_READOUT_HEAD",
+                        "ROLE_ROUTER_OR_GATE",
+                        "ROLE_EMBED_INPUT",
+                        "ROLE_NORM_OR_BIAS",
+                        "ROLE_SO2_OR_ODE",
+                    )
+                    run_muon = (
+                        (
+                            group_use_muon is True
+                            or (group_use_muon is None and not role_blocks_muon)
+                        )
+                        and p.ndim == 2
+                        and min(p.shape) >= 2
+                    )
+                    if run_muon:
                         rows, cols = p.shape
                         if "buf" not in st:
                             st["buf"] = torch.zeros_like(g)
@@ -1481,7 +1593,8 @@ class NorMuonSpectralOptimizer3K(torch.optim.Optimizer):
                         v_hat = row_v / (1.0 - b2**t)
                         rms_row = torch.sqrt(v_hat + eps)
                         rms_rel = rms_row / rms_row.mean().clamp_min(eps)
-                        aspect = math.sqrt(max(1.0, float(rows) / float(cols)))
+                        # Exact Spectral muP rectangular scaling sqrt(d_out / d_in)
+                        aspect = math.sqrt(float(rows) / float(cols))
                         upd = (orth / rms_rel) * aspect
                         # Warm-started power-iteration spectral WD with orthogonal fallback
                         w64 = p.to(torch.float64)

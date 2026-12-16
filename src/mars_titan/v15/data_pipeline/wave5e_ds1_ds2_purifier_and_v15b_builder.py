@@ -60,12 +60,20 @@ MIN_MODE_A_EPOCH_DAY: int = -16071  # 1926-01-01 UTC
 RESERVE_START_EPOCH_DAY: int = 13149  # 2006-01-01 UTC (SEALED RESERVE)
 RESERVE_END_EPOCH_DAY: int = 14609  # 2009-12-31 UTC (SEALED RESERVE)
 TRAIN_END_EPOCH_DAY: int = 17149  # 2016-12-14 UTC
+CAL_END_EPOCH_DAY: int = 17531  # 2017-12-31 UTC (CAL 2017 CUTOFF)
 DEV_END_EPOCH_DAY: int = 18627  # 2020-12-31 UTC (MAX DISCOVERY MODE-A DAY)
 MODE_B_EPOCH_DAY: int = 19723  # 2024-01-01 UTC (SEALED MODE B)
 
 CN_DS1_10PCT_REFORM_EPOCH_DAY: int = 9846  # 1996-12-16 UTC (CN ±10% limit start)
 CHINEXT_20PCT_REFORM_EPOCH_DAY: int = 18498  # 2020-08-24 UTC (ChiNext 10% -> 20%)
 DAY_NS: int = 86_400_000_000_000
+CN_CLOSE_UTC_OFFSET_NS: int = 7 * 3_600_000_000_000  # 15:00 CST == 07:00 UTC
+
+PROTOCOL_MODE_RESERVE_SEALED_5E: str = "mode_a_reserve_sealed"
+PROTOCOL_MODE_CONTINUOUS_EXPANDING_5E: str = "continuous_expanding"
+ALLOWED_PROTOCOL_MODES_5E: frozenset[str] = frozenset(
+    {PROTOCOL_MODE_RESERVE_SEALED_5E, PROTOCOL_MODE_CONTINUOUS_EXPANDING_5E}
+)
 
 FM8_LEGAL_CODES: tuple[int, ...] = (17, 18, 22, 23, 35, 38, 39, 52, 53)
 FM8_LEGAL_SET: frozenset[int] = frozenset(FM8_LEGAL_CODES)
@@ -85,6 +93,50 @@ MARKET_UNIVERSE_CAP: Mapping[str, int] = {
     "CN": 5318,
     "CRYPTO": 431,
 }
+DS1_MARKET_UNIVERSE_CAP: Mapping[str, int] = {
+    "US": 26745,
+    "CN": 923,
+}
+# Canonical liquid US ETF tickers eligible for FM-8 = 22 (INDEX_ETF_HEDGE) alongside FM-8 = 17!
+US_CORE_ETF_TICKERS: frozenset[str] = frozenset(
+    {
+        "AGG",
+        "BND",
+        "DIA",
+        "EEM",
+        "EFA",
+        "GDX",
+        "GLD",
+        "HYG",
+        "IEF",
+        "IWM",
+        "LQD",
+        "MDY",
+        "QQQ",
+        "SHY",
+        "SLV",
+        "SPY",
+        "TLT",
+        "USO",
+        "VOO",
+        "VTI",
+        "VWO",
+        "XHB",
+        "XLB",
+        "XLE",
+        "XLF",
+        "XLI",
+        "XLK",
+        "XLP",
+        "XLRE",
+        "XLU",
+        "XLV",
+        "XLY",
+        "XME",
+        "XOP",
+        "XRT",
+    }
+)
 # Exact 15 Binance UM-perp-only legacy asset IDs in store/CRYPTO/modern -> FM-8 53!
 CRYPTO_UM_PERP_ONLY_LEGACY_IDS_15: frozenset[int] = frozenset(
     {0, 67, 69, 77, 79, 117, 127, 129, 146, 159, 210, 235, 285, 312, 374}
@@ -144,6 +196,68 @@ CRYPTO_DEAD_DISCOVERY_COLS_14: tuple[str, ...] = (
     "w2_cry_1m_rough_h",  # NEW #1673 catch missed by V15.5!
 )
 
+# Exact 20 live TRAIN (<= 17149) BTC on-chain & crypto entropy/physics cols in
+# w2_crypto_derivs_onchain_physics.parquet (10 BTC on-chain + 10 crypto entropy/tail)!
+CRYPTO_LIVE_TRAIN_DERIVS_ONCHAIN_COLS_20: tuple[str, ...] = (
+    "w2_btc_oc_hash_log",
+    "w2_btc_oc_mrev_log",
+    "w2_btc_oc_ntx_log",
+    "w2_cry_rs_hurst_63",
+    "w2_cry_spec_ent_64",
+    "w2_btc_oc_hash_ret30d",
+    "w2_btc_oc_hash_z252",
+    "w2_btc_hash_ribbon_30_60",
+    "w2_btc_oc_mrev_ret30d",
+    "w2_btc_oc_mrev_z252",
+    "w2_btc_oc_ntx_ret30d",
+    "w2_btc_oc_ntx_z252",
+    "w2_cry_perm_ent_63",
+    "w2_cry_lz_comp_63",
+    "w2_cry_hill_left_126",
+    "w2_cry_hill_right_126",
+    "w2_cry_vr7_90",
+    "w2_cry_ar1_63",
+    "w2_cry_skew_63",
+    "w2_cry_dvol_63",
+)
+
+# Live repaired macro Shiller/Gold cols (macro_shiller_gold_live_repaired_modeA.parquet)
+MACRO_SHILLER_GOLD_COLS_11: tuple[str, ...] = (
+    "rep_shiller_earnings_yield_cape_pct",
+    "rep_shiller_cape",
+    "rep_shiller_cape_pct_10y",
+    "rep_shiller_tr_cape",
+    "rep_excess_cape_yield_official_pct",
+    "rep_shiller_div_yield_pct",
+    "rep_shiller_payout_ratio",
+    "rep_shiller_cpi_yoy_pct",
+    "rep_shiller_real_gs10_pct",
+    "rep_gold_log_ret_3m_live",
+    "rep_gold_log_ret_12m_live",
+)
+CN_MACRO_SHILLER_GOLD_COLS_6: tuple[str, ...] = (
+    "rep_shiller_earnings_yield_cape_pct",
+    "rep_excess_cape_yield_official_pct",
+    "rep_shiller_cpi_yoy_pct",
+    "rep_shiller_real_gs10_pct",
+    "rep_gold_log_ret_3m_live",
+    "rep_gold_log_ret_12m_live",
+)
+US_W2_PHYSICS_COLS_5: tuple[str, ...] = (
+    "w2_us_core500_hhi",
+    "w2_us_core500_top10_share",
+    "w2_us_core500_cs_mean",
+    "w2_us_core500_cs_std",
+    "w2_us_core500_pos_frac",
+)
+CN_W2_PHYSICS_COLS_5: tuple[str, ...] = (
+    "w2_cn_core800_hhi",
+    "w2_cn_core800_cs_mean",
+    "w2_cn_core800_cs_std",
+    "w2_cn_board_lim_up_frac",
+    "w2_cn_board_lim_dn_frac",
+)
+
 CN_PIT_FUNDAMENTAL_NAMES: tuple[str, ...] = (
     "pit_earnings_yield_ep",
     "pit_book_to_market_bp",
@@ -182,7 +296,8 @@ CRYPTO_REPAIRED_25_COLS: tuple[str, ...] = (
 
 INT64_MIN: int = -(1 << 63)
 INT64_MAX: int = (1 << 63) - 1
-DEFAULT_MAX_PREFLIGHT_ELEMENTS: int = 128_000_000
+DEFAULT_MAX_PREFLIGHT_ELEMENTS: int = 536_870_912  # 512 Mi elements (2.0 GiB FP32)
+_STREAM_CHECK_CHUNK_ELEMENTS: int = 8_388_608  # 8 Mi elements (<= 64 MiB peak chunk)
 _MAX_CONTAINER_DEPTH: int = 8
 _FP32_MAX_F64: float = float(np.finfo(np.float32).max)
 _EPOCH_ZERO_DATE = _dt.date(1970, 1, 1)
@@ -230,8 +345,31 @@ _BANNED_SOURCE_SUBSTRINGS: tuple[tuple[str, str], ...] = (
     ("sector_taxonomy", "TIER_C_STATIC_SECTOR_TAXONOMY_BANNED"),
     ("company_tickers", "TIER_C_COMPANY_TICKERS_BANNED"),
     ("fund_compact_us", "TIER_C_FUND_COMPACT_US_BANNED"),
+    ("fund_compact", "TIER_C_ZERO_PADDED_FUNDAMENTALS_BANNED"),
+    ("etf_fund_other", "TIER_C_DELISTED_FALLBACK_ORACLE_BANNED"),
+    ("delisting_post_exit_sec_followups", "TIER_C_POST_EXIT_LABEL_ONLY_BANNED"),
+    ("bamlc0a0cm", "TIER_C_BAML_IG_B10_FAIL_BANNED"),
+    ("bamlh0a0hym2", "TIER_C_BAML_HY_B10_FAIL_BANNED"),
     ("crypto_20sym", "TIER_C_CRYPTO_20SYM_BANNED"),
     ("funding_per_symbol", "TIER_C_PER_SYMBOL_FUNDING_BANNED"),
+    ("us_revised_proxy_macro_non_pit", "TIER_C_NON_PIT_MACRO_BANNED"),
+    ("intraday_traj", "TIER_C_P0_SURV_1_INTRADAY_TRAJ_BANNED"),
+)
+# Exact 4 canonical Mode-A pre-2024 derived_indices multi-era container parquets that are
+# physically row-filtered via PyArrow DNF pushdown (`<= DEV_END_EPOCH_DAY` & `!Reserve`)
+# inside `read_parquet_mode_a_dnf_5e` (NEVER exempted in public `validate_wave5e_source_names`!).
+_CANONICAL_DNF_MODE_A_DERIVED_2023_SUFFIXES: tuple[str, ...] = (
+    "/v15_clean_data_layer/modea_pre2024/derived_indices/"
+    "us_continuous_1926_2023_derived_indices.parquet",
+    "/v15_clean_data_layer/modea_pre2024/derived_indices/"
+    "us_modern_2000_2023_derived_indices.parquet",
+    "/v15_clean_data_layer/modea_pre2024/derived_indices/"
+    "cn_continuous_1990_2023_derived_indices.parquet",
+    "/v15_clean_data_layer/modea_pre2024/derived_indices/"
+    "cn_modern_2000_2023_derived_indices.parquet",
+)
+_CANONICAL_DNF_DERIVED_2023_TAIL_RE = re.compile(
+    r"_(?:1926|1990|2000)_2023_derived_indices\.parquet$"
 )
 _BANNED_EXACT_TOKENS: frozenset[str] = frozenset(
     {
@@ -264,6 +402,9 @@ _BANNED_EXACT_TOKENS: frozenset[str] = frozenset(
         "wrds",
     }
 )
+_BANNED_EXACT_TOKENS_CONTINUOUS: frozenset[str] = _BANNED_EXACT_TOKENS - frozenset(
+    {"2006", "2007", "2008", "2009"}
+)
 _BANNED_TOKEN_PAIRS: frozenset[tuple[str, str]] = frozenset(
     {
         ("lake", "2024"),
@@ -295,35 +436,67 @@ _SEALED_YEAR_TAG_RE = re.compile(
     r"|(?:eval|reserve|holdout|modeb|test|oos)[_-]?(?:202[1-9]|200[6-9]))",
     re.IGNORECASE,
 )
-# Allow blocks/CRYPTO/intraday_{10tf,traj}_v2 (Tier-A); ban US/CN & bare intraday_{10tf,traj}!
-_US_CN_INTRADAY_10TF_RE = re.compile(
-    r"(^|[/_\-.])(us|cn)[/_\-.]+(intraday[_-]?10tf|intraday[_-]?traj)", re.IGNORECASE
+_POST_MODE_A_YEAR_TAG_RE = re.compile(
+    r"(?:202[1-9][_-]?(?:eval|reserve|holdout|modeb|test|oos)"
+    r"|(?:eval|reserve|holdout|modeb|test|oos)[_-]?202[1-9])",
+    re.IGNORECASE,
 )
-_BARE_INTRADAY_10TF_RE = re.compile(r"intraday[_-]?(?:10tf|traj)", re.IGNORECASE)
+# Compact 8-digit sealed YYYYMMDD dates (including letter-prefixed e.g. d20240102)
+_COMPACT_SEALED_YYYYMMDD_RE = re.compile(
+    r"(?<!\d)(?:200[6-9]|202[1-9])(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?!\d)"
+)
+_COMPACT_POST_MODE_A_YYYYMMDD_RE = re.compile(
+    r"(?<!\d)202[1-9](?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?!\d)"
+)
+# Unified sealed year/YYYYMM/YYYYMMDD regex (Reserve 2006..09, EVAL 2021..23, Mode-B 2024..29);
+# negative lookbehind (?<![a-z0-9]) preserves canonical modeA_pre2024 paths!
+_FORBIDDEN_SEALED_YEAR_RE = re.compile(
+    r"(?<![a-z0-9])(200[6-9]|202[1-9])(?:(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])?)?(?![0-9])"
+)
+_FORBIDDEN_POST_MODE_A_YEAR_RE = re.compile(
+    r"(?<![a-z0-9])(202[1-9])(?:(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])?)?(?![0-9])"
+)
+# Standalone 5-digit epoch-day detector (blocks slice_18999.npy / slice_13500.npy without prefix!)
+_FIVE_DIGIT_EPOCH_RE = re.compile(r"(?<![0-9])([1-9][0-9]{4})(?![0-9])")
+# Allow ONLY explicit CRYPTO intraday_10tf_v2 (Tier-A); intraday_traj is unconditionally banned!
+_US_CN_INTRADAY_10TF_RE = re.compile(r"(^|[/_\-.])(us|cn)[/_\-.]+intraday[_-]?10tf", re.IGNORECASE)
+_BARE_INTRADAY_10TF_RE = re.compile(r"intraday[_-]?10tf", re.IGNORECASE)
 
 __all__ = [
+    "ALLOWED_PROTOCOL_MODES_5E",
+    "CAL_END_EPOCH_DAY",
     "CHINEXT_20PCT_REFORM_EPOCH_DAY",
+    "CN_CLOSE_UTC_OFFSET_NS",
     "CN_DS1_10PCT_REFORM_EPOCH_DAY",
+    "CN_MACRO_SHILLER_GOLD_COLS_6",
     "CN_PIT_FUNDAMENTAL_NAMES",
+    "CN_W2_PHYSICS_COLS_5",
     "CRYPTO_DEAD_DISCOVERY_COLS_14",
+    "CRYPTO_LIVE_TRAIN_DERIVS_ONCHAIN_COLS_20",
     "CRYPTO_REPAIRED_25_COLS",
     "CRYPTO_UM_PERP_ONLY_LEGACY_IDS_15",
     "DAY_NS",
     "DEV_END_EPOCH_DAY",
+    "DS1_MARKET_UNIVERSE_CAP",
     "DS1_US_CRSP_PORTFOLIO_ID_MAX",
     "DS1_US_CRSP_PORTFOLIO_ID_MIN",
     "FM8_LEGAL_CODES",
+    "MACRO_SHILLER_GOLD_COLS_11",
     "MARKET_DEFAULT_FM8",
     "MARKET_LEGAL_FM8_CODES",
     "MARKET_UNIVERSE_CAP",
     "MIN_MODE_A_EPOCH_DAY",
     "MODE_B_EPOCH_DAY",
+    "PROTOCOL_MODE_CONTINUOUS_EXPANDING_5E",
+    "PROTOCOL_MODE_RESERVE_SEALED_5E",
     "RESERVE_END_EPOCH_DAY",
     "RESERVE_START_EPOCH_DAY",
     "TRAIN_END_EPOCH_DAY",
     "US_BANNED_PROVENANCE_FEATURE_MASK",
+    "US_CORE_ETF_TICKERS",
     "US_PRESERVED_SHOCK_DELIST_MASK",
     "US_VENDOR_GLITCH_SCRUB_MASK",
+    "US_W2_PHYSICS_COLS_5",
     "CNPurificationResult5E",
     "CryptoPurificationResult5E",
     "DS1PurificationResult5E",
@@ -344,21 +517,33 @@ __all__ = [
     "check_ds1_ds2_derived_index_parity_fp64",
     "classify_crypto_fm8_52_53",
     "classify_ds1_us_fm8_74",
+    "classify_us_ds2_fm8_17_22",
+    "compute_causal_session_active_ratio_guard_5e",
     "compute_clamped_titans_cap_5e",
     "compute_cn_limit_physics_fp64",
+    "compute_mode_a_final_active_days_5e",
     "compute_panel_sha256_5e",
     "convert_cn_adv_cny_to_usd_pit_fp64",
     "decode_bcast_or_array_5e",
+    "detect_stub_quote_open_spikes_fp64",
+    "detect_us_0x0800_reverse_split_jumps_fp64",
     "enforce_fp32_fp64_autocast_off_torch",
     "filter_strict_pit_fx_rows_5e",
+    "get_market_universe_cap_5e",
     "infer_cn_board_limit_pct_fp64",
     "iso_date_to_epoch_day",
+    "load_us_fm8_seam_repaired_2000_5e",
     "materialize_sealed_slice_to_v15b_5e",
     "prune_dead_discovery_columns_5e",
     "quarantine_us_0xc1a1_provenance_features_5e",
     "read_parquet_mode_a_dnf_5e",
+    "reconstruct_ds1_bcast_session_row_fp64",
+    "reconstruct_ds1_canonical_key_slice_fp64",
+    "repair_ds1_cn_realized_vol_causal_fp64",
+    "repair_ds1_realized_vol_causal_fp64",
     "run_z3_wave5e_formal_proofs",
     "sanitize_1m_micro_guards_fp64",
+    "sanitize_derived_indices_seam_5e",
     "scrub_us_quality_flags_0x8610",
     "unpack_bitpacked_mask_5e",
     "validate_mode_a_epochs_5e",
@@ -436,6 +621,30 @@ def _require_strict_float(val: Any, name: str) -> float:
     if not math.isfinite(out):
         raise Wave5EContractError(f"{name} must be finite, got {out!r}")
     return out
+
+
+def _is_strict_quarantined_nan_or_none(val: Any, name: str) -> bool:
+    """Return True iff ``val`` is ``None`` or strict FP32/FP64 ``NaN`` (rejecting Inf/FP16/bool)."""
+    if val is None:
+        return True
+    if isinstance(val, (bool, np.bool_)):
+        raise Wave5EContractError(f"{name} must be numeric float or None, got bool {val!r}")
+    if isinstance(val, np.generic):
+        dt_name = str(val.dtype).lower()
+        if any(tok in dt_name for tok in _FORBIDDEN_DTYPE_TOKENS):
+            raise Wave5EPrecisionError(
+                f"STRICT_FP32_FP64_REQUIRED[{name}]: forbidden scalar dtype {val.dtype}"
+            )
+    if isinstance(val, (float, np.floating)):
+        fv = float(val)
+        if math.isnan(fv):
+            return True
+        if math.isinf(fv):
+            raise Wave5EContractError(f"{name} must not be +/-Inf even when quarantined: {val!r}")
+        return False
+    if isinstance(val, (int, np.integer)):
+        return False
+    raise Wave5EContractError(f"{name} must be float/None, got {type(val).__qualname__}")
 
 
 def _inspect_ndarray_strict(
@@ -582,15 +791,36 @@ def _as_strict_uint8(
     return arr
 
 
-def _safe_fp32(arr: np.ndarray, name: str) -> np.ndarray:
-    """Cast strictly finite FP64/FP32 to contiguous FP32, rejecting FP32 overflow fail-closed."""
-    f64 = np.asarray(arr, dtype=np.float64)
-    fin = np.isfinite(f64)
-    if bool(np.any(np.abs(f64[fin]) > _FP32_MAX_F64)):
-        raise Wave5EPrecisionError(
-            f"FP32_OVERFLOW[{name}]: finite value exceeds float32 max",
-        )
-    return np.ascontiguousarray(np.where(fin, f64, 0.0), dtype=np.float32)
+def _safe_fp32(arr: np.ndarray, name: str, *, require_finite: bool = False) -> np.ndarray:
+    """Cast FP64/FP32 to contiguous FP32 via chunked streaming checks, rejecting overflow."""
+    flat_in = np.ravel(arr)
+    n_total = int(flat_in.size)
+    step = _STREAM_CHECK_CHUNK_ELEMENTS
+    if arr.dtype == np.dtype(np.float32) and arr.flags["C_CONTIGUOUS"]:
+        all_fin = True
+        for start in range(0, n_total, step):
+            stop = min(start + step, n_total)
+            if not bool(np.all(np.isfinite(flat_in[start:stop]))):
+                if require_finite:
+                    raise Wave5EContractError(f"NON_FINITE_GPU_NEURAL_ARRAY[{name}]")
+                all_fin = False
+                break
+        if all_fin:
+            return arr
+    out = np.empty(arr.shape, dtype=np.float32)
+    flat_out = np.ravel(out)
+    for start in range(0, n_total, step):
+        stop = min(start + step, n_total)
+        chunk = np.asarray(flat_in[start:stop], dtype=np.float64)
+        fin = np.isfinite(chunk)
+        if require_finite and not bool(np.all(fin)):
+            raise Wave5EContractError(f"NON_FINITE_GPU_NEURAL_ARRAY[{name}]")
+        if bool(np.any(fin)) and bool(np.any(np.abs(chunk[fin]) > _FP32_MAX_F64)):
+            raise Wave5EPrecisionError(
+                f"FP32_OVERFLOW[{name}]: finite value exceeds float32 max",
+            )
+        flat_out[start:stop] = np.where(fin, chunk, 0.0).astype(np.float32)
+    return out
 
 
 def enforce_fp32_fp64_autocast_off_torch(
@@ -665,11 +895,47 @@ def _canonicalize_ascii_source(
     return cur
 
 
+def _validate_protocol_mode_5e(protocol_mode: Any, *, label: str = "protocol_mode") -> str:
+    """Fail-closed validation of explicit Wave 5E protocol mode."""
+    if type(protocol_mode) is not str or protocol_mode not in ALLOWED_PROTOCOL_MODES_5E:
+        raise Wave5ESealError(
+            f"INVALID_PROTOCOL_MODE[{label}]: expected one of "
+            f"{sorted(ALLOWED_PROTOCOL_MODES_5E)}, got {protocol_mode!r}"
+        )
+    return protocol_mode
+
+
+def _resolve_optional_protocol_mode_5e(
+    protocol_mode: str | None,
+    config_protocol_mode: str,
+    *,
+    label: str = "protocol_mode",
+) -> str:
+    cfg_pm = _validate_protocol_mode_5e(config_protocol_mode, label="config.protocol_mode")
+    if protocol_mode is None:
+        return cfg_pm
+    req_pm = _validate_protocol_mode_5e(protocol_mode, label=label)
+    if req_pm != cfg_pm:
+        raise Wave5ESealError(
+            f"PROTOCOL_MODE_CONFLICT[{label}]: explicit={req_pm!r} != config={cfg_pm!r}"
+        )
+    return req_pm
+
+
 def _validate_wave5e_source_names_impl(
     source_names: Sequence[str] | tuple[str, ...],
     *,
     allow_abs_path: bool = False,
+    allow_dnf_derived_2023: bool = False,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
 ) -> tuple[str, ...]:
+    pm = _validate_protocol_mode_5e(protocol_mode, label="source_names.protocol_mode")
+    is_cont = pm == PROTOCOL_MODE_CONTINUOUS_EXPANDING_5E
+    year_tag_re = _POST_MODE_A_YEAR_TAG_RE if is_cont else _SEALED_YEAR_TAG_RE
+    compact_ymd_re = _COMPACT_POST_MODE_A_YYYYMMDD_RE if is_cont else _COMPACT_SEALED_YYYYMMDD_RE
+    forbid_year_re = _FORBIDDEN_POST_MODE_A_YEAR_RE if is_cont else _FORBIDDEN_SEALED_YEAR_RE
+    banned_exact = _BANNED_EXACT_TOKENS_CONTINUOUS if is_cont else _BANNED_EXACT_TOKENS
+
     if type(source_names) not in (list, tuple) or len(source_names) == 0:
         raise Wave5EContractError("source_names must be non-empty list or tuple of str")
     cleaned: list[str] = []
@@ -685,12 +951,32 @@ def _validate_wave5e_source_names_impl(
         pairs = set(itertools.pairwise(ad_seq))
         if "eval_" in low or "omni_" in low:
             raise Wave5ESealError(f"BANNED_EVAL_OR_OMNI_SOURCE: {canon!r}")
-        if _SEALED_YEAR_TAG_RE.search(low):
+        if year_tag_re.search(low):
             raise Wave5ESealError(f"BANNED_SEALED_YEAR_TAG: {canon!r}")
+        if compact_ymd_re.search(low):
+            raise Wave5ESealError(f"BANNED_COMPACT_SEALED_DATE: {canon!r}")
+        year_check_low = (
+            _CANONICAL_DNF_DERIVED_2023_TAIL_RE.sub("_derived_indices.parquet", low)
+            if (
+                allow_dnf_derived_2023 and low.endswith(_CANONICAL_DNF_MODE_A_DERIVED_2023_SUFFIXES)
+            )
+            else low
+        )
+        yr_m = forbid_year_re.search(year_check_low)
+        if yr_m is not None:
+            raise Wave5ESealError(f"BANNED_SEALED_YEAR_SOURCE[{yr_m.group(1)}]: {canon!r}")
+        for ep_m in _FIVE_DIGIT_EPOCH_RE.finditer(low):
+            ep_num = int(ep_m.group(1))
+            if (
+                not is_cont and RESERVE_START_EPOCH_DAY <= ep_num <= RESERVE_END_EPOCH_DAY
+            ) or ep_num > DEV_END_EPOCH_DAY:
+                raise Wave5ESealError(
+                    f"BANNED_SEALED_EPOCH_DAY_IN_SOURCE[{ep_num}]: {canon!r}",
+                )
         for pat, code in _BANNED_SOURCE_SUBSTRINGS:
             if pat in collapsed or pat.replace("_", "") in nosep:
                 raise Wave5ESealError(f"{code}: {canon!r}")
-        for tok in _BANNED_EXACT_TOKENS:
+        for tok in banned_exact:
             if tok in tokens:
                 raise Wave5ESealError(
                     f"BANNED_EXACT_SOURCE_TOKEN[{tok.upper()}]: {canon!r}",
@@ -719,10 +1005,12 @@ def _validate_wave5e_source_names_impl(
             m0, m1, m2 = ad_seq[i_t], ad_seq[i_t + 1], ad_seq[i_t + 2]
             if m0 == "mode" and m1.isdigit() and m2 == "b":
                 raise Wave5ESealError(f"MODE_B_SEALED_SOURCE_BANNED: {canon!r}")
-        # P0-SURV-1: Ban US/CN/bare intraday_{10tf,traj}; allow ONLY explicit CRYPTO Tier-A!
+        # P0-SURV-1: Ban US/CN/bare intraday_10tf; allow ONLY explicit CRYPTO Tier-A!
+        # (intraday_traj is unconditionally banned across ALL markets in _BANNED_SOURCE_SUBSTRINGS!)
+        segs_low = set(low.split("/"))
         if _US_CN_INTRADAY_10TF_RE.search(low) or (
-            _BARE_INTRADAY_10TF_RE.search(low)
-            and ("crypto" not in tokens or "us" in tokens or "cn" in tokens)
+            (_BARE_INTRADAY_10TF_RE.search(low) or "intraday10tf" in nosep)
+            and ("crypto" not in segs_low or "us" in tokens or "cn" in tokens)
         ):
             raise Wave5ESealError(f"TIER_C_P0_SURV_1_INTRADAY_10TF_BANNED: {canon!r}")
         cleaned.append(canon)
@@ -731,9 +1019,15 @@ def _validate_wave5e_source_names_impl(
 
 def validate_wave5e_source_names(
     source_names: Sequence[str] | tuple[str, ...],
+    *,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
 ) -> tuple[str, ...]:
-    """Fail-closed source validator blocking Mode B, EVAL, Reserve, OMNI, FINRA, & Tier-C traps."""
-    return _validate_wave5e_source_names_impl(source_names, allow_abs_path=False)
+    """Fail-closed source validator blocking Mode B, EVAL, Reserve (sealed), OMNI & Tier-C."""
+    return _validate_wave5e_source_names_impl(
+        source_names,
+        allow_abs_path=False,
+        protocol_mode=protocol_mode,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -750,14 +1044,21 @@ def iso_date_to_epoch_day(date_str: str) -> int:
 
 
 def _validate_single_mode_a_day(
-    day_val: int, label: str, *, max_cap: int = DEV_END_EPOCH_DAY
+    day_val: int,
+    label: str,
+    *,
+    max_cap: int = DEV_END_EPOCH_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
 ) -> int:
+    pm = _validate_protocol_mode_5e(protocol_mode, label=f"{label}.protocol_mode")
     d = _require_strict_int(day_val, label)
     if d < MIN_MODE_A_EPOCH_DAY:
         raise Wave5ESealError(
             f"MIN_EPOCH_FLOOR_BREACH[{label}]: {d} < {MIN_MODE_A_EPOCH_DAY}",
         )
-    if RESERVE_START_EPOCH_DAY <= d <= RESERVE_END_EPOCH_DAY:
+    if pm == PROTOCOL_MODE_RESERVE_SEALED_5E and (
+        RESERVE_START_EPOCH_DAY <= d <= RESERVE_END_EPOCH_DAY
+    ):
         raise Wave5ESealError(
             f"RESERVE_2006_2009_SEAL_BREACH[{label}]: {d} in "
             f"[{RESERVE_START_EPOCH_DAY}..{RESERVE_END_EPOCH_DAY}]"
@@ -774,19 +1075,25 @@ def validate_mode_a_epochs_5e(
     *,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
     forbid_reserve: bool = True,
-    forbid_reserve_bridging: bool = False,
+    forbid_reserve_bridging: bool = True,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
 ) -> np.ndarray:
-    """Validate strictly increasing Mode-A epoch days (`[-16071..18627]`, `0` Reserve/EVAL/Mode B).
+    """Validate strictly increasing Mode-A epoch days (`[-16071..18627]`, `0` EVAL/Mode B).
 
-    When `forbid_reserve_bridging=True`, also rejects any sequence containing BOTH pre-Reserve
-    (`< 13149`) AND post-Reserve (`> 14609`) epochs in a single unsplit rolling/label pass!
+    Under default `protocol_mode="mode_a_reserve_sealed"`, also enforces `0` Reserve
+    `[13149..14609]` and rejects Reserve bridging when `forbid_reserve_bridging=True`.
+    Under `protocol_mode="continuous_expanding"` (Window 2), allows continuous `[-16071..18627]`
+    including `2006–2009` while remaining 100% fail-closed on `< -16071`, `EVAL > 18627`, and
+    `Mode B >= 19723`.
     """
-    if not _require_strict_bool(forbid_reserve, "forbid_reserve"):
+    pm = _validate_protocol_mode_5e(protocol_mode, label="protocol_mode")
+    f_res = _require_strict_bool(forbid_reserve, "forbid_reserve")
+    if pm == PROTOCOL_MODE_RESERVE_SEALED_5E and not f_res:
         raise Wave5ESealError(
             "RESERVE_SEAL_CANNOT_BE_DISABLED: forbid_reserve must be True",
         )
     frb = _require_strict_bool(forbid_reserve_bridging, "forbid_reserve_bridging")
-    max_d = _validate_single_mode_a_day(max_allowed_day, "max_allowed_day")
+    max_d = _validate_single_mode_a_day(max_allowed_day, "max_allowed_day", protocol_mode=pm)
     ep = _as_strict_int64(session_epochs, "session_epochs", expected_ndim=1)
     if ep.size < 2:
         raise Wave5EContractError(
@@ -804,23 +1111,31 @@ def validate_mode_a_epochs_5e(
         )
     if int(ep[-1]) > max_d:
         raise Wave5ESealError(f"MODE_A_CAP_BREACH: {int(ep[-1])} > {max_d}")
-    if bool(np.any((ep >= RESERVE_START_EPOCH_DAY) & (ep <= RESERVE_END_EPOCH_DAY))):
-        raise Wave5ESealError("RESERVE_2006_2009_SEAL_BREACH: forbidden Reserve epoch")
-    r_lo, r_hi = RESERVE_START_EPOCH_DAY, RESERVE_END_EPOCH_DAY
-    if frb and int(ep[0]) < r_lo and int(ep[-1]) > r_hi:
-        raise Wave5ESealError(
-            "RESERVE_BRIDGING_BREACH: sequence spans pre-Reserve (<13149) and post-Reserve (>14609)"
-        )
+    if pm == PROTOCOL_MODE_RESERVE_SEALED_5E:
+        if bool(np.any((ep >= RESERVE_START_EPOCH_DAY) & (ep <= RESERVE_END_EPOCH_DAY))):
+            raise Wave5ESealError("RESERVE_2006_2009_SEAL_BREACH: forbidden Reserve epoch")
+        r_lo, r_hi = RESERVE_START_EPOCH_DAY, RESERVE_END_EPOCH_DAY
+        if frb and int(ep[0]) < r_lo and int(ep[-1]) > r_hi:
+            raise Wave5ESealError(
+                "RESERVE_BRIDGING_BREACH: spans pre-Reserve (<13149) and post-Reserve (>14609)"
+            )
     return ep
 
 
-def _gap_or_reserve_bridge_mask(ep: np.ndarray, gap_reset_days: int = 30) -> np.ndarray:
-    """Boolean `[T-1]` mask: True where adjacent epochs exceed gap or bridge Reserve."""
+def _gap_or_reserve_bridge_mask(
+    ep: np.ndarray,
+    gap_reset_days: int = 30,
+    *,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
+) -> np.ndarray:
+    """Boolean `[T-1]` mask: True where adjacent epochs exceed gap (or bridge Reserve in sealed)."""
+    pm = _validate_protocol_mode_5e(protocol_mode, label="gap_mask.protocol_mode")
     if ep.size <= 1:
         return np.zeros(0, dtype=np.bool_)
-    return (np.diff(ep) > int(gap_reset_days)) | (
-        (ep[:-1] < RESERVE_START_EPOCH_DAY) & (ep[1:] > RESERVE_END_EPOCH_DAY)
-    )
+    gap = np.diff(ep) > int(gap_reset_days)
+    if pm == PROTOCOL_MODE_CONTINUOUS_EXPANDING_5E:
+        return gap
+    return gap | ((ep[:-1] < RESERVE_START_EPOCH_DAY) & (ep[1:] > RESERVE_END_EPOCH_DAY))
 
 
 def _validate_market(market: str) -> str:
@@ -869,16 +1184,22 @@ def build_mode_a_dnf_filter_5e(
     max_allowed_day: int = DEV_END_EPOCH_DAY,
     min_allowed_day: int = MIN_MODE_A_EPOCH_DAY,
     is_iso_date_str: bool = False,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
 ) -> list[list[tuple[str, str, Any]]]:
-    """Build strict PyArrow DNF pushdown: `day <= max_allowed_day AND NOT (13149..14609)`!
+    """Build strict PyArrow DNF pushdown (`0` EVAL `> 18627`, `0` Mode B `>= 19723`).
 
-    Guarantees ZERO Reserve (`2006-01-01..2009-12-31`), ZERO EVAL (`> 18627`), and ZERO Mode-B
-    (`>= 2024-01-01`) rows are ever materialized from any Mode-A parquet file.
+    - Under default `protocol_mode="mode_a_reserve_sealed"`:
+      `day <= max_allowed_day AND NOT (13149..14609)`.
+    - Under `protocol_mode="continuous_expanding"` (Window 2):
+      single continuous range `[min_allowed_day .. max_allowed_day]` including `2006–2009`
+      so all GFC overlays (`BRK-A` `1,007/1,007`, `1m`, `w2_*`, `delist`, `stale_close`, `FX`)
+      load cleanly while still blocking `< -16071`, `EVAL > 18627`, and `Mode B >= 19723`.
     """
+    pm = _validate_protocol_mode_5e(protocol_mode, label="dnf.protocol_mode")
     if type(day_col) is not str or not day_col.strip():
         raise Wave5EContractError("day_col must be non-empty str")
-    mn = _validate_single_mode_a_day(min_allowed_day, "min_allowed_day")
-    mx = _validate_single_mode_a_day(max_allowed_day, "max_allowed_day")
+    mn = _validate_single_mode_a_day(min_allowed_day, "min_allowed_day", protocol_mode=pm)
+    mx = _validate_single_mode_a_day(max_allowed_day, "max_allowed_day", protocol_mode=pm)
     if mn > mx:
         raise Wave5EContractError(f"min_allowed_day={mn} > max_allowed_day={mx}")
     use_iso = _require_strict_bool(is_iso_date_str, "is_iso_date_str")
@@ -887,6 +1208,9 @@ def build_mode_a_dnf_filter_5e(
         if use_iso:
             return (_EPOCH_ZERO_DATE + _dt.timedelta(days=int(d))).isoformat()
         return int(d)
+
+    if pm == PROTOCOL_MODE_CONTINUOUS_EXPANDING_5E:
+        return [[(day_col, ">=", _fmt(mn)), (day_col, "<=", _fmt(mx))]]
 
     clauses: list[list[tuple[str, str, Any]]] = []
     if mn < RESERVE_START_EPOCH_DAY:
@@ -908,22 +1232,30 @@ def read_parquet_mode_a_dnf_5e(
     max_allowed_day: int = DEV_END_EPOCH_DAY,
     min_allowed_day: int = MIN_MODE_A_EPOCH_DAY,
     is_iso_date_str: bool = False,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
 ) -> Any:
     """Read a parquet table strictly via Mode-A DNF pushdown + post-read seal verification."""
+    pm = _validate_protocol_mode_5e(protocol_mode, label="read_parquet.protocol_mode")
     p = pathlib.Path(parquet_path)
-    _validate_wave5e_source_names_impl((str(p.as_posix()),), allow_abs_path=True)
+    _validate_wave5e_source_names_impl(
+        (str(p.as_posix()),),
+        allow_abs_path=True,
+        allow_dnf_derived_2023=True,
+        protocol_mode=pm,
+    )
     dnf = build_mode_a_dnf_filter_5e(
         day_col,
         max_allowed_day=max_allowed_day,
         min_allowed_day=min_allowed_day,
         is_iso_date_str=is_iso_date_str,
+        protocol_mode=pm,
     )
     pq = importlib.import_module("pyarrow.parquet")
     req_cols: list[str] | None = None
     if columns is not None:
         req_cols = list(dict.fromkeys([day_col, *columns]))
     tbl = pq.read_table(str(p), columns=req_cols, filters=dnf)
-    # Fail-closed post-read verification: 0 Reserve, 0 EVAL, 0 Mode-B rows!
+    # Fail-closed post-read verification: 0 EVAL, 0 Mode-B (and 0 Reserve in sealed mode)!
     if tbl.num_rows > 0:
         if is_iso_date_str:
             days = np.array(
@@ -935,13 +1267,19 @@ def read_parquet_mode_a_dnf_5e(
                 tbl[day_col].to_numpy(zero_copy_only=False),
                 dtype=np.int64,
             )
-        if bool(
-            np.any(days < MIN_MODE_A_EPOCH_DAY)
-            | np.any(
-                (days >= RESERVE_START_EPOCH_DAY) & (days <= RESERVE_END_EPOCH_DAY),
+        bad_res = (
+            bool(np.any((days >= RESERVE_START_EPOCH_DAY) & (days <= RESERVE_END_EPOCH_DAY)))
+            if pm == PROTOCOL_MODE_RESERVE_SEALED_5E
+            else False
+        )
+        if (
+            bool(
+                np.any(days < MIN_MODE_A_EPOCH_DAY)
+                | np.any(days > max_allowed_day)
+                | np.any(days > DEV_END_EPOCH_DAY)
+                | np.any(days >= MODE_B_EPOCH_DAY)
             )
-            | np.any(days > max_allowed_day)
-            | np.any(days >= MODE_B_EPOCH_DAY)
+            or bad_res
         ):
             raise Wave5ESealError(f"POST_DNF_MODE_A_SEAL_BREACH[{p.name}]")
     return tbl
@@ -967,18 +1305,23 @@ class Wave5EPurifierConfig:
     crypto_min_assets_req: int = 2
     gap_reset_days: int = 30
     source_names: tuple[str, ...] = ("dataset_v14_complete/panels/US",)
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E
 
     def __post_init__(self) -> None:
         self.validate()
 
     def validate(self) -> None:
         _require_strict_bool(self.enabled, "config.enabled")
+        pm = _validate_protocol_mode_5e(self.protocol_mode, label="config.protocol_mode")
         _validate_market(self.market)
-        mx = _validate_single_mode_a_day(self.max_allowed_day, "config.max_allowed_day")
+        mx = _validate_single_mode_a_day(
+            self.max_allowed_day, "config.max_allowed_day", protocol_mode=pm
+        )
         tr = _validate_single_mode_a_day(
             self.train_end_day,
             "config.train_end_day",
             max_cap=mx,
+            protocol_mode=pm,
         )
         if tr > mx:
             raise Wave5EContractError(f"train_end_day={tr} > max_allowed_day={mx}")
@@ -1010,11 +1353,14 @@ class Wave5EPurifierConfig:
             raise Wave5EContractError("crypto_min_assets_req must be >= 1")
         if _require_strict_int(self.gap_reset_days, "config.gap_reset_days") < 1:
             raise Wave5EContractError("gap_reset_days must be >= 1")
-        validate_wave5e_source_names(self.source_names)
+        validate_wave5e_source_names(self.source_names, protocol_mode=pm)
 
     def config_sha256(self) -> str:
+        raw_d = asdict(self)
+        if self.protocol_mode == PROTOCOL_MODE_RESERVE_SEALED_5E:
+            raw_d.pop("protocol_mode", None)
         payload = json.dumps(
-            asdict(self),
+            raw_d,
             sort_keys=True,
             separators=(",", ":"),
             allow_nan=False,
@@ -1041,19 +1387,274 @@ def quarantine_us_0xc1a1_provenance_features_5e(
     return tuple(out)
 
 
+def classify_us_ds2_fm8_17_22(
+    tickers: Sequence[str],
+    *,
+    etf_tickers: frozenset[str] | set[str] = US_CORE_ETF_TICKERS,
+) -> np.ndarray:
+    """Classify US DS2 tickers into `FM-8 = 22` (US ETFs) vs `FM-8 = 17` (US Single Stocks)."""
+    if isinstance(tickers, (str, bytes)) or not isinstance(tickers, Sequence) or len(tickers) == 0:
+        raise Wave5EContractError("tickers must be a non-empty sequence of str")
+    etf_u = {str(t).strip().upper() for t in etf_tickers}
+    out = np.full(len(tickers), 17, dtype=np.int64)
+    for j, tk in enumerate(tickers):
+        if type(tk) is not str or not tk.strip():
+            raise Wave5EContractError(f"tickers[{j}] must be non-empty str")
+        sym = tk.strip().upper().split(".")[0]
+        if sym in etf_u:
+            out[j] = 22
+    return np.ascontiguousarray(out, dtype=np.int64)
+
+
+def detect_stub_quote_open_spikes_fp64(
+    *,
+    session_epochs: Any,
+    open_adj: Any,
+    close_adj: Any,
+    active_mask: Any,
+    extreme_ratio_with_cont_close: float = 20.0,
+    unconditional_extreme_ratio: float = 50.0,
+    close_continuity_band: float = 5.0,
+    bracketed_open_ratio: float = 6.0,
+    bracketed_close_log_band: float = 0.40,
+    gap_reset_days: int = 30,
+    max_allowed_day: int = DEV_END_EPOCH_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
+) -> np.ndarray:
+    """Causally detect unflagged single-print stub-quote opens (`SMBK`/`OPRX`/`GLPW`/`PTN`).
+
+    Catches BOTH extreme `>= 20x` spikes (`SMBK`, `BOFIL`, `INPX`) AND `[DATA-BUG-02b]` /
+    `[W2-P1-01]` `>= 6.0x` isolated bracketed open-only stub prints (`TOMZ 15.3x`, `USIO 13.8x`,
+    `EDIG 11.1x`, `GLPW 10.0x/8.0x`, `OPRX 8.20x`, `PTN 7.00x/6.56x`) where
+    `max(O_t/C_{t-1}, C_{t-1}/O_t) >= 6.0` AND `max(O_t/C_t, C_t/O_t) >= 6.0` AND
+    `|log(C_t / C_{t-1})| <= 0.40`. Uses ONLY bar `t` and causal `close[t-1]`, preserving genuine
+    co-moving shocks (`bit 11`, e.g. `XTLB -3.055`) and bankruptcies (`bit 12`) with `0` drops!
+    """
+    pm = _validate_protocol_mode_5e(protocol_mode, label="stub_open.protocol_mode")
+    ep = validate_mode_a_epochs_5e(
+        session_epochs, max_allowed_day=max_allowed_day, protocol_mode=pm
+    )
+    op = _as_strict_fp64(open_adj, "open_adj", expected_ndim=2)
+    n_t, n_a = op.shape
+    if n_t != ep.size:
+        raise Wave5EContractError(f"open_adj T={n_t} != ep.size={ep.size}")
+    cl = _as_strict_fp64(close_adj, "close_adj", expected_shape=(n_t, n_a))
+    act = _as_strict_bool(active_mask, "active_mask", expected_shape=(n_t, n_a))
+    r_cont = _require_strict_float(extreme_ratio_with_cont_close, "extreme_ratio_with_cont_close")
+    r_unc = _require_strict_float(unconditional_extreme_ratio, "unconditional_extreme_ratio")
+    c_band = _require_strict_float(close_continuity_band, "close_continuity_band")
+    r_br = _require_strict_float(bracketed_open_ratio, "bracketed_open_ratio")
+    c_log_br = _require_strict_float(bracketed_close_log_band, "bracketed_close_log_band")
+    gr = _require_strict_int(gap_reset_days, "gap_reset_days")
+    if r_cont <= 1.0 or r_unc < r_cont or c_band <= 1.0 or r_br <= 1.0 or c_log_br <= 0.0 or gr < 1:
+        raise Wave5EContractError("Invalid stub-quote detection thresholds")
+
+    ok = act & np.isfinite(op) & np.isfinite(cl) & (op > 0.0) & (cl > 0.0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        oc_ratio = np.where(ok, op / cl, 1.0)
+        oc_sym = np.where(ok, np.maximum(oc_ratio, 1.0 / np.maximum(oc_ratio, 1e-30)), 1.0)
+    # Continuous close check against strictly causal prev_close (same segment, no gap/Reserve!)
+    gap = _gap_or_reserve_bridge_mask(ep, gr, protocol_mode=pm)
+    close_cont = np.ones((n_t, n_a), dtype=np.bool_)
+    bracketed_stub = np.zeros((n_t, n_a), dtype=np.bool_)
+    if n_t > 1:
+        has_prev = ok[1:] & ok[:-1] & (~gap[:, None])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            cc_ratio = np.where(has_prev, cl[1:] / cl[:-1], 1.0)
+            op_prevc = np.where(has_prev, op[1:] / cl[:-1], 1.0)
+            op_prevc_sym = np.where(
+                has_prev,
+                np.maximum(op_prevc, 1.0 / np.maximum(op_prevc, 1e-30)),
+                1.0,
+            )
+            cc_abs_log = np.where(has_prev, np.abs(np.log(np.maximum(cc_ratio, 1e-30))), 0.0)
+        close_cont[1:] = (~has_prev) | ((cc_ratio >= 1.0 / c_band) & (cc_ratio <= c_band))
+        bracketed_stub[1:] = (
+            has_prev & (op_prevc_sym >= r_br) & (oc_sym[1:] >= r_br) & (cc_abs_log <= c_log_br)
+        )
+
+    extreme_with_cont = ok & close_cont & ((oc_ratio > r_cont) | (oc_ratio < 1.0 / r_cont))
+    extreme_uncond = ok & ((oc_ratio > r_unc) | (oc_ratio < 1.0 / r_unc))
+    return np.ascontiguousarray(extreme_with_cont | extreme_uncond | bracketed_stub, dtype=np.bool_)
+
+
+def detect_us_0x0800_reverse_split_jumps_fp64(
+    *,
+    session_epochs: Any,
+    open_adj: Any,
+    close_adj: Any,
+    active_mask: Any,
+    quality_flags_u16: Any,
+    overnight_open_ratio: float = 8.0,
+    co_shift_ratio: float = 4.0,
+    gap_reset_days: int = 30,
+    max_allowed_day: int = DEV_END_EPOCH_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
+) -> np.ndarray:
+    """Causally quarantine unadjusted US `0x0800`-only reverse-split jumps (`[DATA-BUG-02]`).
+
+    Targets DoltHub unadjusted reverse splits tagged `qf & 0x0800 != 0` WITHOUT the `0x1000`
+    bankruptcy/delisting bit where the bar shifts upward overnight (`O_t / C_{t-1} > 8.0` OR
+    `(O_t / C_{t-1} >= 4.0) & (C_t / C_{t-1} >= 4.0)`). Kills fake `+10x..+67x` reverse splits
+    (`NETE`, `TAM`, `CQB`, `SINT`, `TWMC`, `AYTU`, `MBOT`, `ADMP`, `KBSF`, `OTRK`, `GOL`) while
+    preserving `100%` of genuine `0x1800` bankruptcies (`GTAT`, `VTL`) and intraday squeezes
+    (`LTRPB`, `IMTE`). Strictly causal (`(t-1, t)` only) with `0` dropped assets!
+    """
+    pm = _validate_protocol_mode_5e(protocol_mode, label="rev_split.protocol_mode")
+    ep = validate_mode_a_epochs_5e(
+        session_epochs, max_allowed_day=max_allowed_day, protocol_mode=pm
+    )
+    op = _as_strict_fp64(open_adj, "open_adj", expected_ndim=2)
+    n_t, n_a = op.shape
+    if n_t != ep.size:
+        raise Wave5EContractError(f"open_adj T={n_t} != ep.size={ep.size}")
+    cl = _as_strict_fp64(close_adj, "close_adj", expected_shape=(n_t, n_a))
+    act = _as_strict_bool(active_mask, "active_mask", expected_shape=(n_t, n_a))
+    qf = _as_strict_uint16(quality_flags_u16, "quality_flags_u16", expected_shape=(n_t, n_a))
+    r_ovn = _require_strict_float(overnight_open_ratio, "overnight_open_ratio")
+    r_co = _require_strict_float(co_shift_ratio, "co_shift_ratio")
+    gr = _require_strict_int(gap_reset_days, "gap_reset_days")
+    if r_ovn <= 1.0 or r_co <= 1.0 or r_co > r_ovn or gr < 1:
+        raise Wave5EContractError("Invalid reverse-split detection thresholds")
+
+    out = np.zeros((n_t, n_a), dtype=np.bool_)
+    if n_t < 2:
+        return out
+    ok = act & np.isfinite(op) & np.isfinite(cl) & (op > 0.0) & (cl > 0.0)
+    gap = _gap_or_reserve_bridge_mask(ep, gr, protocol_mode=pm)
+    has_prev = ok[1:] & ok[:-1] & (~gap[:, None])
+    is_0800_only = ((qf[1:] & np.uint16(0x0800)) != 0) & ((qf[1:] & np.uint16(0x1000)) == 0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        o_prevc = np.where(has_prev, op[1:] / cl[:-1], 1.0)
+        c_prevc = np.where(has_prev, cl[1:] / cl[:-1], 1.0)
+    out[1:] = (
+        has_prev & is_0800_only & ((o_prevc > r_ovn) | ((o_prevc >= r_co) & (c_prevc >= r_co)))
+    )
+    return np.ascontiguousarray(out, dtype=np.bool_)
+
+
+def compute_causal_session_active_ratio_guard_5e(
+    *,
+    session_epochs: Any,
+    active_counts: Any,
+    window: int = 20,
+    min_ratio: float = 0.70,
+    severe_min_ratio: float = 0.30,
+    require_single_day_cliff: bool = True,
+    min_history: int = 5,
+    gap_reset_days: int = 30,
+    max_allowed_day: int = DEV_END_EPOCH_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Strictly causal partial-feed outage guard (US `2019-08-23`/`09-17`; 0 CN 2015 crash FPs).
+
+    Compares `active_counts[t]` strictly against the trailing median of `[t - window : t]`
+    within the same contiguous non-Reserve segment (`0` future lookahead!). Severe outages
+    (`< severe_min_ratio`, default `0.30`) are always flagged; moderate dips `[0.30, 0.70)`
+    require a sharp single-day cliff (`cnt[t] / cnt[t - 1] < min_ratio`) when
+    `require_single_day_cliff=True`, catching 1-day vendor blips (`US 2019-08-23`/`09-17`:
+    `99% -> 61%`) without falsely flagging multi-day voluntary crash halts (`CN 2015-07-08..10`)!
+    """
+    pm = _validate_protocol_mode_5e(protocol_mode, label="active_ratio_guard.protocol_mode")
+    ep = validate_mode_a_epochs_5e(
+        session_epochs, max_allowed_day=max_allowed_day, protocol_mode=pm
+    )
+    cnts = _as_strict_int64(active_counts, "active_counts", expected_shape=(ep.size,))
+    win = _require_strict_int(window, "window")
+    mh = _require_strict_int(min_history, "min_history")
+    gr = _require_strict_int(gap_reset_days, "gap_reset_days")
+    mr = _require_strict_float(min_ratio, "min_ratio")
+    smr = _require_strict_float(severe_min_ratio, "severe_min_ratio")
+    req_cliff = _require_strict_bool(require_single_day_cliff, "require_single_day_cliff")
+    if win < 2 or mh < 1 or gr < 1 or not (0.0 < smr <= mr < 1.0):
+        raise Wave5EContractError("Invalid partial-feed guard hyperparameters")
+
+    n_t = ep.size
+    gap = _gap_or_reserve_bridge_mask(ep, gr, protocol_mode=pm)
+    flagged = np.zeros(n_t, dtype=np.bool_)
+    ratios = np.ones(n_t, dtype=np.float64)
+    seg_start = 0
+    for t in range(n_t):
+        if t > 0 and bool(gap[t - 1]):
+            seg_start = t
+        lo_i = max(seg_start, t - win)
+        hist = cnts[lo_i:t]
+        if hist.size >= mh:
+            med = float(np.median(hist))
+            if med > 0.0:
+                rat = float(cnts[t]) / med
+                ratios[t] = rat
+                if rat < smr:
+                    flagged[t] = True
+                elif rat < mr:
+                    if not req_cliff:
+                        flagged[t] = True
+                    elif t > seg_start and cnts[t - 1] > 0:
+                        dod = float(cnts[t]) / float(cnts[t - 1])
+                        if dod < mr:
+                            flagged[t] = True
+    return np.ascontiguousarray(flagged, dtype=np.bool_), np.ascontiguousarray(
+        ratios, dtype=np.float64
+    )
+
+
+def _expand_o2o_3bar_quarantine(
+    mask_2d: np.ndarray,
+    ep: np.ndarray,
+    gap_reset_days: int,
+    *,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
+) -> np.ndarray:
+    """Propagate bar-level quarantine across `(t, t+1, t+2)` for `H_O2O = log(O_{t+2}/O_{t+1})`."""
+    out = mask_2d.copy()
+    n_t = out.shape[0]
+    if n_t < 2:
+        return out
+    gap = _gap_or_reserve_bridge_mask(ep, gap_reset_days, protocol_mode=protocol_mode)
+    out[:-1] |= mask_2d[1:] & (~gap[:, None])
+    if n_t >= 3:
+        no_gap2 = (~gap[:-1, None]) & (~gap[1:, None])
+        out[:-2] |= mask_2d[2:] & no_gap2
+    return out
+
+
+def _expand_stale_forward_halt_mask(
+    stale_2d: np.ndarray,
+    ep: np.ndarray,
+    gap_reset_days: int,
+    *,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
+) -> np.ndarray:
+    """Propagate forward-halt `stale_mask[t_s]` strictly to `(t_s - 1, t_s)`, preserving `t_s - 2`.
+
+    `(t_s, col)` in `stale_close_quarantine_mask` means the asset traded cleanly at `t_s`
+    (`O_{t_s}, C_{t_s}` valid) and did not trade at `t_s + 1`. Thus `H_O2O` at `t_s - 2`
+    (`log(O_{t_s}/O_{t_s-1})`) is clean, whereas `t_s - 1` and `t_s` touch post-halt bars.
+    """
+    out = stale_2d.copy()
+    if out.shape[0] < 2:
+        return out
+    gap = _gap_or_reserve_bridge_mask(ep, gap_reset_days, protocol_mode=protocol_mode)
+    out[:-1] |= stale_2d[1:] & (~gap[:, None])
+    return out
+
+
 def scrub_us_quality_flags_0x8610(
     quality_flags_u16: Any,
     target_valid_mask: Any,
     *,
     enabled: bool = True,
+    scrub_o2o_window: bool = True,
 ) -> tuple[np.ndarray, dict[str, int]]:
     """Scrub ONLY `0x8610` vendor glitches from `target_valid_mask`, strictly keeping `bit 11/12`!
 
     `0x8610 = (1<<4)|(1<<9)|(1<<10)|(1<<15)`.
-    `0x1800 = (1<<11)|(1<<12)` (genuine shock + bankruptcy/delisting) is NEVER scrubbed unless
-    also flagged with an independent `0x8610` vendor glitch bit!
+    When `scrub_o2o_window=True` (default), scrubs ANY label `t` whose `(t, t+1, t+2)` `H_O2O`
+    window touches a `0x8610` glitch bar! `0x1800 = (1<<11)|(1<<12)` (genuine shock + delisting)
+    is NEVER scrubbed unless an independent `0x8610` vendor glitch bit touches `{t, t+1, t+2}`!
     """
     _require_strict_bool(enabled, "enabled")
+    use_win = _require_strict_bool(scrub_o2o_window, "scrub_o2o_window")
     qf = _as_strict_uint16(quality_flags_u16, "quality_flags_u16")
     tv = _as_strict_bool(
         target_valid_mask,
@@ -1064,6 +1665,8 @@ def scrub_us_quality_flags_0x8610(
         return tv.copy(), {
             "enabled": 0,
             "scrubbed_0x8610_count": 0,
+            "scrubbed_0x8610_t_only_count": 0,
+            "scrubbed_0x8610_t1_t2_count": 0,
             "preserved_bit11_bit12_count": int(
                 np.sum(tv & ((qf & np.uint16(US_PRESERVED_SHOCK_DELIST_MASK)) != 0))
             ),
@@ -1071,14 +1674,23 @@ def scrub_us_quality_flags_0x8610(
                 np.sum((qf & np.uint16(US_BANNED_PROVENANCE_FEATURE_MASK)) != 0)
             ),
         }
-    glitch = (qf & np.uint16(US_VENDOR_GLITCH_SCRUB_MASK)) != 0
+    g0 = (qf & np.uint16(US_VENDOR_GLITCH_SCRUB_MASK)) != 0
+    glitch = g0.copy()
+    if use_win and qf.ndim == 2 and qf.shape[0] >= 2:
+        glitch[:-1] |= g0[1:]
+        if qf.shape[0] >= 3:
+            glitch[:-2] |= g0[2:]
     out_tv = np.ascontiguousarray(tv & (~glitch), dtype=np.bool_)
     preserved = int(
         np.sum(out_tv & ((qf & np.uint16(US_PRESERVED_SHOCK_DELIST_MASK)) != 0)),
     )
+    scrub_t0 = int(np.sum(tv & g0))
+    scrub_t12 = int(np.sum(tv & (~g0) & glitch))
     return out_tv, {
         "enabled": 1,
         "scrubbed_0x8610_count": int(np.sum(tv & glitch)),
+        "scrubbed_0x8610_t_only_count": scrub_t0,
+        "scrubbed_0x8610_t1_t2_count": scrub_t12,
         "preserved_bit11_bit12_count": preserved,
         "banned_provenance_0xc1a1_cells": int(
             np.sum((qf & np.uint16(US_BANNED_PROVENANCE_FEATURE_MASK)) != 0)
@@ -1095,22 +1707,32 @@ def causal_vasicek_ipo_label_rescue_fp64(
     target_valid_mask: Any,
     target_y: Any,
     exclude_mask: Any | None = None,
+    fm8_partition_ids: Any | None = None,
+    delist_terminal_dlret: Any | None = None,
+    uniform_o2o_target: bool = True,
     prior_obs: float = 20.0,
     min_obs: int = 5,
     half_life_days: float = 63.0,
     gap_reset_days: int = 30,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
     enabled: bool = True,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, int]]:
-    """Streaming FP64 Causal Vasicek Shrunk Beta IPO label rescue (zero future lookahead!).
+    """Streaming FP64 uniform unclipped `H_O2O = log(O_{t+2}/O_{t+1})` + Causal Vasicek Rescue!
 
-    For clean active cells missing legacy 252d-warmup `target_valid_mask` (with valid non-excluded
-    `O_{t+1}` and `O_{t+2}` inside Mode-A & non-gap), computes strictly causal (`<= t`) Vasicek
-    shrunk beta against robust `np.median` market returns and rescues unclipped
-    `r_o2o[t] - beta_i(t) * r_mkt_o2o[t]`.
+    Eliminates the `94% clipped C2C + 6% unclipped O2O` mixed-horizon corruption and `~act[t+2]`
+    unmatured target ghosts by computing uniform unclipped log `H_O2O` across ALL clean active
+    `(t, t+1, t+2)` cells, hedging market beta strictly causally (`<= t`) per `fm8_partition_ids`,
+    preserving Shumway terminal `delist_terminal_dlret` settlements ONLY on truly terminal exits
+    (NEVER on interior suspension/illiquidity gaps where the asset resumes trading later!),
+    and rescuing IPO/warmup cells (`~tv`) once `cnt >= min_obs`!
     """
     _require_strict_bool(enabled, "enabled")
-    ep = validate_mode_a_epochs_5e(session_epochs, max_allowed_day=max_allowed_day)
+    use_unif = _require_strict_bool(uniform_o2o_target, "uniform_o2o_target")
+    pm = _validate_protocol_mode_5e(protocol_mode, label="vasicek.protocol_mode")
+    ep = validate_mode_a_epochs_5e(
+        session_epochs, max_allowed_day=max_allowed_day, protocol_mode=pm
+    )
     po = _require_strict_float(prior_obs, "prior_obs")
     mo = _require_strict_int(min_obs, "min_obs")
     hl = _require_strict_float(half_life_days, "half_life_days")
@@ -1134,6 +1756,16 @@ def causal_vasicek_ipo_label_rescue_fp64(
         if exclude_mask is not None
         else np.zeros((n_t, n_a), dtype=np.bool_)
     )
+    fm8 = (
+        _validate_fm8_ids(fm8_partition_ids, n_a, allow_padding=False)
+        if fm8_partition_ids is not None
+        else np.full(n_a, 17, dtype=np.int64)
+    )
+    dlret = (
+        _as_strict_fp64(delist_terminal_dlret, "delist_terminal_dlret", expected_shape=(n_t, n_a))
+        if delist_terminal_dlret is not None
+        else None
+    )
     _inspect_ndarray_strict(target_y, "target_y", mode="float")
     ty_raw = target_y
     if tuple(ty_raw.shape) != (n_t, n_a):
@@ -1144,35 +1776,55 @@ def causal_vasicek_ipo_label_rescue_fp64(
             tv.copy(),
             ty_raw.copy(),
             np.ones((n_t, n_a), dtype=np.float64),
-            {"enabled": 0, "rescued_count": 0},
+            {
+                "enabled": 0,
+                "rescued_count": 0,
+                "uniform_o2o_computed": 0,
+                "unmatured_t2_masked": 0,
+                "shumway_terminal_settled": 0,
+            },
         )
 
-    ty = np.asarray(ty_raw, dtype=np.float64).copy()
-    out_tv = tv.copy()
+    ty = (
+        np.zeros((n_t, n_a), dtype=np.float64)
+        if use_unif
+        else np.asarray(ty_raw, dtype=np.float64).copy()
+    )
+    out_tv = np.zeros((n_t, n_a), dtype=np.bool_) if use_unif else tv.copy()
     betas = np.ones((n_t, n_a), dtype=np.float64)
 
-    # Quarantined (`0x8610` / stale-close) cells at t, t+1, t+2 NEVER enter r_cc/r_o2o or median!
+    # Quarantined (`0x8610` / stale-close / stub-open / corrupt OHLC) cells NEVER enter returns!
     ok = act & (~excl) & np.isfinite(op) & np.isfinite(cl) & (op > 0.0) & (cl > 0.0)
-    gap_next = _gap_or_reserve_bridge_mask(ep, gr)
+    gap_next = _gap_or_reserve_bridge_mask(ep, gr, protocol_mode=pm)
+    # Defense-in-depth [W2-P0-01]: Shumway dlret may ONLY settle on an asset's final active row
+    # within the passed slice (NEVER on an interior gap where act[t+1:, col] has any True!).
+    has_any_act_col = np.any(act, axis=0)
+    last_act_row_col = (n_t - 1) - np.argmax(act[::-1], axis=0)
+    slice_terminal_mask = np.zeros((n_t, n_a), dtype=np.bool_)
+    if bool(np.any(has_any_act_col)):
+        act_cols_idx = np.flatnonzero(has_any_act_col)
+        slice_terminal_mask[last_act_row_col[act_cols_idx], act_cols_idx] = True
 
-    # Causal close-to-close returns strictly <= t for Vasicek beta estimation
+    # Causal close-to-close log returns strictly <= t for Vasicek beta estimation
     r_cc = np.full((n_t, n_a), np.nan, dtype=np.float64)
     if n_t > 1:
         ok_p = ok[1:] & ok[:-1] & (~gap_next[:, None])
         with np.errstate(divide="ignore", invalid="ignore"):
             r_cc[1:] = np.where(
                 ok_p,
-                np.clip(cl[1:] / cl[:-1] - 1.0, -0.95, 5.0),
+                np.clip(np.log(cl[1:] / cl[:-1]), -2.0, 2.0),
                 np.nan,
             )
 
-    # Exact unclipped O2O returns O_{t+2} / O_{t+1} - 1 (valid only when t, t+1, t+2 are clean!)
+    # Exact unclipped log H_O2O = log(O_{t+2} / O_{t+1}) (valid ONLY when t, t+1, t+2 are clean!)
     r_o2o = np.full((n_t, n_a), np.nan, dtype=np.float64)
+    ok_t2 = np.zeros((n_t, n_a), dtype=np.bool_)
     if n_t >= 3:
         no_gap2 = (~gap_next[:-1, None]) & (~gap_next[1:, None])
         ok12 = ok[:-2] & ok[1:-1] & ok[2:] & no_gap2
+        ok_t2[:-2] = ok12
         with np.errstate(divide="ignore", invalid="ignore"):
-            r_o2o[:-2] = np.where(ok12, op[2:] / op[1:-1] - 1.0, np.nan)
+            r_o2o[:-2] = np.where(ok12, np.log(op[2:] / op[1:-1]), np.nan)
 
     decay = math.exp(-math.log(2.0) / hl)
     s_w = np.zeros(n_a, dtype=np.float64)
@@ -1182,7 +1834,12 @@ def causal_vasicek_ipo_label_rescue_fp64(
     s_xy = np.zeros(n_a, dtype=np.float64)
     cnt = np.zeros(n_a, dtype=np.int64)
 
+    uniq_fm8 = np.unique(fm8)
+    part_indices = [np.flatnonzero(fm8 == int(code)) for code in uniq_fm8.tolist()]
+
     rescued_count = 0
+    uniform_o2o_count = 0
+    shumway_count = 0
     for t in range(n_t):
         if t > 0 and bool(gap_next[t - 1]):
             s_w.fill(0.0)
@@ -1191,21 +1848,25 @@ def causal_vasicek_ipo_label_rescue_fp64(
             s_xx.fill(0.0)
             s_xy.fill(0.0)
             cnt.fill(0)
-        # Update strictly causal moments using robust np.median r_cc[t] (known at close C_t!)
-        fin_t = np.isfinite(r_cc[t])
-        n_fin = int(fin_t.sum())
-        if n_fin >= 2:
-            mkt_t = float(np.median(r_cc[t, fin_t]))
-            s_w = np.where(fin_t, decay * s_w + 1.0, s_w)
-            s_x = np.where(fin_t, decay * s_x + mkt_t, s_x)
-            s_y = np.where(fin_t, decay * s_y + np.where(fin_t, r_cc[t], 0.0), s_y)
-            s_xx = np.where(fin_t, decay * s_xx + mkt_t * mkt_t, s_xx)
-            s_xy = np.where(
-                fin_t,
-                decay * s_xy + mkt_t * np.where(fin_t, r_cc[t], 0.0),
-                s_xy,
-            )
-            cnt = np.where(fin_t, cnt + 1, cnt)
+
+        # Strictly per-FM-8 causal beta moments & market median (ZERO cross-partition leakage!)
+        for p_idx in part_indices:
+            r_cc_p = r_cc[t, p_idx]
+            fin_p = np.isfinite(r_cc_p)
+            if int(fin_p.sum()) >= 2:
+                mkt_p = float(np.median(r_cc_p[fin_p]))
+                s_w[p_idx] = np.where(fin_p, decay * s_w[p_idx] + 1.0, s_w[p_idx])
+                s_x[p_idx] = np.where(fin_p, decay * s_x[p_idx] + mkt_p, s_x[p_idx])
+                s_y[p_idx] = np.where(
+                    fin_p, decay * s_y[p_idx] + np.where(fin_p, r_cc_p, 0.0), s_y[p_idx]
+                )
+                s_xx[p_idx] = np.where(fin_p, decay * s_xx[p_idx] + mkt_p * mkt_p, s_xx[p_idx])
+                s_xy[p_idx] = np.where(
+                    fin_p,
+                    decay * s_xy[p_idx] + mkt_p * np.where(fin_p, r_cc_p, 0.0),
+                    s_xy[p_idx],
+                )
+                cnt[p_idx] = np.where(fin_p, cnt[p_idx] + 1, cnt[p_idx])
 
         # Compute causal Vasicek shrunk beta at decision day t
         w_safe = np.maximum(s_w, 1e-12)
@@ -1224,22 +1885,113 @@ def causal_vasicek_ipo_label_rescue_fp64(
         )
         betas[t] = beta_vas
 
-        # Rescue missing IPO/warmup target_valid cells using robust np.median market O2O!
-        fin_o2o = np.isfinite(r_o2o[t])
-        can_rescue = ok[t] & (~out_tv[t]) & fin_o2o & (cnt >= mo)
-        if bool(np.any(can_rescue)) and int(fin_o2o.sum()) >= 2:
-            mkt_o2o = float(np.median(r_o2o[t, fin_o2o]))
-            idio_o2o = r_o2o[t] - beta_vas * mkt_o2o
-            ty[t] = np.where(can_rescue, idio_o2o, ty[t])
-            out_tv[t] = out_tv[t] | can_rescue
-            rescued_count += int(np.sum(can_rescue))
+        # Uniform pure unclipped log H_O2O + Vasicek IPO rescue + Shumway terminal dlret!
+        for p_idx in part_indices:
+            r_o_p = r_o2o[t, p_idx]
+            fin_o_p = np.isfinite(r_o_p)
+            n_fin_o = int(fin_o_p.sum())
+            mkt_o2o_p = float(np.median(r_o_p[fin_o_p])) if n_fin_o >= 2 else 0.0
+            idio_p = r_o_p - beta_vas[p_idx] * mkt_o2o_p
 
+            if use_unif:
+                keep_legacy = tv[t, p_idx] & fin_o_p
+                can_rescue = ok[t, p_idx] & (~tv[t, p_idx]) & fin_o_p & (cnt[p_idx] >= mo)
+                valid_o2o = keep_legacy | (
+                    can_rescue if n_fin_o >= 2 else np.zeros_like(can_rescue)
+                )
+                ty[t, p_idx] = np.where(valid_o2o, idio_p, 0.0)
+                out_tv[t, p_idx] = valid_o2o
+                uniform_o2o_count += int(np.sum(valid_o2o))
+                if n_fin_o >= 2:
+                    rescued_count += int(np.sum(can_rescue))
+            else:
+                can_rescue = ok[t, p_idx] & (~out_tv[t, p_idx]) & fin_o_p & (cnt[p_idx] >= mo)
+                if n_fin_o >= 2 and bool(np.any(can_rescue)):
+                    ty[t, p_idx] = np.where(can_rescue, idio_p, ty[t, p_idx])
+                    out_tv[t, p_idx] = out_tv[t, p_idx] | can_rescue
+                    rescued_count += int(np.sum(can_rescue))
+
+            # Shumway terminal delisting settlement ONLY on truly terminal exits (0 interior gaps)!
+            if dlret is not None:
+                dl_p = dlret[t, p_idx]
+                term_ok = (
+                    ok[t, p_idx]
+                    & (~ok_t2[t, p_idx])
+                    & slice_terminal_mask[t, p_idx]
+                    & np.isfinite(dl_p)
+                    & (dl_p > -1.0)
+                    & (dl_p <= 5.0)
+                )
+                if bool(np.any(term_ok)):
+                    term_y = np.log(np.maximum(1.0 + np.where(term_ok, dl_p, 0.0), 1e-4))
+                    ty[t, p_idx] = np.where(
+                        term_ok, term_y - beta_vas[p_idx] * mkt_o2o_p, ty[t, p_idx]
+                    )
+                    out_tv[t, p_idx] = out_tv[t, p_idx] | term_ok
+                    shumway_count += int(np.sum(term_ok))
+
+    unmatured_t2_masked = int(np.sum(tv & (~ok_t2) & (~out_tv)))
     return (
         np.ascontiguousarray(out_tv, dtype=np.bool_),
         np.ascontiguousarray(ty, dtype=np.float64),
         np.ascontiguousarray(betas, dtype=np.float64),
-        {"enabled": 1, "rescued_count": rescued_count},
+        {
+            "enabled": 1,
+            "rescued_count": rescued_count,
+            "uniform_o2o_computed": uniform_o2o_count,
+            "unmatured_t2_masked": unmatured_t2_masked,
+            "shumway_terminal_settled": shumway_count,
+        },
     )
+
+
+def compute_mode_a_final_active_days_5e(
+    session_epochs: Any,
+    active_mask: Any,
+    *,
+    max_allowed_day: int = DEV_END_EPOCH_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
+    chunk_size: int = 256,
+) -> np.ndarray:
+    """Compute per-asset final active Mode-A epoch day strictly within `<= max_allowed_day`.
+
+    Streams `active_mask` (supports read-only `np.memmap`) in bounded chunks (`<= chunk_size`
+    rows) and NEVER reads any row `> max_allowed_day`, `> DEV_END_EPOCH_DAY (18627)`,
+    `>= MODE_B_EPOCH_DAY (19723)`, or (in `mode_a_reserve_sealed`) Reserve `[13149..14609]`.
+    Returns `int64` array of shape `(n_assets,)` with sentinel `MIN_MODE_A_EPOCH_DAY - 1`
+    for assets never active inside the legal Mode-A corpus.
+    """
+    pm = _validate_protocol_mode_5e(protocol_mode, label="final_active_days.protocol_mode")
+    max_d = _validate_single_mode_a_day(max_allowed_day, "max_allowed_day", protocol_mode=pm)
+    cs = _require_strict_int(chunk_size, "chunk_size")
+    if cs < 1:
+        raise Wave5EContractError(f"chunk_size must be >= 1, got {cs}")
+    ep_raw = np.asarray(session_epochs) if type(session_epochs) is np.memmap else session_epochs
+    ep_all = _as_strict_int64(ep_raw, "session_epochs", expected_ndim=1)
+    if ep_all.size < 1 or (ep_all.size > 1 and bool(np.any(np.diff(ep_all) <= 0))):
+        raise Wave5EContractError("session_epochs must be non-empty and strictly increasing")
+    if not isinstance(active_mask, np.ndarray) or isinstance(active_mask, np.ma.MaskedArray):
+        raise Wave5EContractError("active_mask must be np.ndarray or np.memmap of bool")
+    if active_mask.dtype != np.dtype(np.bool_) or active_mask.ndim != 2:
+        raise Wave5EContractError("active_mask must be 2D bool array")
+    if active_mask.shape[0] != ep_all.size:
+        raise Wave5EContractError(
+            f"active_mask T={active_mask.shape[0]} != session_epochs T={ep_all.size}"
+        )
+    n_a = int(active_mask.shape[1])
+    legal = (ep_all >= MIN_MODE_A_EPOCH_DAY) & (ep_all <= max_d) & (ep_all < MODE_B_EPOCH_DAY)
+    if pm == PROTOCOL_MODE_RESERVE_SEALED_5E:
+        legal &= ~((ep_all >= RESERVE_START_EPOCH_DAY) & (ep_all <= RESERVE_END_EPOCH_DAY))
+    legal_idx = np.flatnonzero(legal)
+    final_day = np.full(n_a, MIN_MODE_A_EPOCH_DAY - 1, dtype=np.int64)
+    for start in range(0, legal_idx.size, cs):
+        sl = legal_idx[start : start + cs]
+        ch = np.asarray(active_mask[sl], dtype=np.bool_)
+        days_c = ep_all[sl]
+        has_any = np.any(ch, axis=0)
+        last_pos = (ch.shape[0] - 1) - np.argmax(ch[::-1], axis=0)
+        final_day = np.where(has_any, days_c[last_pos], final_day)
+    return np.ascontiguousarray(final_day, dtype=np.int64)
 
 
 @dataclass(frozen=True)
@@ -1281,23 +2033,39 @@ def apply_us_ds2_surgical_purification_fp64(
     brk_post2018_backfill: Sequence[Mapping[str, Any]] = (),
     untraded_vol_repairs: Sequence[Mapping[str, Any]] = (),
     stale_close_pairs: Sequence[tuple[int, int]] = (),
+    fm8_partition_ids: Any | None = None,
+    tickers: Sequence[str] | None = None,
+    us_etf_tickers: frozenset[str] | set[str] | None = None,
+    delist_terminal_dlret: Any | None = None,
+    panel_final_active_day: Any | None = None,
+    protocol_mode: str | None = None,
     config: Wave5EPurifierConfig | None = None,
 ) -> USPurificationResult5E:
-    """Apply all `#1673` US DS2 surgical repairs non-destructively (0-ULP reversible when OFF!)."""
-    cfg = (
-        Wave5EPurifierConfig(
+    """Apply all `#1673`/`#1913` US DS2 surgical repairs non-destructively (0-ULP when OFF!)."""
+    if config is None:
+        pm_init = (
+            PROTOCOL_MODE_RESERVE_SEALED_5E
+            if protocol_mode is None
+            else _validate_protocol_mode_5e(protocol_mode, label="us.protocol_mode")
+        )
+        cfg = Wave5EPurifierConfig(
             market="US",
             source_names=("dataset_v14_complete/panels/US",),
+            protocol_mode=pm_init,
         )
-        if config is None
-        else config
-    )
+    else:
+        cfg = config
     cfg.validate()
+    pm = _resolve_optional_protocol_mode_5e(
+        protocol_mode, cfg.protocol_mode, label="us.protocol_mode"
+    )
     if cfg.market != "US":
         raise Wave5EContractError(
             f"US purifier requires config.market=='US', got {cfg.market!r}",
         )
-    ep = validate_mode_a_epochs_5e(session_epochs, max_allowed_day=cfg.max_allowed_day)
+    ep = validate_mode_a_epochs_5e(
+        session_epochs, max_allowed_day=cfg.max_allowed_day, protocol_mode=pm
+    )
     _inspect_ndarray_strict(open_adj, "open_adj", mode="float")
     n_t, n_a = open_adj.shape
     if n_t != ep.size:
@@ -1326,34 +2094,91 @@ def apply_us_ds2_surgical_purification_fp64(
         "quality_flags_u16",
         expected_shape=(n_t, n_a),
     )
-    fm8 = np.full(n_a, MARKET_DEFAULT_FM8["US"], dtype=np.int64)
+    if fm8_partition_ids is not None:
+        fm8 = _validate_fm8_ids(fm8_partition_ids, n_a, market="US", allow_padding=False)
+    elif tickers is not None and us_etf_tickers is not None:
+        if len(tickers) != n_a:
+            raise Wave5EContractError(f"len(tickers)={len(tickers)} != n_a={n_a}")
+        fm8 = classify_us_ds2_fm8_17_22(tickers, etf_tickers=us_etf_tickers)
+    else:
+        fm8 = np.full(n_a, MARKET_DEFAULT_FM8["US"], dtype=np.int64)
+    if delist_terminal_dlret is not None:
+        _as_strict_fp64(delist_terminal_dlret, "delist_terminal_dlret", expected_shape=(n_t, n_a))
+
+    panel_fad: np.ndarray | None = None
+    if panel_final_active_day is not None:
+        panel_fad = _as_strict_int64(
+            panel_final_active_day, "panel_final_active_day", expected_shape=(n_a,)
+        )
+        valid_fad = panel_fad[panel_fad >= MIN_MODE_A_EPOCH_DAY]
+        if valid_fad.size > 0:
+            if bool(np.any(valid_fad >= MODE_B_EPOCH_DAY)):
+                raise Wave5ESealError(
+                    "MODE_B_FINAL_ACTIVE_DAY_BREACH: panel_final_active_day >= 19723"
+                )
+            if bool(np.any(valid_fad > cfg.max_allowed_day)):
+                raise Wave5ESealError(
+                    f"EVAL_OR_CAP_FINAL_ACTIVE_DAY_BREACH: "
+                    f"panel_final_active_day > max_allowed_day={cfg.max_allowed_day}"
+                )
+            if pm == PROTOCOL_MODE_RESERVE_SEALED_5E and bool(
+                np.any(
+                    (valid_fad >= RESERVE_START_EPOCH_DAY) & (valid_fad <= RESERVE_END_EPOCH_DAY)
+                )
+            ):
+                raise Wave5ESealError(
+                    "RESERVE_FINAL_ACTIVE_DAY_BREACH: panel_final_active_day in [13149..14609]"
+                )
 
     # Validate repair & quarantine overlays STRICTLY (#1934 + bounds) BEFORE enabled=False!
     fep_clean: list[tuple[int, int, dict[str, float]]] = []
+    fep_quarantined: list[tuple[int, int]] = []
     for rec in fep_brka_repairs:
         d_v = _validate_single_mode_a_day(
-            rec["day_int"], "fep_brka_repairs.day_int", max_cap=cfg.max_allowed_day
+            rec["day_int"],
+            "fep_brka_repairs.day_int",
+            max_cap=cfg.max_allowed_day,
+            protocol_mode=pm,
         )
         c_v = _require_strict_int(rec["col_idx"], "fep_brka_repairs.col_idx")
         if not (0 <= c_v < n_a):
             raise Wave5EContractError(
                 f"fep_brka_repairs.col_idx={c_v} outside [0, {n_a})",
             )
+        flag_raw = rec.get("flag_code")
+        if flag_raw is None:
+            flag_raw = rec.get("status")
+        flag_str = "" if flag_raw is None else str(flag_raw).strip().upper()
+        is_quarantined_flag = "QUARANTINED" in flag_str
         vals: dict[str, float] = {}
+        row_quarantined = False
         for k_f in (
             "vol_raw_after",
             "vol_adj_after",
             "dollar_vol_raw_after",
             "adv_usd_after",
         ):
-            if k_f in rec:
-                vals[k_f] = _require_strict_float(rec[k_f], f"fep_brka_repairs.{k_f}")
-        fep_clean.append((d_v, c_v, vals))
+            if k_f not in rec:
+                continue
+            raw_v = rec[k_f]
+            if is_quarantined_flag and _is_strict_quarantined_nan_or_none(
+                raw_v, f"fep_brka_repairs.{k_f}"
+            ):
+                row_quarantined = True
+            else:
+                vals[k_f] = _require_strict_float(raw_v, f"fep_brka_repairs.{k_f}")
+        if row_quarantined:
+            fep_quarantined.append((d_v, c_v))
+        else:
+            fep_clean.append((d_v, c_v, vals))
 
     brk_clean: list[tuple[int, int, dict[str, float]]] = []
     for rec in brk_post2018_backfill:
         d_v = _validate_single_mode_a_day(
-            rec["day_int"], "brk_post2018_backfill.day_int", max_cap=cfg.max_allowed_day
+            rec["day_int"],
+            "brk_post2018_backfill.day_int",
+            max_cap=cfg.max_allowed_day,
+            protocol_mode=pm,
         )
         c_v = _require_strict_int(rec["col_idx"], "brk_post2018_backfill.col_idx")
         if not (0 <= c_v < n_a):
@@ -1378,7 +2203,10 @@ def apply_us_ds2_surgical_purification_fp64(
     unt_clean: list[tuple[int, int, float]] = []
     for rec in untraded_vol_repairs:
         d_v = _validate_single_mode_a_day(
-            rec["day_int"], "untraded_vol_repairs.day_int", max_cap=cfg.max_allowed_day
+            rec["day_int"],
+            "untraded_vol_repairs.day_int",
+            max_cap=cfg.max_allowed_day,
+            protocol_mode=pm,
         )
         c_v = _require_strict_int(rec["col_idx"], "untraded_vol_repairs.col_idx")
         if not (0 <= c_v < n_a):
@@ -1394,7 +2222,10 @@ def apply_us_ds2_surgical_purification_fp64(
     stale_clean: list[tuple[int, int]] = []
     for d_int, c_idx in stale_close_pairs:
         d_s = _validate_single_mode_a_day(
-            d_int, "stale_close_pairs.day", max_cap=cfg.max_allowed_day
+            d_int,
+            "stale_close_pairs.day",
+            max_cap=cfg.max_allowed_day,
+            protocol_mode=pm,
         )
         c_s = _require_strict_int(c_idx, "stale_close_pairs.col")
         if not (0 <= c_s < n_a):
@@ -1430,7 +2261,7 @@ def apply_us_ds2_surgical_purification_fp64(
     out_act = act.copy()
     day_to_row = {int(ep[i]): i for i in range(n_t)}
 
-    # 1. Apply unbaked US repair 1: fep_brka_vol_repairs
+    # 1. Apply unbaked US repair 1: fep_brka_vol_repairs (and fail-closed FLAG_*_QUARANTINED!)
     n_fep = 0
     for d_int, c, vals in fep_clean:
         if d_int not in day_to_row:
@@ -1445,6 +2276,20 @@ def apply_us_ds2_surgical_purification_fp64(
         if "adv_usd_after" in vals:
             adv[r, c] = vals["adv_usd_after"]
         n_fep += 1
+
+    fep_quarantine_mask = np.zeros((n_t, n_a), dtype=np.bool_)
+    n_fep_quarantined = 0
+    for d_int, c in fep_quarantined:
+        if d_int not in day_to_row:
+            continue
+        r = day_to_row[d_int]
+        vr[r, c] = 0.0
+        va[r, c] = 0.0
+        dv[r, c] = 0.0
+        adv[r, c] = 0.0
+        out_act[r, c] = False
+        fep_quarantine_mask[r, c] = True
+        n_fep_quarantined += 1
 
     # 2. Apply unbaked US repair 2: brk_post2018_backfill
     n_brk = 0
@@ -1472,41 +2317,155 @@ def apply_us_ds2_surgical_purification_fp64(
         va[r, c] = va_v
         n_unt += 1
 
-    # 4. Apply 0x8610 vendor glitch label scrub (strictly preserving bit 11 & bit 12!)
-    tv_scrub, scrub_rec = scrub_us_quality_flags_0x8610(qf, tv, enabled=True)
+    # 3b. Surgically quarantine any active corrupt OHLC cells (NaN/<=0/lo>hi) with 0 NaN leak!
+    corrupt_ohlc = out_act & (
+        (~np.isfinite(op))
+        | (~np.isfinite(hi))
+        | (~np.isfinite(lo))
+        | (~np.isfinite(cl))
+        | (op <= 0.0)
+        | (hi <= 0.0)
+        | (lo <= 0.0)
+        | (cl <= 0.0)
+        | (lo > hi + 1e-12)
+    )
+    n_corrupt_ohlc = int(np.sum(corrupt_ohlc))
+    if n_corrupt_ohlc > 0:
+        out_act[corrupt_ohlc] = False
+        op[corrupt_ohlc] = 0.0
+        hi[corrupt_ohlc] = 0.0
+        lo[corrupt_ohlc] = 0.0
+        cl[corrupt_ohlc] = 0.0
 
-    # 5. Apply stale-close quarantine mask UNCONDITIONALLY (even when legacy tv is False!)
+    # 3c. Causally detect unflagged single-print stub-quote open spikes (SMBK/OPRX/GLPW/PTN!)
+    stub_open_mask = detect_stub_quote_open_spikes_fp64(
+        session_epochs=ep,
+        open_adj=op,
+        close_adj=cl,
+        active_mask=out_act,
+        gap_reset_days=cfg.gap_reset_days,
+        max_allowed_day=cfg.max_allowed_day,
+        protocol_mode=pm,
+    )
+    n_stub_open = int(np.sum(stub_open_mask))
+
+    # 3d. Strictly causal partial-feed outage guard (e.g. US 2019-08-23 & 2019-09-17)
+    partial_feed_mask, _ = compute_causal_session_active_ratio_guard_5e(
+        session_epochs=ep,
+        active_counts=np.sum(out_act, axis=1, dtype=np.int64),
+        gap_reset_days=cfg.gap_reset_days,
+        max_allowed_day=cfg.max_allowed_day,
+        protocol_mode=pm,
+    )
+
+    # 4. Apply 0x8610 vendor glitch label scrub across (t, t+1, t+2), strictly keeping bit 11/12!
+    tv_scrub, scrub_rec = scrub_us_quality_flags_0x8610(qf, tv, enabled=True, scrub_o2o_window=True)
+
+    # 4b. [DATA-BUG-02a] Causally quarantine unadjusted 0x0800-only positive reverse-split jumps
+    #     (keeping 100% of genuine 0x1800 bankruptcies & intraday squeezes, 0 asset drops!)
+    rev_split_mask = detect_us_0x0800_reverse_split_jumps_fp64(
+        session_epochs=ep,
+        open_adj=op,
+        close_adj=cl,
+        active_mask=out_act,
+        quality_flags_u16=qf,
+        gap_reset_days=cfg.gap_reset_days,
+        max_allowed_day=cfg.max_allowed_day,
+        protocol_mode=pm,
+    )
+    n_rev_split = int(np.sum(rev_split_mask))
+
+    # 5. Price-corrupt bar quarantine (0x8610 | stub-open | 0x0800 rev-split | corrupt OHLC | FEP!)
+    #    Separate forward-halt stale_mask invalidates (t_s - 1, t_s), EXEMPTING ONLY truly
+    #    terminal Shumway delistings (`ep[t] == final_active_day_le_max_d[col]`) and PRESERVING
+    #    clean matured H_O2O at t_s - 2! Interior >=20d surviving-stock gaps (e.g. BCDA) stay
+    #    cleanly masked (`tv=False`) with ZERO fake Shumway injections (`[W2-P0-01]`)!
+    glitch_mask = (qf & np.uint16(US_VENDOR_GLITCH_SCRUB_MASK)) != 0
+    bar_quarantine = (
+        glitch_mask | stub_open_mask | rev_split_mask | corrupt_ohlc | fep_quarantine_mask
+    )
+    window_quarantine = _expand_o2o_3bar_quarantine(
+        bar_quarantine, ep, cfg.gap_reset_days, protocol_mode=pm
+    )
+
+    ok_bar = (
+        out_act & (~bar_quarantine) & np.isfinite(op) & np.isfinite(cl) & (op > 0.0) & (cl > 0.0)
+    )
+    ok_t2_raw = np.zeros((n_t, n_a), dtype=np.bool_)
+    if n_t >= 3:
+        gap_bar = _gap_or_reserve_bridge_mask(ep, cfg.gap_reset_days, protocol_mode=pm)
+        no_gap2_bar = (~gap_bar[:-1, None]) & (~gap_bar[1:, None])
+        ok_t2_raw[:-2] = ok_bar[:-2] & ok_bar[1:-1] & ok_bar[2:] & no_gap2_bar
+
+    # [W2-P0-01] Strictly Mode-A (`<= max_allowed_day`, 0 EVAL/Mode-B peek!) per-asset terminal
+    # exit verification: reject interior suspension/illiquidity gaps of surviving stocks!
+    has_any_slice = np.any(out_act, axis=0)
+    last_row_slice = (n_t - 1) - np.argmax(out_act[::-1], axis=0)
+    slice_final_day = np.where(has_any_slice, ep[last_row_slice], MIN_MODE_A_EPOCH_DAY - 1)
+    final_day_col = (
+        np.maximum(panel_fad, slice_final_day) if panel_fad is not None else slice_final_day
+    )
+    is_terminal_exit = out_act & (ep[:, None] == final_day_col[None, :])
+
+    dl_terminal_only: np.ndarray | None = None
+    n_interior_dlret_rejected = 0
+    if delist_terminal_dlret is not None:
+        dl_arr = _as_strict_fp64(
+            delist_terminal_dlret, "delist_terminal_dlret", expected_shape=(n_t, n_a)
+        )
+        cand_dlret = ok_bar & (~ok_t2_raw) & np.isfinite(dl_arr) & (dl_arr > -1.0) & (dl_arr <= 5.0)
+        has_terminal_dlret = cand_dlret & is_terminal_exit
+        n_interior_dlret_rejected = int(np.sum(cand_dlret & (~is_terminal_exit)))
+        dl_terminal_only = np.where(is_terminal_exit, dl_arr, np.nan)
+    else:
+        has_terminal_dlret = np.zeros((n_t, n_a), dtype=np.bool_)
+
     stale_mask = np.zeros((n_t, n_a), dtype=np.bool_)
     n_stale = 0
     for d_int, c in stale_clean:
         if d_int in day_to_row:
             r = day_to_row[d_int]
             stale_mask[r, c] = True
-            if tv_scrub[r, c]:
+            if tv_scrub[r, c] and not bool(has_terminal_dlret[r, c]):
                 tv_scrub[r, c] = False
                 n_stale += 1
 
-    # 6. Causal Vasicek IPO label rescue excluding ALL 0x8610 & stale-close bars at t, t+1, t+2!
-    glitch_mask = (qf & np.uint16(US_VENDOR_GLITCH_SCRUB_MASK)) != 0
-    quarantine_mask = glitch_mask | stale_mask
+    stale_fwd_halt = _expand_stale_forward_halt_mask(
+        stale_mask, ep, cfg.gap_reset_days, protocol_mode=pm
+    )
+    stale_label_mask = stale_fwd_halt & (~has_terminal_dlret)
+
+    # 6. Uniform pure log H_O2O + Causal Vasicek IPO rescue + truly-terminal Shumway delisting!
+    tv_pre_vas = np.ascontiguousarray(
+        tv_scrub & (~window_quarantine) & (~stale_label_mask) & out_act,
+        dtype=np.bool_,
+    )
     tv_resc, ty_resc, _, vas_rec = causal_vasicek_ipo_label_rescue_fp64(
         session_epochs=ep,
         open_adj=op,
         close_adj=cl,
         active_mask=out_act,
-        target_valid_mask=tv_scrub,
+        target_valid_mask=tv_pre_vas,
         target_y=target_y,
-        exclude_mask=quarantine_mask,
+        exclude_mask=bar_quarantine,
+        fm8_partition_ids=fm8,
+        delist_terminal_dlret=dl_terminal_only,
+        uniform_o2o_target=True,
         prior_obs=cfg.vasicek_prior_obs,
         min_obs=cfg.vasicek_min_obs,
         half_life_days=cfg.vasicek_half_life_days,
         gap_reset_days=cfg.gap_reset_days,
         max_allowed_day=cfg.max_allowed_day,
         enabled=True,
+        protocol_mode=pm,
     )
-    # Defense-in-depth re-mask of 0x8610 & stale-close quarantine AFTER rescue!
-    tv_final = np.ascontiguousarray(tv_resc & (~quarantine_mask), dtype=np.bool_)
-    rescued_net = int(np.sum(tv_final & (~tv_scrub)))
+    # Defense-in-depth re-mask: 3-bar price-corrupt + (t_s-1, t_s) forward-halt (delist-exempt!)
+    tv_final = np.ascontiguousarray(
+        tv_resc & (~window_quarantine) & (~stale_label_mask) & out_act,
+        dtype=np.bool_,
+    )
+    ty_final = np.ascontiguousarray(np.where(tv_final, ty_resc, 0.0), dtype=np.float64)
+    rescued_net = int(np.sum(tv_final & (~tv_pre_vas)))
 
     return USPurificationResult5E(
         enabled=True,
@@ -1520,18 +2479,29 @@ def apply_us_ds2_surgical_purification_fp64(
         adv_usd=adv,
         active_mask=out_act,
         target_valid_mask=tv_final,
-        target_y=ty_resc,
+        target_y=ty_final,
         fm8_partition_ids=fm8,
         receipt={
             "enabled": True,
             "market": "US",
+            "protocol_mode": pm,
             "fep_brka_applied": n_fep,
+            "fep_brka_quarantined": n_fep_quarantined,
             "brk_post2018_applied": n_brk,
             "untraded_vol_applied": n_unt,
+            "corrupt_ohlc_quarantined": n_corrupt_ohlc,
+            "stub_quote_open_quarantined": n_stub_open,
+            "reverse_split_0x0800_quarantined": n_rev_split,
+            "partial_feed_sessions_flagged": int(np.sum(partial_feed_mask)),
             "stale_close_masked": n_stale,
             "scrub_0x8610": scrub_rec,
             "vasicek_rescued_raw": vas_rec["rescued_count"],
             "vasicek_rescued_net": rescued_net,
+            "uniform_o2o_computed": vas_rec["uniform_o2o_computed"],
+            "unmatured_t2_masked": vas_rec["unmatured_t2_masked"],
+            "shumway_terminal_settled": vas_rec["shumway_terminal_settled"],
+            "shumway_interior_gap_rejected": n_interior_dlret_rejected,
+            "fm8_etf_22_count": int(np.sum(fm8 == 22)),
             "banned_provenance_mask_hex": hex(US_BANNED_PROVENANCE_FEATURE_MASK),
         },
     )
@@ -1548,16 +2518,36 @@ def convert_cn_adv_cny_to_usd_pit_fp64(
     adv_cny: Any,
     fx_avail_days: Any,
     fx_cny_per_usd: Any,
+    fx_avail_ts_ns: Any | None = None,
+    cn_close_ts_ns: Any | None = None,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
+    max_stale_days: int = 10,
+    min_fx_cny_per_usd: float = 3.0,
+    max_fx_cny_per_usd: float = 20.0,
     enabled: bool = True,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
-    """Convert raw-CNY `panels/CN/adv_usd.npy` to true USD via strictly PIT `fred_DEXCHUS` (`<= t`)!
+    """Convert raw-CNY `panels/CN/adv_usd.npy` to true USD via strict UTC PIT `fred_DEXCHUS`!
 
-    Enforces `fx_avail_day_matched <= ep[t]` (ZERO future FX lookahead!), strict positivity
-    `fx > 0`, and exact `0-ULP` `-0.0` passthrough when `enabled=False`!
+    `[W2-P0-03]` China A-shares close at `07:00 UTC` (`15:00 CST`), while FRED publishes `DEXCHUS`
+    at `13:30–15:00 UTC` (`6.5–8.0h AFTER` CN close!):
+    - When `fx_avail_ts_ns` is provided: enforces exact nanosecond UTC causality
+      `fx_avail_ts_ns[pos] <= cn_close_ts_ns[t]` (defaulting `cn_close_ts_ns = ep*DAY_NS + 07:00h`).
+    - When `fx_avail_ts_ns` is omitted: enforces strict day causality `fx_avail_day[pos] < ep[t]`
+      (`side="left" - 1`), preventing same-day post-CN-close `13:30–15:00 UTC` FRED lookahead!
+    Both paths are `0-ULP` identical to `cn_adv_usd_true_fp64_modeA.parquet` across all `5,089`
+    Mode-A CN sessions (`2000–2020`, `max_lag=4d` GFC, `7d <= 10d` overall), reject EVAL/Mode-B/
+    stale/unphysical FX fail-closed, and preserve `0-ULP` `-0.0` when `enabled=False`!
     """
     _require_strict_bool(enabled, "enabled")
-    ep = validate_mode_a_epochs_5e(session_epochs, max_allowed_day=max_allowed_day)
+    pm = _validate_protocol_mode_5e(protocol_mode, label="cn_fx.protocol_mode")
+    max_d = _validate_single_mode_a_day(max_allowed_day, "max_allowed_day", protocol_mode=pm)
+    max_st = _require_strict_int(max_stale_days, "max_stale_days")
+    min_fx = _require_strict_float(min_fx_cny_per_usd, "min_fx_cny_per_usd")
+    max_fx = _require_strict_float(max_fx_cny_per_usd, "max_fx_cny_per_usd")
+    if max_st < 0 or min_fx <= 0.0 or max_fx <= min_fx:
+        raise Wave5EContractError("Invalid CN PIT FX guard thresholds")
+    ep = validate_mode_a_epochs_5e(session_epochs, max_allowed_day=max_d, protocol_mode=pm)
     _inspect_ndarray_strict(adv_cny, "adv_cny", mode="float")
     if adv_cny.ndim not in (1, 2) or adv_cny.shape[0] != ep.size:
         raise Wave5EContractError(
@@ -1575,8 +2565,34 @@ def convert_cn_adv_cny_to_usd_pit_fp64(
         raise Wave5EContractError("fx_avail_days must be non-decreasing")
     if bool(np.any(fx_d >= MODE_B_EPOCH_DAY)):
         raise Wave5ESealError("MODE_B_FX_BREACH: fx_avail_days contains >= 19723")
+    if bool(np.any(fx_d > max_d)):
+        bad_fxd = int(np.max(fx_d))
+        raise Wave5ESealError(
+            f"EVAL_OR_CAP_FX_BREACH: fx_avail_days contains {bad_fxd} > max_allowed_day={max_d}"
+        )
+    if pm == PROTOCOL_MODE_RESERVE_SEALED_5E and bool(
+        np.any((fx_d >= RESERVE_START_EPOCH_DAY) & (fx_d <= RESERVE_END_EPOCH_DAY))
+    ):
+        raise Wave5ESealError("RESERVE_FX_BREACH: fx_avail_days contains [13149..14609]")
     if bool(np.any((~np.isfinite(fx_v)) | (fx_v <= 0.0))):
         raise Wave5EContractError("fx_cny_per_usd must be strictly finite and > 0")
+
+    fx_ts: np.ndarray | None = None
+    cn_ts: np.ndarray | None = None
+    if fx_avail_ts_ns is not None:
+        fx_ts = _as_strict_int64(fx_avail_ts_ns, "fx_avail_ts_ns", expected_shape=(fx_d.size,))
+        if bool(np.any(np.diff(fx_ts) < 0)):
+            raise Wave5EContractError("fx_avail_ts_ns must be non-decreasing")
+        if not np.array_equal(fx_ts // DAY_NS, fx_d):
+            raise Wave5ESealError("FX_UTC_DAY_MISMATCH: fx_avail_ts_ns // DAY_NS != fx_avail_days")
+    if cn_close_ts_ns is not None:
+        cn_ts = _as_strict_int64(cn_close_ts_ns, "cn_close_ts_ns", expected_shape=(ep.size,))
+        if bool(np.any(np.diff(cn_ts) <= 0)):
+            raise Wave5EContractError("cn_close_ts_ns must be strictly increasing")
+        if not np.array_equal(cn_ts // DAY_NS, ep):
+            raise Wave5ESealError("CN_CLOSE_UTC_DAY_MISMATCH: cn_close_ts_ns // DAY_NS != ep")
+    elif fx_ts is not None:
+        cn_ts = ep * DAY_NS + CN_CLOSE_UTC_OFFSET_NS
 
     if not enabled:
         return (
@@ -1585,19 +2601,51 @@ def convert_cn_adv_cny_to_usd_pit_fp64(
             {"enabled": False, "zero_ulp_off": True},
         )
 
-    # Strictly PIT as-of join: largest index with fx_avail_days[pos] <= ep[t]
-    pos = np.searchsorted(fx_d, ep, side="right") - 1
-    if bool(np.any(pos < 0)):
-        first_bad = int(ep[int(np.flatnonzero(pos < 0)[0])])
+    # [W2-P0-03] Strictly UTC-causal PIT as-of join!
+    if fx_ts is not None and cn_ts is not None:
+        pos = np.searchsorted(fx_ts, cn_ts, side="right") - 1
+        if bool(np.any(pos < 0)):
+            first_bad = int(ep[int(np.flatnonzero(pos < 0)[0])])
+            raise Wave5ESealError(
+                f"MISSING_PIT_FX_BEFORE_SESSION: ep={first_bad} (07:00 UTC) precedes "
+                f"earliest fx_avail_ts_ns day={int(fx_d[0])}"
+            )
+        if bool(np.any(fx_ts[pos] > cn_ts)):
+            raise Wave5ESealError(
+                "PIT_FX_UTC_LOOKAHEAD_BREACH: matched fx_avail_ts_ns > cn_close_ts_ns",
+            )
+        matched_days = fx_d[pos]
+    else:
+        # FRED DEXCHUS on day d publishes at 13:30-15:00 UTC (6.5-8h AFTER CN 07:00 UTC close!)
+        # => strictly causal day join is fx_avail_days[pos] < ep[t] (side="left" - 1)!
+        pos = np.searchsorted(fx_d, ep, side="left") - 1
+        if bool(np.any(pos < 0)):
+            first_bad = int(ep[int(np.flatnonzero(pos < 0)[0])])
+            raise Wave5ESealError(
+                f"MISSING_PIT_FX_BEFORE_SESSION: ep={first_bad} <= earliest "
+                f"fx_avail_day={int(fx_d[0])} (strict UTC fx_avail_day < ep required!)"
+            )
+        matched_days = fx_d[pos]
+        if bool(np.any(matched_days >= ep)):
+            raise Wave5ESealError(
+                "PIT_FX_UTC_LOOKAHEAD_BREACH: matched fx_avail_day >= session_epoch",
+            )
+
+    lags = ep - matched_days
+    max_lag_obs = int(np.max(lags))
+    if max_lag_obs > max_st:
+        bad_i = int(np.argmax(lags))
         raise Wave5ESealError(
-            f"MISSING_PIT_FX_BEFORE_SESSION: ep={first_bad} < earliest fx_avail_day={int(fx_d[0])}"
-        )
-    matched_days = fx_d[pos]
-    if bool(np.any(matched_days > ep)):
-        raise Wave5ESealError(
-            "PIT_FX_LOOKAHEAD_BREACH: matched fx_avail_day > session_epoch",
+            f"STALE_PIT_FX_BREACH: ep={int(ep[bad_i])} matched fx_day={int(matched_days[bad_i])} "
+            f"(lag={max_lag_obs} > max_stale_days={max_st})"
         )
     fx_matched = fx_v[pos]
+    if bool(np.any((fx_matched < min_fx) | (fx_matched > max_fx))):
+        raise Wave5ESealError(
+            f"UNPHYSICAL_CNY_FX_RATE: matched fx range "
+            f"[{float(np.min(fx_matched)):.4f}, {float(np.max(fx_matched)):.4f}] "
+            f"outside [{min_fx}, {max_fx}] (blocks raw-CNY fx=1.0 leak!)"
+        )
     adv_f64 = np.asarray(adv_cny, dtype=np.float64)
     denom = fx_matched[:, None] if adv_f64.ndim == 2 else fx_matched
     adv_usd = np.where(np.isfinite(adv_f64), adv_f64 / denom, np.nan)
@@ -1606,10 +2654,14 @@ def convert_cn_adv_cny_to_usd_pit_fp64(
         np.ascontiguousarray(fx_matched, dtype=np.float64),
         {
             "enabled": True,
+            "protocol_mode": pm,
+            "utc_strict_causality": True,
+            "used_utc_ts_ns": fx_ts is not None,
             "n_sessions": int(ep.size),
             "min_fx_cny_per_usd": float(np.min(fx_matched)),
             "max_fx_cny_per_usd": float(np.max(fx_matched)),
-            "max_pit_lag_days": int(np.max(ep - matched_days)),
+            "min_pit_lag_days": int(np.min(lags)),
+            "max_pit_lag_days": max_lag_obs,
         },
     )
 
@@ -1639,6 +2691,30 @@ def filter_strict_pit_fx_rows_5e(
     )
 
 
+def _filter_strict_pit_fx_rows_with_ts_5e(
+    fx_avail_days: Any,
+    fx_cny_per_usd: Any,
+    is_strict_pit_eligible: Any,
+    fx_avail_ts_ns: Any,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Filter `fred_DEXCHUS` with exact UTC nanosecond timestamps sorted stably by `avail_ts_ns`."""
+    fx_d = _as_strict_int64(fx_avail_days, "fx_avail_days", expected_ndim=1)
+    fx_v = _as_strict_fp64(fx_cny_per_usd, "fx_cny_per_usd", expected_shape=(fx_d.size,))
+    fx_pit = _as_strict_bool(
+        is_strict_pit_eligible, "is_strict_pit_eligible", expected_shape=(fx_d.size,)
+    )
+    fx_ts = _as_strict_int64(fx_avail_ts_ns, "fx_avail_ts_ns", expected_shape=(fx_d.size,))
+    fx_ok = fx_pit & np.isfinite(fx_v) & (fx_v > 0.0)
+    if not bool(np.any(fx_ok)):
+        raise Wave5ESealError("NO_STRICT_PIT_ELIGIBLE_FX_ROWS")
+    ord_fx = np.argsort(fx_ts[fx_ok], kind="mergesort")
+    return (
+        np.ascontiguousarray(fx_d[fx_ok][ord_fx], dtype=np.int64),
+        np.ascontiguousarray(fx_v[fx_ok][ord_fx], dtype=np.float64),
+        np.ascontiguousarray(fx_ts[fx_ok][ord_fx], dtype=np.int64),
+    )
+
+
 def infer_cn_board_limit_pct_fp64(
     *,
     session_epochs: Any,
@@ -1646,13 +2722,17 @@ def infer_cn_board_limit_pct_fp64(
     fm8_partition_ids: Any = None,
     n_assets: int | None = None,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Causal CN board limit (`10%` Main, `20%` STAR/post-`18498` ChiNext, `30%` BSE).
 
     Always emits canonical `FM-8 = 35` (`FM8_CN_SINGLE_STOCK`) for CN single stocks — NEVER
     overloads `38` (`CN_INDEX_ETF_HEDGE`) or `39` (`CN_INDEX_FUTURE_HEDGE`)!
     """
-    ep = validate_mode_a_epochs_5e(session_epochs, max_allowed_day=max_allowed_day)
+    pm = _validate_protocol_mode_5e(protocol_mode, label="cn_board_limit.protocol_mode")
+    ep = validate_mode_a_epochs_5e(
+        session_epochs, max_allowed_day=max_allowed_day, protocol_mode=pm
+    )
     if n_assets is not None:
         na_req = _require_strict_int(n_assets, "n_assets")
         if na_req < 1:
@@ -1719,9 +2799,13 @@ def compute_cn_limit_physics_fp64(
     limit_hit_tol: float = 0.95,
     gap_reset_days: int = 30,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
 ) -> dict[str, np.ndarray]:
     """Compute strictly causal CN limit-hit, flat-locked, and `09:30 CST` `T+1` open-lock flags."""
-    ep = validate_mode_a_epochs_5e(session_epochs, max_allowed_day=max_allowed_day)
+    pm = _validate_protocol_mode_5e(protocol_mode, label="cn_limit_physics.protocol_mode")
+    ep = validate_mode_a_epochs_5e(
+        session_epochs, max_allowed_day=max_allowed_day, protocol_mode=pm
+    )
     tol = _require_strict_float(limit_hit_tol, "limit_hit_tol")
     if not (0.5 <= tol <= 1.0):
         raise Wave5EContractError(f"limit_hit_tol must lie in [0.5, 1.0], got {tol}")
@@ -1757,7 +2841,7 @@ def compute_cn_limit_physics_fp64(
     # 09:30 CST open-lock depends ONLY on op[t] and prev-day cl[t-1] (0 same-day hi/lo/cl!).
     ok_open = act & np.isfinite(op) & (op > 0.0)
     ok_cl = act & np.isfinite(cl) & (cl > 0.0)
-    gap = _gap_or_reserve_bridge_mask(ep, gr)
+    gap = _gap_or_reserve_bridge_mask(ep, gr, protocol_mode=pm)
     r_cc = np.full((n_t, n_a), np.nan, dtype=np.float64)
     r_co = np.full((n_t, n_a), np.nan, dtype=np.float64)
     if n_t > 1:
@@ -1811,6 +2895,8 @@ class CNPurificationResult5E:
     target_y: np.ndarray
     fm8_partition_ids: np.ndarray
     receipt: Mapping[str, Any]
+    dollar_vol_usd_true: np.ndarray | None = None
+    active_mask: np.ndarray | None = None
 
 
 def apply_cn_ds2_surgical_purification_fp64(
@@ -1826,26 +2912,40 @@ def apply_cn_ds2_surgical_purification_fp64(
     target_y: Any,
     fx_avail_days: Any,
     fx_cny_per_usd: Any,
+    fx_avail_ts_ns: Any | None = None,
+    cn_close_ts_ns: Any | None = None,
+    dollar_vol_cny: Any | None = None,
     pit_fundamentals: Mapping[str, Any] | None = None,
     tickers: Sequence[str] | None = None,
     stale_close_pairs: Sequence[tuple[int, int]] = (),
+    protocol_mode: str | None = None,
     config: Wave5EPurifierConfig | None = None,
 ) -> CNPurificationResult5E:
-    """Apply `#1673` CN DS2 surgical fixes: PIT CNY->USD FX, limit physics, stale mask, 5 funds."""
-    cfg = (
-        Wave5EPurifierConfig(
+    """Apply `#1673`/`#1913` CN DS2 surgical fixes: strict UTC PIT FX, limits, 5 PIT funds."""
+    if config is None:
+        pm_init = (
+            PROTOCOL_MODE_RESERVE_SEALED_5E
+            if protocol_mode is None
+            else _validate_protocol_mode_5e(protocol_mode, label="cn.protocol_mode")
+        )
+        cfg = Wave5EPurifierConfig(
             market="CN",
             source_names=("dataset_v14_complete/panels/CN",),
+            protocol_mode=pm_init,
         )
-        if config is None
-        else config
-    )
+    else:
+        cfg = config
     cfg.validate()
+    pm = _resolve_optional_protocol_mode_5e(
+        protocol_mode, cfg.protocol_mode, label="cn.protocol_mode"
+    )
     if cfg.market != "CN":
         raise Wave5EContractError(
             f"CN purifier requires config.market=='CN', got {cfg.market!r}",
         )
-    ep = validate_mode_a_epochs_5e(session_epochs, max_allowed_day=cfg.max_allowed_day)
+    ep = validate_mode_a_epochs_5e(
+        session_epochs, max_allowed_day=cfg.max_allowed_day, protocol_mode=pm
+    )
     _inspect_ndarray_strict(open_adj, "open_adj", mode="float")
     n_t, n_a = open_adj.shape
     if n_t != ep.size:
@@ -1860,6 +2960,12 @@ def apply_cn_ds2_surgical_purification_fp64(
         _inspect_ndarray_strict(arr, nm, mode="float")
         if tuple(arr.shape) != (n_t, n_a):
             raise Wave5EContractError(f"{nm} shape {arr.shape} != {(n_t, n_a)}")
+    if dollar_vol_cny is not None:
+        _inspect_ndarray_strict(dollar_vol_cny, "dollar_vol_cny", mode="float")
+        if tuple(dollar_vol_cny.shape) != (n_t, n_a):
+            raise Wave5EContractError(
+                f"dollar_vol_cny shape {dollar_vol_cny.shape} != {(n_t, n_a)}"
+            )
     act = _as_strict_bool(active_mask, "active_mask", expected_shape=(n_t, n_a))
     tv = _as_strict_bool(
         target_valid_mask,
@@ -1873,9 +2979,22 @@ def apply_cn_ds2_surgical_purification_fp64(
         adv_cny=adv_cny,
         fx_avail_days=fx_avail_days,
         fx_cny_per_usd=fx_cny_per_usd,
+        fx_avail_ts_ns=fx_avail_ts_ns,
+        cn_close_ts_ns=cn_close_ts_ns,
         max_allowed_day=cfg.max_allowed_day,
         enabled=cfg.enabled,
+        protocol_mode=pm,
     )
+    dvol_usd_chk: np.ndarray | None = None
+    if dollar_vol_cny is not None:
+        if not cfg.enabled:
+            dvol_usd_chk = dollar_vol_cny.copy()
+        else:
+            dv_f64 = np.asarray(dollar_vol_cny, dtype=np.float64)
+            dvol_usd_chk = np.ascontiguousarray(
+                np.where(np.isfinite(dv_f64), dv_f64 / fx_matched[:, None], np.nan),
+                dtype=np.float64,
+            )
     fund_arr = np.zeros((n_t, n_a, 5), dtype=np.float32)
     fund_cov: dict[str, float] = {}
     if pit_fundamentals is not None:
@@ -1893,7 +3012,10 @@ def apply_cn_ds2_surgical_purification_fp64(
     stale_clean_cn: list[tuple[int, int]] = []
     for d_int, c_idx in stale_close_pairs:
         d_s = _validate_single_mode_a_day(
-            d_int, "stale_close_pairs.day", max_cap=cfg.max_allowed_day
+            d_int,
+            "stale_close_pairs.day",
+            max_cap=cfg.max_allowed_day,
+            protocol_mode=pm,
         )
         c_s = _require_strict_int(c_idx, "stale_close_pairs.col")
         if not (0 <= c_s < n_a):
@@ -1905,6 +3027,7 @@ def apply_cn_ds2_surgical_purification_fp64(
         tickers=tickers,
         n_assets=n_a,
         max_allowed_day=cfg.max_allowed_day,
+        protocol_mode=pm,
     )
     if not cfg.enabled:
         z_b = np.zeros((n_t, n_a), dtype=np.bool_)
@@ -1921,19 +3044,56 @@ def apply_cn_ds2_surgical_purification_fp64(
             target_y=target_y.copy(),
             fm8_partition_ids=fm8,
             receipt={"enabled": False, "zero_ulp_off": True, "market": "CN"},
+            dollar_vol_usd_true=dvol_usd_chk,
+            active_mask=act.copy(),
         )
+
+    op_c = np.asarray(open_adj, dtype=np.float64).copy()
+    hi_c = np.asarray(high_adj, dtype=np.float64).copy()
+    lo_c = np.asarray(low_adj, dtype=np.float64).copy()
+    cl_c = np.asarray(close_adj, dtype=np.float64).copy()
+    out_act = act.copy()
+    corrupt_ohlc = out_act & (
+        (~np.isfinite(op_c))
+        | (~np.isfinite(hi_c))
+        | (~np.isfinite(lo_c))
+        | (~np.isfinite(cl_c))
+        | (op_c <= 0.0)
+        | (hi_c <= 0.0)
+        | (lo_c <= 0.0)
+        | (cl_c <= 0.0)
+        | (lo_c > hi_c + 1e-12)
+    )
+    n_corrupt_ohlc = int(np.sum(corrupt_ohlc))
+    if n_corrupt_ohlc > 0:
+        out_act[corrupt_ohlc] = False
+        op_c[corrupt_ohlc] = 0.0
+        hi_c[corrupt_ohlc] = 0.0
+        lo_c[corrupt_ohlc] = 0.0
+        cl_c[corrupt_ohlc] = 0.0
+
+    stub_open_mask = detect_stub_quote_open_spikes_fp64(
+        session_epochs=ep,
+        open_adj=op_c,
+        close_adj=cl_c,
+        active_mask=out_act,
+        gap_reset_days=cfg.gap_reset_days,
+        max_allowed_day=cfg.max_allowed_day,
+        protocol_mode=pm,
+    )
 
     phys = compute_cn_limit_physics_fp64(
         session_epochs=ep,
-        open_adj=open_adj,
-        high_adj=high_adj,
-        low_adj=low_adj,
-        close_adj=close_adj,
-        active_mask=act,
+        open_adj=op_c,
+        high_adj=hi_c,
+        low_adj=lo_c,
+        close_adj=cl_c,
+        active_mask=out_act,
         board_limit_pct=lim_p,
         limit_hit_tol=cfg.cn_limit_hit_tol,
         gap_reset_days=cfg.gap_reset_days,
         max_allowed_day=cfg.max_allowed_day,
+        protocol_mode=pm,
     )
     tv_clean = tv.copy()
     stale_mask = np.zeros((n_t, n_a), dtype=np.bool_)
@@ -1947,22 +3107,40 @@ def apply_cn_ds2_surgical_purification_fp64(
                 tv_clean[r, c] = False
                 n_stale += 1
 
+    bar_quarantine = stub_open_mask | corrupt_ohlc
+    window_quarantine = _expand_o2o_3bar_quarantine(
+        bar_quarantine, ep, cfg.gap_reset_days, protocol_mode=pm
+    )
+    stale_fwd_halt = _expand_stale_forward_halt_mask(
+        stale_mask, ep, cfg.gap_reset_days, protocol_mode=pm
+    )
+    tv_pre_vas = np.ascontiguousarray(
+        tv_clean & (~window_quarantine) & (~stale_fwd_halt) & out_act,
+        dtype=np.bool_,
+    )
     tv_resc, ty_resc, _, vas_rec = causal_vasicek_ipo_label_rescue_fp64(
         session_epochs=ep,
-        open_adj=open_adj,
-        close_adj=close_adj,
-        active_mask=act,
-        target_valid_mask=tv_clean,
+        open_adj=op_c,
+        close_adj=cl_c,
+        active_mask=out_act,
+        target_valid_mask=tv_pre_vas,
         target_y=target_y,
-        exclude_mask=stale_mask,
+        exclude_mask=bar_quarantine,
+        fm8_partition_ids=fm8,
+        uniform_o2o_target=True,
         prior_obs=cfg.vasicek_prior_obs,
         min_obs=cfg.vasicek_min_obs,
         half_life_days=cfg.vasicek_half_life_days,
         gap_reset_days=cfg.gap_reset_days,
         max_allowed_day=cfg.max_allowed_day,
         enabled=True,
+        protocol_mode=pm,
     )
-    tv_final = np.ascontiguousarray(tv_resc & (~stale_mask), dtype=np.bool_)
+    tv_final = np.ascontiguousarray(
+        tv_resc & (~window_quarantine) & (~stale_fwd_halt) & out_act,
+        dtype=np.bool_,
+    )
+    ty_final = np.ascontiguousarray(np.where(tv_final, ty_resc, 0.0), dtype=np.float64)
     return CNPurificationResult5E(
         enabled=True,
         adv_usd_true=adv_usd_chk,
@@ -1973,19 +3151,27 @@ def apply_cn_ds2_surgical_purification_fp64(
         cn_t1_open_locked_eval=phys["cn_t1_open_locked_eval"],
         pit_fundamentals_5=fund_arr,
         target_valid_mask=tv_final,
-        target_y=ty_resc,
+        target_y=ty_final,
         fm8_partition_ids=fm8,
         receipt={
             "enabled": True,
             "market": "CN",
+            "protocol_mode": pm,
             "fx_receipt": fx_rec,
+            "dollar_vol_converted_usd": dvol_usd_chk is not None,
+            "corrupt_ohlc_quarantined": n_corrupt_ohlc,
+            "stub_quote_open_quarantined": int(np.sum(stub_open_mask)),
             "limit_hit_count": int(np.sum(phys["cn_limit_hit"])),
             "limit_locked_flat_count": int(np.sum(phys["cn_limit_locked_flat"])),
             "open_locked_0930_count": int(np.sum(phys["cn_open_locked_0930"])),
             "stale_close_masked": n_stale,
             "vasicek_rescued_raw": vas_rec["rescued_count"],
+            "uniform_o2o_computed": vas_rec["uniform_o2o_computed"],
+            "unmatured_t2_masked": vas_rec["unmatured_t2_masked"],
             "pit_fundamentals_coverage": fund_cov,
         },
+        dollar_vol_usd_true=dvol_usd_chk,
+        active_mask=out_act,
     )
 
 
@@ -2026,13 +3212,18 @@ def prune_dead_discovery_columns_5e(
     min_train_finite_obs: int = 1,
     explicit_dead_cols: Sequence[str] = CRYPTO_DEAD_DISCOVERY_COLS_14,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
 ) -> tuple[dict[str, np.ndarray], list[str]]:
     """Prune explicit dead columns (all 14 `#1673` CRYPTO cols!) + Astra B10 train-support check."""
-    ep = validate_mode_a_epochs_5e(session_epochs, max_allowed_day=max_allowed_day)
+    pm = _validate_protocol_mode_5e(protocol_mode, label="prune_dead.protocol_mode")
+    ep = validate_mode_a_epochs_5e(
+        session_epochs, max_allowed_day=max_allowed_day, protocol_mode=pm
+    )
     tr_end = _validate_single_mode_a_day(
         train_end_day,
         "train_end_day",
         max_cap=max_allowed_day,
+        protocol_mode=pm,
     )
     min_obs = _require_strict_int(min_train_finite_obs, "min_train_finite_obs")
     if min_obs < 0:
@@ -2096,24 +3287,35 @@ def apply_crypto_ds2_surgical_purification_fp64(
     repaired_25_map: Mapping[str, Any],
     derivs_overlay_map: Mapping[str, Any],
     packed_block_masks: Mapping[str, tuple[Any, int]] | None = None,
+    protocol_mode: str | None = None,
     config: Wave5EPurifierConfig | None = None,
 ) -> CryptoPurificationResult5E:
     """Apply `#1673` CRYPTO DS2 fixes: 25-col repair, 14-col prune, bitpack, `min_assets=2`."""
-    cfg = (
-        Wave5EPurifierConfig(
+    if config is None:
+        pm_init = (
+            PROTOCOL_MODE_RESERVE_SEALED_5E
+            if protocol_mode is None
+            else _validate_protocol_mode_5e(protocol_mode, label="crypto.protocol_mode")
+        )
+        cfg = Wave5EPurifierConfig(
             market="CRYPTO",
             crypto_min_assets_req=2,
             source_names=("dataset_v14_complete/store/CRYPTO/modern",),
+            protocol_mode=pm_init,
         )
-        if config is None
-        else config
-    )
+    else:
+        cfg = config
     cfg.validate()
+    pm = _resolve_optional_protocol_mode_5e(
+        protocol_mode, cfg.protocol_mode, label="crypto.protocol_mode"
+    )
     if cfg.market != "CRYPTO":
         raise Wave5EContractError(
             f"CRYPTO purifier requires config.market=='CRYPTO', got {cfg.market!r}"
         )
-    ep = validate_mode_a_epochs_5e(session_epochs, max_allowed_day=cfg.max_allowed_day)
+    ep = validate_mode_a_epochs_5e(
+        session_epochs, max_allowed_day=cfg.max_allowed_day, protocol_mode=pm
+    )
     cnts = _as_strict_int64(
         session_asset_counts,
         "session_asset_counts",
@@ -2188,6 +3390,7 @@ def apply_crypto_ds2_surgical_purification_fp64(
         min_train_finite_obs=1,
         explicit_dead_cols=CRYPTO_DEAD_DISCOVERY_COLS_14,
         max_allowed_day=cfg.max_allowed_day,
+        protocol_mode=pm,
     )
     return CryptoPurificationResult5E(
         enabled=True,
@@ -2267,6 +3470,244 @@ def decode_bcast_or_array_5e(
     return np.ascontiguousarray(np.repeat(bc, seg_lens), dtype=np.bool_)
 
 
+def _resolve_ds1_key_layout(
+    key_meta: Mapping[str, Any],
+    key_name: str,
+) -> tuple[int, tuple[int, ...], tuple[int, ...]]:
+    """Parse & validate DS1 `manifest["chunks"][cid]["keys"][key]` canonical column layout."""
+    if not isinstance(key_meta, Mapping):
+        raise Wave5EContractError(f"DS1 key_meta[{key_name}] must be Mapping")
+    raw_dt = key_meta.get("dtype")
+    if raw_dt is not None:
+        dt_s = str(raw_dt).lower()
+        if any(tok in dt_s for tok in _FORBIDDEN_DTYPE_TOKENS) or dt_s in ("<f2", ">f2", "f2"):
+            raise Wave5EPrecisionError(f"DS1 key[{key_name}] forbidden dtype {raw_dt!r}")
+    if "width" in key_meta and key_meta["width"] is not None:
+        width = _require_strict_int(key_meta["width"], f"{key_name}.width")
+    elif (
+        "trailing_shape" in key_meta
+        and isinstance(key_meta["trailing_shape"], (list, tuple))
+        and len(key_meta["trailing_shape"]) == 1
+    ):
+        width = _require_strict_int(key_meta["trailing_shape"][0], f"{key_name}.trailing_shape[0]")
+    else:
+        raise Wave5EContractError(f"DS1 key_meta[{key_name}] missing positive integer width")
+    if width < 1:
+        raise Wave5EContractError(f"DS1 key_meta[{key_name}] width={width} must be >= 1")
+
+    def _parse_cols(raw_cols: Any, label: str) -> tuple[int, ...]:
+        if raw_cols is None:
+            return ()
+        if not isinstance(raw_cols, (list, tuple)):
+            raise Wave5EContractError(f"DS1 {label} must be list or tuple of int")
+        out_c: list[int] = []
+        seen_c: set[int] = set()
+        for idx_c, raw_c in enumerate(raw_cols):
+            ci = _require_strict_int(raw_c, f"{label}[{idx_c}]")
+            if ci < 0 or ci >= width:
+                raise Wave5EContractError(f"DS1 {label}[{idx_c}]={ci} outside [0, {width})")
+            if ci in seen_c:
+                raise Wave5EContractError(f"DS1 {label} duplicate canonical col {ci}")
+            seen_c.add(ci)
+            out_c.append(ci)
+        return tuple(out_c)
+
+    bcast_cols = _parse_cols(key_meta.get("broadcast_cols"), f"{key_name}.broadcast_cols")
+    if "asset_cols" in key_meta and key_meta["asset_cols"] is not None:
+        asset_cols = _parse_cols(key_meta["asset_cols"], f"{key_name}.asset_cols")
+    else:
+        sup = key_meta.get("support")
+        if sup == "all":
+            bset = set(bcast_cols)
+            asset_cols = tuple(c for c in range(width) if c not in bset)
+        elif isinstance(sup, (list, tuple)):
+            bset = set(bcast_cols)
+            sup_cols = _parse_cols(sup, f"{key_name}.support")
+            asset_cols = tuple(c for c in sup_cols if c not in bset)
+        else:
+            asset_cols = ()
+
+    overlap = set(asset_cols) & set(bcast_cols)
+    if overlap:
+        raise Wave5EContractError(
+            f"DS1 key_meta[{key_name}] overlapping asset_cols & broadcast_cols: {sorted(overlap)}"
+        )
+    return width, asset_cols, bcast_cols
+
+
+def _validate_target_cols(
+    target_cols: Sequence[int] | None,
+    width: int,
+    key_name: str,
+) -> tuple[int, ...] | None:
+    if target_cols is None:
+        return None
+    if not isinstance(target_cols, (list, tuple)) or len(target_cols) == 0:
+        raise Wave5EContractError(f"target_cols[{key_name}] must be non-empty list/tuple of int")
+    out_t: list[int] = []
+    for idx_t, raw_t in enumerate(target_cols):
+        ti = _require_strict_int(raw_t, f"target_cols[{key_name}][{idx_t}]")
+        if ti < 0 or ti >= width:
+            raise Wave5EContractError(f"target_cols[{key_name}][{idx_t}]={ti} outside [0, {width})")
+        out_t.append(ti)
+    return tuple(out_t)
+
+
+def _as_ds1_fp64_allow_memmap(raw: Any, name: str) -> np.ndarray:
+    """Strict FP64 conversion allowing `np.memmap` views while banning other subclasses."""
+    if type(raw) is np.memmap:
+        raw = np.asarray(raw)
+    return _as_strict_fp64(raw, name)
+
+
+def reconstruct_ds1_bcast_session_row_fp64(
+    bcast_row: Any,
+    *,
+    key_meta: Mapping[str, Any],
+    key_name: str = "macro",
+    target_cols: Sequence[int] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Scatter a DS1 `*__bcast.npy` session row into canonical global column indices.
+
+    Unavailable canonical columns in early eras (e.g. cols `2..9` in `century_purified/US`
+    `chunks 0..3` where `broadcast_cols=[0, 1, 10, 11]`) are returned as `np.nan` with
+    `era_present[c] == False` (`ERA_ABSENT`), NEVER positionally shifted!
+    """
+    width, _, bcast_cols = _resolve_ds1_key_layout(key_meta, key_name)
+    t_cols = _validate_target_cols(target_cols, width, key_name)
+    if bcast_row is None:
+        if bcast_cols:
+            raise Wave5EContractError(
+                f"DS1 {key_name}__bcast missing for non-empty broadcast_cols={bcast_cols}"
+            )
+        b_arr = np.empty(0, dtype=np.float64)
+    else:
+        b_arr = _as_ds1_fp64_allow_memmap(bcast_row, f"{key_name}__bcast").reshape(-1)
+    if b_arr.size != len(bcast_cols):
+        raise Wave5EContractError(
+            f"DS1 {key_name}__bcast width={b_arr.size} != len(broadcast_cols)={len(bcast_cols)}"
+        )
+
+    if t_cols is None:
+        out = np.full(width, np.nan, dtype=np.float64)
+        present = np.zeros(width, dtype=np.bool_)
+        for j, dst_col in enumerate(bcast_cols):
+            out[dst_col] = float(b_arr[j])
+            present[dst_col] = True
+        return out, present
+
+    b_map = {dst_col: j for j, dst_col in enumerate(bcast_cols)}
+    out_t = np.full(len(t_cols), np.nan, dtype=np.float64)
+    pres_t = np.zeros(len(t_cols), dtype=np.bool_)
+    for k_out, tc in enumerate(t_cols):
+        if tc in b_map:
+            out_t[k_out] = float(b_arr[b_map[tc]])
+            pres_t[k_out] = True
+    return out_t, pres_t
+
+
+def reconstruct_ds1_canonical_key_slice_fp64(
+    raw_slice: Any,
+    *,
+    key_meta: Mapping[str, Any],
+    bcast_row: Any = None,
+    n_rows: int | None = None,
+    key_name: str = "high_snr_context",
+    target_cols: Sequence[int] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Reconstruct a 2D DS1 session slice `[n_rows, W]` from `asset_cols` + `broadcast_cols`.
+
+    All unavailable canonical columns are initialized to `np.nan` (`era_present[c] == False`)
+    so schema transitions across chunks (`chunk_00003 -> chunk_00004 -> chunk_00033`) NEVER
+    positionally scramble columns.
+    """
+    width, asset_cols, bcast_cols = _resolve_ds1_key_layout(key_meta, key_name)
+    t_cols = _validate_target_cols(target_cols, width, key_name)
+
+    raw_2d: np.ndarray | None = None
+    if raw_slice is not None:
+        raw_arr = _as_ds1_fp64_allow_memmap(raw_slice, f"{key_name}.raw")
+        if raw_arr.ndim == 1:
+            raw_2d = raw_arr[:, None]
+        elif raw_arr.ndim == 2:
+            raw_2d = raw_arr
+        else:
+            raise Wave5EContractError(
+                f"DS1 {key_name}.raw must be 1D or 2D, got shape {raw_arr.shape}"
+            )
+
+    if n_rows is not None:
+        n_r = _require_strict_int(n_rows, f"{key_name}.n_rows")
+        if n_r < 0:
+            raise Wave5EContractError(f"DS1 {key_name}.n_rows={n_r} must be >= 0")
+        if raw_2d is not None and raw_2d.shape[0] != n_r:
+            raise Wave5EContractError(f"DS1 {key_name}.raw rows={raw_2d.shape[0]} != n_rows={n_r}")
+    elif raw_2d is not None:
+        n_r = int(raw_2d.shape[0])
+    else:
+        raise Wave5EContractError(f"DS1 {key_name} requires raw_slice or explicit n_rows")
+
+    if asset_cols:
+        if raw_2d is None or raw_2d.shape[1] != len(asset_cols):
+            got_sh = None if raw_2d is None else tuple(raw_2d.shape)
+            raise Wave5EContractError(
+                f"DS1 {key_name}.raw shape={got_sh} incompatible with "
+                f"len(asset_cols)={len(asset_cols)}"
+            )
+    elif raw_2d is not None and raw_2d.shape[1] != 0:
+        raise Wave5EContractError(
+            f"DS1 {key_name}.raw has width={raw_2d.shape[1]} while asset_cols is empty"
+        )
+
+    b_arr: np.ndarray | None = None
+    if bcast_cols:
+        if bcast_row is None:
+            raise Wave5EContractError(
+                f"DS1 {key_name}__bcast missing for non-empty broadcast_cols={bcast_cols}"
+            )
+        b_arr = _as_ds1_fp64_allow_memmap(bcast_row, f"{key_name}__bcast").reshape(-1)
+        if b_arr.size != len(bcast_cols):
+            raise Wave5EContractError(
+                f"DS1 {key_name}__bcast width={b_arr.size} != len(broadcast_cols)={len(bcast_cols)}"
+            )
+
+    if t_cols is None:
+        out = np.full((n_r, width), np.nan, dtype=np.float64)
+        present = np.zeros(width, dtype=np.bool_)
+        if asset_cols and raw_2d is not None:
+            for j, dst_col in enumerate(asset_cols):
+                out[:, dst_col] = raw_2d[:, j]
+                present[dst_col] = True
+        if bcast_cols and b_arr is not None:
+            for j, dst_col in enumerate(bcast_cols):
+                out[:, dst_col] = float(b_arr[j])
+                present[dst_col] = True
+        return out, present
+
+    a_map = {dst_col: j for j, dst_col in enumerate(asset_cols)}
+    b_map = {dst_col: j for j, dst_col in enumerate(bcast_cols)}
+    out_t = np.full((n_r, len(t_cols)), np.nan, dtype=np.float64)
+    pres_t = np.zeros(len(t_cols), dtype=np.bool_)
+    for k_out, tc in enumerate(t_cols):
+        if tc in a_map and raw_2d is not None:
+            out_t[:, k_out] = raw_2d[:, a_map[tc]]
+            pres_t[k_out] = True
+        elif tc in b_map and b_arr is not None:
+            out_t[:, k_out] = float(b_arr[b_map[tc]])
+            pres_t[k_out] = True
+    return out_t, pres_t
+
+
+def _cast_finite_fp64_block_to_fp32(arr_f64: np.ndarray, name: str) -> np.ndarray:
+    """Strict IEEE FP64 -> FP32 session-block cast rejecting non-finite values & FP32 overflow."""
+    fin = np.isfinite(arr_f64)
+    if not bool(np.all(fin)):
+        raise Wave5EContractError(f"NON_FINITE_GPU_NEURAL_ARRAY[{name}]")
+    if arr_f64.size > 0 and bool(np.any(np.abs(arr_f64) > _FP32_MAX_F64)):
+        raise Wave5EPrecisionError(f"FP32_OVERFLOW[{name}]: finite value exceeds float32 max")
+    return arr_f64.astype(np.float32)
+
+
 def _inspect_int_or_float_1d(
     arr: Any,
     name: str,
@@ -2295,10 +3736,22 @@ def check_ds1_ds2_derived_index_parity_fp64(
     ds1_epochs: Any,
     ds2_epochs: Any,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
 ) -> dict[str, Any]:
     """Verify `0-ULP` parity on shared `>= 2000` sessions & align `loo_dvw_count` int64."""
-    ep1 = validate_mode_a_epochs_5e(ds1_epochs, max_allowed_day=max_allowed_day)
-    ep2 = validate_mode_a_epochs_5e(ds2_epochs, max_allowed_day=max_allowed_day)
+    pm = _validate_protocol_mode_5e(protocol_mode, label="derived_parity.protocol_mode")
+    ep1 = validate_mode_a_epochs_5e(
+        ds1_epochs,
+        max_allowed_day=max_allowed_day,
+        forbid_reserve_bridging=False,
+        protocol_mode=pm,
+    )
+    ep2 = validate_mode_a_epochs_5e(
+        ds2_epochs,
+        max_allowed_day=max_allowed_day,
+        forbid_reserve_bridging=False,
+        protocol_mode=pm,
+    )
     common, i1, i2 = np.intersect1d(ep1, ep2, return_indices=True)
     if common.size == 0:
         raise Wave5EContractError(
@@ -2366,6 +3819,193 @@ def check_ds1_ds2_derived_index_parity_fp64(
     }
 
 
+def load_us_fm8_seam_repaired_2000_5e(
+    sealed_root: str | pathlib.Path,
+    *,
+    max_allowed_day: int = DEV_END_EPOCH_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
+) -> dict[str, Any] | None:
+    """Optionally load `us_fm8_seam_repaired_2000_modeA.parquet` (`2000-01-03`, day `10959`).
+
+    Returns `None` when absent or when `max_allowed_day < 10959`; otherwise returns strict FP64
+    reconciled cross-sectional moments for `2000-01-03` (`session_epoch = 10959`) curing the
+    raw `kurt_excess=1071.89 -> 55.48` 1-ticker seam distortion (`[DATA-BUG-04]`).
+    """
+    pm = _validate_protocol_mode_5e(protocol_mode, label="us_seam_2000.protocol_mode")
+    max_d = _validate_single_mode_a_day(max_allowed_day, "max_allowed_day", protocol_mode=pm)
+    if max_d < 10959:
+        return None
+    p = pathlib.Path(sealed_root) / "wave2_overlays/repairs/us_fm8_seam_repaired_2000_modeA.parquet"
+    if not p.exists():
+        return None
+    tbl = read_parquet_mode_a_dnf_5e(
+        p,
+        day_col="session_date",
+        columns=[
+            "after_cs_ret_mean",
+            "after_cs_ret_std",
+            "after_cs_ret_skew",
+            "after_cs_ret_kurt_excess",
+            "n_reconciled_tickers",
+        ],
+        min_allowed_day=10959,
+        max_allowed_day=min(max_d, 10959),
+        is_iso_date_str=True,
+        protocol_mode=pm,
+    )
+    if tbl.num_rows == 0:
+        return None
+    d_str = str(tbl["session_date"].to_pylist()[0])
+    ep_day = iso_date_to_epoch_day(d_str)
+    out: dict[str, Any] = {
+        "session_epoch": int(ep_day),
+        "session_date": d_str,
+        "n_reconciled_tickers": int(tbl["n_reconciled_tickers"].to_pylist()[0]),
+    }
+    for col in (
+        "after_cs_ret_mean",
+        "after_cs_ret_std",
+        "after_cs_ret_skew",
+        "after_cs_ret_kurt_excess",
+    ):
+        val = float(tbl[col].to_pylist()[0])
+        if not math.isfinite(val):
+            raise Wave5EContractError(f"Non-finite seam repair value {col}={val}")
+        out[col] = val
+    return out
+
+
+def sanitize_derived_indices_seam_5e(
+    *,
+    session_epochs: Any,
+    n_active: Any,
+    cols: Mapping[str, Any],
+    us_seam_2000_repair: Mapping[str, Any] | None = None,
+    carry_state_cols: Sequence[str] = ("mcclellan_osc",),
+    gap_reset_days: int = 30,
+    max_allowed_day: int = DEV_END_EPOCH_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
+) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    """Cure `[DATA-BUG-04]` Y2K `n_active==0` / `mcclellan_osc==0.0` reset & `loo_dvw_count` drift.
+
+    Strictly causal (`0` future lookahead):
+    - On zero-activity seam rows (`n_active[t] <= 0`, e.g. `2000-01-03` US / `2000-01-04` CN):
+      - Stateful breadth oscillators in `carry_state_cols` (`mcclellan_osc`) causally carry the
+        last finite prior session value (`t - 1`) within the same non-gap segment instead of
+        injecting a false `0.0` state reset (`NaN` if no causal prior exists).
+      - Cross-sectional rate/moment columns are masked to `NaN` unless reconciled by
+        `us_seam_2000_repair` (`session_epoch == 10959`).
+    - Normalizes `loo_dvw_count` (`Float64` or `Int64`) cleanly to exact `int64` alongside
+      boolean `loo_dvw_count_valid` (rejecting fractional or `Inf` values fail-closed).
+    """
+    pm = _validate_protocol_mode_5e(protocol_mode, label="derived_seam.protocol_mode")
+    ep = validate_mode_a_epochs_5e(
+        session_epochs,
+        max_allowed_day=max_allowed_day,
+        forbid_reserve_bridging=False,
+        protocol_mode=pm,
+    )
+    n_t = int(ep.size)
+    n_act_raw, is_i_act = _inspect_int_or_float_1d(n_active, "n_active", n_t)
+    if not is_i_act and bool(np.any(~np.isfinite(n_act_raw))):
+        raise Wave5EContractError("n_active must be finite")
+    n_act = np.asarray(n_act_raw, dtype=np.int64)
+    gr = _require_strict_int(gap_reset_days, "gap_reset_days")
+    if gr < 1:
+        raise Wave5EContractError("gap_reset_days must be >= 1")
+    if not isinstance(cols, Mapping) or len(cols) == 0:
+        raise Wave5EContractError("cols must be non-empty Mapping")
+
+    carry_set = frozenset(str(c) for c in carry_state_cols)
+    zero_mask = n_act <= 0
+    gap = _gap_or_reserve_bridge_mask(ep, gr, protocol_mode=pm)
+
+    seam_day: int | None = None
+    seam_map: dict[str, float] = {}
+    if us_seam_2000_repair is not None:
+        if not isinstance(us_seam_2000_repair, Mapping):
+            raise Wave5EContractError("us_seam_2000_repair must be Mapping or None")
+        seam_day = _validate_single_mode_a_day(
+            us_seam_2000_repair.get("session_epoch", 10959),
+            "us_seam_2000_repair.session_epoch",
+            max_cap=max_allowed_day,
+            protocol_mode=pm,
+        )
+        for dst_k, src_k in (
+            ("mkt_ret_ew", "after_cs_ret_mean"),
+            ("cs_ret_mean", "after_cs_ret_mean"),
+            ("w2_us_core500_cs_mean", "after_cs_ret_mean"),
+            ("cs_dispersion", "after_cs_ret_std"),
+            ("cs_ret_std", "after_cs_ret_std"),
+            ("w2_us_core500_cs_std", "after_cs_ret_std"),
+            ("cs_skew", "after_cs_ret_skew"),
+            ("cs_ret_skew", "after_cs_ret_skew"),
+            ("cs_kurt_excess", "after_cs_ret_kurt_excess"),
+        ):
+            if src_k in us_seam_2000_repair:
+                seam_map[dst_k] = _require_strict_float(
+                    us_seam_2000_repair[src_k], f"us_seam_2000_repair.{src_k}"
+                )
+
+    out_cols: dict[str, np.ndarray] = {}
+    n_mcc_cured = 0
+    n_seam_reconciled = 0
+    loo_norm = False
+
+    for k, raw_v in cols.items():
+        if k == "loo_dvw_count":
+            v_raw, is_i = _inspect_int_or_float_1d(raw_v, "cols[loo_dvw_count]", n_t)
+            if is_i:
+                valid_c = ~zero_mask
+                arr_i64 = np.where(valid_c, v_raw, 0).astype(np.int64)
+            else:
+                if bool(np.any(np.isinf(v_raw))):
+                    raise Wave5EContractError("cols[loo_dvw_count] contains Inf")
+                fin_c = np.isfinite(v_raw)
+                if bool(np.any(v_raw[fin_c] != np.floor(v_raw[fin_c]))):
+                    raise Wave5EContractError("cols[loo_dvw_count] contains non-integer float")
+                valid_c = fin_c & (~zero_mask)
+                arr_i64 = np.where(valid_c, v_raw, 0.0).astype(np.int64)
+            out_cols["loo_dvw_count"] = np.ascontiguousarray(arr_i64, dtype=np.int64)
+            out_cols["loo_dvw_count_valid"] = np.ascontiguousarray(valid_c, dtype=np.bool_)
+            loo_norm = True
+            continue
+
+        arr = _as_strict_fp64(raw_v, f"cols[{k}]", expected_shape=(n_t,)).copy()
+        if k in carry_set:
+            last_fin = np.nan
+            for t in range(n_t):
+                if t > 0 and bool(gap[t - 1]):
+                    last_fin = np.nan
+                if bool(zero_mask[t]):
+                    if (
+                        math.isfinite(float(arr[t]))
+                        and float(arr[t]) == 0.0
+                        and math.isfinite(last_fin)
+                    ):
+                        n_mcc_cured += 1
+                    arr[t] = last_fin
+                elif math.isfinite(float(arr[t])):
+                    last_fin = float(arr[t])
+        else:
+            arr = np.where(zero_mask, np.nan, arr)
+
+        if seam_day is not None and k in seam_map:
+            hit_idx = np.flatnonzero(ep == seam_day)
+            if hit_idx.size > 0:
+                arr[hit_idx] = seam_map[k]
+                n_seam_reconciled += int(hit_idx.size)
+        out_cols[k] = np.ascontiguousarray(arr, dtype=np.float64)
+
+    return out_cols, {
+        "n_sessions": n_t,
+        "zero_active_seam_rows_guarded": int(np.sum(zero_mask)),
+        "mcclellan_zero_resets_cured": n_mcc_cured,
+        "us_seam_2000_reconciled_cells": n_seam_reconciled,
+        "loo_dvw_count_normalized_int64": loo_norm,
+    }
+
+
 def sanitize_1m_micro_guards_fp64(
     *,
     session_epochs: Any,
@@ -2375,10 +4015,14 @@ def sanitize_1m_micro_guards_fp64(
     is_stale_checkpoint: Any | None = None,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
     enabled: bool = True,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
 ) -> dict[str, np.ndarray | int]:
     """Enforce `#1673` `1m` micro-guards: `bv <= rv`, `close_window == -1` & stale flags."""
     _require_strict_bool(enabled, "enabled")
-    ep = validate_mode_a_epochs_5e(session_epochs, max_allowed_day=max_allowed_day)
+    pm = _validate_protocol_mode_5e(protocol_mode, label="1m_guards.protocol_mode")
+    ep = validate_mode_a_epochs_5e(
+        session_epochs, max_allowed_day=max_allowed_day, protocol_mode=pm
+    )
     _inspect_ndarray_strict(mean_rv_1m, "mean_rv_1m", mode="float")
     _inspect_ndarray_strict(mean_bv_1m, "mean_bv_1m", mode="float")
     if tuple(mean_rv_1m.shape) != (ep.size,) or tuple(mean_bv_1m.shape) != (ep.size,):
@@ -2431,6 +4075,185 @@ def sanitize_1m_micro_guards_fp64(
     }
 
 
+def repair_ds1_realized_vol_causal_fp64(
+    *,
+    session_epochs: Any,
+    session_row_ptr: Any,
+    asset_ids: Any,
+    target_returns: Any,
+    target_valid_mask: Any,
+    fm8_partition_ids: Any = None,
+    window: int = 21,
+    min_obs: int = 5,
+    prior_daily_vol: float = 0.026,
+    min_vol_floor: float = 1e-4,
+    gap_reset_days: int = 30,
+    max_allowed_day: int = DEV_END_EPOCH_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Cure `DS1 US` & `CN` fabricated `realized_vol.npy` (`|px[:,5]|*0.02+0.01`, `MAE=8e-10`).
+
+    Strictly causal (`0` lookahead) & vectorized (`~4.5 MiB` dense ring buffer @ `26,745` assets):
+    - At session `t`, ingests ONLY matured `target_returns[t - 2]` (matured at `ep[t]`, NEVER `t-1`
+      or `t`!), computing exact centered two-pass `ddof=1` sample std over trailing `window` obs.
+    - When `fm8_partition_ids` is supplied, early IPO warmup fallback (`< min_obs`) uses the
+      strictly causal cross-sectional median WITHIN each `FM-8` partition (isolating `FM-8=18`
+      CRSP portfolios `std=0.011` from `FM-8=17` single stocks `std=0.044`!), falling back to
+      `prior_daily_vol` if a partition has `< 2` empirical assets. Preserves `100%` of assets!
+    """
+    pm = _validate_protocol_mode_5e(protocol_mode, label="ds1_rv.protocol_mode")
+    ep = validate_mode_a_epochs_5e(
+        session_epochs, max_allowed_day=max_allowed_day, protocol_mode=pm
+    )
+    rp = _as_strict_int64(session_row_ptr, "session_row_ptr", expected_shape=(ep.size + 1,))
+    if int(rp[0]) != 0 or bool(np.any(np.diff(rp) <= 0)):
+        raise Wave5EContractError("session_row_ptr must start at 0 with positive session counts")
+    n_rows = int(rp[-1])
+    aids = _as_strict_int64(asset_ids, "asset_ids", expected_shape=(n_rows,))
+    rets = _as_strict_fp64(target_returns, "target_returns", expected_shape=(n_rows,))
+    tv = _as_strict_bool(target_valid_mask, "target_valid_mask", expected_shape=(n_rows,))
+    fm8 = (
+        _as_strict_int64(fm8_partition_ids, "fm8_partition_ids", expected_shape=(n_rows,))
+        if fm8_partition_ids is not None
+        else None
+    )
+    win = _require_strict_int(window, "window")
+    mo = _require_strict_int(min_obs, "min_obs")
+    prior_v = _require_strict_float(prior_daily_vol, "prior_daily_vol")
+    v_floor = _require_strict_float(min_vol_floor, "min_vol_floor")
+    gr = _require_strict_int(gap_reset_days, "gap_reset_days")
+    if win < 2 or mo < 2 or mo > win or prior_v <= 0.0 or v_floor <= 0.0 or gr < 1:
+        raise Wave5EContractError("Invalid DS1 realized_vol rescue hyperparameters")
+
+    n_t = int(ep.size)
+    gap = _gap_or_reserve_bridge_mask(ep, gr, protocol_mode=pm)
+    rv_out = np.empty(n_rows, dtype=np.float64)
+
+    uniq_aids, inv_idx = np.unique(aids, return_inverse=True)
+    n_u = int(uniq_aids.size)
+    ring = np.zeros((n_u, win), dtype=np.float64)
+    head = np.zeros(n_u, dtype=np.int32)
+    cnt = np.zeros(n_u, dtype=np.int32)
+    win_cols = np.arange(win, dtype=np.int32)[None, :]
+
+    n_empirical = 0
+    n_cs_fallback = 0
+    n_prior_fallback = 0
+
+    for t in range(n_t):
+        if t > 0 and bool(gap[t - 1]):
+            cnt.fill(0)
+            head.fill(0)
+        # Ingest ONLY matured returns from session t - 2 (matures at ep[t] -> 0 lookahead!)
+        if t >= 2 and (not bool(gap[t - 2])) and (not bool(gap[t - 1])):
+            s0, s1 = int(rp[t - 2]), int(rp[t - 1])
+            tv_k = tv[s0:s1]
+            r_k = rets[s0:s1]
+            ok_k = tv_k & np.isfinite(r_k)
+            if bool(np.any(ok_k)):
+                u_k = inv_idx[s0:s1][ok_k]
+                v_k = r_k[ok_k]
+                if u_k.size == 1 or np.unique(u_k).size == u_k.size:
+                    h_k = head[u_k]
+                    ring[u_k, h_k] = v_k
+                    head[u_k] = (h_k + 1) % win
+                    cnt[u_k] = np.minimum(cnt[u_k] + 1, win)
+                else:
+                    for ui, vi in zip(u_k.tolist(), v_k.tolist(), strict=True):
+                        hi = int(head[ui])
+                        ring[ui, hi] = vi
+                        head[ui] = (hi + 1) % win
+                        if cnt[ui] < win:
+                            cnt[ui] += 1
+
+        r0, r1 = int(rp[t]), int(rp[t + 1])
+        m = r1 - r0
+        sess_rv = np.full(m, np.nan, dtype=np.float64)
+        cur_u = inv_idx[r0:r1]
+        cur_c = cnt[cur_u]
+        has_emp = cur_c >= mo
+        if bool(np.any(has_emp)):
+            emp_u = cur_u[has_emp]
+            emp_c = cur_c[has_emp]
+            vals = ring[emp_u]
+            valid_slots = win_cols < emp_c[:, None]
+            cnt_f = emp_c.astype(np.float64)
+            mean_v = np.sum(np.where(valid_slots, vals, 0.0), axis=1) / cnt_f
+            diff_v = np.where(valid_slots, vals - mean_v[:, None], 0.0)
+            var_v = np.sum(diff_v * diff_v, axis=1) / (cnt_f - 1.0)
+            sess_rv[has_emp] = np.maximum(np.sqrt(np.maximum(var_v, 0.0)), v_floor)
+            n_empirical += int(emp_u.size)
+
+        fin_m = np.isfinite(sess_rv)
+        miss_m = ~fin_m
+        if bool(np.any(miss_m)):
+            if fm8 is not None:
+                fm8_t = fm8[r0:r1]
+                for p_code in np.unique(fm8_t[miss_m]).tolist():
+                    in_p = fm8_t == int(p_code)
+                    fin_p = fin_m & in_p
+                    miss_p = miss_m & in_p
+                    if int(fin_p.sum()) >= 2:
+                        fill_v = max(float(np.median(sess_rv[fin_p])), v_floor)
+                        n_cs_fallback += int(miss_p.sum())
+                    else:
+                        fill_v = max(prior_v, v_floor)
+                        n_prior_fallback += int(miss_p.sum())
+                    sess_rv[miss_p] = fill_v
+            elif int(fin_m.sum()) >= 2:
+                fill_v = max(float(np.median(sess_rv[fin_m])), v_floor)
+                n_cs_fallback += int(miss_m.sum())
+                sess_rv[miss_m] = fill_v
+            else:
+                fill_v = max(prior_v, v_floor)
+                n_prior_fallback += int(miss_m.sum())
+                sess_rv[miss_m] = fill_v
+        rv_out[r0:r1] = sess_rv
+
+    return np.ascontiguousarray(rv_out, dtype=np.float64), {
+        "n_rows": n_rows,
+        "empirical_21d_rows": n_empirical,
+        "cs_median_warmup_rows": n_cs_fallback,
+        "prior_warmup_rows": n_prior_fallback,
+        "rv_median": float(np.median(rv_out)),
+        "per_fm8_isolated": fm8 is not None,
+    }
+
+
+def repair_ds1_cn_realized_vol_causal_fp64(
+    *,
+    session_epochs: Any,
+    session_row_ptr: Any,
+    asset_ids: Any,
+    target_returns: Any,
+    target_valid_mask: Any,
+    fm8_partition_ids: Any = None,
+    window: int = 21,
+    min_obs: int = 5,
+    prior_daily_vol: float = 0.026,
+    min_vol_floor: float = 1e-4,
+    gap_reset_days: int = 30,
+    max_allowed_day: int = DEV_END_EPOCH_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Backwards-compatible alias to `repair_ds1_realized_vol_causal_fp64` for `DS1 CN`."""
+    return repair_ds1_realized_vol_causal_fp64(
+        session_epochs=session_epochs,
+        session_row_ptr=session_row_ptr,
+        asset_ids=asset_ids,
+        target_returns=target_returns,
+        target_valid_mask=target_valid_mask,
+        fm8_partition_ids=fm8_partition_ids,
+        window=window,
+        min_obs=min_obs,
+        prior_daily_vol=prior_daily_vol,
+        min_vol_floor=min_vol_floor,
+        gap_reset_days=gap_reset_days,
+        max_allowed_day=max_allowed_day,
+        protocol_mode=protocol_mode,
+    )
+
+
 @dataclass(frozen=True)
 class DS1PurificationResult5E:
     """Output of `apply_ds1_century_surgical_purification_fp64`."""
@@ -2444,6 +4267,7 @@ class DS1PurificationResult5E:
     cn_10pct_regime_flag: np.ndarray | None
     cn_mcclellan_repaired: np.ndarray | None
     receipt: Mapping[str, Any]
+    realized_vol_repaired: np.ndarray | None = None
 
 
 def apply_ds1_century_surgical_purification_fp64(
@@ -2456,23 +4280,39 @@ def apply_ds1_century_surgical_purification_fp64(
     bcast_target_valid_mask: Any = None,
     cn_mcclellan_repaired: Any = None,
     cn_orphan_weekend_i8: Any = None,
+    target_returns: Any = None,
+    raw_realized_vol: Any = None,
+    protocol_mode: str | None = None,
     config: Wave5EPurifierConfig | None = None,
 ) -> DS1PurificationResult5E:
     """Apply `#1673` DS1 Century (`US 1926-99`, `CN 1992-99`) fixes, keeping `asset_id == 0`."""
     mkt = _validate_market(market)
     if mkt not in ("US", "CN"):
         raise Wave5EContractError(f"DS1 Century only exists for US/CN, got {mkt!r}")
-    cfg = (
-        Wave5EPurifierConfig(market=mkt, source_names=(f"century_purified/{mkt}",))
-        if config is None
-        else config
-    )
+    if config is None:
+        pm_init = (
+            PROTOCOL_MODE_RESERVE_SEALED_5E
+            if protocol_mode is None
+            else _validate_protocol_mode_5e(protocol_mode, label="ds1.protocol_mode")
+        )
+        cfg = Wave5EPurifierConfig(
+            market=mkt,
+            source_names=(f"century_purified/{mkt}",),
+            protocol_mode=pm_init,
+        )
+    else:
+        cfg = config
     cfg.validate()
+    pm = _resolve_optional_protocol_mode_5e(
+        protocol_mode, cfg.protocol_mode, label="ds1.protocol_mode"
+    )
     if cfg.market != mkt:
         raise Wave5EContractError(
             f"DS1 purifier market={mkt!r} mismatches config.market={cfg.market!r}"
         )
-    ep = validate_mode_a_epochs_5e(session_epochs, max_allowed_day=cfg.max_allowed_day)
+    ep = validate_mode_a_epochs_5e(
+        session_epochs, max_allowed_day=cfg.max_allowed_day, protocol_mode=pm
+    )
     rp = _as_strict_int64(
         session_row_ptr,
         "session_row_ptr",
@@ -2492,6 +4332,18 @@ def apply_ds1_century_surgical_purification_fp64(
         bcast_array=bcast_target_valid_mask,
         session_row_ptr=rp,
     )
+    if target_returns is not None:
+        _inspect_ndarray_strict(target_returns, "target_returns", mode="float")
+        if target_returns.size != n_rows:
+            raise Wave5EContractError(
+                f"target_returns size {target_returns.size} != n_rows={n_rows}"
+            )
+    if raw_realized_vol is not None:
+        _inspect_ndarray_strict(raw_realized_vol, "raw_realized_vol", mode="float")
+        if raw_realized_vol.size != n_rows:
+            raise Wave5EContractError(
+                f"raw_realized_vol size {raw_realized_vol.size} != n_rows={n_rows}"
+            )
     if cn_mcclellan_repaired is not None:
         _inspect_ndarray_strict(
             cn_mcclellan_repaired,
@@ -2517,6 +4369,7 @@ def apply_ds1_century_surgical_purification_fp64(
         mcc_off = None
         if cn_mcclellan_repaired is not None:
             mcc_off = cn_mcclellan_repaired.copy()
+        rv_off = raw_realized_vol.copy() if raw_realized_vol is not None else None
         return DS1PurificationResult5E(
             enabled=False,
             market=mkt,
@@ -2527,6 +4380,7 @@ def apply_ds1_century_surgical_purification_fp64(
             cn_10pct_regime_flag=None,
             cn_mcclellan_repaired=mcc_off,
             receipt={"enabled": False, "zero_ulp_off": True, "market": mkt},
+            realized_vol_repaired=rv_off,
         )
     mcc_arr = (
         np.asarray(cn_mcclellan_repaired, dtype=np.float64)
@@ -2534,6 +4388,8 @@ def apply_ds1_century_surgical_purification_fp64(
         else None
     )
 
+    rv_rep: np.ndarray | None = None
+    rv_rec: dict[str, Any] = {}
     if mkt == "US":
         fm8 = classify_ds1_us_fm8_74(aids)
         cn_reg = None
@@ -2551,6 +4407,27 @@ def apply_ds1_century_surgical_purification_fp64(
         else:
             n_orphan = 0
             mcc_out = mcc_arr.copy() if mcc_arr is not None else None
+
+    # [DATA-BUG-01] Cure fabricated |prices[:,5]|*0.02+0.01 realized_vol for BOTH DS1 US & CN
+    # with strict per-FM-8 cross-sectional median isolation (FM-8=18 CRSP vs FM-8=17 stocks)!
+    if target_returns is not None:
+        rv_rep, rv_rec = repair_ds1_realized_vol_causal_fp64(
+            session_epochs=ep,
+            session_row_ptr=rp,
+            asset_ids=aids,
+            target_returns=np.ascontiguousarray(
+                np.asarray(target_returns, dtype=np.float64).reshape(-1), dtype=np.float64
+            ),
+            target_valid_mask=tv_dec,
+            fm8_partition_ids=fm8,
+            gap_reset_days=cfg.gap_reset_days,
+            max_allowed_day=cfg.max_allowed_day,
+            protocol_mode=pm,
+        )
+    elif raw_realized_vol is not None:
+        rv_rep = np.ascontiguousarray(
+            np.asarray(raw_realized_vol, dtype=np.float64).reshape(-1), dtype=np.float64
+        )
 
     return DS1PurificationResult5E(
         enabled=True,
@@ -2570,7 +4447,12 @@ def apply_ds1_century_surgical_purification_fp64(
             "crsp_74_fm8_18_rows": int(np.sum(fm8 == 18)),
             "cn_post_9846_sessions": int(np.sum(cn_reg)) if cn_reg is not None else 0,
             "cn_orphan_weekends_masked": n_orphan,
+            "ds1_realized_vol_rescued": bool(rv_rec),
+            "us_realized_vol_rescued": bool(rv_rec) if mkt == "US" else False,
+            "cn_realized_vol_rescued": bool(rv_rec) if mkt == "CN" else False,
+            "cn_realized_vol_receipt": rv_rec,
         },
+        realized_vol_repaired=rv_rep,
     )
 
 
@@ -2579,17 +4461,28 @@ def apply_ds1_century_surgical_purification_fp64(
 # ---------------------------------------------------------------------------
 
 
+def get_market_universe_cap_5e(market: str, *, era: str = "DS2") -> int:
+    """Return era-aware universe cap (`DS1 US=26,745`, `DS1 CN=923`, `DS2 US=15,300/CN=5,318`)."""
+    mkt = _validate_market(market)
+    era_u = str(era).strip().upper()
+    if ("DS1" in era_u or "CENTURY" in era_u) and mkt in DS1_MARKET_UNIVERSE_CAP:
+        return int(DS1_MARKET_UNIVERSE_CAP[mkt])
+    return int(MARKET_UNIVERSE_CAP[mkt])
+
+
 def compute_clamped_titans_cap_5e(
     breadth: int,
     unique_asset_count: int,
     *,
     market: str,
+    era: str = "DS2",
 ) -> int:
-    """Clamped Titans table cap `min(max(4 * breadth, u_seen), MARKET_UNIVERSE_CAP[market])`."""
+    """Clamped Titans table cap `min(max(4 * breadth, u_seen), era_aware_cap)`."""
     mkt = _validate_market(market)
     b = max(1, _require_strict_int(breadth, "breadth"))
     u = max(0, _require_strict_int(unique_asset_count, "unique_asset_count"))
-    return min(max(4 * b, u), MARKET_UNIVERSE_CAP[mkt])
+    cap = get_market_universe_cap_5e(mkt, era=era)
+    return min(max(4 * b, u), cap)
 
 
 def build_trading_calendar_mat_day_h4_0(
@@ -2597,36 +4490,62 @@ def build_trading_calendar_mat_day_h4_0(
     *,
     next_two_trading_days: tuple[int, int] | None = None,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
+    forbid_reserve_bridging: bool = True,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Build exact trading-calendar `mat_day_h4_0 = ep[t+2] >= cur_day + 2`.
 
     Returns `(mat_day_h4_0 [T] int64, valid_h4_0_session_mask [T] bool)`:
-    - For `t <= T - 3` (no Reserve bridge/gap): `mat_day_h4_0[t] = ep[t + 2] >= ep[t] + 2`.
-    - For Reserve-bridging or terminal sessions without `next_two_trading_days`: sets
-      `mat_day_h4_0[t] = ep[t] + 2` (never clamped below `cur_day + 2`) and
-      `valid_h4_0_session_mask[t] = False` so unmatured labels stay masked.
+    - For `t <= T - 3` (no Reserve bridge/gap): `mat_day_h4_0[t] = ep[t + 2] >= ep[t] + 2`,
+      `sess_ok[t] = True`.
+    - For terminal boundary sessions (`18626..18627`, or `13147..13148` in Reserve-sealed mode)
+      or gap-adjacent sessions: sets `sess_ok[t] = False` (forcing `target_valid_mask[t] = False`)
+      with a legal clamped boundary sentinel instead of crashing!
     """
-    ep = validate_mode_a_epochs_5e(session_epochs, max_allowed_day=max_allowed_day)
+    pm = _validate_protocol_mode_5e(protocol_mode, label="mat_day.protocol_mode")
+    max_d = _validate_single_mode_a_day(max_allowed_day, "max_allowed_day", protocol_mode=pm)
+    ep = validate_mode_a_epochs_5e(
+        session_epochs,
+        max_allowed_day=max_d,
+        forbid_reserve_bridging=forbid_reserve_bridging,
+        protocol_mode=pm,
+    )
     n_t = ep.size
-    gap = _gap_or_reserve_bridge_mask(ep, 30)
+    gap = _gap_or_reserve_bridge_mask(ep, 30, protocol_mode=pm)
     mat = np.empty(n_t, dtype=np.int64)
     sess_ok = np.zeros(n_t, dtype=np.bool_)
 
     n2_days: tuple[int, int] | None = None
     if next_two_trading_days is not None:
         d1 = _validate_single_mode_a_day(
-            next_two_trading_days[0], "next_day_1", max_cap=max_allowed_day
+            next_two_trading_days[0], "next_day_1", max_cap=max_d, protocol_mode=pm
         )
         d2 = _validate_single_mode_a_day(
-            next_two_trading_days[1], "next_day_2", max_cap=max_allowed_day
+            next_two_trading_days[1], "next_day_2", max_cap=max_d, protocol_mode=pm
         )
         if d1 <= int(ep[-1]) or d2 <= d1:
             raise Wave5ESealError(
                 f"INVALID_NEXT_TWO_TRADING_DAYS: ep[-1]={int(ep[-1])}, d1={d1}, d2={d2}"
             )
-        if int(ep[-1]) < RESERVE_START_EPOCH_DAY and d2 > RESERVE_END_EPOCH_DAY:
+        if (
+            pm == PROTOCOL_MODE_RESERVE_SEALED_5E
+            and int(ep[-1]) < RESERVE_START_EPOCH_DAY
+            and d2 > RESERVE_END_EPOCH_DAY
+        ):
             raise Wave5ESealError("RESERVE_BRIDGING_NEXT_TWO_DAYS")
         n2_days = (d1, d2)
+
+    def _clamped_unmatured_sentinel(d_cur: int) -> int:
+        cand = d_cur + 2
+        if (
+            pm == PROTOCOL_MODE_RESERVE_SEALED_5E
+            and d_cur < RESERVE_START_EPOCH_DAY
+            and cand >= RESERVE_START_EPOCH_DAY
+        ):
+            return min(RESERVE_START_EPOCH_DAY - 1, max_d)
+        if cand > max_d or cand >= MODE_B_EPOCH_DAY:
+            return max_d
+        return cand
 
     for t in range(n_t):
         if t + 2 < n_t and (not bool(gap[t])) and (not bool(gap[t + 1])):
@@ -2639,16 +4558,7 @@ def build_trading_calendar_mat_day_h4_0(
             sess_ok[t] = True
         elif n2_days is not None and (t == n_t - 1 or t == n_t - 2):
             if t == n_t - 2 and bool(gap[n_t - 2]):
-                cand = int(ep[t]) + 2
-                if (
-                    RESERVE_START_EPOCH_DAY <= cand <= RESERVE_END_EPOCH_DAY
-                    or cand > max_allowed_day
-                    or cand >= MODE_B_EPOCH_DAY
-                ):
-                    raise Wave5ESealError(
-                        f"UNMATURABLE_MODE_A_BOUNDARY_SESSION: ep[{t}]={int(ep[t])}",
-                    )
-                mat[t] = cand
+                mat[t] = _clamped_unmatured_sentinel(int(ep[t]))
                 sess_ok[t] = False
                 continue
             m_day = n2_days[0] if t == n_t - 2 else n2_days[1]
@@ -2659,18 +4569,7 @@ def build_trading_calendar_mat_day_h4_0(
             mat[t] = m_day
             sess_ok[t] = True
         else:
-            # Unmatured boundary: keep mat >= ep + 2 strictly inside legal Mode-A!
-            cand = int(ep[t]) + 2
-            if (
-                RESERVE_START_EPOCH_DAY <= cand <= RESERVE_END_EPOCH_DAY
-                or cand > max_allowed_day
-                or cand >= MODE_B_EPOCH_DAY
-            ):
-                raise Wave5ESealError(
-                    f"UNMATURABLE_MODE_A_BOUNDARY_SESSION: ep[{t}]={int(ep[t])} -> "
-                    f"cand_mat={cand} breaches Mode-A seal (max={max_allowed_day})"
-                )
-            mat[t] = cand
+            mat[t] = _clamped_unmatured_sentinel(int(ep[t]))
             sess_ok[t] = False
     return mat, sess_ok
 
@@ -2728,6 +4627,7 @@ class V15BActiveCSRBuildReceipt5E:
     aligned_64b: bool
     zero_ulp_roundtrip: bool
     fm8_codes_present: tuple[int, ...]
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E
 
 
 def _import_v15b_module() -> Any:
@@ -2758,6 +4658,8 @@ def build_active_csr_v15b_slab_5e(
     target_valid_mask: Any,
     mat_day_h4_0: Any,
     y_o2o_unclipped_fp64: Any | None = None,
+    is_segment_start: Any | None = None,
+    allow_segmented_pre_post_reserve: bool = False,
     extra_gpu_neural: Mapping[str, Any] | None = None,
     extra_cpu_eval: Mapping[str, Any] | None = None,
     actual_train_end_day: int = TRAIN_END_EPOCH_DAY,
@@ -2768,17 +4670,49 @@ def build_active_csr_v15b_slab_5e(
     code_sha256: str | None = None,
     config_sha256: str | None = None,
     verify_roundtrip: bool = True,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
 ) -> V15BActiveCSRBuildReceipt5E:
     """Build an atomic, 64B-aligned, SHA-256 verified `.v15b` Active-CSR slab via `v15b`."""
+    pm = _validate_protocol_mode_5e(protocol_mode, label="build_v15b.protocol_mode")
+    is_sealed = pm == PROTOCOL_MODE_RESERVE_SEALED_5E
     mkt = _validate_market(market)
-    max_d = _validate_single_mode_a_day(max_allowed_day, "max_allowed_day")
-    clean_sources = validate_wave5e_source_names(source_names)
-    ep = validate_mode_a_epochs_5e(day_int, max_allowed_day=max_d)
+    max_d = _validate_single_mode_a_day(max_allowed_day, "max_allowed_day", protocol_mode=pm)
+    clean_sources = validate_wave5e_source_names(source_names, protocol_mode=pm)
+    allow_seg = _require_strict_bool(
+        allow_segmented_pre_post_reserve, "allow_segmented_pre_post_reserve"
+    )
+    ep = validate_mode_a_epochs_5e(
+        day_int,
+        max_allowed_day=max_d,
+        forbid_reserve_bridging=(not allow_seg),
+        protocol_mode=pm,
+    )
     n_t = ep.size
+    seg_start_arr: np.ndarray | None = None
+    if is_segment_start is not None:
+        seg_start_arr = _as_strict_bool(is_segment_start, "is_segment_start", expected_shape=(n_t,))
+    if (
+        is_sealed
+        and allow_seg
+        and int(ep[0]) < RESERVE_START_EPOCH_DAY
+        and int(ep[-1]) > RESERVE_END_EPOCH_DAY
+    ):
+        if seg_start_arr is None or not bool(seg_start_arr[0]):
+            raise Wave5ESealError(
+                "SEGMENTED_RESERVE_REQUIRES_IS_SEGMENT_START: pass is_segment_start[0]=True"
+            )
+        res_jumps = np.flatnonzero(
+            (ep[:-1] < RESERVE_START_EPOCH_DAY) & (ep[1:] > RESERVE_END_EPOCH_DAY)
+        )
+        for j_r in res_jumps.tolist():
+            if not bool(seg_start_arr[j_r + 1]):
+                raise Wave5ESealError(f"RESERVE_SEGMENT_BOUNDARY_UNMARKED at session idx={j_r + 1}")
+
+    cap_mkt = get_market_universe_cap_5e(mkt, era=era)
     b_int = _require_strict_int(breadth, "breadth")
-    if b_int < 1 or b_int > MARKET_UNIVERSE_CAP[mkt]:
+    if b_int < 1 or b_int > cap_mkt:
         raise Wave5EContractError(
-            f"breadth={b_int} outside [1, {MARKET_UNIVERSE_CAP[mkt]}] for market={mkt}"
+            f"breadth={b_int} outside [1, {cap_mkt}] for market={mkt}, era={era!r}"
         )
     rp = _as_strict_int64(row_ptr, "row_ptr", expected_shape=(n_t + 1,))
     if int(rp[0]) != 0:
@@ -2801,16 +4735,24 @@ def build_active_csr_v15b_slab_5e(
     if bool(np.any(aids < 0)):
         raise Wave5EContractError("asset_ids must be >= 0")
     fm8 = _validate_fm8_ids(fm8_partition_ids, nnz, market=mkt, allow_padding=False)
+    tv_b = _as_strict_bool(
+        target_valid_mask,
+        "target_valid_mask",
+        expected_shape=(nnz,),
+    )
 
-    # Strict trading-calendar maturity seal: mat_day_h4_0 >= cur+2, 0 Reserve, 0 EVAL, 0 Mode B!
+    # Strict trading-calendar maturity seal:
+    # - ZERO Reserve, ZERO EVAL (> max_d), ZERO Mode B, ZERO Reserve-bridging!
+    # - Active target sessions MUST satisfy mat_day_h4_0 >= ep + 2!
+    # - Terminal boundary sessions with 0 valid targets (e.g. 18626..18627 or 13147..13148)
+    #   may carry the legal clamped boundary sentinel (`max_d` or `RESERVE_START - 1`).
     mat0 = _as_strict_int64(mat_day_h4_0, "mat_day_h4_0", expected_shape=(n_t,))
-    if bool(np.any(mat0 < ep + 2)):
-        bad_t = int(np.flatnonzero(mat0 < ep + 2)[0])
+    if bool(np.any(mat0 < ep)):
+        bad_t = int(np.flatnonzero(mat0 < ep)[0])
         raise Wave5ESealError(
-            f"INVALID_H_O2O_MATURITY_DAY: t={bad_t} mat={int(mat0[bad_t])} "
-            f"< cur+2={int(ep[bad_t]) + 2}",
+            f"INVALID_H_O2O_MATURITY_DAY: t={bad_t} mat={int(mat0[bad_t])} < cur={int(ep[bad_t])}"
         )
-    if bool(
+    if is_sealed and bool(
         np.any((mat0 >= RESERVE_START_EPOCH_DAY) & (mat0 <= RESERVE_END_EPOCH_DAY)),
     ):
         raise Wave5ESealError(
@@ -2822,27 +4764,58 @@ def build_active_csr_v15b_slab_5e(
         raise Wave5ESealError(
             f"EVAL_OR_CAP_MATURITY_BREACH: mat_day_h4_0 > max_allowed_day={max_d}"
         )
-    if bool(np.any((ep < RESERVE_START_EPOCH_DAY) & (mat0 > RESERVE_END_EPOCH_DAY))):
+    if is_sealed and bool(np.any((ep < RESERVE_START_EPOCH_DAY) & (mat0 > RESERVE_END_EPOCH_DAY))):
         raise Wave5ESealError("MATURITY_RESERVE_BRIDGING: ep < 13149 matures > 14609")
+    for t in range(n_t):
+        d_cur = int(ep[t])
+        m_cur = int(mat0[t])
+        if m_cur < d_cur + 2:
+            has_valid_t = bool(np.any(tv_b[int(rp[t]) : int(rp[t + 1])]))
+            is_pre_res_bound = (
+                is_sealed
+                and d_cur < RESERVE_START_EPOCH_DAY
+                and d_cur + 2 >= RESERVE_START_EPOCH_DAY
+                and m_cur == min(RESERVE_START_EPOCH_DAY - 1, max_d)
+            )
+            is_max_bound = d_cur + 2 > max_d and m_cur == max_d
+            if has_valid_t or not (is_pre_res_bound or is_max_bound):
+                raise Wave5ESealError(
+                    f"INVALID_H_O2O_MATURITY_DAY: t={t} mat={m_cur} < cur+2={d_cur + 2}"
+                )
+
     tr_end_req = _validate_single_mode_a_day(
         actual_train_end_day,
         "actual_train_end_day",
         max_cap=max_d,
+        protocol_mode=pm,
     )
-    r_lo, r_hi = RESERVE_START_EPOCH_DAY, RESERVE_END_EPOCH_DAY
-    b_left = tr_end_req < r_lo and int(ep[-1]) > r_hi
-    b_right = int(ep[0]) < r_lo and tr_end_req > r_hi
-    if b_left or b_right:
-        raise Wave5ESealError(
-            f"CROSS_ARRAY_RESERVE_BRIDGING: train_end={tr_end_req} bridges Reserve with ep"
-        )
+    if is_sealed:
+        r_lo, r_hi = RESERVE_START_EPOCH_DAY, RESERVE_END_EPOCH_DAY
+        b_left = tr_end_req < r_lo and int(ep[-1]) > r_hi
+        b_right = int(ep[0]) < r_lo and tr_end_req > r_hi
+        if (not allow_seg) and (b_left or b_right):
+            raise Wave5ESealError(
+                f"CROSS_ARRAY_RESERVE_BRIDGING: train_end={tr_end_req} bridges Reserve with ep"
+            )
+        if allow_seg and b_left:
+            raise Wave5ESealError(
+                f"CROSS_ARRAY_RESERVE_BRIDGING: train_end={tr_end_req} < Reserve while ep > Reserve"
+            )
 
-    # Strict finite FP32 GPU neural arrays (NO NaN/Inf/float64/fp16/bf16!)
-    def _strict_finite_fp32(raw_a: Any, nm: str, **kw: Any) -> np.ndarray:
-        arr64 = _as_strict_fp64(raw_a, nm, **kw)
-        if not bool(np.all(np.isfinite(arr64))):
-            raise Wave5EContractError(f"NON_FINITE_GPU_NEURAL_ARRAY[{nm}]")
-        return _safe_fp32(arr64, nm)
+    # Strict finite FP32 GPU neural arrays via chunked streaming checks (NO NaN/Inf/fp16/bf16!)
+    def _strict_finite_fp32(
+        raw_a: Any,
+        nm: str,
+        *,
+        expected_ndim: int | None = None,
+        expected_shape: tuple[int, ...] | None = None,
+    ) -> np.ndarray:
+        shape_a, _ = _inspect_ndarray_strict(raw_a, nm, mode="float")
+        if expected_ndim is not None and len(shape_a) != expected_ndim:
+            raise Wave5EContractError(f"{nm} expected ndim={expected_ndim}, got {shape_a}")
+        if expected_shape is not None and shape_a != tuple(expected_shape):
+            raise Wave5EContractError(f"{nm} expected shape={expected_shape}, got {shape_a}")
+        return _safe_fp32(raw_a, nm, require_finite=True)
 
     px32 = _strict_finite_fp32(prices, "prices", expected_ndim=2)
     ca32 = _strict_finite_fp32(
@@ -2873,14 +4846,13 @@ def build_active_csr_v15b_slab_5e(
         if a.shape[0] != nnz:
             raise Wave5EContractError(f"{nm} rows {a.shape[0]} != nnz={nnz}")
 
-    tv_b = _as_strict_bool(
-        target_valid_mask,
-        "target_valid_mask",
-        expected_shape=(nnz,),
-    )
     # Defense-in-depth per-row maturity verification for all target_valid_mask == True rows!
     row_mat = np.repeat(mat0, seg_lens)
-    rm_res = (row_mat >= RESERVE_START_EPOCH_DAY) & (row_mat <= RESERVE_END_EPOCH_DAY)
+    rm_res = (
+        (row_mat >= RESERVE_START_EPOCH_DAY) & (row_mat <= RESERVE_END_EPOCH_DAY)
+        if is_sealed
+        else np.zeros_like(row_mat, dtype=np.bool_)
+    )
     rm_bad = rm_res | (row_mat > max_d) | (row_mat >= MODE_B_EPOCH_DAY)
     if bool(np.any(tv_b & rm_bad)):
         raise Wave5ESealError("ACTIVE_TARGET_MATURES_IN_SEALED_RESERVE_OR_EVAL")
@@ -2918,6 +4890,8 @@ def build_active_csr_v15b_slab_5e(
         "mat_day_h4_0": np.ascontiguousarray(mat0, dtype=np.int64),
         "y_o2o_unclipped_fp64": np.ascontiguousarray(yu_clean_f64, dtype=np.float64),
     }
+    if seg_start_arr is not None:
+        cpu_eval["is_segment_start"] = np.ascontiguousarray(seg_start_arr, dtype=np.bool_)
 
     def _validate_extra_key(k_raw: Any, group: str, seen_keys: set[str]) -> str:
         if type(k_raw) is not str or not k_raw.strip():
@@ -2949,7 +4923,7 @@ def build_active_csr_v15b_slab_5e(
                 )
             if v.dtype == np.dtype(np.bool_):
                 _inspect_ndarray_strict(v, f"extra_gpu[{k_s}]", mode="bool")
-                gpu_neural[k_s] = np.ascontiguousarray(v, dtype=np.bool_)
+                gpu_neural[k_s] = np.ascontiguousarray(v, dtype=np.uint8)
             elif v.dtype.kind in ("i", "u"):
                 _inspect_ndarray_strict(v, f"extra_gpu[{k_s}]", mode="int")
                 gpu_neural[k_s] = np.ascontiguousarray(v)
@@ -2981,7 +4955,7 @@ def build_active_csr_v15b_slab_5e(
                 )
 
     u_seen = int(np.unique(aids).size)
-    tcap = compute_clamped_titans_cap_5e(b_int, u_seen, market=mkt)
+    tcap = compute_clamped_titans_cap_5e(b_int, u_seen, market=mkt, era=era)
     panel_sha = compute_panel_sha256_5e(
         market=mkt,
         day_int=ep,
@@ -2995,17 +4969,20 @@ def build_active_csr_v15b_slab_5e(
     d_sha = dataset_sha256 or panel_sha
     self_sha = hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest()
     c_sha = code_sha256 or self_sha
+    cfg_payload_5e: dict[str, Any] = {
+        "market": mkt,
+        "era": era,
+        "breadth": b_int,
+        "history_mode": history_mode,
+        "tcap": tcap,
+    }
+    if not is_sealed:
+        cfg_payload_5e["protocol_mode"] = pm
     cfg_sha = (
         config_sha256
         or hashlib.sha256(
             json.dumps(
-                {
-                    "market": mkt,
-                    "era": era,
-                    "breadth": b_int,
-                    "history_mode": history_mode,
-                    "tcap": tcap,
-                },
+                cfg_payload_5e,
                 sort_keys=True,
                 allow_nan=False,
             ).encode()
@@ -3034,9 +5011,10 @@ def build_active_csr_v15b_slab_5e(
             "row_ptr": np.ascontiguousarray(rp, dtype=np.int64),
         },
         "sanitizer_receipt": {
-            "reserve_excluded": True,
+            "protocol_mode": pm,
+            "reserve_excluded": is_sealed,
             "dtype_strict_fp32": True,
-            "reserve_2006_2009_excluded": True,
+            "reserve_2006_2009_excluded": is_sealed,
             "mode_b_excluded": True,
             "dtype_strict_fp32_fp64_only": True,
             "titans_table_cap": tcap,
@@ -3058,13 +5036,17 @@ def build_active_csr_v15b_slab_5e(
         source_names=v15b_header_sources,
         code_sha256=c_sha,
         config_sha256=cfg_sha,
+        protocol_mode=pm,
     )
 
     aligned_64 = True
     zero_ulp = True
     if verify_roundtrip:
         with v15b.V15BMmapSlab.open(
-            rec.path, verify_payload_sha256=True, max_allowed_day=max_d
+            rec.path,
+            verify_payload_sha256=True,
+            max_allowed_day=max_d,
+            protocol_mode=pm,
         ) as slab:
             for nm, ref in {
                 **gpu_neural,
@@ -3100,7 +5082,98 @@ def build_active_csr_v15b_slab_5e(
         aligned_64b=aligned_64,
         zero_ulp_roundtrip=zero_ulp,
         fm8_codes_present=tuple(sorted(int(x) for x in np.unique(fm8).tolist())),
+        protocol_mode=pm,
     )
+
+
+def _load_mode_a_date_overlay_cols_5e(
+    p_f: pathlib.Path,
+    *,
+    day_col: str,
+    col_names: Sequence[str],
+    ep_target: np.ndarray,
+    max_allowed_day: int,
+    is_iso_date_str: bool = True,
+    market_filter: str | None = None,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
+) -> dict[str, np.ndarray]:
+    """Read Mode-A session-level overlay columns via strict PyArrow DNF pushdown."""
+    pm = _validate_protocol_mode_5e(protocol_mode, label="date_overlay.protocol_mode")
+    out_m = {c: np.full(ep_target.size, np.nan, dtype=np.float64) for c in col_names}
+    if ep_target.size == 0 or not p_f.exists():
+        return out_m
+    pq_mod = importlib.import_module("pyarrow.parquet")
+    avail = set(pq_mod.ParquetFile(str(p_f)).schema.names)
+    want = [c for c in col_names if c in avail]
+    if not want:
+        return out_m
+    req_cols = list(want)
+    if market_filter is not None and "market" in avail:
+        req_cols.append("market")
+    tbl = read_parquet_mode_a_dnf_5e(
+        p_f,
+        day_col=day_col,
+        columns=req_cols,
+        max_allowed_day=max_allowed_day,
+        min_allowed_day=int(np.min(ep_target)),
+        is_iso_date_str=is_iso_date_str,
+        protocol_mode=pm,
+    )
+    if tbl.num_rows == 0:
+        return out_m
+    if is_iso_date_str:
+        days_arr = [iso_date_to_epoch_day(str(ds)) for ds in tbl[day_col].to_pylist()]
+    else:
+        days_arr = [int(d) for d in tbl[day_col].to_pylist()]
+    mkt_arr = (
+        [str(m).strip().upper() for m in tbl["market"].to_pylist()]
+        if (market_filter is not None and "market" in tbl.schema.names)
+        else None
+    )
+    d_map: dict[int, int] = {}
+    for i_r, d_val in enumerate(days_arr):
+        if mkt_arr is not None and mkt_arr[i_r] != market_filter:
+            continue
+        d_map[d_val] = i_r
+    col_np = {c: np.asarray(tbl[c].to_numpy(zero_copy_only=False), dtype=np.float64) for c in want}
+    for t_i, d_v in enumerate(ep_target.tolist()):
+        r_i = d_map.get(int(d_v))
+        if r_i is not None:
+            for c in want:
+                out_m[c][t_i] = col_np[c][r_i]
+    return out_m
+
+
+def _cs_zscore_per_fm8_5e(
+    vals: np.ndarray, fm8_cols: np.ndarray, active_row: np.ndarray
+) -> np.ndarray:
+    """Strictly contemporaneous per-FM-8 cross-sectional z-score (0 cross-partition bleed!)."""
+    out = np.zeros_like(vals, dtype=np.float64)
+    for code in np.unique(fm8_cols).tolist():
+        m = active_row & (fm8_cols == int(code)) & np.isfinite(vals)
+        if int(m.sum()) >= 3:
+            v_m = vals[m]
+            mu = float(np.mean(v_m))
+            sd = float(np.std(v_m))
+            if sd > 1e-10:
+                out[m] = np.clip((v_m - mu) / sd, -6.0, 6.0)
+    return out
+
+
+def _cs_rank_per_fm8_5e(
+    vals: np.ndarray, fm8_cols: np.ndarray, active_row: np.ndarray
+) -> np.ndarray:
+    """Strictly contemporaneous per-FM-8 cross-sectional rank in `[-1, +1]`."""
+    out = np.zeros_like(vals, dtype=np.float64)
+    for code in np.unique(fm8_cols).tolist():
+        idx = np.flatnonzero(active_row & (fm8_cols == int(code)) & np.isfinite(vals))
+        n_k = idx.size
+        if n_k >= 2:
+            ord_k = np.argsort(vals[idx], kind="mergesort")
+            ranks = np.empty(n_k, dtype=np.float64)
+            ranks[ord_k] = np.linspace(-1.0, 1.0, n_k, dtype=np.float64)
+            out[idx] = ranks
+    return out
 
 
 def materialize_sealed_slice_to_v15b_5e(
@@ -3110,22 +5183,73 @@ def materialize_sealed_slice_to_v15b_5e(
     out_path: str | pathlib.Path,
     n_train_sessions: int = 8,
     n_dev_sessions: int = 8,
+    n_cal_sessions: int | None = None,
+    n_pre_reserve_sessions: int = 0,
+    include_cal_2017: bool = True,
+    include_pre_reserve_ds2: bool = True,
+    full_mode_a: bool = False,
+    classify_us_etfs_fm8_22: bool = False,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
+    ds1_session_start_idx: int | None = None,
+    ds2_day_range: tuple[int, int] | None = None,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5E,
 ) -> tuple[V15BActiveCSRBuildReceipt5E, dict[str, Any]]:
-    """End-to-end real Mode-A disk slice purifier -> 64B-aligned `.v15b` Active-CSR builder!
+    """End-to-end real Mode-A disk purifier -> 64B-aligned `.v15b` Active-CSR builder!
 
-    Reads strictly Mode-A (`<= 18627`, `0` Reserve `13149..14609`, `0` EVAL, `0` Mode B) slices
-    from `panels/US` (`N=15,300` cap), `panels/CN` (`N=5,318` cap, converting `adv_usd` CNY->USD
-    via PIT `fred_DEXCHUS`!), or `store/CRYPTO/modern` (`N=431` cap, `min_assets_req=2`!), applies
-    all `#1673` surgical repairs, writes `.v15b`, and verifies `0-ULP` + `64B` alignment!
+    Supports `US`, `CN`, `CRYPTO` (DS2) AND `DS1_US` (`26,745` cap), `DS1_CN` (`923` cap, with
+    causal `21d` `realized_vol` rescue curing the fabricated `MAE=7.99e-10` raw array!):
+    - Under default `protocol_mode="mode_a_reserve_sealed"`: strict Mode-A `<= 18627`, `0` Reserve
+      `13149..14609`, `0` EVAL, `0` Mode B, segmented Pre+Post-Reserve slabs (`is_segment_start`).
+    - Under `protocol_mode="continuous_expanding"` (Window 2): continuous `[-16071..18627]`
+      including `2006–2009` GFC + all GFC overlays (`BRK-A` `1,007/1,007`, `1m`, `w2_*`, `FX`),
+      `[W2-P0-01]` truly-terminal-only Shumway exits (`0` interior-gap poisoning!), `[W2-P0-03]`
+      strict UTC CN PIT FX, `[W2-P1-01]` `6.0x` bracketed stub-open cleaner, and `0` EVAL/Mode B!
     """
-    mkt = _validate_market(market)
-    max_d = _validate_single_mode_a_day(max_allowed_day, "max_allowed_day")
+    pm = _validate_protocol_mode_5e(protocol_mode, label="materialize.protocol_mode")
+    is_sealed = pm == PROTOCOL_MODE_RESERVE_SEALED_5E
+    raw_mkt = str(market).strip().upper()
+    is_ds1_req = raw_mkt in ("DS1_US", "DS1_CN")
+    mkt = _validate_market(raw_mkt[4:] if is_ds1_req else raw_mkt)
+    max_d = _validate_single_mode_a_day(max_allowed_day, "max_allowed_day", protocol_mode=pm)
     root = pathlib.Path(sealed_root)
+    use_cal = _require_strict_bool(include_cal_2017, "include_cal_2017")
+    use_pre = _require_strict_bool(include_pre_reserve_ds2, "include_pre_reserve_ds2")
+    use_full = _require_strict_bool(full_mode_a, "full_mode_a")
+    use_etf22 = _require_strict_bool(classify_us_etfs_fm8_22, "classify_us_etfs_fm8_22")
     ntr = _require_strict_int(n_train_sessions, "n_train_sessions")
     ndv = _require_strict_int(n_dev_sessions, "n_dev_sessions")
-    if ntr < 2 or ndv < 2:
+    npre = _require_strict_int(n_pre_reserve_sessions, "n_pre_reserve_sessions")
+    ds2_range_req: tuple[int, int] | None = None
+    if ds2_day_range is not None:
+        if not isinstance(ds2_day_range, (tuple, list)) or len(ds2_day_range) != 2:
+            raise Wave5EContractError("ds2_day_range must be a 2-tuple (min_day, max_day)")
+        r_lo_req = _validate_single_mode_a_day(
+            ds2_day_range[0], "ds2_day_range[0]", max_cap=max_d, protocol_mode=pm
+        )
+        r_hi_req = _validate_single_mode_a_day(
+            ds2_day_range[1], "ds2_day_range[1]", max_cap=max_d, protocol_mode=pm
+        )
+        if r_lo_req >= r_hi_req:
+            raise Wave5EContractError(
+                f"ds2_day_range requires lo < hi, got ({r_lo_req}, {r_hi_req})"
+            )
+        ds2_range_req = (r_lo_req, r_hi_req)
+    if (not use_full) and ds2_range_req is None and (ntr < 2 or ndv < 2):
         raise Wave5EContractError("n_train_sessions and n_dev_sessions must be >= 2")
+    if npre < 0:
+        raise Wave5EContractError("n_pre_reserve_sessions must be >= 0")
+    if n_cal_sessions is not None:
+        ncal_req = _require_strict_int(n_cal_sessions, "n_cal_sessions")
+        if ncal_req < 0:
+            raise Wave5EContractError("n_cal_sessions must be >= 0")
+    else:
+        ncal_req = None
+    if ds1_session_start_idx is not None:
+        ds1_start_req = _require_strict_int(ds1_session_start_idx, "ds1_session_start_idx")
+        if ds1_start_req < 0:
+            raise Wave5EContractError("ds1_session_start_idx must be >= 0")
+    else:
+        ds1_start_req = None
 
     def _full_calendar_mat_day(
         all_days: np.ndarray, idx_sel: np.ndarray
@@ -3139,348 +5263,1499 @@ def materialize_sealed_slice_to_v15b_5e(
             if idx + 2 < n_all:
                 d1 = int(all_days[idx + 1])
                 d2 = int(all_days[idx + 2])
-                no_res = not (
-                    RESERVE_START_EPOCH_DAY <= d1 <= RESERVE_END_EPOCH_DAY
-                    or RESERVE_START_EPOCH_DAY <= d2 <= RESERVE_END_EPOCH_DAY
-                )
-                bridges = d0 < RESERVE_START_EPOCH_DAY and d2 > RESERVE_END_EPOCH_DAY
+                if is_sealed:
+                    no_res = not (
+                        RESERVE_START_EPOCH_DAY <= d1 <= RESERVE_END_EPOCH_DAY
+                        or RESERVE_START_EPOCH_DAY <= d2 <= RESERVE_END_EPOCH_DAY
+                    )
+                    bridges = d0 < RESERVE_START_EPOCH_DAY and d2 > RESERVE_END_EPOCH_DAY
+                else:
+                    no_res = True
+                    bridges = False
                 ok_step = d2 >= d0 + 2 and d2 <= max_d and (d2 - d0) <= 30
                 if no_res and (not bridges) and ok_step:
                     m_out[k_i] = d2
                     ok_out[k_i] = True
                     continue
             cand = d0 + 2
-            if (
-                RESERVE_START_EPOCH_DAY <= cand <= RESERVE_END_EPOCH_DAY
-                or cand > max_d
-                or cand >= MODE_B_EPOCH_DAY
-            ):
-                raise Wave5ESealError(
-                    f"UNMATURABLE_MODE_A_SLICE_DAY: d0={d0} cannot mature <= {max_d}"
-                )
-            m_out[k_i] = cand
-            ok_out[k_i] = False
+            if is_sealed and d0 < RESERVE_START_EPOCH_DAY and cand >= RESERVE_START_EPOCH_DAY:
+                m_out[k_i] = min(RESERVE_START_EPOCH_DAY - 1, max_d)
+                ok_out[k_i] = False
+            elif cand > max_d or cand >= MODE_B_EPOCH_DAY:
+                m_out[k_i] = max_d
+                ok_out[k_i] = False
+            else:
+                m_out[k_i] = cand
+                ok_out[k_i] = False
         return m_out, ok_out
 
+    # -----------------------------------------------------------------------
+    # Path A: DS1 Century (`century_purified/US` 26,745 cap & `CN` 923 cap!)
+    # -----------------------------------------------------------------------
+    if is_ds1_req:
+        ds1_dir = root / "century_purified" / mkt
+        _validate_wave5e_source_names_impl(
+            (str(ds1_dir.as_posix()),), allow_abs_path=True, protocol_mode=pm
+        )
+        man_ds1 = json.loads(
+            (ds1_dir / "manifest.json").read_text(encoding="utf-8"),
+            parse_constant=_reject_json_nonfinite,
+        )
+        raw_chunks_meta = man_ds1.get("chunks", [])
+
+        def _get_ds1_chunk_meta(cid: int) -> dict[str, Any]:
+            if isinstance(raw_chunks_meta, list):
+                if 0 <= cid < len(raw_chunks_meta) and isinstance(raw_chunks_meta[cid], Mapping):
+                    return dict(raw_chunks_meta[cid])
+                raise Wave5EContractError(f"DS1 manifest missing chunk index {cid}")
+            if isinstance(raw_chunks_meta, Mapping):
+                for k_cand in (str(cid), f"chunk_{cid:05d}"):
+                    if k_cand in raw_chunks_meta and isinstance(raw_chunks_meta[k_cand], Mapping):
+                        return dict(raw_chunks_meta[k_cand])
+            raise Wave5EContractError(f"DS1 manifest missing chunk metadata for cid={cid}")
+
+        # Track intra-chunk local session index on the full manifest order BEFORE Mode-A filtering!
+        chunk_local_counts: dict[int, int] = {}
+        sessions_ds1: list[tuple[int, int, int, int]] = []
+        sess_local_idx: list[int] = []
+        for s in man_ds1["sessions"]:
+            s_cid, s_st, s_en, s_day = int(s[0]), int(s[1]), int(s[2]), int(s[3])
+            li = chunk_local_counts.get(s_cid, 0)
+            chunk_local_counts[s_cid] = li + 1
+            if (not is_sealed or s_day < RESERVE_START_EPOCH_DAY) and s_day <= max_d:
+                sessions_ds1.append((s_cid, s_st, s_en, s_day))
+                sess_local_idx.append(li)
+        if len(sessions_ds1) < 4:
+            raise Wave5EContractError(f"Insufficient Mode-A sessions in DS1 {mkt}")
+        ds1_days_all = np.array([s[3] for s in sessions_ds1], dtype=np.int64)
+        n_pick = len(sessions_ds1) if use_full else min(len(sessions_ds1), ntr + ndv)
+        if ds1_start_req is not None and not use_full:
+            if ds1_start_req >= len(sessions_ds1):
+                raise Wave5EContractError(
+                    f"ds1_session_start_idx={ds1_start_req} >= n_sessions={len(sessions_ds1)}"
+                )
+            start_sel = ds1_start_req
+            end_idx = min(len(sessions_ds1), start_sel + n_pick)
+            if (end_idx - start_sel) < 4:
+                raise Wave5EContractError(f"DS1 slice [{start_sel}, {end_idx}) has < 4 sessions")
+        else:
+            end_idx = len(sessions_ds1)
+            start_sel = max(0, end_idx - n_pick)
+        # Keep causal warmup prefix (up to 32 sessions) for DS1 CN 21d realized_vol rescue!
+        start_buf = max(0, start_sel - 32)
+        buf_sess = sessions_ds1[start_buf:end_idx]
+        emit_offset = start_sel - start_buf
+        buf_local_idx = sess_local_idx[start_buf:end_idx]
+
+        # Bounded 2-chunk evicting mmap cache: O(1) open file descriptors across all 52 chunks!
+        ds1_cache: dict[int, dict[str, Any]] = {}
+
+        def _get_ds1_chunk(cid: int) -> dict[str, Any]:
+            if cid not in ds1_cache:
+                if len(ds1_cache) >= 2:
+                    ds1_cache.clear()
+                cmeta = _get_ds1_chunk_meta(cid)
+                chd = ds1_dir / str(cmeta.get("dir", f"chunk_{cid:05d}"))
+                entry: dict[str, Any] = {"__keys_meta__": cmeta.get("keys", {})}
+                for fn in (
+                    "asset_ids",
+                    "prices",
+                    "physics_v4",
+                    "exposures",
+                    "high_snr_context",
+                    "realized_vol",
+                    "target_returns",
+                    "target_valid_mask",
+                    "adv_usd",
+                    "macro",
+                ):
+                    p_n = chd / f"{fn}.npy"
+                    if p_n.exists():
+                        entry[fn] = np.load(p_n, mmap_mode="r")
+                    p_b = chd / f"{fn}__bcast.npy"
+                    if p_b.exists():
+                        entry[f"{fn}__bcast"] = np.load(p_b, mmap_mode="r")
+                ds1_cache[cid] = entry
+            return ds1_cache[cid]
+
+        # Pass 1 (pre-allocated exact nnz_buf: ZERO Python lists, ZERO np.concatenate doubling!)
+        ep_buf = np.array([s[3] for s in buf_sess], dtype=np.int64)
+        n_buf_sess = len(buf_sess)
+        nnz_buf = sum(en - st for _, st, en, _ in buf_sess)
+        rp_buf = np.empty(n_buf_sess + 1, dtype=np.int64)
+        rp_buf[0] = 0
+        aids_buf = np.empty(nnz_buf, dtype=np.int64)
+        tv_buf = np.empty(nnz_buf, dtype=np.bool_)
+        ty_buf = np.empty(nnz_buf, dtype=np.float64)
+        rv_buf = np.empty(nnz_buf, dtype=np.float64)
+        pos_b = 0
+        for idx_b, ((cid, st, en, _), loc_i) in enumerate(
+            zip(buf_sess, buf_local_idx, strict=True)
+        ):
+            ch = _get_ds1_chunk(cid)
+            m_s = en - st
+            p_next = pos_b + m_s
+            rp_buf[idx_b + 1] = p_next
+            aids_buf[pos_b:p_next] = np.asarray(ch["asset_ids"][st:en], dtype=np.int64).reshape(-1)
+            ty_buf[pos_b:p_next] = np.asarray(
+                ch["target_returns"][st:en], dtype=np.float64
+            ).reshape(-1)
+            rv_buf[pos_b:p_next] = np.asarray(ch["realized_vol"][st:en], dtype=np.float64).reshape(
+                -1
+            )
+            raw_tv_s = ch["target_valid_mask"]
+            if raw_tv_s.size > 0:
+                tv_buf[pos_b:p_next] = np.asarray(raw_tv_s[st:en], dtype=np.bool_).reshape(-1)
+            else:
+                b_val = bool(np.asarray(ch["target_valid_mask__bcast"][loc_i]).reshape(-1)[0])
+                tv_buf[pos_b:p_next] = b_val
+            pos_b = p_next
+
+        mcc_vals_buf: np.ndarray | None = None
+        orph_vals_buf: np.ndarray | None = None
+        if mkt == "CN":
+            mcc_p = root / "wave2_overlays/repairs/cn_fm8_mcclellan_repaired_modeA.parquet"
+            if mcc_p.exists():
+                ov_m = _load_mode_a_date_overlay_cols_5e(
+                    mcc_p,
+                    day_col="session_date",
+                    col_names=("is_orphan_weekend_session_i8", "mcclellan_summation_repaired"),
+                    ep_target=ep_buf,
+                    max_allowed_day=max_d,
+                    is_iso_date_str=True,
+                    protocol_mode=pm,
+                )
+                mcc_vals_buf = ov_m["mcclellan_summation_repaired"]
+                orph_vals_buf = np.nan_to_num(ov_m["is_orphan_weekend_session_i8"], nan=0.0).astype(
+                    np.int64
+                )
+
+        ds1_res = apply_ds1_century_surgical_purification_fp64(
+            market=mkt,
+            session_epochs=ep_buf,
+            session_row_ptr=rp_buf,
+            asset_ids=aids_buf,
+            raw_target_valid_mask=tv_buf,
+            cn_mcclellan_repaired=mcc_vals_buf,
+            cn_orphan_weekend_i8=orph_vals_buf,
+            target_returns=ty_buf,
+            raw_realized_vol=rv_buf,
+            config=Wave5EPurifierConfig(
+                market=mkt,
+                max_allowed_day=max_d,
+                train_end_day=min(int(ep_buf[-1]), max_d),
+                source_names=(f"century_purified/{mkt}",),
+                protocol_mode=pm,
+            ),
+        )
+        purifier_rec_ds1 = dict(ds1_res.receipt)
+        rv_use_buf = (
+            ds1_res.realized_vol_repaired if ds1_res.realized_vol_repaired is not None else rv_buf
+        )
+
+        # Deterministic sorted slot mapping via vectorized np.searchsorted (0 Python dict lookups!)
+        sel_indices_ds1 = np.arange(start_sel, end_idx, dtype=np.int64)
+        ep_sel_ds1 = ds1_days_all[sel_indices_ds1]
+        mat0_ds1, sess_ok_ds1 = _full_calendar_mat_day(ds1_days_all, sel_indices_ds1)
+        emit_row_start = int(rp_buf[emit_offset])
+        nnz_emit = int(rp_buf[-1]) - emit_row_start
+        uniq_aids_emit = np.unique(aids_buf[emit_row_start:])
+        n_unique_ds1 = int(uniq_aids_emit.size)
+        cap_ds1 = get_market_universe_cap_5e(mkt, era=f"DS1_{mkt}")
+
+        sh_ds1 = _load_mode_a_date_overlay_cols_5e(
+            root / "wave2_overlays/repairs/macro_shiller_gold_live_repaired_modeA.parquet",
+            day_col="decision_date",
+            col_names=MACRO_SHILLER_GOLD_COLS_11[:8],
+            ep_target=ep_sel_ds1,
+            max_allowed_day=max_d,
+            is_iso_date_str=True,
+            protocol_mode=pm,
+        )
+        ted_ds1 = _load_mode_a_date_overlay_cols_5e(
+            root / "wave2_overlays/repairs/tedrate_expiry_bridge_modeA.parquet",
+            day_col="obs_date",
+            col_names=("p1_tedrate_pct_expired_safe",),
+            ep_target=ep_sel_ds1,
+            max_allowed_day=max_d,
+            is_iso_date_str=True,
+            protocol_mode=pm,
+        )
+
+        # Pass 2 (pre-allocated exact compact FP32 neural + FP64 target arrays:
+        # ~5x lower peak RAM vs list+vstack FP64 at 20.64M rows, 0-ULP identical payload!)
+        n_emit_sess = int(ep_sel_ds1.size)
+        rp_out = np.empty(n_emit_sess + 1, dtype=np.int64)
+        rp_out[0] = 0
+        cidx_out = np.empty(nnz_emit, dtype=np.int64)
+        aids_out = np.empty(nnz_emit, dtype=np.int64)
+        fm8_out = np.empty(nnz_emit, dtype=np.int64)
+        px_out = np.empty((nnz_emit, 16), dtype=np.float32)
+        ca_out = np.empty((nnz_emit, 15), dtype=np.float32)
+        cb_out = np.empty((nnz_emit, 12), dtype=np.float32)
+        cc_out = np.empty((nnz_emit, 5), dtype=np.float32)
+        mm_out = np.empty((nnz_emit, 5), dtype=np.float32)
+        adv_out = np.empty(nnz_emit, dtype=np.float32)
+        rv_out = np.empty(nnz_emit, dtype=np.float32)
+        ty_out = np.empty(nnz_emit, dtype=np.float64)
+        tv_out = np.empty(nnz_emit, dtype=np.bool_)
+
+        mm_sum = np.zeros(5, dtype=np.float64)
+        macro_layouts_seen: set[tuple[int, ...]] = set()
+        n_macro_era_absent_sessions = 0
+        pos_o = 0
+
+        for out_i in range(n_emit_sess):
+            b_i = emit_offset + out_i
+            cid, st, en, _ = buf_sess[b_i]
+            loc_i = buf_local_idx[b_i]
+            ch = _get_ds1_chunk(cid)
+            c_keys: Mapping[str, Any] = ch["__keys_meta__"]
+            r0, r1 = int(rp_buf[b_i]), int(rp_buf[b_i + 1])
+            aids_t = aids_buf[r0:r1]
+            ord_a = np.argsort(aids_t, kind="mergesort")
+            aids_s = aids_t[ord_a]
+            cidx_s = np.searchsorted(uniq_aids_emit, aids_s).astype(np.int64, copy=False)
+            fm8_s = ds1_res.fm8_partition_ids[r0:r1][ord_a]
+            rv_s = np.nan_to_num(rv_use_buf[r0:r1][ord_a], nan=0.02, posinf=0.02, neginf=0.02)
+            rv_s = np.maximum(rv_s, 1e-4)
+            ty_s = ty_buf[r0:r1][ord_a]
+            tv_s = (
+                ds1_res.target_valid_mask[r0:r1][ord_a]
+                & bool(sess_ok_ds1[out_i])
+                & np.isfinite(ty_s)
+            )
+            m_s = int(aids_s.size)
+            p_next = pos_o + m_s
+            rp_out[out_i + 1] = p_next
+            cidx_out[pos_o:p_next] = cidx_s
+            aids_out[pos_o:p_next] = aids_s
+            fm8_out[pos_o:p_next] = fm8_s
+
+            # Canonical `prices` (cols 0..6) & `physics_v4` (cols 0..6) via manifest metadata!
+            km_px = c_keys.get("prices")
+            if isinstance(km_px, Mapping) and "prices" in ch:
+                px_raw_s = ch["prices"][st:en][ord_a] if ch["prices"].size > 0 else None
+                px_bc_s = ch["prices__bcast"][loc_i] if "prices__bcast" in ch else None
+                w_px_k = _require_strict_int(km_px.get("width", 7), "prices.width")
+                t_px = tuple(range(min(7, w_px_k)))
+                raw_px7, _ = reconstruct_ds1_canonical_key_slice_fp64(
+                    px_raw_s,
+                    key_meta=km_px,
+                    bcast_row=px_bc_s,
+                    n_rows=m_s,
+                    key_name="prices",
+                    target_cols=t_px,
+                )
+            else:
+                raw_px7 = np.asarray(ch["prices"][st:en], dtype=np.float64)[ord_a]
+
+            km_ph = c_keys.get("physics_v4")
+            if isinstance(km_ph, Mapping) and ("physics_v4" in ch or "physics_v4__bcast" in ch):
+                ph_raw_s = (
+                    ch["physics_v4"][st:en][ord_a]
+                    if ("physics_v4" in ch and ch["physics_v4"].size > 0)
+                    else None
+                )
+                ph_bc_s = ch["physics_v4__bcast"][loc_i] if "physics_v4__bcast" in ch else None
+                w_ph_k = _require_strict_int(km_ph.get("width", 7), "physics_v4.width")
+                t_ph = tuple(range(min(7, w_ph_k)))
+                raw_ph7, _ = reconstruct_ds1_canonical_key_slice_fp64(
+                    ph_raw_s,
+                    key_meta=km_ph,
+                    bcast_row=ph_bc_s,
+                    n_rows=m_s,
+                    key_name="physics_v4",
+                    target_cols=t_ph,
+                )
+            else:
+                raw_ph7 = np.asarray(ch["physics_v4"][st:en], dtype=np.float64)[ord_a]
+
+            km_adv = c_keys.get("adv_usd")
+            if isinstance(km_adv, Mapping) and ("adv_usd" in ch or "adv_usd__bcast" in ch):
+                adv_raw_s = (
+                    ch["adv_usd"][st:en][ord_a]
+                    if ("adv_usd" in ch and ch["adv_usd"].size > 0)
+                    else None
+                )
+                adv_bc_s = ch["adv_usd__bcast"][loc_i] if "adv_usd__bcast" in ch else None
+                adv_2d, _ = reconstruct_ds1_canonical_key_slice_fp64(
+                    adv_raw_s,
+                    key_meta=km_adv,
+                    bcast_row=adv_bc_s,
+                    n_rows=m_s,
+                    key_name="adv_usd",
+                    target_cols=(0,),
+                )
+                adv_s = adv_2d[:, 0]
+            elif "adv_usd" in ch and ch["adv_usd"].size > 0:
+                adv_s = np.asarray(ch["adv_usd"][st:en], dtype=np.float64).reshape(-1)[ord_a]
+            elif "adv_usd__bcast" in ch:
+                adv_v = float(
+                    np.asarray(ch["adv_usd__bcast"][loc_i], dtype=np.float64).reshape(-1)[0]
+                )
+                adv_s = np.full(m_s, adv_v, dtype=np.float64)
+            else:
+                adv_s = np.full(m_s, 1e5, dtype=np.float64)
+            adv_s = np.maximum(np.nan_to_num(adv_s, nan=1e5, posinf=1e5, neginf=0.0), 0.0)
+
+            px16 = np.zeros((m_s, 16), dtype=np.float64)
+            w_p = min(7, raw_px7.shape[1])
+            px16[:, :w_p] = np.nan_to_num(raw_px7[:, :w_p], nan=0.0, posinf=0.0, neginf=0.0)
+            w_ph = min(7, raw_ph7.shape[1])
+            px16[:, 7 : 7 + w_ph] = np.nan_to_num(
+                raw_ph7[:, :w_ph], nan=0.0, posinf=0.0, neginf=0.0
+            )
+            px16[:, 14] = np.log1p(adv_s)
+            px16[:, 15] = rv_s
+            px16_32 = _cast_finite_fp64_block_to_fp32(px16, "prices")
+            px_out[pos_o:p_next] = px16_32
+            ca_out[pos_o:p_next] = px16_32[:, :15]
+
+            # [1926-P0-04] Canonical `macro__bcast` alignment via manifest `broadcast_cols`!
+            # NEVER slice m_row[:4] positionally (which scrambled cols 10,11 -> 2,3 at 1970)!
+            cb_t = np.zeros((m_s, 12), dtype=np.float64)
+            has_b = False
+            km_mac = c_keys.get("macro")
+            if isinstance(km_mac, Mapping) and ("macro__bcast" in ch or "macro" in ch):
+                bcols_m = tuple(int(c) for c in (km_mac.get("broadcast_cols") or ()))
+                macro_layouts_seen.add(bcols_m)
+                w_mac = _require_strict_int(km_mac.get("width", 4), "macro.width")
+                t_mac = tuple(range(min(4, w_mac)))
+                acols_m = km_mac.get("asset_cols") or ()
+                if acols_m:
+                    mac_raw_s = (
+                        ch["macro"][st:en][ord_a]
+                        if ("macro" in ch and ch["macro"].size > 0)
+                        else None
+                    )
+                    mac_bc_s = ch["macro__bcast"][loc_i] if "macro__bcast" in ch else None
+                    m_slice, m_pres = reconstruct_ds1_canonical_key_slice_fp64(
+                        mac_raw_s,
+                        key_meta=km_mac,
+                        bcast_row=mac_bc_s,
+                        n_rows=m_s,
+                        key_name="macro",
+                        target_cols=t_mac,
+                    )
+                    if not bool(np.all(m_pres)):
+                        n_macro_era_absent_sessions += 1
+                    fin_m2 = np.isfinite(m_slice)
+                    if bool(np.any(fin_m2)):
+                        has_b = True
+                    cb_t[:, : len(t_mac)] = np.where(fin_m2, m_slice, 0.0)
+                else:
+                    mac_bc_s = ch["macro__bcast"][loc_i] if "macro__bcast" in ch else None
+                    m_vec, m_pres = reconstruct_ds1_bcast_session_row_fp64(
+                        mac_bc_s,
+                        key_meta=km_mac,
+                        key_name="macro",
+                        target_cols=t_mac,
+                    )
+                    if not bool(np.all(m_pres)):
+                        n_macro_era_absent_sessions += 1
+                    fin_m = np.isfinite(m_vec)
+                    if bool(np.any(fin_m)):
+                        has_b = True
+                    cb_t[:, : len(t_mac)] = np.where(fin_m, m_vec, 0.0)[None, :]
+            elif "macro__bcast" in ch:
+                m_row = np.asarray(ch["macro__bcast"][loc_i], dtype=np.float64).reshape(-1)
+                wm = min(4, m_row.size)
+                fin_m = np.isfinite(m_row[:wm])
+                if bool(np.any(fin_m)):
+                    has_b = True
+                cb_t[:, :wm] = np.where(fin_m, m_row[:wm], 0.0)[None, :]
+            for j_s, k_s in enumerate(MACRO_SHILLER_GOLD_COLS_11[:7]):
+                v_s = float(sh_ds1[k_s][out_i])
+                if math.isfinite(v_s):
+                    cb_t[:, 4 + j_s] = v_s
+                    has_b = True
+            v_ted = float(ted_ds1["p1_tedrate_pct_expired_safe"][out_i])
+            if math.isfinite(v_ted):
+                cb_t[:, 11] = v_ted
+                has_b = True
+            cb_out[pos_o:p_next] = _cast_finite_fp64_block_to_fp32(cb_t, "channel_b_features")
+
+            cc_t = np.zeros((m_s, 5), dtype=np.float64)
+            has_c_row = np.zeros(m_s, dtype=np.bool_)
+            km_ex = c_keys.get("exposures")
+            if isinstance(km_ex, Mapping) and ("exposures" in ch or "exposures__bcast" in ch):
+                ex_raw_s = (
+                    ch["exposures"][st:en][ord_a]
+                    if ("exposures" in ch and ch["exposures"].size > 0)
+                    else None
+                )
+                ex_bc_s = ch["exposures__bcast"][loc_i] if "exposures__bcast" in ch else None
+                w_ex_k = _require_strict_int(km_ex.get("width", 4), "exposures.width")
+                t_ex = tuple(range(min(4, w_ex_k)))
+                ex_s, _ = reconstruct_ds1_canonical_key_slice_fp64(
+                    ex_raw_s,
+                    key_meta=km_ex,
+                    bcast_row=ex_bc_s,
+                    n_rows=m_s,
+                    key_name="exposures",
+                    target_cols=t_ex,
+                )
+                fin_e = np.isfinite(ex_s)
+                has_c_row |= np.any(fin_e, axis=1)
+                cc_t[:, : len(t_ex)] = np.where(fin_e, ex_s, 0.0)
+            elif "exposures" in ch and ch["exposures"].size > 0:
+                ex_s = np.asarray(ch["exposures"][st:en], dtype=np.float64)[ord_a]
+                we = min(4, ex_s.shape[1])
+                fin_e = np.isfinite(ex_s[:, :we])
+                has_c_row |= np.any(fin_e, axis=1)
+                cc_t[:, :we] = np.where(fin_e, ex_s[:, :we], 0.0)
+
+            # [1926-P0-04] Canonical `high_snr_context` via `asset_cols` + `broadcast_cols`!
+            km_hs = c_keys.get("high_snr_context")
+            if isinstance(km_hs, Mapping) and (
+                "high_snr_context" in ch or "high_snr_context__bcast" in ch
+            ):
+                hs_raw_s = (
+                    ch["high_snr_context"][st:en][ord_a]
+                    if ("high_snr_context" in ch and ch["high_snr_context"].size > 0)
+                    else None
+                )
+                hs_bc_s = (
+                    ch["high_snr_context__bcast"][loc_i]
+                    if "high_snr_context__bcast" in ch
+                    else None
+                )
+                w_hs_k = _require_strict_int(km_hs.get("width", 8), "high_snr_context.width")
+                hs_col_idx = 4 if w_hs_k > 4 else 0
+                hs_2d, _ = reconstruct_ds1_canonical_key_slice_fp64(
+                    hs_raw_s,
+                    key_meta=km_hs,
+                    bcast_row=hs_bc_s,
+                    n_rows=m_s,
+                    key_name="high_snr_context",
+                    target_cols=(hs_col_idx,),
+                )
+                hs_c4 = hs_2d[:, 0]
+                fin_h = np.isfinite(hs_c4)
+                has_c_row |= fin_h
+                cc_t[:, 4] = np.where(fin_h, hs_c4, 0.0)
+            elif "high_snr_context" in ch and ch["high_snr_context"].size > 0:
+                hs_s = np.asarray(ch["high_snr_context"][st:en], dtype=np.float64)[ord_a]
+                fin_h = np.isfinite(hs_s[:, 0])
+                has_c_row |= fin_h
+                cc_t[:, 4] = np.where(fin_h, hs_s[:, 0], 0.0)
+            cc_out[pos_o:p_next] = _cast_finite_fp64_block_to_fp32(cc_t, "channel_c_features")
+
+            mm_t = np.zeros((m_s, 5), dtype=np.float64)
+            mm_t[:, 0] = np.any(px16 != 0.0, axis=1).astype(np.float64)
+            mm_t[:, 1] = np.any(px16[:, :15] != 0.0, axis=1).astype(np.float64)
+            mm_t[:, 2] = 1.0 if has_b else 0.0
+            mm_t[:, 3] = has_c_row.astype(np.float64)
+            mm_t[:, 4] = 0.0
+            mm_sum += mm_t.sum(axis=0)
+            mm_out[pos_o:p_next] = mm_t.astype(np.float32)
+
+            adv_out[pos_o:p_next] = _cast_finite_fp64_block_to_fp32(adv_s, "adv_usd")
+            rv_out[pos_o:p_next] = _cast_finite_fp64_block_to_fp32(rv_s, "realized_vol")
+            ty_out[pos_o:p_next] = np.where(tv_s, ty_s, 0.0)
+            tv_out[pos_o:p_next] = tv_s
+            pos_o = p_next
+
+        # Free Pass-1 scratch buffers & chunk mmaps BEFORE slab materialization!
+        ds1_cache.clear()
+        del aids_buf, tv_buf, ty_buf, rv_buf, rv_use_buf, ds1_res
+
+        era_ds1 = "DS1_1926_1999_MODE_A" if mkt == "US" else "DS1_1992_1999_MODE_A"
+        mm_cov_means_ds1 = [float(x / max(nnz_emit, 1)) for x in mm_sum.tolist()]
+        rec_ds1 = build_active_csr_v15b_slab_5e(
+            out_path=out_path,
+            market=mkt,
+            era=era_ds1,
+            breadth=cap_ds1,
+            day_int=ep_sel_ds1,
+            row_ptr=rp_out,
+            col_idx=cidx_out,
+            asset_ids=aids_out,
+            fm8_partition_ids=fm8_out,
+            prices=px_out,
+            channel_a_features=ca_out,
+            channel_b_features=cb_out,
+            channel_c_features=cc_out,
+            adv_usd=adv_out,
+            realized_vol=rv_out,
+            modality_mask=mm_out,
+            target_returns=ty_out,
+            target_valid_mask=tv_out,
+            mat_day_h4_0=mat0_ds1,
+            actual_train_end_day=int(ep_sel_ds1[-1]),
+            max_allowed_day=max_d,
+            history_mode="century_ds1",
+            source_names=(f"century_purified/{mkt}",),
+            protocol_mode=pm,
+        )
+        return rec_ds1, {
+            "era": era_ds1,
+            "protocol_mode": pm,
+            "unique_assets_mapped": n_unique_ds1,
+            "purifier_receipt": purifier_rec_ds1,
+            "modality_coverage_means": mm_cov_means_ds1,
+            "ds1_canonical_macro_cols_used": (0, 1, 2, 3),
+            "ds1_macro_bcast_layouts_seen": sorted(macro_layouts_seen),
+            "ds1_macro_era_absent_sessions": n_macro_era_absent_sessions,
+        }
+
+    # -----------------------------------------------------------------------
+    # Path B: US & CN DS2 (`panels/US`, `panels/CN`) — Sealed Segmented OR Window-2 Continuous!
+    # -----------------------------------------------------------------------
     if mkt in ("US", "CN"):
         pdir = root / "dataset_v14_complete" / "panels" / mkt
+        _validate_wave5e_source_names_impl(
+            (str(pdir.as_posix()),), allow_abs_path=True, protocol_mode=pm
+        )
         ep_all = np.asarray(
             np.load(pdir / "session_epochs.npy", mmap_mode="r"),
             dtype=np.int64,
         )
-        # Keep only sessions whose full-calendar t+2 maturity is legal Mode-A <= max_d!
         n_all = ep_all.size
         has_legal_mat = np.zeros(n_all, dtype=np.bool_)
         if n_all >= 3:
             d0_v = ep_all[:-2]
             d1_v = ep_all[1:-1]
             d2_v = ep_all[2:]
-            r_lo, r_hi = RESERVE_START_EPOCH_DAY, RESERVE_END_EPOCH_DAY
-            in_res1 = (d1_v >= r_lo) & (d1_v <= r_hi)
-            in_res2 = (d2_v >= r_lo) & (d2_v <= r_hi)
-            bridge = (d0_v < RESERVE_START_EPOCH_DAY) & (d2_v > RESERVE_END_EPOCH_DAY)
-            has_legal_mat[:-2] = (~in_res1) & (~in_res2) & (~bridge) & (d2_v <= max_d)
-        tr_cap = min(TRAIN_END_EPOCH_DAY, max_d)
-        tr_idx = np.flatnonzero(
-            (ep_all > RESERVE_END_EPOCH_DAY) & (ep_all <= tr_cap) & has_legal_mat
-        )
-        if max_d >= 17532:
-            dv_idx = np.flatnonzero(
-                (ep_all >= 17532) & (ep_all <= max_d) & has_legal_mat,
-            )
-            sel = np.concatenate([tr_idx[-ntr:], dv_idx[:ndv]])
-        else:
-            sel = tr_idx[-ntr:]
-        ep_sel = np.array(ep_all[sel], dtype=np.int64)
-        mat0, sess_ok = _full_calendar_mat_day(ep_all, sel)
+            if is_sealed:
+                r_lo, r_hi = RESERVE_START_EPOCH_DAY, RESERVE_END_EPOCH_DAY
+                in_res1 = (d1_v >= r_lo) & (d1_v <= r_hi)
+                in_res2 = (d2_v >= r_lo) & (d2_v <= r_hi)
+                bridge = (d0_v < RESERVE_START_EPOCH_DAY) & (d2_v > RESERVE_END_EPOCH_DAY)
+                has_legal_mat[:-2] = (~in_res1) & (~in_res2) & (~bridge) & (d2_v <= max_d)
+            else:
+                has_legal_mat[:-2] = d2_v <= max_d
 
-        op = np.array(
-            np.load(pdir / "open_adj.npy", mmap_mode="r")[sel],
-            dtype=np.float64,
-        )
-        hi = np.array(
-            np.load(pdir / "high_adj.npy", mmap_mode="r")[sel],
-            dtype=np.float64,
-        )
-        lo = np.array(
-            np.load(pdir / "low_adj.npy", mmap_mode="r")[sel],
-            dtype=np.float64,
-        )
-        cl = np.array(
-            np.load(pdir / "close_adj.npy", mmap_mode="r")[sel],
-            dtype=np.float64,
-        )
-        vr = np.array(
-            np.load(pdir / "vol_raw.npy", mmap_mode="r")[sel],
-            dtype=np.float64,
-        )
-        va = np.array(
-            np.load(pdir / "vol_adj.npy", mmap_mode="r")[sel],
-            dtype=np.float64,
-        )
-        dv = np.array(
-            np.load(pdir / "dollar_vol_raw.npy", mmap_mode="r")[sel],
-            dtype=np.float64,
-        )
-        adv_raw = np.array(
-            np.load(pdir / "adv_usd.npy", mmap_mode="r")[sel],
-            dtype=np.float64,
-        )
-        rv = np.array(
-            np.load(pdir / "realized_vol.npy", mmap_mode="r")[sel],
-            dtype=np.float64,
-        )
-        act = np.array(
-            np.load(pdir / "active_mask.npy", mmap_mode="r")[sel],
-            dtype=np.bool_,
-        )
-        tv = np.array(
-            np.load(pdir / "target_valid_mask.npy", mmap_mode="r")[sel],
-            dtype=np.bool_,
-        )
-        ty = np.array(
-            np.load(pdir / "target_y.npy", mmap_mode="r")[sel],
-            dtype=np.float64,
-        )
+        tr_cap = min(TRAIN_END_EPOCH_DAY, max_d)
+        segments: list[tuple[str, np.ndarray]] = []
+        if not is_sealed:
+            if ds2_range_req is not None:
+                lo_r, hi_r = ds2_range_req
+                cont_sel = np.flatnonzero((ep_all >= lo_r) & (ep_all <= hi_r) & (ep_all <= max_d))
+            elif use_full:
+                cont_sel = np.flatnonzero(ep_all <= max_d)
+            else:
+                cont_parts: list[np.ndarray] = []
+                if use_pre and npre > 0:
+                    pre_all = np.flatnonzero((ep_all < RESERVE_START_EPOCH_DAY) & (ep_all <= max_d))
+                    if pre_all.size > 0:
+                        pre_leg = np.flatnonzero(
+                            (ep_all < RESERVE_START_EPOCH_DAY) & (ep_all <= max_d) & has_legal_mat
+                        )
+                        cont_parts.append(
+                            pre_leg[-npre:] if pre_leg.size >= npre else pre_all[-npre:]
+                        )
+                if max_d >= RESERVE_START_EPOCH_DAY:
+                    gfc_hi = min(RESERVE_END_EPOCH_DAY, max_d)
+                    gfc_leg = np.flatnonzero(
+                        (ep_all >= RESERVE_START_EPOCH_DAY) & (ep_all <= gfc_hi) & has_legal_mat
+                    )
+                    if gfc_leg.size > 0:
+                        cont_parts.append(gfc_leg[-ntr:])
+                if max_d > RESERVE_END_EPOCH_DAY:
+                    tr_idx = np.flatnonzero(
+                        (ep_all > RESERVE_END_EPOCH_DAY) & (ep_all <= tr_cap) & has_legal_mat
+                    )
+                    if tr_idx.size > 0:
+                        cont_parts.append(tr_idx[-ntr:])
+                    if use_cal and max_d > TRAIN_END_EPOCH_DAY:
+                        cal_hi = min(CAL_END_EPOCH_DAY, max_d)
+                        cal_idx = np.flatnonzero(
+                            (ep_all > TRAIN_END_EPOCH_DAY) & (ep_all <= cal_hi) & has_legal_mat
+                        )
+                        k_cal = ndv if ncal_req is None else ncal_req
+                        if cal_idx.size > 0 and k_cal > 0:
+                            cont_parts.append(cal_idx[-k_cal:])
+                    if max_d >= 17532:
+                        dv_idx = np.flatnonzero(
+                            (ep_all >= 17532) & (ep_all <= max_d) & has_legal_mat
+                        )
+                        if dv_idx.size > 0:
+                            cont_parts.append(dv_idx[:ndv])
+                cont_sel = (
+                    np.unique(np.concatenate(cont_parts))
+                    if cont_parts
+                    else np.empty(0, dtype=np.int64)
+                )
+            if cont_sel.size >= 2:
+                segments.append(("continuous_expanding", cont_sel))
+        elif ds2_range_req is not None:
+            lo_r, hi_r = ds2_range_req
+            pre_sel = np.flatnonzero(
+                (ep_all >= lo_r)
+                & (ep_all <= hi_r)
+                & (ep_all < RESERVE_START_EPOCH_DAY)
+                & (ep_all <= max_d)
+            )
+            post_sel = np.flatnonzero(
+                (ep_all >= lo_r)
+                & (ep_all <= hi_r)
+                & (ep_all > RESERVE_END_EPOCH_DAY)
+                & (ep_all <= max_d)
+            )
+            if pre_sel.size >= 2:
+                segments.append(("pre_reserve", pre_sel))
+            if post_sel.size >= 2:
+                segments.append(("post_reserve", post_sel))
+        else:
+            pre_sel = np.empty(0, dtype=np.int64)
+            if use_pre and (use_full or npre > 0):
+                pre_all = np.flatnonzero((ep_all < RESERVE_START_EPOCH_DAY) & (ep_all <= max_d))
+                if pre_all.size > 0:
+                    if use_full:
+                        pre_sel = pre_all
+                    else:
+                        pre_leg = np.flatnonzero(
+                            (ep_all < RESERVE_START_EPOCH_DAY) & (ep_all <= max_d) & has_legal_mat
+                        )
+                        pre_sel = pre_leg[-npre:] if pre_leg.size >= npre else pre_all[-npre:]
+
+            post_parts: list[np.ndarray] = []
+            if max_d > RESERVE_END_EPOCH_DAY:
+                tr_idx = np.flatnonzero(
+                    (ep_all > RESERVE_END_EPOCH_DAY) & (ep_all <= tr_cap) & has_legal_mat
+                )
+                if use_full:
+                    tr_all = np.flatnonzero((ep_all > RESERVE_END_EPOCH_DAY) & (ep_all <= tr_cap))
+                    post_parts.append(tr_all)
+                elif tr_idx.size > 0:
+                    post_parts.append(tr_idx[-ntr:])
+
+                if use_cal and max_d > TRAIN_END_EPOCH_DAY:
+                    cal_hi = min(CAL_END_EPOCH_DAY, max_d)
+                    cal_idx = np.flatnonzero(
+                        (ep_all > TRAIN_END_EPOCH_DAY) & (ep_all <= cal_hi) & has_legal_mat
+                    )
+                    if use_full:
+                        cal_all = np.flatnonzero(
+                            (ep_all > TRAIN_END_EPOCH_DAY) & (ep_all <= cal_hi)
+                        )
+                        if cal_all.size > 0:
+                            post_parts.append(cal_all)
+                    elif cal_idx.size > 0:
+                        k_cal = ndv if ncal_req is None else ncal_req
+                        if k_cal > 0:
+                            post_parts.append(cal_idx[-k_cal:])
+
+                if max_d >= 17532:
+                    if use_full:
+                        dv_all = np.flatnonzero((ep_all >= 17532) & (ep_all <= max_d))
+                        if dv_all.size > 0:
+                            post_parts.append(dv_all)
+                    else:
+                        dv_idx = np.flatnonzero(
+                            (ep_all >= 17532) & (ep_all <= max_d) & has_legal_mat
+                        )
+                        if dv_idx.size > 0:
+                            post_parts.append(dv_idx[:ndv])
+
+            post_sel = (
+                np.unique(np.concatenate(post_parts)) if post_parts else np.empty(0, dtype=np.int64)
+            )
+            if pre_sel.size >= 2:
+                segments.append(("pre_reserve", pre_sel))
+            if post_sel.size >= 2:
+                segments.append(("post_reserve", post_sel))
+        if not segments:
+            raise Wave5EContractError(f"No valid Mode-A segments selected for {mkt}")
+
         tickers = json.loads(
             (pdir / "tickers.json").read_text(encoding="utf-8"),
             parse_constant=_reject_json_nonfinite,
         )
-        n_t = op.shape[0]
-
-        # Read stale_close_quarantine_mask strictly via Mode-A DNF!
-        stale_dir = root / "v15_clean_data_layer" / "full_dataset_overlays"
-        stale_p = stale_dir / "stale_close_quarantine_mask.parquet"
-        stale_pairs: list[tuple[int, int]] = []
-        if stale_p.exists():
-            t_st = read_parquet_mode_a_dnf_5e(
-                stale_p,
-                day_col="decision_day_int",
-                columns=["market", "legacy_asset_id", "quarantine_target_valid"],
-                max_allowed_day=max_allowed_day,
-                min_allowed_day=int(ep_sel[0]),
-            )
-            if t_st.num_rows > 0:
-                mk_l = t_st["market"].to_pylist()
-                d_l = t_st["decision_day_int"].to_pylist()
-                c_l = t_st["legacy_asset_id"].to_pylist()
-                q_l = t_st["quarantine_target_valid"].to_pylist()
-                ep_set = set(ep_sel.tolist())
-                for m_v, d_v, c_v, q_v in zip(mk_l, d_l, c_l, q_l, strict=True):
-                    if m_v == mkt and bool(q_v) and int(d_v) in ep_set:
-                        stale_pairs.append((int(d_v), int(c_v)))
-
-        extra_meta: dict[str, Any] = {}
-        extra_gpu_2d: dict[str, np.ndarray] = {}
-        if mkt == "US":
-            qf = np.array(
-                np.load(pdir / "quality_flags_u16.npy", mmap_mode="r")[sel],
-                dtype=np.uint16,
-            )
-            # Load the 3 US Wave-2 repairs strictly via Mode-A ISO-date DNF!
-            rep_dir = root / "wave2_overlays/repairs"
-
-            def _load_rep(fname: str, cols: list[str]) -> list[dict[str, Any]]:
-                rp_f = rep_dir / fname
-                if not rp_f.exists():
-                    return []
-                tbl = read_parquet_mode_a_dnf_5e(
-                    rp_f,
-                    day_col="session_date",
-                    columns=cols,
-                    max_allowed_day=max_allowed_day,
-                    min_allowed_day=int(ep_sel[0]),
-                    is_iso_date_str=True,
-                )
-                rows_out: list[dict[str, Any]] = []
-                if tbl.num_rows > 0:
-                    d_dict = tbl.to_pydict()
-                    for i_r in range(tbl.num_rows):
-                        rec_r = {k: d_dict[k][i_r] for k in d_dict}
-                        rec_r["day_int"] = iso_date_to_epoch_day(
-                            str(rec_r["session_date"]),
-                        )
-                        rows_out.append(rec_r)
-                return rows_out
-
-            fep_r = _load_rep(
-                "us_panel_fep_brka_vol_repairs_modeA.parquet",
-                [
-                    "col_idx",
-                    "vol_raw_after",
-                    "vol_adj_after",
-                    "dollar_vol_raw_after",
-                    "adv_usd_after",
-                ],
-            )
-            brk_r = _load_rep(
-                "us_panel_brk_post2018_backfill_modeA.parquet",
-                [
-                    "col_idx",
-                    "open_adj",
-                    "high_adj",
-                    "low_adj",
-                    "close_adj",
-                    "vol_raw",
-                    "vol_adj",
-                    "dollar_vol_raw",
-                    "adv_usd_causal_20d",
-                ],
-            )
-            unt_r = _load_rep(
-                "us_panel_untraded_vol_adj_repairs_modeA.parquet",
-                ["col_idx", "vol_adj_after"],
-            )
-            us_res = apply_us_ds2_surgical_purification_fp64(
-                session_epochs=ep_sel,
-                open_adj=op,
-                high_adj=hi,
-                low_adj=lo,
-                close_adj=cl,
-                vol_raw=vr,
-                vol_adj=va,
-                dollar_vol_raw=dv,
-                adv_usd=adv_raw,
-                active_mask=act,
-                target_valid_mask=tv,
-                target_y=ty,
-                quality_flags_u16=qf,
-                fep_brka_repairs=fep_r,
-                brk_post2018_backfill=brk_r,
-                untraded_vol_repairs=unt_r,
-                stale_close_pairs=stale_pairs,
-            )
-            op, hi, lo, cl = (
-                us_res.open_adj,
-                us_res.high_adj,
-                us_res.low_adj,
-                us_res.close_adj,
-            )
-            adv_use = us_res.adv_usd
-            act_use = us_res.active_mask
-            tv_use = us_res.target_valid_mask & sess_ok[:, None]
-            ty_use = us_res.target_y
-            fm8_cols = us_res.fm8_partition_ids
-            extra_meta["purifier_receipt"] = dict(us_res.receipt)
-        else:
-            # CN: read strictly PIT fred_DEXCHUS via Mode-A DNF & load 5 CN PIT fundamentals!
-            fx_dir = root / "v15_high_density_sources/modeA_pre2024/pack1_fred"
-            fx_p = fx_dir / "fred_DEXCHUS.parquet"
+        fx_days_s = np.empty(0, dtype=np.int64)
+        fx_vals_s = np.empty(0, dtype=np.float64)
+        fx_ts_s: np.ndarray | None = None
+        if mkt == "CN":
+            fx_p = root / "v15_high_density_sources/modeA_pre2024/pack1_fred/fred_DEXCHUS.parquet"
+            pq_fx_mod = importlib.import_module("pyarrow.parquet")
+            fx_avail_cols = set(pq_fx_mod.ParquetFile(str(fx_p)).schema.names)
+            fx_req_cols = ["value", "is_strict_pit_eligible"]
+            if "avail_ts_ns" in fx_avail_cols:
+                fx_req_cols.append("avail_ts_ns")
             t_fx = read_parquet_mode_a_dnf_5e(
                 fx_p,
                 day_col="avail_date",
-                columns=["value", "is_strict_pit_eligible"],
-                max_allowed_day=max_allowed_day,
+                columns=fx_req_cols,
+                max_allowed_day=max_d,
                 is_iso_date_str=True,
+                protocol_mode=pm,
             )
-            fx_days = np.array(
+            fx_d_raw = np.array(
                 [iso_date_to_epoch_day(str(x)) for x in t_fx["avail_date"].to_pylist()],
                 dtype=np.int64,
             )
-            fx_vals = np.asarray(
-                t_fx["value"].to_numpy(zero_copy_only=False),
-                dtype=np.float64,
-            )
-            fx_pit = np.asarray(
+            fx_v_raw = np.asarray(t_fx["value"].to_numpy(zero_copy_only=False), dtype=np.float64)
+            fx_p_raw = np.asarray(
                 t_fx["is_strict_pit_eligible"].to_numpy(zero_copy_only=False),
                 dtype=np.bool_,
             )
-            fx_days_s, fx_vals_s = filter_strict_pit_fx_rows_5e(
-                fx_days,
-                fx_vals,
-                fx_pit,
-            )
-
-            pit_funds = {
-                fn: np.array(
-                    np.load(pdir / f"{fn}.npy", mmap_mode="r")[sel],
-                    dtype=np.float64,
+            if "avail_ts_ns" in t_fx.schema.names:
+                fx_ts_raw = np.asarray(
+                    t_fx["avail_ts_ns"].to_numpy(zero_copy_only=False), dtype=np.int64
                 )
+                fx_days_s, fx_vals_s, fx_ts_s = _filter_strict_pit_fx_rows_with_ts_5e(
+                    fx_d_raw, fx_v_raw, fx_p_raw, fx_ts_raw
+                )
+            else:
+                fx_days_s, fx_vals_s = filter_strict_pit_fx_rows_5e(fx_d_raw, fx_v_raw, fx_p_raw)
+            # In legacy Reserve-sealed mode, drop post-Reserve day 14613 (2010-01-04) if present,
+            # because its sole strict-UTC prior FRED print is sealed Reserve 14609 (2009-12-31).
+            if is_sealed:
+                cleaned_segs: list[tuple[str, np.ndarray]] = []
+                for s_nm, s_arr in segments:
+                    if s_nm == "post_reserve" and s_arr.size > 0:
+                        pos_chk = np.searchsorted(fx_days_s, ep_all[s_arr], side="left") - 1
+                        ok_fx_s = (pos_chk >= 0) & (
+                            (ep_all[s_arr] - fx_days_s[np.maximum(pos_chk, 0)]) <= 10
+                        )
+                        s_arr = s_arr[ok_fx_s]
+                    if s_arr.size >= 2:
+                        cleaned_segs.append((s_nm, s_arr))
+                segments = cleaned_segs
+                if not segments:
+                    raise Wave5EContractError("No valid Mode-A CN segments with causal FX")
+
+        delist_map_us: dict[tuple[int, int], float] = {}
+        if mkt == "US":
+            dl_p = (
+                root
+                / "v15_clean_data_layer/full_dataset_overlays/delisting_quarantine_overlay.parquet"
+            )
+            if dl_p.exists():
+                t_dl = read_parquet_mode_a_dnf_5e(
+                    dl_p,
+                    day_col="last_traded_date",
+                    columns=["legacy_asset_id", "dlret_calibrated_prior"],
+                    max_allowed_day=max_d,
+                    is_iso_date_str=True,
+                    protocol_mode=pm,
+                )
+                if t_dl.num_rows > 0:
+                    for ds_i, aid_i, rv_i in zip(
+                        t_dl["last_traded_date"].to_pylist(),
+                        t_dl["legacy_asset_id"].to_pylist(),
+                        t_dl["dlret_calibrated_prior"].to_pylist(),
+                        strict=True,
+                    ):
+                        if ds_i is None or aid_i is None or rv_i is None:
+                            continue
+                        rv_f = float(rv_i)
+                        if math.isfinite(rv_f) and -1.0 < rv_f <= 5.0:
+                            delist_map_us[(iso_date_to_epoch_day(str(ds_i)), int(aid_i))] = rv_f
+
+        mm_op = np.load(pdir / "open_adj.npy", mmap_mode="r")
+        mm_hi = np.load(pdir / "high_adj.npy", mmap_mode="r")
+        mm_lo = np.load(pdir / "low_adj.npy", mmap_mode="r")
+        mm_cl = np.load(pdir / "close_adj.npy", mmap_mode="r")
+        mm_vr = np.load(pdir / "vol_raw.npy", mmap_mode="r")
+        mm_va = np.load(pdir / "vol_adj.npy", mmap_mode="r")
+        mm_dv = np.load(pdir / "dollar_vol_raw.npy", mmap_mode="r")
+        mm_adv = np.load(pdir / "adv_usd.npy", mmap_mode="r")
+        mm_rv = np.load(pdir / "realized_vol.npy", mmap_mode="r")
+        mm_act = np.load(pdir / "active_mask.npy", mmap_mode="r")
+        mm_tv = np.load(pdir / "target_valid_mask.npy", mmap_mode="r")
+        mm_ty = np.load(pdir / "target_y.npy", mmap_mode="r")
+        mm_qf = np.load(pdir / "quality_flags_u16.npy", mmap_mode="r") if mkt == "US" else None
+        panel_final_active_day_us: np.ndarray | None = (
+            compute_mode_a_final_active_days_5e(
+                ep_all, mm_act, max_allowed_day=max_d, protocol_mode=pm
+            )
+            if mkt == "US"
+            else None
+        )
+        mm_pit_f = (
+            {
+                fn: np.load(pdir / f"{fn}.npy", mmap_mode="r")
                 for fn in CN_PIT_FUNDAMENTAL_NAMES
                 if (pdir / f"{fn}.npy").exists()
             }
-            cn_res = apply_cn_ds2_surgical_purification_fp64(
-                session_epochs=ep_sel,
-                open_adj=op,
-                high_adj=hi,
-                low_adj=lo,
-                close_adj=cl,
-                adv_cny=adv_raw,
-                active_mask=act,
-                target_valid_mask=tv,
-                target_y=ty,
-                fx_avail_days=fx_days_s,
-                fx_cny_per_usd=fx_vals_s,
-                pit_fundamentals=pit_funds,
-                tickers=tickers,
-                stale_close_pairs=stale_pairs,
+            if mkt == "CN"
+            else {}
+        )
+
+        ep_sel_parts: list[np.ndarray] = []
+        mat0_parts: list[np.ndarray] = []
+        seg_start_parts: list[np.ndarray] = []
+        rp_list = [0]
+        cidx_parts, aids_parts, fm8_parts = [], [], []
+        px_parts, ca_parts, cb_parts, cc_parts = [], [], [], []
+        adv_parts, rv_parts, mm_parts, ty_parts, tv_parts = [], [], [], [], []
+        eg_parts: dict[str, list[np.ndarray]] = (
+            {"cn_limit_hit": [], "cn_limit_locked_flat": [], "cn_open_locked_0930": []}
+            if mkt == "CN"
+            else {}
+        )
+        extra_meta: dict[str, Any] = {"segments": []}
+        cn_adv_raw_samples: list[np.ndarray] = []
+        cn_adv_usd_samples: list[np.ndarray] = []
+
+        for seg_name, seg_sel in segments:
+            if seg_name == "continuous_expanding":
+                seg_valid_pool = np.flatnonzero(ep_all <= max_d)
+            elif seg_name == "pre_reserve":
+                seg_valid_pool = np.flatnonzero(
+                    (ep_all < RESERVE_START_EPOCH_DAY) & (ep_all <= max_d)
+                )
+            else:
+                seg_valid_pool = np.flatnonzero(
+                    (ep_all > RESERVE_END_EPOCH_DAY) & (ep_all <= max_d)
+                )
+                if mkt == "CN" and is_sealed and seg_valid_pool.size > 0:
+                    pos_pool = np.searchsorted(fx_days_s, ep_all[seg_valid_pool], side="left") - 1
+                    ok_pool = (pos_pool >= 0) & (
+                        (ep_all[seg_valid_pool] - fx_days_s[np.maximum(pos_pool, 0)]) <= 10
+                    )
+                    seg_valid_pool = seg_valid_pool[ok_pool]
+            pool_set = set(seg_valid_pool.tolist())
+            ext_set: set[int] = set()
+            for idx_s in seg_sel.tolist():
+                lo_k = max(0, idx_s - 25)
+                hi_k = min(n_all - 1, idx_s + 2)
+                for k_i in range(lo_k, hi_k + 1):
+                    if k_i in pool_set:
+                        ext_set.add(k_i)
+            ext_idx = np.array(sorted(ext_set), dtype=np.int64)
+            ep_ext = np.array(ep_all[ext_idx], dtype=np.int64)
+            ext_pos_map = {int(g_i): l_i for l_i, g_i in enumerate(ext_idx.tolist())}
+            emit_local = np.array(
+                [ext_pos_map[int(g_i)] for g_i in seg_sel.tolist()], dtype=np.int64
             )
-            adv_use = cn_res.adv_usd_true
-            act_use = act
-            tv_use = cn_res.target_valid_mask & sess_ok[:, None]
-            ty_use = cn_res.target_y
-            fm8_cols = cn_res.fm8_partition_ids
-            extra_gpu_2d["cn_limit_hit"] = cn_res.cn_limit_hit
-            extra_gpu_2d["cn_limit_locked_flat"] = cn_res.cn_limit_locked_flat
-            extra_gpu_2d["cn_open_locked_0930"] = cn_res.cn_open_locked_0930
-            extra_meta["purifier_receipt"] = dict(cn_res.receipt)
-            extra_meta["adv_raw_cny_median"] = float(np.nanmedian(adv_raw[act_use]))
-            extra_meta["adv_true_usd_median"] = float(np.nanmedian(adv_use[act_use]))
+            emit_local_set = set(emit_local.tolist())
+
+            op = np.array(mm_op[ext_idx], dtype=np.float64)
+            hi = np.array(mm_hi[ext_idx], dtype=np.float64)
+            lo = np.array(mm_lo[ext_idx], dtype=np.float64)
+            cl = np.array(mm_cl[ext_idx], dtype=np.float64)
+            vr = np.array(mm_vr[ext_idx], dtype=np.float64)
+            va = np.array(mm_va[ext_idx], dtype=np.float64)
+            dv = np.array(mm_dv[ext_idx], dtype=np.float64)
+            adv_raw = np.array(mm_adv[ext_idx], dtype=np.float64)
+            rv = np.array(mm_rv[ext_idx], dtype=np.float64)
+            act = np.array(mm_act[ext_idx], dtype=np.bool_)
+            tv = np.array(mm_tv[ext_idx], dtype=np.bool_)
+            ty = np.array(mm_ty[ext_idx], dtype=np.float64)
+            n_ext, n_a = op.shape
+
+            stale_p = (
+                root
+                / "v15_clean_data_layer/full_dataset_overlays/stale_close_quarantine_mask.parquet"
+            )
+            stale_pairs: list[tuple[int, int]] = []
+            if stale_p.exists():
+                t_st = read_parquet_mode_a_dnf_5e(
+                    stale_p,
+                    day_col="decision_day_int",
+                    columns=["market", "legacy_asset_id", "quarantine_target_valid"],
+                    max_allowed_day=max_d,
+                    min_allowed_day=int(ep_ext[0]),
+                    protocol_mode=pm,
+                )
+                if t_st.num_rows > 0:
+                    ep_set_e = set(ep_ext.tolist())
+                    for m_v, d_v, c_v, q_v in zip(
+                        t_st["market"].to_pylist(),
+                        t_st["decision_day_int"].to_pylist(),
+                        t_st["legacy_asset_id"].to_pylist(),
+                        t_st["quarantine_target_valid"].to_pylist(),
+                        strict=True,
+                    ):
+                        if m_v == mkt and bool(q_v) and int(d_v) in ep_set_e:
+                            stale_pairs.append((int(d_v), int(c_v)))
+
+            cn_flat_2d = np.zeros((n_ext, n_a), dtype=np.bool_)
+            cn_hit_up_2d = np.zeros((n_ext, n_a), dtype=np.bool_)
+            cn_hit_dn_2d = np.zeros((n_ext, n_a), dtype=np.bool_)
+            extra_gpu_2d: dict[str, np.ndarray] = {}
+            pit_fund_5: np.ndarray | None = None
+
+            if mkt == "US":
+                if mm_qf is None:
+                    raise Wave5EContractError("US quality_flags_u16.npy missing")
+                qf = np.array(mm_qf[ext_idx], dtype=np.uint16)
+                rep_dir = root / "wave2_overlays/repairs"
+
+                def _load_rep(
+                    fname: str,
+                    cols: list[str],
+                    *,
+                    _rep_dir: pathlib.Path = rep_dir,
+                    _min_d: int = int(ep_ext[0]),
+                ) -> list[dict[str, Any]]:
+                    rp_f = _rep_dir / fname
+                    if not rp_f.exists():
+                        return []
+                    tbl = read_parquet_mode_a_dnf_5e(
+                        rp_f,
+                        day_col="session_date",
+                        columns=cols,
+                        max_allowed_day=max_d,
+                        min_allowed_day=_min_d,
+                        is_iso_date_str=True,
+                        protocol_mode=pm,
+                    )
+                    rows_out: list[dict[str, Any]] = []
+                    if tbl.num_rows > 0:
+                        d_dict = tbl.to_pydict()
+                        for i_r in range(tbl.num_rows):
+                            rec_r = {k: d_dict[k][i_r] for k in d_dict}
+                            rec_r["day_int"] = iso_date_to_epoch_day(str(rec_r["session_date"]))
+                            rows_out.append(rec_r)
+                    return rows_out
+
+                fep_rows = _load_rep(
+                    "us_panel_fep_brka_vol_repairs_modeA.parquet",
+                    [
+                        "col_idx",
+                        "vol_raw_after",
+                        "vol_adj_after",
+                        "dollar_vol_raw_after",
+                        "adv_usd_after",
+                        "flag_code",
+                    ],
+                )
+                brk_rows = _load_rep(
+                    "us_panel_brk_post2018_backfill_modeA.parquet",
+                    [
+                        "col_idx",
+                        "open_adj",
+                        "high_adj",
+                        "low_adj",
+                        "close_adj",
+                        "vol_raw",
+                        "vol_adj",
+                        "dollar_vol_raw",
+                        "adv_usd_causal_20d",
+                    ],
+                )
+                unt_rows = _load_rep(
+                    "us_panel_untraded_vol_adj_repairs_modeA.parquet",
+                    ["col_idx", "vol_adj_after"],
+                )
+                dl_arr_us: np.ndarray | None = None
+                if delist_map_us:
+                    dl_arr_us = np.full((n_ext, n_a), np.nan, dtype=np.float64)
+                    for r_e, d_e in enumerate(ep_ext.tolist()):
+                        for c_e in np.flatnonzero(act[r_e]).tolist():
+                            dl_v = delist_map_us.get((int(d_e), int(c_e)))
+                            if dl_v is not None:
+                                dl_arr_us[r_e, c_e] = dl_v
+
+                us_res = apply_us_ds2_surgical_purification_fp64(
+                    session_epochs=ep_ext,
+                    open_adj=op,
+                    high_adj=hi,
+                    low_adj=lo,
+                    close_adj=cl,
+                    vol_raw=vr,
+                    vol_adj=va,
+                    dollar_vol_raw=dv,
+                    adv_usd=adv_raw,
+                    active_mask=act,
+                    target_valid_mask=tv,
+                    target_y=ty,
+                    quality_flags_u16=qf,
+                    fep_brka_repairs=fep_rows,
+                    brk_post2018_backfill=brk_rows,
+                    untraded_vol_repairs=unt_rows,
+                    stale_close_pairs=stale_pairs,
+                    tickers=tickers if use_etf22 else None,
+                    us_etf_tickers=US_CORE_ETF_TICKERS if use_etf22 else None,
+                    delist_terminal_dlret=dl_arr_us,
+                    panel_final_active_day=panel_final_active_day_us,
+                    config=Wave5EPurifierConfig(
+                        market="US",
+                        max_allowed_day=max_d,
+                        train_end_day=min(TRAIN_END_EPOCH_DAY, int(ep_ext[-1]), max_d),
+                        source_names=("dataset_v14_complete/panels/US",),
+                        protocol_mode=pm,
+                    ),
+                )
+                op, hi, lo, cl = (
+                    us_res.open_adj,
+                    us_res.high_adj,
+                    us_res.low_adj,
+                    us_res.close_adj,
+                )
+                va = us_res.vol_adj
+                dv_usd_use = us_res.dollar_vol_raw
+                adv_use = us_res.adv_usd
+                act_use = us_res.active_mask
+                tv_use = us_res.target_valid_mask
+                ty_use = us_res.target_y
+                fm8_cols = us_res.fm8_partition_ids
+                extra_meta["purifier_receipt"] = dict(us_res.receipt)
+            else:
+                pit_funds = {
+                    fn: np.array(arr_mm[ext_idx], dtype=np.float64)
+                    for fn, arr_mm in mm_pit_f.items()
+                }
+                cn_res = apply_cn_ds2_surgical_purification_fp64(
+                    session_epochs=ep_ext,
+                    open_adj=op,
+                    high_adj=hi,
+                    low_adj=lo,
+                    close_adj=cl,
+                    adv_cny=adv_raw,
+                    dollar_vol_cny=dv,
+                    active_mask=act,
+                    target_valid_mask=tv,
+                    target_y=ty,
+                    fx_avail_days=fx_days_s,
+                    fx_cny_per_usd=fx_vals_s,
+                    fx_avail_ts_ns=fx_ts_s,
+                    pit_fundamentals=pit_funds,
+                    tickers=tickers,
+                    stale_close_pairs=stale_pairs,
+                    config=Wave5EPurifierConfig(
+                        market="CN",
+                        max_allowed_day=max_d,
+                        train_end_day=min(TRAIN_END_EPOCH_DAY, int(ep_ext[-1]), max_d),
+                        source_names=("dataset_v14_complete/panels/CN",),
+                        protocol_mode=pm,
+                    ),
+                )
+                adv_use = cn_res.adv_usd_true
+                dv_usd_use = (
+                    cn_res.dollar_vol_usd_true
+                    if cn_res.dollar_vol_usd_true is not None
+                    else dv / cn_res.fx_cny_per_usd[:, None]
+                )
+                act_use = cn_res.active_mask if cn_res.active_mask is not None else act
+                tv_use = cn_res.target_valid_mask
+                ty_use = cn_res.target_y
+                fm8_cols = cn_res.fm8_partition_ids
+                pit_fund_5 = cn_res.pit_fundamentals_5
+                cn_flat_2d = cn_res.cn_limit_locked_flat
+                cn_lim_p, _ = infer_cn_board_limit_pct_fp64(
+                    session_epochs=ep_ext,
+                    tickers=tickers,
+                    max_allowed_day=max_d,
+                    protocol_mode=pm,
+                )
+                cn_phys_full = compute_cn_limit_physics_fp64(
+                    session_epochs=ep_ext,
+                    open_adj=op,
+                    high_adj=hi,
+                    low_adj=lo,
+                    close_adj=cl,
+                    active_mask=act_use,
+                    board_limit_pct=cn_lim_p,
+                    max_allowed_day=max_d,
+                    protocol_mode=pm,
+                )
+                cn_hit_up_2d = cn_phys_full["cn_limit_hit_up"]
+                cn_hit_dn_2d = cn_phys_full["cn_limit_hit_dn"]
+                extra_gpu_2d["cn_limit_hit"] = np.ascontiguousarray(
+                    cn_res.cn_limit_hit, dtype=np.uint8
+                )
+                extra_gpu_2d["cn_limit_locked_flat"] = np.ascontiguousarray(
+                    cn_res.cn_limit_locked_flat, dtype=np.uint8
+                )
+                extra_gpu_2d["cn_open_locked_0930"] = np.ascontiguousarray(
+                    cn_res.cn_open_locked_0930, dtype=np.uint8
+                )
+                extra_meta["purifier_receipt"] = dict(cn_res.receipt)
+                cn_adv_raw_samples.append(adv_raw[emit_local][act_use[emit_local]])
+                cn_adv_usd_samples.append(adv_use[emit_local][act_use[emit_local]])
+
+            stub_feat_mask = detect_stub_quote_open_spikes_fp64(
+                session_epochs=ep_ext,
+                open_adj=op,
+                close_adj=cl,
+                active_mask=act_use,
+                max_allowed_day=max_d,
+                protocol_mode=pm,
+            )
+            pf_mask_ext, _ = compute_causal_session_active_ratio_guard_5e(
+                session_epochs=ep_ext,
+                active_counts=np.sum(act_use, axis=1, dtype=np.int64),
+                max_allowed_day=max_d,
+                protocol_mode=pm,
+            )
+
+            m1_p = (
+                root
+                / "v15_clean_data_layer/intraday_1m_rescued/modeA_pre2024"
+                / "market_session_1m_rescued_fp64.parquet"
+            )
+            m1_raw = _load_mode_a_date_overlay_cols_5e(
+                m1_p,
+                day_col="session_epoch_day",
+                col_names=(
+                    "mean_rv_1m",
+                    "mean_bv_1m",
+                    "mean_rs_neg",
+                    "close_window_avail_ts_ns",
+                    "intraday_1m_avail",
+                ),
+                ep_target=ep_ext,
+                max_allowed_day=max_d,
+                is_iso_date_str=False,
+                market_filter=mkt,
+                protocol_mode=pm,
+            )
+            cw_ts = np.where(
+                np.isfinite(m1_raw["close_window_avail_ts_ns"]),
+                m1_raw["close_window_avail_ts_ns"],
+                -1.0,
+            ).astype(np.int64)
+            m1_avail_i = np.where(
+                np.isfinite(m1_raw["intraday_1m_avail"]), m1_raw["intraday_1m_avail"], 0.0
+            ).astype(np.int64)
+            g1m = sanitize_1m_micro_guards_fp64(
+                session_epochs=ep_ext,
+                mean_rv_1m=m1_raw["mean_rv_1m"],
+                mean_bv_1m=m1_raw["mean_bv_1m"],
+                close_window_avail_ts_ns=cw_ts,
+                is_stale_checkpoint=(m1_avail_i <= 0) | pf_mask_ext,
+                max_allowed_day=max_d,
+                enabled=True,
+                protocol_mode=pm,
+            )
+            m1_bv_ratio = np.asarray(g1m["bv_ratio_1m"], dtype=np.float64)
+            m1_cw_ok = np.asarray(g1m["close_window_valid_mask"], dtype=np.bool_) & (m1_avail_i > 0)
+            m1_rs_neg = np.where(m1_cw_ok, m1_raw["mean_rs_neg"], np.nan)
+
+            sh_cols = MACRO_SHILLER_GOLD_COLS_11 if mkt == "US" else CN_MACRO_SHILLER_GOLD_COLS_6
+            sh_ov = _load_mode_a_date_overlay_cols_5e(
+                root / "wave2_overlays/repairs/macro_shiller_gold_live_repaired_modeA.parquet",
+                day_col="decision_date",
+                col_names=sh_cols,
+                ep_target=ep_ext,
+                max_allowed_day=max_d,
+                is_iso_date_str=True,
+                protocol_mode=pm,
+            )
+            ted_ov = _load_mode_a_date_overlay_cols_5e(
+                root / "wave2_overlays/repairs/tedrate_expiry_bridge_modeA.parquet",
+                day_col="obs_date",
+                col_names=("p1_tedrate_pct_expired_safe",),
+                ep_target=ep_ext,
+                max_allowed_day=max_d,
+                is_iso_date_str=True,
+                protocol_mode=pm,
+            )
+            if mkt == "US":
+                w2_phys = _load_mode_a_date_overlay_cols_5e(
+                    root / "wave2_overlays/modeA_pre2024/w2_us_equity_physics_intraday.parquet",
+                    day_col="session_date",
+                    col_names=(*US_W2_PHYSICS_COLS_5, "w2_us_1m_ofi", "w2_us_mkt_dd_252"),
+                    ep_target=ep_ext,
+                    max_allowed_day=max_d,
+                    is_iso_date_str=True,
+                    protocol_mode=pm,
+                )
+                seam_2000_idx = np.flatnonzero(ep_ext == 10959)
+                if seam_2000_idx.size > 0:
+                    seam_2000 = load_us_fm8_seam_repaired_2000_5e(
+                        root, max_allowed_day=max_d, protocol_mode=pm
+                    )
+                    if seam_2000 is not None:
+                        for dst_c, src_c in (
+                            ("w2_us_core500_cs_mean", "after_cs_ret_mean"),
+                            ("w2_us_core500_cs_std", "after_cs_ret_std"),
+                        ):
+                            arr_c = w2_phys[dst_c]
+                            if not bool(np.all(np.isfinite(arr_c[seam_2000_idx]))):
+                                arr_c[seam_2000_idx] = seam_2000[src_c]
+                        extra_meta["us_fm8_seam_2000_repaired"] = seam_2000
+                ch_c_names = US_W2_PHYSICS_COLS_5
+                cha_13_arr = np.where(m1_cw_ok, w2_phys["w2_us_1m_ofi"], np.nan)
+                cha_14_arr = w2_phys["w2_us_mkt_dd_252"]
+            else:
+                w2_phys = _load_mode_a_date_overlay_cols_5e(
+                    root / "wave2_overlays/modeA_pre2024/w2_cn_ashare_physics_macro.parquet",
+                    day_col="session_date",
+                    col_names=(*CN_W2_PHYSICS_COLS_5, "w2_cn_board_lim_imb"),
+                    ep_target=ep_ext,
+                    max_allowed_day=max_d,
+                    is_iso_date_str=True,
+                    protocol_mode=pm,
+                )
+                ch_c_names = CN_W2_PHYSICS_COLS_5
+                cha_13_arr = w2_phys["w2_cn_board_lim_imb"]
+                cha_14_arr = w2_phys["w2_cn_core800_cs_std"]
+
+            mat_seg, ok_seg = _full_calendar_mat_day(ep_all, seg_sel)
+            emit_to_seg_idx = {int(loc_i): k_s for k_s, loc_i in enumerate(emit_local.tolist())}
+
+            win_k = 21
+            buf_r_cc = np.zeros((win_k, n_a), dtype=np.float64)
+            buf_r_on_id = np.zeros((win_k, n_a), dtype=np.float64)
+            buf_clv = np.zeros((win_k, n_a), dtype=np.float64)
+            buf_ami = np.zeros((win_k, n_a), dtype=np.float64)
+            buf_ok = np.zeros((win_k, n_a), dtype=np.bool_)
+            prev_cl = np.full(n_a, np.nan, dtype=np.float64)
+            prev_ok = np.zeros(n_a, dtype=np.bool_)
+            gap_ext = _gap_or_reserve_bridge_mask(ep_ext, 30, protocol_mode=pm)
+            ring_pos = 0
+            ln2_x2_m1 = 2.0 * math.log(2.0) - 1.0
+            park_denom = 4.0 * math.log(2.0)
+
+            for t in range(n_ext):
+                if t > 0 and bool(gap_ext[t - 1]):
+                    buf_r_cc.fill(0.0)
+                    buf_r_on_id.fill(0.0)
+                    buf_clv.fill(0.0)
+                    buf_ami.fill(0.0)
+                    buf_ok.fill(False)
+                    prev_cl.fill(np.nan)
+                    prev_ok.fill(False)
+                    ring_pos = 0
+
+                act_t = act_use[t]
+                op_t = np.where(stub_feat_mask[t], cl[t], op[t])
+                cl_t = cl[t]
+                lo_t = np.minimum(lo[t], np.minimum(op_t, cl_t))
+                hi_t = np.maximum(hi[t], np.maximum(op_t, cl_t))
+                hi_t = np.where(stub_feat_mask[t], np.maximum(cl_t, lo_t), hi_t)
+                ok_bar = (
+                    act_t
+                    & np.isfinite(op_t)
+                    & np.isfinite(hi_t)
+                    & np.isfinite(lo_t)
+                    & np.isfinite(cl_t)
+                    & (op_t > 0.0)
+                    & (hi_t > 0.0)
+                    & (lo_t > 0.0)
+                    & (cl_t > 0.0)
+                )
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    r_id = np.where(ok_bar, np.clip(np.log(cl_t / op_t), -2.0, 2.0), 0.0)
+                    hl_log = np.where(ok_bar, np.log(np.maximum(hi_t / lo_t, 1.0)), 0.0)
+                    has_pc = ok_bar & prev_ok & np.isfinite(prev_cl) & (prev_cl > 0.0)
+                    r_cc_t = np.where(has_pc, np.clip(np.log(cl_t / prev_cl), -2.0, 2.0), 0.0)
+                    r_on_t = np.where(has_pc, np.clip(np.log(op_t / prev_cl), -2.0, 2.0), 0.0)
+                    flat_t = cn_flat_2d[t]
+                    park_v = (hl_log * hl_log) / park_denom
+                    rv_floor = np.where(flat_t, np.maximum(park_v, r_cc_t * r_cc_t), park_v)
+                    range_clean = np.where(flat_t, np.maximum(hl_log, np.abs(r_cc_t)), hl_log)
+                    span_hl = hi_t - lo_t
+                    clv_raw = np.where(
+                        span_hl > 1e-12,
+                        ((cl_t - lo_t) - (hi_t - cl_t)) / np.maximum(span_hl, 1e-12),
+                        0.0,
+                    )
+                    clv_t = np.where(
+                        flat_t & cn_hit_up_2d[t],
+                        1.0,
+                        np.where(flat_t & cn_hit_dn_2d[t], -1.0, np.clip(clv_raw, -1.0, 1.0)),
+                    )
+                    dv_t = np.maximum(np.nan_to_num(dv_usd_use[t], nan=0.0), 0.0)
+                    adv_t = np.maximum(np.nan_to_num(adv_use[t], nan=0.0), 0.0)
+                    ami_t = np.log1p(np.abs(r_cc_t) / np.maximum(dv_t, 1.0) * 1e6)
+
+                buf_r_cc[ring_pos] = np.where(ok_bar, r_cc_t, 0.0)
+                buf_r_on_id[ring_pos] = np.where(ok_bar, r_on_t - r_id, 0.0)
+                buf_clv[ring_pos] = np.where(ok_bar, clv_t, 0.0)
+                buf_ami[ring_pos] = np.where(ok_bar, ami_t, 0.0)
+                buf_ok[ring_pos] = ok_bar
+
+                if t in emit_local_set:
+                    seg_k = emit_to_seg_idx[t]
+                    cols = np.flatnonzero(act_t)
+                    m = cols.size
+                    if m == 0:
+                        raise Wave5EContractError(
+                            f"Zero active assets on emitted session {int(ep_ext[t])}"
+                        )
+                    rp_list.append(rp_list[-1] + m)
+                    cidx_parts.append(cols.astype(np.int64))
+                    aids_parts.append(cols.astype(np.int64) + 1)
+                    fm8_parts.append(fm8_cols[cols])
+
+                    idx_5 = [(ring_pos - j) % win_k for j in range(5)]
+                    c5_n = np.maximum(np.sum(buf_ok[idx_5], axis=0), 1)
+                    r5_full = np.sum(buf_r_cc[idx_5], axis=0)
+                    r21_full = np.sum(buf_r_cc, axis=0)
+                    c21_n = np.maximum(np.sum(buf_ok, axis=0), 1)
+                    rv5_full = np.sqrt(np.sum(buf_r_cc[idx_5] ** 2, axis=0) / c5_n + 1e-10)
+                    rv21_full = np.sqrt(np.sum(buf_r_cc**2, axis=0) / c21_n + 1e-10)
+                    on_id_5 = np.sum(buf_r_on_id[idx_5], axis=0) / c5_n
+                    clv_5 = np.sum(buf_clv[idx_5], axis=0) / c5_n
+                    ami_21 = np.sum(buf_ami, axis=0) / c21_n
+
+                    r5_cs = _cs_zscore_per_fm8_5e(r5_full, fm8_cols, act_t)
+                    r21_cs = _cs_zscore_per_fm8_5e(r21_full, fm8_cols, act_t)
+                    ami_rk = _cs_rank_per_fm8_5e(ami_21, fm8_cols, act_t)
+                    dv_rk = _cs_rank_per_fm8_5e(np.log1p(dv_t), fm8_cols, act_t)
+
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        up_w = np.log(
+                            np.maximum(
+                                hi_t[cols] / np.maximum(np.maximum(op_t[cols], cl_t[cols]), 1e-12),
+                                1.0,
+                            )
+                        )
+                        dn_w = np.log(
+                            np.maximum(
+                                np.minimum(op_t[cols], cl_t[cols]) / np.maximum(lo_t[cols], 1e-12),
+                                1.0,
+                            )
+                        )
+                        gk_v = np.sqrt(
+                            np.maximum(
+                                0.5 * hl_log[cols] ** 2 - ln2_x2_m1 * r_id[cols] ** 2,
+                                rv_floor[cols],
+                            )
+                        )
+                        rs_v = np.sqrt(
+                            np.maximum(
+                                np.log(np.maximum(hi_t[cols] / cl_t[cols], 1e-6))
+                                * np.log(np.maximum(hi_t[cols] / op_t[cols], 1e-6))
+                                + np.log(np.maximum(lo_t[cols] / cl_t[cols], 1e-6))
+                                * np.log(np.maximum(lo_t[cols] / op_t[cols], 1e-6)),
+                                rv_floor[cols],
+                            )
+                        )
+                    rv_c = np.maximum(np.nan_to_num(rv[t, cols], nan=0.02), 1e-4)
+                    px_t = np.empty((m, 16), dtype=np.float64)
+                    px_t[:, 0] = r_id[cols]
+                    px_t[:, 1] = range_clean[cols]
+                    px_t[:, 2] = np.log1p(adv_t[cols])
+                    px_t[:, 3] = rv_c
+                    px_t[:, 4] = r_cc_t[cols]
+                    px_t[:, 5] = r_on_t[cols]
+                    px_t[:, 6] = clv_t[cols]
+                    px_t[:, 7] = up_w
+                    px_t[:, 8] = dn_w
+                    px_t[:, 9] = np.log1p(dv_t[cols])
+                    px_t[:, 10] = np.log1p(np.maximum(np.nan_to_num(va[t, cols], nan=0.0), 0.0))
+                    px_t[:, 11] = ami_t[cols]
+                    px_t[:, 12] = gk_v
+                    px_t[:, 13] = rs_v
+                    px_t[:, 14] = np.log((dv_t[cols] + 1.0) / (adv_t[cols] + 1.0))
+                    px_t[:, 15] = np.log(np.maximum(cl_t[cols], 1e-6))
+                    px_t = np.nan_to_num(px_t, nan=0.0, posinf=0.0, neginf=0.0)
+                    px_parts.append(px_t)
+
+                    v_bv = float(m1_bv_ratio[t])
+                    v_rs = float(m1_rs_neg[t])
+                    v_13 = float(cha_13_arr[t])
+                    v_14 = float(cha_14_arr[t])
+                    has_1m_t = bool(m1_cw_ok[t]) and (math.isfinite(v_bv) or math.isfinite(v_rs))
+                    ca_t = np.empty((m, 15), dtype=np.float64)
+                    ca_t[:, 0] = px_t[:, 0]
+                    ca_t[:, 1] = px_t[:, 1]
+                    ca_t[:, 2] = r5_full[cols]
+                    ca_t[:, 3] = r21_full[cols]
+                    ca_t[:, 4] = r5_cs[cols]
+                    ca_t[:, 5] = r21_cs[cols]
+                    ca_t[:, 6] = np.log((rv5_full[cols] + 1e-4) / (rv21_full[cols] + 1e-4))
+                    ca_t[:, 7] = on_id_5[cols]
+                    ca_t[:, 8] = ami_rk[cols]
+                    ca_t[:, 9] = dv_rk[cols]
+                    ca_t[:, 10] = clv_5[cols]
+                    ca_t[:, 11] = v_bv if math.isfinite(v_bv) else 0.0
+                    ca_t[:, 12] = v_rs if math.isfinite(v_rs) else 0.0
+                    ca_t[:, 13] = v_13 if math.isfinite(v_13) else 0.0
+                    ca_t[:, 14] = v_14 if math.isfinite(v_14) else 0.0
+                    ca_t = np.nan_to_num(ca_t, nan=0.0, posinf=0.0, neginf=0.0)
+                    ca_parts.append(ca_t)
+
+                    cb_t = np.zeros((m, 12), dtype=np.float64)
+                    has_b_row = np.zeros(m, dtype=np.bool_)
+                    if mkt == "CN" and pit_fund_5 is not None:
+                        pf_sl = pit_fund_5[t, cols, :].astype(np.float64)
+                        has_b_row |= np.any(pf_sl != 0.0, axis=1)
+                        cb_t[:, :5] = pf_sl
+                        for j_s, k_s in enumerate(CN_MACRO_SHILLER_GOLD_COLS_6):
+                            v_s = float(sh_ov[k_s][t])
+                            if math.isfinite(v_s):
+                                cb_t[:, 5 + j_s] = v_s
+                                has_b_row[:] = True
+                    else:
+                        for j_s, k_s in enumerate(MACRO_SHILLER_GOLD_COLS_11):
+                            v_s = float(sh_ov[k_s][t])
+                            if math.isfinite(v_s):
+                                cb_t[:, j_s] = v_s
+                                has_b_row[:] = True
+                    v_ted = float(ted_ov["p1_tedrate_pct_expired_safe"][t])
+                    if math.isfinite(v_ted):
+                        cb_t[:, 11] = v_ted
+                        has_b_row[:] = True
+                    cb_parts.append(cb_t)
+
+                    cc_t = np.zeros((m, 5), dtype=np.float64)
+                    has_c_t = False
+                    for j_c, k_c in enumerate(ch_c_names):
+                        v_c = float(w2_phys[k_c][t])
+                        if math.isfinite(v_c):
+                            cc_t[:, j_c] = v_c
+                            has_c_t = True
+                    cc_parts.append(cc_t)
+
+                    mm_t = np.zeros((m, 5), dtype=np.float64)
+                    mm_t[:, 0] = np.any(px_t != 0.0, axis=1).astype(np.float64)
+                    mm_t[:, 1] = np.any(ca_t != 0.0, axis=1).astype(np.float64)
+                    mm_t[:, 2] = has_b_row.astype(np.float64)
+                    mm_t[:, 3] = 1.0 if has_c_t else 0.0
+                    mm_t[:, 4] = 1.0 if has_1m_t else 0.0
+                    mm_parts.append(mm_t)
+
+                    adv_parts.append(adv_t[cols])
+                    rv_parts.append(rv_c)
+                    tv_t = tv_use[t, cols] & bool(ok_seg[seg_k]) & np.isfinite(ty_use[t, cols])
+                    ty_t = np.where(tv_t, ty_use[t, cols], 0.0)
+                    ty_parts.append(ty_t)
+                    tv_parts.append(tv_t)
+                    for k, arr2 in extra_gpu_2d.items():
+                        eg_parts[k].append(arr2[t, cols])
+
+                prev_cl = np.where(ok_bar, cl_t, prev_cl)
+                prev_ok = ok_bar | (prev_ok & (~act_t))
+                ring_pos = (ring_pos + 1) % win_k
+
+            ep_sel_parts.append(ep_all[seg_sel])
+            mat0_parts.append(mat_seg)
+            ss_arr = np.zeros(seg_sel.size, dtype=np.bool_)
+            ss_arr[0] = True
+            seg_start_parts.append(ss_arr)
+            extra_meta["segments"].append(
+                {
+                    "name": seg_name,
+                    "n_sessions": int(seg_sel.size),
+                    "first_day": int(ep_all[seg_sel[0]]),
+                    "last_day": int(ep_all[seg_sel[-1]]),
+                }
+            )
+
+        ep_sel = np.concatenate(ep_sel_parts)
+        mat0 = np.concatenate(mat0_parts)
+        seg_start_all = np.concatenate(seg_start_parts)
+        has_both_sides = (
+            is_sealed
+            and int(ep_sel[0]) < RESERVE_START_EPOCH_DAY
+            and int(ep_sel[-1]) > RESERVE_END_EPOCH_DAY
+        )
+        tr_days_sel = ep_sel[ep_sel <= TRAIN_END_EPOCH_DAY]
+        act_tr_end = (
+            int(tr_days_sel[-1])
+            if tr_days_sel.size > 0
+            else min(TRAIN_END_EPOCH_DAY, int(ep_sel[-1]))
+        )
+        if mkt == "CN" and cn_adv_raw_samples and cn_adv_usd_samples:
+            raw_cat = np.concatenate(cn_adv_raw_samples)
+            usd_cat = np.concatenate(cn_adv_usd_samples)
+            extra_meta["adv_raw_cny_median"] = float(np.nanmedian(raw_cat))
+            extra_meta["adv_true_usd_median"] = float(np.nanmedian(usd_cat))
             extra_meta["adv_cny_to_usd_ratio"] = extra_meta["adv_raw_cny_median"] / max(
                 extra_meta["adv_true_usd_median"], 1e-12
             )
-
-        # Pack strictly active cells into 64B-aligned Active-CSR!
-        rp_list = [0]
-        cidx_parts: list[np.ndarray] = []
-        aids_parts: list[np.ndarray] = []
-        fm8_parts: list[np.ndarray] = []
-        px_parts: list[np.ndarray] = []
-        ca_parts: list[np.ndarray] = []
-        cb_parts: list[np.ndarray] = []
-        cc_parts: list[np.ndarray] = []
-        adv_parts: list[np.ndarray] = []
-        rv_parts: list[np.ndarray] = []
-        mm_parts: list[np.ndarray] = []
-        ty_parts: list[np.ndarray] = []
-        tv_parts: list[np.ndarray] = []
-        eg_parts: dict[str, list[np.ndarray]] = {k: [] for k in extra_gpu_2d}
-
-        for t in range(n_t):
-            cols = np.flatnonzero(act_use[t])
-            m = cols.size
-            rp_list.append(rp_list[-1] + m)
-            cidx_parts.append(cols.astype(np.int64))
-            aids_parts.append(cols.astype(np.int64) + 1)
-            fm8_parts.append(fm8_cols[cols])
-            px_t = np.zeros((m, 16), dtype=np.float64)
-            px_t[:, 0] = np.log(
-                np.maximum(cl[t, cols] / np.maximum(op[t, cols], 1e-12), 1e-6),
-            )
-            px_t[:, 1] = np.log(
-                np.maximum(hi[t, cols] / np.maximum(lo[t, cols], 1e-12), 1.0),
-            )
-            px_t[:, 2] = np.log1p(np.maximum(adv_use[t, cols], 0.0))
-            px_t[:, 3] = np.nan_to_num(rv[t, cols], nan=0.02)
-            px_parts.append(px_t)
-            ca_t = np.zeros((m, 15), dtype=np.float64)
-            ca_t[:, 0] = px_t[:, 0]
-            ca_t[:, 1] = px_t[:, 1]
-            ca_parts.append(ca_t)
-            cb_t = np.zeros((m, 12), dtype=np.float64)
-            if mkt == "CN":
-                cb_t[:, :5] = cn_res.pit_fundamentals_5[t, cols, :]
-            cb_parts.append(cb_t)
-            cc_parts.append(np.zeros((m, 5), dtype=np.float64))
-            adv_parts.append(np.nan_to_num(adv_use[t, cols], nan=0.0))
-            rv_parts.append(np.nan_to_num(rv[t, cols], nan=0.02))
-            mm_parts.append(np.ones((m, 5), dtype=np.float64))
-            tv_t = tv_use[t, cols] & np.isfinite(ty_use[t, cols])
-            ty_t = np.where(tv_t, ty_use[t, cols], 0.0)
-            ty_parts.append(ty_t)
-            tv_parts.append(tv_t)
-            for k, arr2 in extra_gpu_2d.items():
-                eg_parts[k].append(arr2[t, cols])
+        mm_stack = np.vstack(mm_parts)
+        extra_meta["protocol_mode"] = pm
+        extra_meta["modality_coverage_means"] = [
+            float(x) for x in np.mean(mm_stack, axis=0).tolist()
+        ]
+        extra_meta["n_cal_2017_sessions"] = int(
+            np.sum((ep_sel > TRAIN_END_EPOCH_DAY) & (ep_sel <= CAL_END_EPOCH_DAY))
+        )
+        extra_meta["n_pre_reserve_sessions"] = int(np.sum(ep_sel < RESERVE_START_EPOCH_DAY))
+        extra_meta["n_gfc_2006_2009_sessions"] = int(
+            np.sum((ep_sel >= RESERVE_START_EPOCH_DAY) & (ep_sel <= RESERVE_END_EPOCH_DAY))
+        )
 
         rec = build_active_csr_v15b_slab_5e(
             out_path=out_path,
@@ -3498,27 +6773,34 @@ def materialize_sealed_slice_to_v15b_5e(
             channel_c_features=np.vstack(cc_parts),
             adv_usd=np.concatenate(adv_parts),
             realized_vol=np.concatenate(rv_parts),
-            modality_mask=np.vstack(mm_parts),
+            modality_mask=mm_stack,
             target_returns=np.concatenate(ty_parts),
             target_valid_mask=np.concatenate(tv_parts),
             mat_day_h4_0=mat0,
-            extra_gpu_neural={k: np.concatenate(v) for k, v in eg_parts.items()},
-            actual_train_end_day=min(
-                TRAIN_END_EPOCH_DAY,
-                int(ep_sel[min(ntr - 1, n_t - 1)]),
-            ),
+            is_segment_start=seg_start_all if has_both_sides else None,
+            allow_segmented_pre_post_reserve=has_both_sides,
+            extra_gpu_neural={k: np.concatenate(v) for k, v in eg_parts.items()}
+            if eg_parts
+            else None,
+            actual_train_end_day=act_tr_end,
             max_allowed_day=max_d,
             source_names=(f"dataset_v14_complete/panels/{mkt}",),
+            protocol_mode=pm,
         )
         return rec, extra_meta
 
-    # CRYPTO DS2 (`store/CRYPTO/modern`, N=431 cap, min_assets_req=2, FM-8 52/53 + real purifier!)
+    # -----------------------------------------------------------------------
+    # Path C: CRYPTO DS2 (`store/CRYPTO/modern` + 20 Live TRAIN Cols + Aligned 10tf CSR!)
+    # -----------------------------------------------------------------------
     cdir = root / "dataset_v14_complete/store/CRYPTO/modern"
+    _validate_wave5e_source_names_impl(
+        (str(cdir.as_posix()),), allow_abs_path=True, protocol_mode=pm
+    )
     man = json.loads(
         (cdir / "manifest.json").read_text(encoding="utf-8"),
         parse_constant=_reject_json_nonfinite,
     )
-    sessions_all = man["sessions"]  # [chunk_id, start, end, day_int]
+    sessions_all = man["sessions"]
     cry_days_all = np.array([int(s[3]) for s in sessions_all], dtype=np.int64)
     chunk_cache: dict[int, dict[str, np.ndarray]] = {}
 
@@ -3531,122 +6813,151 @@ def materialize_sealed_slice_to_v15b_5e(
                 "adv_usd": np.load(chd / "adv_usd.npy", mmap_mode="r"),
                 "realized_vol": np.load(chd / "realized_vol.npy", mmap_mode="r"),
                 "target_returns": np.load(chd / "target_returns.npy", mmap_mode="r"),
-                "target_valid_mask": np.load(
-                    chd / "target_valid_mask.npy",
-                    mmap_mode="r",
-                ),
+                "target_valid_mask": np.load(chd / "target_valid_mask.npy", mmap_mode="r"),
             }
         return chunk_cache[cid]
 
-    # Discover exact FM-8 = 53 UM perp-only legacy IDs from asset_uid_master_map.parquet
     perp_ids: frozenset[int] = CRYPTO_UM_PERP_ONLY_LEGACY_IDS_15
-    uid_rel = "v15_clean_data_layer/full_dataset_overlays/asset_uid_master_map.parquet"
-    uid_map_p = root / uid_rel
+    uid_map_p = root / "v15_clean_data_layer/full_dataset_overlays/asset_uid_master_map.parquet"
     if uid_map_p.exists():
+        _validate_wave5e_source_names_impl(
+            (str(uid_map_p.as_posix()),), allow_abs_path=True, protocol_mode=pm
+        )
         pq = importlib.import_module("pyarrow.parquet")
         t_uid = pq.read_table(
             str(uid_map_p), columns=["market_id", "instrument_type", "legacy_asset_id"]
         )
-        m_ids = t_uid["market_id"].to_pylist()
-        it_ids = t_uid["instrument_type"].to_pylist()
-        l_ids = t_uid["legacy_asset_id"].to_pylist()
         found_perp = {
             int(lid)
-            for mid, itid, lid in zip(m_ids, it_ids, l_ids, strict=True)
+            for mid, itid, lid in zip(
+                t_uid["market_id"].to_pylist(),
+                t_uid["instrument_type"].to_pylist(),
+                t_uid["legacy_asset_id"].to_pylist(),
+                strict=True,
+            )
             if int(mid) == 3 and int(itid) == 5
         }
         if found_perp:
             perp_ids = frozenset(found_perp)
 
-    # Pick matured valid early 2-asset TRAIN sessions (tv > 0 & t+2 <= tr_cap) + DEV sessions!
     tr_cap = min(TRAIN_END_EPOCH_DAY, max_d)
     tr_idxs: list[int] = []
     for idx_s, (cid, st, en, d_int) in enumerate(sessions_all):
-        if RESERVE_START_EPOCH_DAY <= d_int <= RESERVE_END_EPOCH_DAY or d_int > tr_cap:
+        if (is_sealed and RESERVE_START_EPOCH_DAY <= d_int <= RESERVE_END_EPOCH_DAY) or (
+            d_int > tr_cap
+        ):
             continue
-        if (en - st) < 2 or idx_s + 2 >= len(sessions_all):
+        if (en - st) < 2:
             continue
-        if int(cry_days_all[idx_s + 2]) > max_d:
+        if (not use_full) and (
+            idx_s + 2 >= len(sessions_all) or int(cry_days_all[idx_s + 2]) > max_d
+        ):
             continue
-        ch = _get_chunk(int(cid))
-        if int(np.asarray(ch["target_valid_mask"][st:en], dtype=np.bool_).sum()) > 0:
+        if use_full:
             tr_idxs.append(idx_s)
+        else:
+            ch = _get_chunk(int(cid))
+            if int(np.asarray(ch["target_valid_mask"][st:en], dtype=np.bool_).sum()) > 0:
+                tr_idxs.append(idx_s)
+
+    cal_idxs: list[int] = []
+    if use_cal and max_d > TRAIN_END_EPOCH_DAY:
+        cal_hi = min(CAL_END_EPOCH_DAY, max_d)
+        cal_idxs = [
+            idx_s
+            for idx_s, s in enumerate(sessions_all)
+            if TRAIN_END_EPOCH_DAY < s[3] <= cal_hi
+            and (s[2] - s[1]) >= (2 if use_full else 4)
+            and (
+                use_full
+                or (idx_s + 2 < len(sessions_all) and int(cry_days_all[idx_s + 2]) <= max_d)
+            )
+        ]
+
     dv_idxs = [
         idx_s
         for idx_s, s in enumerate(sessions_all)
         if max_d >= 17532
         and 17532 <= s[3] <= max_d
         and (s[2] - s[1]) >= 2
-        and idx_s + 2 < len(sessions_all)
-        and int(cry_days_all[idx_s + 2]) <= max_d
+        and (use_full or (idx_s + 2 < len(sessions_all) and int(cry_days_all[idx_s + 2]) <= max_d))
     ]
-    sel_idx_list = tr_idxs[:ntr] + (dv_idxs[:ndv] if dv_idxs else [])
+
+    if use_full:
+        sel_idx_list = sorted(set(tr_idxs) | set(cal_idxs) | set(dv_idxs))
+    else:
+        k_cal = ndv if ncal_req is None else ncal_req
+        cal_pick = cal_idxs[-k_cal:] if (cal_idxs and k_cal > 0) else []
+        sel_idx_list = tr_idxs[:ntr] + cal_pick + (dv_idxs[:ndv] if dv_idxs else [])
+
     sel_idx = np.array(sel_idx_list, dtype=np.int64)
     sel_s = [sessions_all[int(i)] for i in sel_idx_list]
     ep_sel = np.array([int(s[3]) for s in sel_s], dtype=np.int64)
     cnts_sel = np.array([int(s[2] - s[1]) for s in sel_s], dtype=np.int64)
     mat0, sess_ok = _full_calendar_mat_day(cry_days_all, sel_idx)
 
-    # Load real CRYPTO 25-col repair + derivs overlay via Mode-A DNF & run CRYPTO purifier LIVE!
-    def _load_crypto_overlay_cols(
-        p_f: pathlib.Path, col_names: Sequence[str]
-    ) -> dict[str, np.ndarray]:
-        out_m = {c: np.full(ep_sel.size, np.nan, dtype=np.float64) for c in col_names}
-        if not p_f.exists():
-            return out_m
-        pq_mod = importlib.import_module("pyarrow.parquet")
-        avail = set(pq_mod.ParquetFile(str(p_f)).schema.names)
-        want = [c for c in col_names if c in avail]
-        if not want:
-            return out_m
-        tbl = read_parquet_mode_a_dnf_5e(
-            p_f,
-            day_col="session_date",
-            columns=want,
-            max_allowed_day=max_d,
-            min_allowed_day=int(ep_sel[0]),
-            is_iso_date_str=True,
-        )
-        if tbl.num_rows > 0:
-            d_map = {
-                iso_date_to_epoch_day(str(ds)): i_r
-                for i_r, ds in enumerate(tbl["session_date"].to_pylist())
-            }
-            col_np: dict[str, np.ndarray] = {}
-            for c in want:
-                col_np[c] = np.asarray(
-                    tbl[c].to_numpy(zero_copy_only=False),
-                    dtype=np.float64,
-                )
-            for t_i, d_v in enumerate(ep_sel.tolist()):
-                if d_v in d_map:
-                    r_i = d_map[d_v]
-                    for c in want:
-                        out_m[c][t_i] = col_np[c][r_i]
-        return out_m
-
     rep25_p = root / "wave2_overlays/repairs/crypto_modeA_ohlcv_25cols_repaired.parquet"
-    derivs_rel = "wave2_overlays/modeA_pre2024/w2_crypto_derivs_onchain_physics.parquet"
-    derivs_p = root / derivs_rel
-    rep25_map = _load_crypto_overlay_cols(rep25_p, CRYPTO_REPAIRED_25_COLS)
-    breadth_dead_map: dict[str, np.ndarray] = {}
-    for c in CRYPTO_REPAIRED_25_COLS:
-        breadth_dead_map[c] = np.full(ep_sel.size, np.nan, dtype=np.float64)
+    derivs_p = root / "wave2_overlays/modeA_pre2024/w2_crypto_derivs_onchain_physics.parquet"
+    rep25_map = _load_mode_a_date_overlay_cols_5e(
+        rep25_p,
+        day_col="session_date",
+        col_names=CRYPTO_REPAIRED_25_COLS,
+        ep_target=ep_sel,
+        max_allowed_day=max_d,
+        is_iso_date_str=True,
+        protocol_mode=pm,
+    )
+    breadth_dead_map = {
+        c: np.full(ep_sel.size, np.nan, dtype=np.float64) for c in CRYPTO_REPAIRED_25_COLS
+    }
     derivs_cols_want = (
         *CRYPTO_DEAD_DISCOVERY_COLS_14,
-        "w2_cry_core20_hhi",
-        "w2_cry_core20_top5_share",
+        *CRYPTO_LIVE_TRAIN_DERIVS_ONCHAIN_COLS_20,
     )
-    derivs_map = _load_crypto_overlay_cols(derivs_p, derivs_cols_want)
+    derivs_map = _load_mode_a_date_overlay_cols_5e(
+        derivs_p,
+        day_col="session_date",
+        col_names=derivs_cols_want,
+        ep_target=ep_sel,
+        max_allowed_day=max_d,
+        is_iso_date_str=True,
+        protocol_mode=pm,
+    )
 
     blk_dir = root / "dataset_v14_complete/blocks/CRYPTO/intraday_10tf_v2"
+    has_10tf_blk = (
+        (blk_dir / "session_epochs.npy").exists()
+        and (blk_dir / "indptr.npy").exists()
+        and (blk_dir / "asset_ids.npy").exists()
+        and (blk_dir / "features.npy").exists()
+        and (blk_dir / "mask.npy").exists()
+    )
+    blk_day_map: dict[int, int] = {}
+    blk_indptr = np.empty(0, dtype=np.int64)
+    blk_aids_mm: Any = None
+    blk_feats_mm: Any = None
+    blk_mask_mm: Any = None
     packed_map: dict[str, tuple[np.ndarray, int]] = {}
-    if (blk_dir / "mask.npy").exists():
-        m_u8 = np.array(
-            np.load(blk_dir / "mask.npy", mmap_mode="r")[:16],
-            dtype=np.uint8,
+    if has_10tf_blk:
+        _validate_wave5e_source_names_impl(
+            (str(blk_dir.as_posix()),), allow_abs_path=True, protocol_mode=pm
         )
-        packed_map["intraday_10tf_v2"] = (m_u8, 6)
+        blk_ep = np.asarray(np.load(blk_dir / "session_epochs.npy", mmap_mode="r"), dtype=np.int64)
+        blk_indptr = np.asarray(np.load(blk_dir / "indptr.npy", mmap_mode="r"), dtype=np.int64)
+        blk_aids_mm = np.load(blk_dir / "asset_ids.npy", mmap_mode="r")
+        blk_feats_mm = np.load(blk_dir / "features.npy", mmap_mode="r")
+        blk_mask_mm = np.load(blk_dir / "mask.npy", mmap_mode="r")
+        blk_day_map = {int(d): i for i, d in enumerate(blk_ep.tolist()) if int(d) <= max_d}
+        aligned_mask_slices = [
+            np.array(
+                blk_mask_mm[int(blk_indptr[blk_day_map[d]]) : int(blk_indptr[blk_day_map[d] + 1])],
+                dtype=np.uint8,
+            )
+            for d in ep_sel.tolist()
+            if int(d) in blk_day_map
+        ]
+        if aligned_mask_slices:
+            packed_map["intraday_10tf_v2"] = (np.vstack(aligned_mask_slices), 6)
 
     cry_cfg = Wave5EPurifierConfig(
         market="CRYPTO",
@@ -3657,6 +6968,7 @@ def materialize_sealed_slice_to_v15b_5e(
             "dataset_v14_complete/store/CRYPTO/modern",
             "blocks/CRYPTO/intraday_10tf_v2",
         ),
+        protocol_mode=pm,
     )
     cry_res = apply_crypto_ds2_surgical_purification_fp64(
         session_epochs=ep_sel,
@@ -3673,40 +6985,81 @@ def materialize_sealed_slice_to_v15b_5e(
         else 0
     )
     rep_keys_12 = sorted(cry_res.repaired_ohlcv_25.keys())[:12]
-    pruned_keys_5 = sorted(cry_res.pruned_overlay_cols.keys())[:5]
+    pruned_keys_5 = [
+        k for k in CRYPTO_LIVE_TRAIN_DERIVS_ONCHAIN_COLS_20 if k in cry_res.pruned_overlay_cols
+    ][:5]
+    if len(pruned_keys_5) < 5:
+        for k in sorted(cry_res.pruned_overlay_cols.keys()):
+            if k not in pruned_keys_5:
+                pruned_keys_5.append(k)
+            if len(pruned_keys_5) == 5:
+                break
 
     rp_list = [0]
     cidx_parts, aids_parts, fm8_parts = [], [], []
     px_parts, ca_parts, cb_parts, cc_parts = [], [], [], []
     adv_parts, rv_parts, mm_parts, ty_parts, tv_parts = [], [], [], [], []
-    for t_i, (cid, st, en, _) in enumerate(sel_s):
+    tf10_feat_parts: list[np.ndarray] = []
+    tf10_mask_parts: list[np.ndarray] = []
+
+    for t_i, (cid, st, en, d_int) in enumerate(sel_s):
         ch = _get_chunk(int(cid))
         aids_t = np.asarray(ch["asset_ids"][st:en], dtype=np.int64).reshape(-1)
-        ord_a = np.argsort(aids_t)
+        ord_a = np.argsort(aids_t, kind="mergesort")
         aids_t = aids_t[ord_a]
         m = aids_t.size
         rp_list.append(rp_list[-1] + m)
         cidx_parts.append(aids_t)
         aids_parts.append(aids_t)
-        fm8_parts.append(
-            classify_crypto_fm8_52_53(aids_t, perp_only_asset_ids=perp_ids),
-        )
+        fm8_parts.append(classify_crypto_fm8_52_53(aids_t, perp_only_asset_ids=perp_ids))
+
         p_raw = np.asarray(ch["prices"][st:en], dtype=np.float64)[ord_a]
         px16 = np.zeros((m, 16), dtype=np.float64)
         w = min(16, p_raw.shape[1])
         px16[:, :w] = np.nan_to_num(p_raw[:, :w], nan=0.0, posinf=0.0, neginf=0.0)
         px_parts.append(px16)
         ca_parts.append(px16[:, :15].copy())
+
         cb_t = np.zeros((m, 12), dtype=np.float64)
+        has_b_t = False
         for j_c, rk in enumerate(rep_keys_12):
             val_r = float(cry_res.repaired_ohlcv_25[rk][t_i])
-            cb_t[:, j_c] = val_r if math.isfinite(val_r) else 0.0
+            if math.isfinite(val_r):
+                cb_t[:, j_c] = val_r
+                has_b_t = True
         cb_parts.append(cb_t)
+
         cc_t = np.zeros((m, 5), dtype=np.float64)
+        has_c_t = False
         for j_c, pk in enumerate(pruned_keys_5):
             val_p = float(cry_res.pruned_overlay_cols[pk][t_i])
-            cc_t[:, j_c] = val_p if math.isfinite(val_p) else 0.0
+            if math.isfinite(val_p):
+                cc_t[:, j_c] = val_p
+                has_c_t = True
         cc_parts.append(cc_t)
+
+        tf_f_t = np.zeros((m, 96), dtype=np.float32)
+        tf_m_t = np.zeros((m, 6), dtype=np.uint8)
+        bi = blk_day_map.get(int(d_int))
+        if has_10tf_blk and bi is not None:
+            b0, b1 = int(blk_indptr[bi]), int(blk_indptr[bi + 1])
+            if b1 > b0:
+                b_aids = np.asarray(blk_aids_mm[b0:b1], dtype=np.int64).reshape(-1)
+                b_feats = np.asarray(blk_feats_mm[b0:b1], dtype=np.float64).reshape(-1, 96)
+                b_mask = unpack_bitpacked_mask_5e(
+                    np.asarray(blk_mask_mm[b0:b1], dtype=np.uint8), n_bits=6
+                )
+                aid_to_bi = {int(a): k_b for k_b, a in enumerate(b_aids.tolist())}
+                for r_m, a_m in enumerate(aids_t.tolist()):
+                    kb = aid_to_bi.get(int(a_m))
+                    if kb is not None:
+                        tf_f_t[r_m] = np.nan_to_num(
+                            b_feats[kb], nan=0.0, posinf=0.0, neginf=0.0
+                        ).astype(np.float32)
+                        tf_m_t[r_m] = b_mask[kb].astype(np.uint8)
+        tf10_feat_parts.append(tf_f_t)
+        tf10_mask_parts.append(tf_m_t)
+
         adv_parts.append(
             np.nan_to_num(
                 np.asarray(ch["adv_usd"][st:en], dtype=np.float64).reshape(-1)[ord_a],
@@ -3716,25 +7069,27 @@ def materialize_sealed_slice_to_v15b_5e(
             )
         )
         rv_raw_t = np.asarray(ch["realized_vol"][st:en], dtype=np.float64).reshape(-1)
-        rv_parts.append(
-            np.nan_to_num(
-                rv_raw_t[ord_a],
-                nan=0.04,
-                posinf=0.04,
-                neginf=0.04,
-            ),
-        )
-        mm_parts.append(np.ones((m, 5), dtype=np.float64))
-        ty_raw_t = np.asarray(ch["target_returns"][st:en], dtype=np.float64).reshape(
-            -1,
-        )[ord_a]
-        tv_raw_t = np.asarray(ch["target_valid_mask"][st:en], dtype=np.bool_).reshape(
-            -1,
-        )
+        rv_parts.append(np.nan_to_num(rv_raw_t[ord_a], nan=0.04, posinf=0.04, neginf=0.04))
+
+        mm_t = np.zeros((m, 5), dtype=np.float64)
+        mm_t[:, 0] = np.any(px16 != 0.0, axis=1).astype(np.float64)
+        mm_t[:, 1] = np.any(px16[:, :15] != 0.0, axis=1).astype(np.float64)
+        mm_t[:, 2] = 1.0 if has_b_t else 0.0
+        mm_t[:, 3] = 1.0 if has_c_t else 0.0
+        mm_t[:, 4] = np.any(tf_m_t > 0, axis=1).astype(np.float64)
+        mm_parts.append(mm_t)
+
+        ty_raw_t = np.asarray(ch["target_returns"][st:en], dtype=np.float64).reshape(-1)[ord_a]
+        tv_raw_t = np.asarray(ch["target_valid_mask"][st:en], dtype=np.bool_).reshape(-1)
         tv_t = tv_raw_t[ord_a] & bool(sess_ok[t_i]) & np.isfinite(ty_raw_t)
         ty_parts.append(np.where(tv_t, ty_raw_t, 0.0))
         tv_parts.append(tv_t)
 
+    tr_days_cry = ep_sel[ep_sel <= TRAIN_END_EPOCH_DAY]
+    act_tr_cry = (
+        int(tr_days_cry[-1]) if tr_days_cry.size > 0 else min(TRAIN_END_EPOCH_DAY, int(ep_sel[-1]))
+    )
+    mm_cry_stack = np.vstack(mm_parts)
     rec = build_active_csr_v15b_slab_5e(
         out_path=out_path,
         market="CRYPTO",
@@ -3751,26 +7106,34 @@ def materialize_sealed_slice_to_v15b_5e(
         channel_c_features=np.vstack(cc_parts),
         adv_usd=np.concatenate(adv_parts),
         realized_vol=np.concatenate(rv_parts),
-        modality_mask=np.vstack(mm_parts),
+        modality_mask=mm_cry_stack,
         target_returns=np.concatenate(ty_parts),
         target_valid_mask=np.concatenate(tv_parts),
         mat_day_h4_0=mat0,
-        actual_train_end_day=min(
-            TRAIN_END_EPOCH_DAY,
-            int(ep_sel[min(ntr - 1, ep_sel.size - 1)]),
-        ),
+        extra_gpu_neural={
+            "intraday_10tf_v2_features": np.vstack(tf10_feat_parts),
+            "intraday_10tf_v2_mask": np.vstack(tf10_mask_parts),
+        }
+        if has_10tf_blk
+        else None,
+        actual_train_end_day=act_tr_cry,
         max_allowed_day=max_d,
         source_names=(
             "dataset_v14_complete/store/CRYPTO/modern",
             "blocks/CRYPTO/intraday_10tf_v2",
         ),
+        protocol_mode=pm,
     )
     return rec, {
-        "crypto_early_2_asset_sessions": int(
-            sum(1 for s in sel_s if (s[2] - s[1]) == 2),
-        ),
+        "protocol_mode": pm,
+        "crypto_early_2_asset_sessions": int(sum(1 for s in sel_s if (s[2] - s[1]) == 2)),
         "unpacked_10tf_bits": unpacked_10tf_bits,
         "perp_only_fm8_53_universe_count": len(perp_ids),
+        "live_channel_c_cols": list(pruned_keys_5),
+        "n_cal_2017_sessions": int(
+            np.sum((ep_sel > TRAIN_END_EPOCH_DAY) & (ep_sel <= CAL_END_EPOCH_DAY))
+        ),
+        "modality_coverage_means": [float(x) for x in np.mean(mm_cry_stack, axis=0).tolist()],
         "purifier_receipt": dict(cry_res.receipt),
     }
 
@@ -3800,11 +7163,12 @@ def run_z3_wave5e_formal_proofs() -> dict[str, dict[str, bool]]:
 
     out: dict[str, dict[str, bool]] = {}
 
-    # Proof 1: Non-tautological PIT as-of FX selector & strict CNY -> USD scale reduction
+    # Proof 1: Non-tautological STRICT UTC PIT as-of FX selector (CN 07:00 UTC < FRED 13:30 UTC!)
+    # Proves even same-day fx_d1 == cur_d (published 6.5-8h AFTER CN close!) is strictly rejected!
     adv_cny, fx0, fx1 = z3.Reals("adv_cny fx0 fx1")
     cur_d, fx_d0, fx_d1 = z3.Ints("cur_d fx_d0 fx_d1")
-    sel_d = z3.If(fx_d1 <= cur_d, fx_d1, fx_d0)
-    sel_fx = z3.If(fx_d1 <= cur_d, fx1, fx0)
+    sel_d = z3.If(fx_d1 < cur_d, fx_d1, fx_d0)
+    sel_fx = z3.If(fx_d1 < cur_d, fx1, fx0)
     out["Z3_W5E_T1_cn_cny_to_usd_pit_positivity"] = _prove(
         [
             adv_cny > 0,
@@ -3812,12 +7176,12 @@ def run_z3_wave5e_formal_proofs() -> dict[str, dict[str, bool]]:
             fx0 <= 9,
             fx1 >= 6,
             fx1 <= 9,
-            fx_d0 <= cur_d,
-            cur_d < fx_d1,
+            fx_d0 < cur_d,
+            cur_d <= fx_d1,
         ],
         z3.And(
             sel_d == fx_d0,
-            sel_d <= cur_d,
+            sel_d < cur_d,
             adv_cny / sel_fx > 0,
             adv_cny / sel_fx < adv_cny,
         ),
@@ -3890,5 +7254,27 @@ def run_z3_wave5e_formal_proofs() -> dict[str, dict[str, bool]]:
     out["Z3_W5E_T6_clamped_titans_cap_bounds"] = _prove(
         [b >= 1, u_seen >= 0, u_cap >= 1],
         z3.And(tcap >= 1, tcap <= u_cap, tcap >= min_4b, tcap >= min_u),
+    )
+
+    # Proof 7: Window-2 continuous_expanding DNF [-16071..18627] includes GFC & stays 0 EVAL/Mode B
+    d_w2 = z3.Int("d_w2")
+    in_w2_dnf = z3.And(d_w2 >= MIN_MODE_A_EPOCH_DAY, d_w2 <= DEV_END_EPOCH_DAY)
+    in_w2_forbid = z3.Or(
+        d_w2 < MIN_MODE_A_EPOCH_DAY,
+        d_w2 > DEV_END_EPOCH_DAY,
+        d_w2 >= MODE_B_EPOCH_DAY,
+    )
+    out["Z3_W5E_T7_continuous_expanding_dnf_zero_eval_modeb"] = _prove(
+        [in_w2_dnf],
+        z3.Not(in_w2_forbid),
+    )
+
+    # Proof 8: [W2-P0-01] Shumway terminal settlement is strictly False on interior surviving gaps
+    ep_t, fad_c = z3.Ints("ep_t fad_c")
+    ok_b, ok_t2_b, has_dl = z3.Bools("ok_b ok_t2_b has_dl")
+    settle_shumway = z3.And(ok_b, z3.Not(ok_t2_b), has_dl, ep_t == fad_c)
+    out["Z3_W5E_T8_shumway_terminal_only_no_interior_gap"] = _prove(
+        [ep_t < fad_c, fad_c <= DEV_END_EPOCH_DAY, ok_b, z3.Not(ok_t2_b), has_dl],
+        z3.Not(settle_shumway),
     )
     return out

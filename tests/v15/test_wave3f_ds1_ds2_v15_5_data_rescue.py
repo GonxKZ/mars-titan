@@ -1231,3 +1231,447 @@ def test_t12_0x8610_vendor_glitch_mask_and_causal_active_ratio_guard() -> None:
     # 0-ULP OFF reversibility
     r_off, p_off = v155.compute_causal_session_active_ratio_guard(ep_seq, counts, enabled=False)
     assert bool(np.all(r_off == 1.0)) and not bool(np.any(p_off))
+
+
+# ---------------------------------------------------------------------------
+# T13: V15.5 Audit Closure (#1815 / #1821 / #1822 / #1826) — All Rescue Seals
+# ---------------------------------------------------------------------------
+
+
+def test_t13_stub_quote_open_spike_quarantine_smbk_bofil_and_3bar_stale_scrub() -> None:
+    # 1. Exact SMBK ($15.40 -> $199,999.984375, close=$15.55), BOFIL ($22.507 -> $182,681.40625),
+    #    inverted $0.01 stub open vs $50 close, AND a genuine +85% move ($10 -> $18.50) preserved!
+    t_len, n_assets = 8, 4
+    days = np.arange(16812, 16812 + t_len, dtype=np.int64)
+    o = np.tile(np.array([15.40, 22.507, 50.0, 10.0], dtype=np.float64), (t_len, 1))
+    c = np.tile(np.array([15.40, 22.516, 50.0, 10.0], dtype=np.float64), (t_len, 1))
+    # Stub-quote open spikes on bar t=3 (O/C >= 50x or <= 1/50x), quality_flags = 0x0000!
+    o[3, 0] = 199_999.984375  # SMBK exact stub-quote open (O/C = 12,861.7x)
+    c[3, 0] = 15.55
+    o[3, 1] = 182_681.406250  # BOFIL exact stub-quote open (O/C = 8,123.9x)
+    c[3, 1] = 22.487
+    o[3, 2] = 0.01  # Inverted stub-quote open (O/C = 0.0002 <= 1/50)
+    c[3, 2] = 50.0
+    # Genuine +85% overnight jump on bar t=3 (open & close BOTH move cleanly -> O/C = 1.0x!)
+    o[3:, 3] = 18.50
+    c[3:, 3] = 18.50
+
+    trd = np.ones((t_len, n_assets), dtype=np.bool_)
+    leg_y = np.full((t_len, n_assets), np.nan, dtype=np.float64)
+    leg_tv = np.zeros((t_len, n_assets), dtype=np.bool_)
+    res = v155.rescue_unclipped_labels_v155("US", days, o, c, trd, leg_y, leg_tv, mode="H_O2O")
+
+    # Stub open at t=3 invalidates ONLY t=1 (O[3]/O[2]) and t=2 (O[4]/O[3]); clean days stay valid!
+    for j_stub in (0, 1, 2):
+        assert bool(res.valid_mask[0, j_stub])  # O[2]/O[1] clean!
+        assert not bool(res.valid_mask[1, j_stub])  # O[3]/O[2] quarantined!
+        assert not bool(res.valid_mask[2, j_stub])  # O[4]/O[3] quarantined!
+        assert bool(res.valid_mask[3, j_stub])  # O[5]/O[4] clean (ZERO asset drop!)
+        assert bool(res.valid_mask[4, j_stub])
+    # Genuine +85% move preserved unclipped on t=1 (log(18.50/10.0))!
+    assert bool(res.valid_mask[1, 3])
+    assert res.y_rescued_fp64[1, 3] == pytest.approx(math.log(1.85), abs=1e-12)
+
+    # 2. 3-bar stale_close scrubbing on H_O2O: stale key on bar t=4 scrubs t=2, t=3, AND t=4!
+    key_t4_c3 = np.array([((int(days[4]) + 65536) << 24) | 3], dtype=np.uint64)
+    bundle_sc = v155.V155ModeARepairBundle(stale_close_us_keys=key_t4_c3)
+    res_sc = v155.rescue_unclipped_labels_v155(
+        "US", days, o, c, trd, leg_y, leg_tv, mode="H_O2O", bundle=bundle_sc
+    )
+    assert bool(res_sc.valid_mask[0, 3])
+    assert bool(res_sc.valid_mask[1, 3])
+    assert not bool(res_sc.valid_mask[2, 3])  # t+2 = 4 stale!
+    assert not bool(res_sc.valid_mask[3, 3])  # t+1 = 4 stale!
+    assert not bool(res_sc.valid_mask[4, 3])  # t = 4 stale!
+    assert bool(res_sc.valid_mask[5, 3])  # t=5 (uses 5,6,7) clean!
+
+    # 3. Live Mode-A sealed disk SMBK (16815, col=13304) & BOFIL (16869, col=5449) check
+    us_dir = SEALED_ROOT / "dataset_v14_complete/panels/US"
+    if us_dir.is_dir():
+        ep_all = np.load(us_dir / "session_epochs.npy", mmap_mode="r")
+        for target_day, col_idx in ((16815, 13304), (16869, 5449)):
+            pos_arr = np.flatnonzero(ep_all == target_day)
+            if pos_arr.size == 0:
+                continue
+            p0 = max(0, int(pos_arr[0]) - 3)
+            p1 = min(int(ep_all.size), int(pos_arr[0]) + 4)
+            sl_ep = np.asarray(ep_all[p0:p1], dtype=np.int64)
+            sl_o = np.asarray(
+                np.load(us_dir / "open_adj.npy", mmap_mode="r")[p0:p1, [col_idx]], dtype=np.float64
+            )
+            sl_c = np.asarray(
+                np.load(us_dir / "close_adj.npy", mmap_mode="r")[p0:p1, [col_idx]], dtype=np.float64
+            )
+            sl_t = np.asarray(
+                np.load(us_dir / "traded_mask.npy", mmap_mode="r")[p0:p1, [col_idx]], dtype=np.bool_
+            )
+            sl_ly = np.full(sl_o.shape, np.nan, dtype=np.float64)
+            sl_ltv = np.zeros(sl_o.shape, dtype=np.bool_)
+            sl_qf = np.asarray(
+                np.load(us_dir / "quality_flags_u16.npy", mmap_mode="r")[p0:p1, [col_idx]],
+                dtype=np.uint16,
+            )
+            r_live = v155.rescue_unclipped_labels_v155(
+                "US",
+                sl_ep,
+                sl_o,
+                sl_c,
+                sl_t,
+                sl_ly,
+                sl_ltv,
+                mode="H_O2O",
+                quality_flags_u16=sl_qf,
+            )
+            loc_spike = int(np.flatnonzero(sl_ep == target_day)[0])
+            assert not bool(r_live.valid_mask[loc_spike - 2, 0])
+            assert not bool(r_live.valid_mask[loc_spike - 1, 0])
+            # Asset is NOT dropped on clean surrounding days and zero +-9.46 return survives!
+            assert bool(np.any(r_live.valid_mask[:, 0]))
+            assert float(np.max(np.abs(r_live.y_rescued_fp64[r_live.valid_mask]))) < 2.0
+
+
+def test_t13_cn_open_lock_zero_intraday_lookahead_and_vasicek_0ulp_glitch_immunity() -> None:
+    # 1. CN 09:30 -> 15:00 CST zero-lookahead invariance: mutating afternoon H/L/C gives 0-ULP!
+    prev_c = np.array([10.0, 10.0, 10.0, 10.0], dtype=np.float64)
+    op = np.array([11.0, 9.0, 10.2, 10.0], dtype=np.float64)  # lim-up, lim-down, normal, normal
+    hi_a = np.array([11.0, 9.8, 10.5, 10.1], dtype=np.float64)
+    lo_a = np.array([10.4, 9.0, 9.9, 9.9], dtype=np.float64)
+    cl_a = np.array([10.8, 9.5, 10.3, 10.05], dtype=np.float64)
+    # Wildly mutated afternoon: asset 0 stays flat-4way limit-up, asset 2 hits limit-up at 15:00,
+    # asset 3 crashes to limit-down at 15:00!
+    hi_b = np.array([11.0, 9.0, 11.0, 10.0], dtype=np.float64)
+    lo_b = np.array([11.0, 9.0, 10.2, 9.0], dtype=np.float64)
+    cl_b = np.array([11.0, 9.0, 11.0, 9.0], dtype=np.float64)
+    act = np.ones(4, dtype=np.bool_)
+    lim = np.full(4, 0.10, dtype=np.float64)
+
+    res_a = v155.compute_cn_price_limit_lock_physics_session(
+        16000, op, hi_a, lo_a, cl_a, prev_c, act, lim
+    )
+    res_b = v155.compute_cn_price_limit_lock_physics_session(
+        16000, op, hi_b, lo_b, cl_b, prev_c, act, lim
+    )
+    np.testing.assert_array_equal(res_a.can_buy_at_open, res_b.can_buy_at_open)
+    np.testing.assert_array_equal(res_a.can_sell_at_open, res_b.can_sell_at_open)
+    np.testing.assert_array_equal(res_a.can_buy_at_open, np.array([False, True, True, True]))
+    np.testing.assert_array_equal(res_a.can_sell_at_open, np.array([True, False, True, True]))
+
+    # 2. Vasicek beta literal 0-ULP immunity to 0x8610 vendor glitches AND stale_close bars!
+    rng = np.random.default_rng(2025)
+    t_len, n_assets = 14, 5
+    days = np.arange(17000, 17000 + t_len, dtype=np.int64)
+    c_base = 50.0 * np.exp(np.cumsum(rng.normal(0.0, 0.015, size=(t_len, n_assets)), axis=0))
+    o_base = c_base.copy()
+    trd = np.ones((t_len, n_assets), dtype=np.bool_)
+    leg_y = np.full((t_len, n_assets), np.nan, dtype=np.float64)
+    leg_tv = np.zeros((t_len, n_assets), dtype=np.bool_)
+    qf = np.zeros((t_len, n_assets), dtype=np.uint16)
+    qf[5, 0] = 41472  # CLAR 0x8610 vendor glitch bar!
+    key_t5_c1 = np.array([((int(days[5]) + 65536) << 24) | 1], dtype=np.uint64)
+    bundle_sc = v155.V155ModeARepairBundle(stale_close_us_keys=key_t5_c1)
+
+    c_shk1 = c_base.copy()
+    c_shk1[5, 0] *= 6000.0  # +8.70 log spike on 0x8610 bar!
+    c_shk1[5, 1] *= 250.0  # stale_close corrupted bar!
+    c_shk2 = c_base.copy()
+    c_shk2[5, 0] *= 0.0005  # opposite -7.60 log crash on same quarantined bar!
+    c_shk2[5, 1] *= 0.002
+
+    r_s1 = v155.rescue_unclipped_labels_v155(
+        "US",
+        days,
+        o_base,
+        c_shk1,
+        trd,
+        leg_y,
+        leg_tv,
+        mode="H_O2O",
+        beta_hedged=True,
+        bundle=bundle_sc,
+        quality_flags_u16=qf,
+    )
+    r_s2 = v155.rescue_unclipped_labels_v155(
+        "US",
+        days,
+        o_base,
+        c_shk2,
+        trd,
+        leg_y,
+        leg_tv,
+        mode="H_O2O",
+        beta_hedged=True,
+        bundle=bundle_sc,
+        quality_flags_u16=qf,
+    )
+    _assert_bitwise_equal(r_s1.vasicek_beta_asof, r_s2.vasicek_beta_asof)
+    # Direct tracker single-bar outlier clipping guard: extreme r=+100 / m_ret=+50 never explodes!
+    tr_clip = v155.CausalVasicekBetaTracker(2, min_obs=1, prior_strength=1.0)
+    b_out = tr_clip.step(17000, np.array([100.0, -100.0]), 50.0, np.array([True, True]))
+    assert bool(np.all(np.isfinite(b_out)))
+    assert bool(np.all(np.abs(b_out) <= 5.0))
+
+
+def test_t13_ds1_local_session_idx_multichunk_bcast_and_live_chunks(tmp_path: Path) -> None:
+    # 1. Synthetic multi-chunk manifest where Reserve drop shifts filtered index vs intra-chunk idx!
+    ch0 = tmp_path / "chunk_00000"
+    ch1 = tmp_path / "chunk_00001"
+    ch0.mkdir()
+    ch1.mkdir()
+    man = {
+        "chunks": [
+            {
+                "dir": "chunk_00000",
+                "keys": {
+                    "target_valid_mask": {
+                        "width": 1,
+                        "asset_cols": [],
+                        "broadcast_cols": [0],
+                        "dtype": "<f4",
+                    }
+                },
+            },
+            {
+                "dir": "chunk_00001",
+                "keys": {
+                    "target_valid_mask": {
+                        "width": 1,
+                        "asset_cols": [],
+                        "broadcast_cols": [0],
+                        "dtype": "<f4",
+                    }
+                },
+            },
+        ],
+        "sessions": [
+            [0, 0, 2, 12000],
+            [0, 2, 4, 12001],
+            [0, 4, 6, 12002],
+            [1, 0, 3, 13148],  # local_idx=0, global_idx=3
+            [1, 3, 6, 14000],  # local_idx=1, global_idx=4 -> RESERVE DROPPED!
+            [1, 6, 9, 14610],  # local_idx=2, global_idx=5 -> MUST index __bcast[2]!
+            [1, 9, 12, 14611],  # local_idx=3, global_idx=6 -> MUST index __bcast[3]!
+        ],
+    }
+    (tmp_path / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
+    np.save(ch1 / "target_valid_mask.npy", np.empty((12, 0), dtype=np.float32))
+    np.save(
+        ch1 / "target_valid_mask__bcast.npy",
+        np.array([[10.0], [999.0], [20.0], [30.0]], dtype=np.float32),
+    )
+
+    chunks, sess_5 = v155.load_ds1_manifest_mode_a_with_local_idx(tmp_path)
+    assert chunks[0]["global_session_offset"] == 0 and chunks[0]["raw_n_sessions"] == 3
+    assert chunks[1]["global_session_offset"] == 3 and chunks[1]["raw_n_sessions"] == 4
+    s_14610 = next(s for s in sess_5 if s[3] == 14610)
+    assert s_14610 == (1, 6, 9, 14610, 2)  # exact intra-chunk index 2!
+
+    # Both local_session_idx=2 AND global session_idx=5 (resolved via offset=3) yield 20.0!
+    arr_loc = v155.read_ds1_chunk_array_with_bcast(
+        ch1, "target_valid_mask", chunks[1], row_start=6, row_end=9, session_idx=s_14610[4]
+    )
+    arr_glb = v155.read_ds1_chunk_array_with_bcast(
+        ch1, "target_valid_mask", chunks[1], row_start=6, row_end=9, session_idx=5
+    )
+    np.testing.assert_array_equal(arr_loc, np.full((3, 1), 20.0, dtype=np.float32))
+    np.testing.assert_array_equal(arr_glb, np.full((3, 1), 20.0, dtype=np.float32))
+
+    # 2. Live Mode-A sealed DS1 US chunk_00001 & chunk_00005 __bcast verification (0 IndexError!)
+    ds1_us = SEALED_ROOT / "century_purified/US"
+    if (ds1_us / "manifest.json").is_file():
+        l_chunks, l_sess5 = v155.load_ds1_manifest_mode_a_with_local_idx(ds1_us)
+        for cid in (1, 5):
+            if cid >= len(l_chunks):
+                continue
+            c_sess = [s for s in l_sess5 if s[0] == cid]
+            assert len(c_sess) > 0
+            s_last = c_sess[-1]
+            c_dir = ds1_us / str(l_chunks[cid]["dir"])
+            tv_loc = v155.read_ds1_chunk_array_with_bcast(
+                c_dir,
+                "target_valid_mask",
+                l_chunks[cid],
+                row_start=s_last[1],
+                row_end=s_last[2],
+                session_idx=s_last[4],
+            )
+            g_idx = int(l_chunks[cid]["global_session_offset"]) + s_last[4]
+            tv_glb = v155.read_ds1_chunk_array_with_bcast(
+                c_dir,
+                "target_valid_mask",
+                l_chunks[cid],
+                row_start=s_last[1],
+                row_end=s_last[2],
+                session_idx=g_idx,
+            )
+            assert tv_loc.shape == (s_last[2] - s_last[1], 1)
+            np.testing.assert_array_equal(tv_loc, tv_glb)
+
+
+def test_t13_dexchus_2010_pit_bridge_without_cn_adv_and_strict_pit_filter(tmp_path: Path) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    # Build minimal sealed root with ONLY fred_DEXCHUS.parquet (NO cn_adv_usd_true_fp64_modeA!)
+    fred_dir = tmp_path / "v15_high_density_sources/modeA_pre2024/pack1_fred"
+    fred_dir.mkdir(parents=True)
+    epoch = dt.date(1970, 1, 1)
+    tbl = pa.table(
+        {
+            "avail_date": pa.array(
+                [
+                    epoch + dt.timedelta(days=14000),  # 2008-05-01 Reserve body -> EXCLUDE!
+                    epoch + dt.timedelta(days=14608),  # 2009-12-30 non-PIT -> EXCLUDE!
+                    epoch + dt.timedelta(days=14609),  # 2009-12-31 strict-PIT bridge -> KEEP!
+                    epoch + dt.timedelta(days=14613),  # 2010-01-04 strict-PIT -> KEEP!
+                ],
+                type=pa.date32(),
+            ),
+            "value": pa.array([7.01, 9.99, 6.8244, 6.8259], type=pa.float64()),
+            "is_strict_pit_eligible": pa.array([True, False, True, True], type=pa.bool_()),
+        }
+    )
+    pq.write_table(tbl, fred_dir / "fred_DEXCHUS.parquet")
+
+    bundle = v155.load_v155_mode_a_repair_bundle(tmp_path)
+    # 14000 (Reserve body) & 14608 (non-PIT) excluded; 14609 bridge serves 2010-01-01..2010-01-04!
+    # [R3-P0-2]: Strict UTC causality (CN closes 07:00 UTC < FRED 13:30-15:00 UTC) => on 14613
+    # (2010-01-04 07:00 UTC), 14613 FRED print is 7.5h in the future -> MUST return 14609 (6.8244),
+    # and 14614 (2010-01-05 07:00 UTC) cleanly receives 14613 (6.8259)!
+    assert 14000 not in bundle.dexchus_avail_days.tolist()
+    assert 14608 not in bundle.dexchus_avail_days.tolist()
+    assert bundle.lookup_dexchus_pit(14610) == pytest.approx(6.8244, rel=1e-12)
+    assert bundle.lookup_dexchus_pit(14613) == pytest.approx(6.8244, rel=1e-12)
+    assert bundle.lookup_dexchus_pit(14614) == pytest.approx(6.8259, rel=1e-12)
+    # Querying Reserve days STILL fails closed!
+    for res_day in (13149, 14000, 14609):
+        with pytest.raises(v155.V155SealViolationError, match="SEAL_BREACH_RESERVE"):
+            bundle.lookup_dexchus_pit(res_day)
+
+
+def test_t13_fp16_scalar_complex_firewall_reserve_bridge_and_crypto_dead_14() -> None:
+    # 1. Defect #8: reject np.float16 scalar & complex64/complex128 overlays (ON & OFF!)
+    with pytest.raises(v155.V155DataRescueError, match="float16"):
+        v155._require_strict_finite_float(np.float16(1.5), "val")
+    for c_dt in (np.complex64, np.complex128):
+        for en in (True, False):
+            with pytest.raises(v155.V155DataRescueError, match="complex"):
+                v155.overlay_repaired_series_by_day(
+                    np.array([15000, 15001], dtype=np.int64),
+                    {"a": np.array([1.0 + 0j, 2.0 + 0j], dtype=c_dt)},
+                    np.array([15000, 15001], dtype=np.int64),
+                    {"a": np.array([3.0, 4.0], dtype=np.float64)},
+                    enabled=en,
+                )
+            with pytest.raises(v155.V155DataRescueError, match="complex"):
+                v155.overlay_repaired_series_by_day(
+                    np.array([15000, 15001], dtype=np.int64),
+                    {"a": np.array([1.0, 2.0], dtype=np.float64)},
+                    np.array([15000, 15001], dtype=np.int64),
+                    {"a": np.array([3.0 + 1j, 4.0 + 0j], dtype=c_dt)},
+                    enabled=en,
+                )
+
+    # 2. Defect #9 & [R2-P1-4]: Full >=25-vector hostile firewall matrix + legal CRYPTO 10tf!
+    hostile_paths = (
+        "~/panel.parquet",
+        "data/2006/panel.parquet",
+        "data/us_2024_bars.parquet",
+        "data/test_2021.parquet",
+        "panel_2021.parquet",
+        "panel_2022.parquet",
+        "panel_2023.parquet",
+        "us_2000_2023.parquet",
+        "snap_202106.parquet",
+        "snap_200706.parquet",
+        "data/20240102_bars.parquet",
+        "d20240102.parquet",
+        "x20210615.parquet",
+        "p20080915.npy",
+        "data/day_18628.parquet",
+        "data/day_14000.parquet",
+        "slice_18999.npy",
+        "slice_13500.npy",
+        "data/optionmetrics_iv.parquet",
+        "data/polygon_bars.parquet",
+        "data/taq_quotes.parquet",
+        "data/bloomberg_px.parquet",
+        "data/finra_short.parquet",
+        "data/price_raw.npy",
+        # [R2-P1-4]: Globally quarantined intraday_traj_v2 & non-CRYPTO/prefix-less intraday_10tf_v2
+        "intraday_traj_v2",
+        "blocks/US/intraday_traj_v2",
+        "blocks/CRYPTO/intraday_traj_v2",
+        "blocks/US/intraday__traj__v2/features.npy",
+        "US/intraday_10tf_v2",
+        "CN/intraday_10tf_v2",
+        "intraday_10tf_v2",
+        "blocks/US/CRYPTO/intraday_10tf_v2",
+        "blocks/CRYPTO/intraday_10tf_v2_us.parquet",
+        "blocks/US/intraday__10tf__v2/features.npy",
+    )
+    assert len(hostile_paths) >= 25
+    for bad_p in hostile_paths:
+        with pytest.raises(v155.V155SealViolationError):
+            v155.validate_v155_source_path(bad_p)
+    for legal_p in (
+        "v15_clean_data_layer/modeA_pre2024/us_2010_2020.parquet",
+        "blocks/CRYPTO/intraday_10tf_v2",
+        "dataset_v14_complete/blocks/CRYPTO/intraday_10tf_v2/features.npy",
+    ):
+        assert v155.validate_v155_source_path(legal_p) == Path(legal_p)
+
+    # Reserve-bridging fail-closed by default, explicit opt-in via forbid_reserve_bridging=False
+    with pytest.raises(v155.V155SealViolationError, match="RESERVE_BRIDGING"):
+        v155.validate_mode_a_epoch_days(np.array([13148, 14610], dtype=np.int64))
+    ok_bridge = v155.validate_mode_a_epoch_days(
+        np.array([13148, 14610], dtype=np.int64), forbid_reserve_bridging=False
+    )
+    np.testing.assert_array_equal(ok_bridge, np.array([13148, 14610], dtype=np.int64))
+
+    # 3. Defect #10: CRYPTO_DEAD_DISCOVERY_COLS_14 exact 14/14 match & TRAIN_END_EPOCH_DAY == 17149
+    assert len(v155.CRYPTO_DEAD_DISCOVERY_COLS_14) == 14
+    assert "w2_cry_1m_vwap_close_sp" in v155.CRYPTO_DEAD_DISCOVERY_COLS_14
+    assert "w2_cry_1m_rough_h" in v155.CRYPTO_DEAD_DISCOVERY_COLS_14
+    assert "w2_cry_1m_vwap_close_sp" in v155.MODE_A_DEAD_ALL_NAN_COLUMNS
+    assert "w2_cry_1m_rough_h" in v155.MODE_A_DEAD_ALL_NAN_COLUMNS
+    assert "w2_cry_1m_kyle_lambda" not in v155.MODE_A_DEAD_ALL_NAN_COLUMNS
+    assert "w2_cry_1m_rskew" not in v155.MODE_A_DEAD_ALL_NAN_COLUMNS
+    assert v155.TRAIN_END_EPOCH_DAY == 17149
+    assert dt.date(1970, 1, 1) + dt.timedelta(days=v155.TRAIN_END_EPOCH_DAY) == dt.date(
+        2016, 12, 14
+    )
+
+
+def test_t14_r4_cn_utc_fx_0ulp_all_4116_sessions_and_same_day_rejection() -> None:
+    """[R3-P0-2] Permanent regression: strict UTC CN FX (`0-ULP` across all 4,116 CN sessions)."""
+    # 1. Synthetic: same-day post-CN-close FRED release (14:30 UTC > 07:00 UTC) MUST NOT leak!
+    fx_d = np.array([15000, 15001], dtype=np.int64)
+    fx_r = np.array([6.50, 6.90], dtype=np.float64)
+    fx_ts = fx_d * v155.DAY_NS + int(14.5 * 3_600_000_000_000)
+    b_ts = v155.V155ModeARepairBundle(
+        dexchus_avail_days=fx_d, dexchus_rates=fx_r, dexchus_avail_ts_ns=fx_ts
+    )
+    b_day = v155.V155ModeARepairBundle(dexchus_avail_days=fx_d, dexchus_rates=fx_r)
+    assert b_ts.lookup_dexchus_pit(15001) == 6.50
+    assert b_day.lookup_dexchus_pit(15001) == 6.50
+    assert b_ts.lookup_dexchus_pit(15002) == 6.90
+    assert b_day.lookup_dexchus_pit(15002) == 6.90
+    # Same-day earliest FX with no prior day fails closed!
+    with pytest.raises(v155.V155DataRescueError):
+        b_ts.lookup_dexchus_pit(15000)
+    with pytest.raises(v155.V155DataRescueError):
+        b_day.lookup_dexchus_pit(15000)
+
+    # 2. Live sealed disk: 0-ULP identity vs cn_adv_usd_true_fp64_modeA across ALL 4,116 sessions!
+    if not SEALED_ROOT.exists():
+        return
+    bundle = v155.load_v155_mode_a_repair_bundle(SEALED_ROOT)
+    assert bundle.dexchus_avail_ts_ns.size == bundle.dexchus_avail_days.size
+    assert bundle.dexchus_avail_ts_ns.size > 0
+    cn_days = bundle.cn_adv_market_days
+    ref_fx = bundle.cn_adv_market_usd["dexchus_pit"]
+    assert cn_days.size == 4116
+    got_fx = np.array(
+        [bundle.lookup_dexchus_pit(int(d)) for d in cn_days.tolist()], dtype=np.float64
+    )
+    assert np.array_equal(got_fx.view(np.uint64), ref_fx.view(np.uint64))
