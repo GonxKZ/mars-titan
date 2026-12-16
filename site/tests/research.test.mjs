@@ -22,7 +22,7 @@ import {
 const SITE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DATA_PATH = path.join(SITE_DIR, "data", "research_memories.json");
 
-test("research_memories.json existe, valida la Memoria Unificada, Capítulos 9–12 y sus 13 hitos cronológicos", () => {
+test("research_memories.json existe, valida la Memoria Unificada, Capítulos 9–13 y sus 14 hitos cronológicos", () => {
   assert.ok(fs.existsSync(DATA_PATH), "site/data/research_memories.json debe estar generado");
   const payload = JSON.parse(fs.readFileSync(DATA_PATH, "utf8"));
   assert.equal(payload.schema_version, 1);
@@ -31,9 +31,9 @@ test("research_memories.json existe, valida la Memoria Unificada, Capítulos 9�
     payload.documents.map(d => d.id),
     RESEARCH_DOC_IDS
   );
-  assert.ok(payload.summary.total_lines >= 1150, "debe contener la Memoria Unificada completa incluyendo Capítulo 12");
-  assert.equal(payload.summary.total_sections, 13, "debe extraer Glosario + Capítulos 1..12");
-  assert.equal(payload.milestones.length, 13, "cronología magnética de 13 hitos (Glosario..Olas 3B–4C)");
+  assert.ok(payload.summary.total_lines >= 1350, "debe contener la Memoria Unificada completa incluyendo Capítulo 13");
+  assert.equal(payload.summary.total_sections, 14, "debe extraer Glosario + Capítulos 1..13");
+  assert.equal(payload.milestones.length, 14, "cronología magnética de 14 hitos (Glosario..Olas 3J–5E)");
 
   const byId = new Map(payload.documents.map(d => [d.id, d]));
   for (const milestone of payload.milestones) {
@@ -44,7 +44,8 @@ test("research_memories.json existe, valida la Memoria Unificada, Capítulos 9�
       `hito ${milestone.id} apunta a una sección existente (${milestone.section_id})`
     );
   }
-  assert.equal(payload.milestones.at(-1).id, "olas-3b-4c-blackwell");
+  assert.equal(payload.milestones.at(-2).id, "olas-3b-4c-blackwell");
+  assert.equal(payload.milestones.at(-1).id, "olas-3j-5e-frontera");
 });
 
 test("diagramas Mermaid se compilan a bloques AST 'diagram' y computan layout SVG determinista sin CDN", () => {
@@ -53,7 +54,7 @@ test("diagramas Mermaid se compilan a bloques AST 'diagram' y computan layout SV
     .flatMap(d => d.sections)
     .flatMap(s => s.blocks)
     .filter(b => b.t === "diagram");
-  assert.ok(diagrams.length >= 8, "Capítulos 1, 9, 10, 11 y 12 deben aportar >= 8 diagramas compilados");
+  assert.ok(diagrams.length >= 9, "Capítulos 1, 9, 10, 11, 12 y 13 deben aportar >= 9 diagramas compilados");
   for (const diag of diagrams) {
     const layout = computeDiagramLayout(diag);
     assert.ok(layout.width >= 360 && layout.height >= 140);
@@ -71,20 +72,35 @@ test("nextDiagramMarkerId genera IDs estrictamente únicos incluso para diagrama
 
 test("milestoneIndexForSection localiza exactamente el hito de cada capítulo para scroll-spy", () => {
   const payload = JSON.parse(fs.readFileSync(DATA_PATH, "utf8"));
-  const cap12 = payload.documents[0].sections.at(-1);
+  const cap12 = payload.documents[0].sections.at(-2);
+  const cap13 = payload.documents[0].sections.at(-1);
   assert.equal(milestoneIndexForSection(payload.milestones, cap12.id), 12);
+  assert.equal(milestoneIndexForSection(payload.milestones, cap13.id), 13);
   assert.equal(milestoneIndexForSection(payload.milestones, "seccion-inexistente"), -1);
-  assert.equal(milestoneIndexForSection(null, cap12.id), -1);
+  assert.equal(milestoneIndexForSection(null, cap13.id), -1);
 });
 
 test("Capítulo 12 cumple 0 Hopper, 0 Colab, 0 #448 y 0 calcos prohibidos en español", () => {
   const payload = JSON.parse(fs.readFileSync(DATA_PATH, "utf8"));
-  const cap12 = payload.documents[0].sections.at(-1);
+  const cap12 = payload.documents[0].sections.at(-2);
   const fullText = [cap12.title, cap12.summary, ...cap12.blocks.map(extractBlockText)].join("\n");
   assert.match(fullText, /bf59da91/);
   assert.match(fullText, /JEPA V2/);
   assert.equal(/\b(?:h1000|h100|h200|sm_90)\b/i.test(fullText), false);
   assert.equal(/\bcolab\b/i.test(fullText), false);
+  assert.equal(/issues\/448|\b#448\b/.test(fullText), false);
+  assert.equal(/\bbrazos?\b|\bor[aá]culos?\b|\bguionizad[oa]s?\b|\bcanarios?\b/i.test(fullText), false);
+});
+
+test("Capítulo 13 certifica Commit #5 (23443003) con 0 marcas cloud, 0 Hopper, 0 MiMo y 0 calcos", () => {
+  const payload = JSON.parse(fs.readFileSync(DATA_PATH, "utf8"));
+  const cap13 = payload.documents[0].sections.at(-1);
+  const fullText = [cap13.title, cap13.summary, ...cap13.blocks.map(extractBlockText)].join("\n");
+  assert.match(fullText, /23443003/);
+  assert.match(fullText, /6,506 passed, 0 failed, 0 errors/);
+  assert.match(fullText, /77,35 EUR/);
+  assert.equal(/colab|aws|gcp|azure|runpod|vast\.ai|lambda|sagemaker|vertex|kaggle|modal|paperspace|\bdrive\b|gdrive/i.test(fullText), false);
+  assert.equal(/hopper|h1000|h100|h200|sm_90|claude|opus|astra-?6\.2|mimo/i.test(fullText), false);
   assert.equal(/issues\/448|\b#448\b/.test(fullText), false);
   assert.equal(/\bbrazos?\b|\bor[aá]culos?\b|\bguionizad[oa]s?\b|\bcanarios?\b/i.test(fullText), false);
 });

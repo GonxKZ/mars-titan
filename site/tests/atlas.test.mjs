@@ -22,6 +22,7 @@ import {
   PHASE2A_RUN1_RECEIPTS,
   PHASE0_RTX5050_BASELINE,
   WAVES_3B_TO_4C_RECEIPTS,
+  WAVES_3J_TO_5E_RECEIPTS,
   CANONICAL_45_METRICS_GROUPS,
   ROBUSTNESS_9_PROTOCOLS,
   EXTERNAL_SOTA_BASELINES,
@@ -395,12 +396,35 @@ test("WAVES_3B_TO_4C_RECEIPTS certifica bf59da91, 4 commits, 6/6 CTest, 8 campa�
   assert.ok(WAVES_3B_TO_4C_RECEIPTS.pending.length >= 4);
 });
 
-test("SCIENTIFIC_STATUS sincroniza base bf59da91 manteniendo Mode B sellado y cero tokens prohibidos en site/", () => {
-  assert.equal(SCIENTIFIC_STATUS.consolidationCommit, "bf59da91");
+test("SCIENTIFIC_STATUS y WAVES_3J_TO_5E_RECEIPTS sincronizan Commit #5 (23443003) manteniendo Mode B sellado y cero tokens prohibidos en site/", () => {
+  assert.equal(SCIENTIFIC_STATUS.consolidationCommit, "23443003");
+  assert.equal(SCIENTIFIC_STATUS.priorConsolidationCommit, "bf59da91");
   assert.equal(SCIENTIFIC_STATUS.modeBSealed, true);
-  assert.equal(SCIENTIFIC_STATUS.dualCertifiedModules, 42);
+  assert.equal(SCIENTIFIC_STATUS.dualCertifiedModules, 56);
+  assert.equal(SCIENTIFIC_STATUS.importableModules, 381);
   assert.equal(SCIENTIFIC_STATUS.nativeCtestSuites, "6/6");
-  assert.equal(SCIENTIFIC_STATUS.modeACampaigns5of5Completed, 8);
+  assert.equal(SCIENTIFIC_STATUS.modeACampaigns5of5Completed, 14);
+
+  assert.equal(WAVES_3J_TO_5E_RECEIPTS.commitSha, "23443003");
+  assert.equal(WAVES_3J_TO_5E_RECEIPTS.makeCheckPassed, 6506);
+  assert.equal(WAVES_3J_TO_5E_RECEIPTS.makeCheckFailed, 0);
+  assert.equal(WAVES_3J_TO_5E_RECEIPTS.makeCheckErrors, 0);
+  assert.equal(WAVES_3J_TO_5E_RECEIPTS.openCves, 0);
+  assert.equal(WAVES_3J_TO_5E_RECEIPTS.tritonZeroFtzModules, 18);
+  assert.equal(WAVES_3J_TO_5E_RECEIPTS.wave3jD128Top512Completed, "20/20");
+  assert.equal(WAVES_3J_TO_5E_RECEIPTS.wave3jHighlights.length, 5);
+  for (const h of WAVES_3J_TO_5E_RECEIPTS.wave3jHighlights) {
+    assert.match(h.sha256, /^[0-9a-f]{64}$/);
+  }
+  assert.equal(WAVES_3J_TO_5E_RECEIPTS.wave3g3hVolStd.length, 2);
+  for (const g of WAVES_3J_TO_5E_RECEIPTS.wave3g3hVolStd) {
+    assert.match(g.sha256, /^[0-9a-f]{64}$/);
+  }
+  assert.match(WAVES_3J_TO_5E_RECEIPTS.wave4fR3.sha256, /^[0-9a-f]{64}$/);
+  assert.match(WAVES_3J_TO_5E_RECEIPTS.siliconTritonSm120.receiptSha256, /^[0-9a-f]{64}$/);
+  assert.equal(WAVES_3J_TO_5E_RECEIPTS.scaleGuard2xPro6000.budgetCapEur, 91.0);
+  assert.equal(WAVES_3J_TO_5E_RECEIPTS.scaleGuard2xPro6000.safeSpendCapEur, 77.35);
+  assert.equal(WAVES_3J_TO_5E_RECEIPTS.modeBSealed, true);
 
   const activeFiles = [
     "index.html",
@@ -418,6 +442,7 @@ test("SCIENTIFIC_STATUS sincroniza base bf59da91 manteniendo Mode B sellado y ce
     /\b(?:h1000|h100|sm_90)\b/i,
     /\bnvidia\s+h200\b|\bh200\s+/i,
     /\bhopper\b/i,
+    /\bmimo\b/i,
     /\bbrazos?\b|\bor[aá]culos?\b|\bguionizad[oa]s?\b|\bcanarios?\b/i,
     /issues\/448|#448\b/i,
   ];
@@ -436,9 +461,10 @@ test("styles.css implementa supresión de transición al cambiar tema, GPU scale
   assert.ok(css.includes("@media (max-width: 1360px)"), "el scrubber debe evitar colisión de 13 etiquetas en <= 1360px");
 });
 
-test("view-method.mjs renderiza el recibo waves3b4c por defecto sin innerHTML y mantiene los 6 sub-tabs de evidencia", () => {
+test("view-method.mjs renderiza los recibos waves3b4c y waves3j5e por defecto sin innerHTML y mantiene los 6 sub-tabs de evidencia", () => {
   const vm = fs.readFileSync(path.join(SITE_DIR, "view-method.mjs"), "utf8");
   assert.ok(vm.includes("WAVES_3B_TO_4C_RECEIPTS"));
+  assert.ok(vm.includes("WAVES_3J_TO_5E_RECEIPTS"));
   assert.ok(vm.includes('evidenceTab: "waves3b4c"'));
   assert.ok(vm.includes('atlasSelection.evidenceTab === "waves3b4c"'));
   const html = fs.readFileSync(path.join(SITE_DIR, "index.html"), "utf8");

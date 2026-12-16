@@ -5,7 +5,7 @@
 const GIB = 1024 ** 3;
 
 export const SCIENTIFIC_STATUS = Object.freeze({
-  version: "V15 Consolidada bf59da91 · 8 campañas 5/5 en RTX PRO 6000 · Olas 3G/3H EN EJECUCIÓN",
+  version: "V15 Consolidada 23443003 (#5) · 56 módulos 2/2 · 6.506 pruebas 0 fallos · 20/20 Wave 3J",
   phase0Commit: "2b3e3102",
   phase1Commit: "ceddf98f",
   wave2Commit: "1d7483dc",
@@ -28,9 +28,12 @@ export const SCIENTIFIC_STATUS = Object.freeze({
   // Campañas completas de universo DS1+DS2 sin tope (N = 4.000–15.000): aún ninguna.
   predictiveTrainingsExecuted: 0,
   fullUniverseDs1Ds2CampaignsCompleted: 0,
-  modeACampaigns5of5Completed: 8,
-  consolidationCommit: "bf59da91",
-  dualCertifiedModules: 42,
+  modeACampaigns5of5Completed: 14,
+  consolidationCommit: "23443003",
+  priorConsolidationCommit: "bf59da91",
+  dualCertifiedModules: 56,
+  importableModules: 381,
+  makeCheckSummary: "6.506 passed, 0 failed, 0 errors",
   nativeCtestSuites: "6/6",
   certificationGate: "2/2 NEON_GO + CARBON_GO",
   controlledModeACertifications: 5,
@@ -54,11 +57,12 @@ export const SCIENTIFIC_STATUS = Object.freeze({
   phase0AuditedCubins: 134,
   v15TestSuitesCount: 65,
   v15TestsCount: 2890,
+  makeCheckTestsPassedCount: 6506,
   v15HypothesisPropertiesCount: 1005,
   honestyHeadline:
-    "Consolidación V15 bf59da91 (42 módulos con doble certificación, CTest 6/6) · 8 campañas 5/5 en RTX PRO 6000 (Olas 3C, 3D y 3F) · Ola 4C real-OOS C++20 con 0 femto y 0/5 promovidas · Olas 3G/3H con 4 curas EN EJECUCIÓN · Mode B 100 % sellado",
+    "Consolidación V15 #5 (23443003 · 56 módulos 2/2 · 6.506 pruebas 0 fallos · CTest 6/6 · 381 módulos · 0 CVEs) · 20/20 Wave 3J D=128 Top-512 + 10/10 Wave 3G+3H+VolStd (L//2=3 supera a 2 en 4/5 familias) en RTX PRO 6000 · Mode B 100 % sellado",
   entropyExplanation:
-    "La Ola 3F mejoró la probabilidad de primer paso en 5/5 familias (ECE_lo entre -19 % y -73 %) pero empeoró el CRPS entre +0,95 % y +1,98 %. La forense en silicio identificó tres causas (calibrador reiniciado antes de DEV, colapso 48x de la señal del gradiente de F1 y colas estrechadas) y las cuatro curas se ejecutan ahora con Olas 3G + 3H + 3E VolStd; aún no hay campañas de universo completo DS1+DS2.",
+    "El Commit #5 (23443003) consolida las Olas 3J–5E y cierra el saneamiento CPU 101 -> 0 fallos. Las pruebas Wave 3G+3H+VolStd confirmaron las curas de MSE (-24,7 %..-54,3 %) y CRPS (-5,7 %..-38,4 %), mientras Wave 3J D=128 Top-512 elevó CN F1 a R² +0,00411 / RankIC +0,07542 y CN F4 a +4,0x; aún no hay campañas de universo completo DS1+DS2 y Mode B sigue 100 % sellado.",
 });
 
 export const LEGAL_FM8_PARTITIONS = Object.freeze([
@@ -1146,6 +1150,59 @@ export const WAVES_3B_TO_4C_RECEIPTS = Object.freeze({
     { item: "Preentrenamiento JEPA V2 y plano F1 de tres memorias", status: "PENDIENTE" },
     { item: "Campañas de universo completo DS1 + DS2 en 1×/2× RTX PRO 6000", status: "PENDIENTE" },
   ]),
+  modeBSealed: true,
+});
+
+// Recibos verificados del Commit #5 (23443003) y Olas 3J–5E en silicio NVIDIA Blackwell sm_120.
+export const WAVES_3J_TO_5E_RECEIPTS = Object.freeze({
+  commitSha: "23443003",
+  commitFullSha: "234430038c1d6efd740f6b192ed81b8707a26c0f",
+  branch: "wave5/v15-master-integration",
+  dualCertifiedModulesTotal: 56,
+  importableModules: 381,
+  makeCheckPassed: 6506,
+  makeCheckFailed: 0,
+  makeCheckErrors: 0,
+  makeCheckSkipped: 189,
+  makeCheckSeconds: 5876.66,
+  ctestSuites: 6,
+  z3Audits: "3/3",
+  mathReferenceAudits: "17/17",
+  openCves: 0,
+  tritonZeroFtzModules: 18,
+  wave4fR3: Object.freeze({
+    sha256: "19e78aa5e31ca46eaa9e2621daad654f8f6076ee896eac89be67f987dd84443c",
+    mutantsKilled: "24/24",
+    firewallBlocked: "104/104",
+    whiteNoiseSeedsZeroTurnover: "20/20",
+    haltedGrossCapDiscontinuity: "0,0",
+  }),
+  siliconTritonSm120: Object.freeze({
+    receiptSha256: "4160519a92ca650cb061a9537c87274602cb08ed09bb07448a4074f6eedce3dd",
+    sigregMaxErrFp64: "1,63e-11",
+    spillsBytes: 0,
+  }),
+  wave3jD128Top512Completed: "20/20",
+  wave3jHighlights: Object.freeze([
+    { label: "CN s42 · F1", sha256: "b2b0664e7cd61b5f22d82afffbbfb78972731e9a24462bc483d29f86e284e96c", metric: "R² +0,00287 -> +0,00411 · RankIC +0,04132 -> +0,07542 · Dir F1 0,537 -> 0,557" },
+    { label: "CN s42 · F4", sha256: "9c7550cf0b5da9b847135b2ce12a9726ec378f32e68421a111682136b5a39864", metric: "R² +0,00043 -> +0,00174 (+4,0x) · RankIC -0,02613 -> +0,07761 · SR2x -5,046 -> +0,028" },
+    { label: "US s43 · F3", sha256: "bc38501fa735071608ee260fac557560728490cb6c28742626ae3e4eff055ad6", metric: "MSE -0,04 % (t=+2,38) · R² +0,00038 -> +0,00073 · RankIC +0,0161 -> +0,0241" },
+    { label: "US s42 · F5", sha256: "b99ea36100589d1912fa038ecdd200cbe8735f57f2d59658e056765ce4b305d0", metric: "CRPS -0,13 % (t=+2,72) · Dir F1 0,500 -> 0,616" },
+    { label: "CN s43 · F5", sha256: "c16dc763e2dc68314a964573e41c64af4e6b2a7eaf198bb49cc81cb07cc125f8", metric: "R² +0,00157 -> +0,00169 · RankIC +0,0463 -> +0,0552 · Dir F1 0,352 -> 0,468" },
+  ]),
+  wave3g3hVolStd: Object.freeze([
+    { variant: "L//2 = 2 (US Top-256 ep8)", sha256: "882ba78730ea45f33eed92d2b7c3ea45d19c0f00b0f6f86bb0163673ae2a541c", mse: "-24,70 %..-54,31 %", crps: "-5,74 %..-38,20 %", note: "eb_n=188,0 · 5/5 0-ULP · PICP90 0,985..0,991 conservadora" },
+    { variant: "L//2 = 3 (US Top-256 ep8)", sha256: "a10fb1f3b3e06e960dcf04e17a225037229f1534f66b600813db89f4aef2d829", mse: "-24,73 %..-54,34 %", crps: "-6,10 %..-38,39 %", note: "Supera a L//2=2 en 4/5 familias (F1/F2/F3/F5) en MSE y CRPS; F5 R² +0,01932" },
+  ]),
+  scaleGuard2xPro6000: Object.freeze({
+    budgetCapEur: 91.0,
+    safeSpendCapEur: 77.35,
+    spotMaxHours: 18.76,
+    standardMaxHours: 8.21,
+    fit7bRangeGibPerGpu: "59,01–87,69 GiB/GPU (<= 90 GiB)",
+    overflow9bRangeGibPerGpu: "90,46–110,38 GiB/GPU (rechazado)",
+    v15bOpenSecUs15300: 0.0081,
+  }),
   modeBSealed: true,
 });
 

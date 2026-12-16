@@ -40,12 +40,12 @@ DOC_SPECS: tuple[dict[str, str], ...] = (
             "MARS-TITAN (Noviembre – Diciembre 2026)"
         ),
         "subtitle": (
-            "Relato completo en español llano de toda la investigación: producción en "
-            "Google Cloud (NVIDIA RTX PRO 6000 Blackwell sm_120), laboratorio local "
-            "(NVIDIA RTX 5050 sm_120), contingencia A4 (B200 sm_100), recibos históricos "
-            "DGX Spark (GB10 sm_121), Olas 1–5, Fases 0–2A, consolidación V15 bf59da91 "
-            "(42 módulos, 6/6 CTest), ocho campañas 5/5 en RTX PRO 6000, RL C++20 0-femto "
-            "fuera de muestra y agenda JEPA V2."
+            "Relato completo en español llano de toda la investigación: producción "
+            "NVIDIA RTX PRO 6000 Blackwell sm_120 (1× 96 GiB y 2× 192 GiB con guarda "
+            "<= 91 EUR), laboratorio local NVIDIA RTX 5050 sm_120, contingencia A4 "
+            "(B200 sm_100), recibos históricos DGX Spark (GB10 sm_121), Olas 1–5, "
+            "Fases 0–2A, consolidación V15 23443003 (56 módulos, 6.506 pruebas sin "
+            "fallos, 6/6 CTest), Olas 3J–5E y cosecha completa en silicio Blackwell."
         ),
         "rel_path": "docs/research/memoria_investigacion_unificada_mars_titan.md",
         "repo_url": (
@@ -61,6 +61,14 @@ DATE_RE = re.compile(
 )
 
 WAVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "Olas 3J–3N · Frontera",
+        re.compile(r"\b(?:olas 3j|ola 3[j-n]|360°-jepa|oplora|23443003)\b", re.I),
+    ),
+    (
+        "Olas 4D–5E · Arena y Escala",
+        re.compile(r"\b(?:olas 4d|ola 4[d-f]|olas 5a|ola 5[a-e]|fsdp2|active-csr)\b", re.I),
+    ),
     (
         "Olas 3B–3H · Blackwell",
         re.compile(r"\b(?:olas 3b|olas? 3[c-h]|bf59da91)\b", re.I),
@@ -879,6 +887,17 @@ def build_milestones(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             ),
             "memoria_unificada",
             r"Capítulo 12",
+        ),
+        (
+            "olas-3j-5e-frontera",
+            "Olas 3J–5E · 23443003",
+            "2026-12-16",
+            (
+                "Consolidación #5 (23443003, 56 módulos, 6.506/0 fallos), Olas 3J–3N, "
+                "RL 4D–4F R3, purificador .v15b 5E, escala 7B <= 91 EUR y 20/20 Wave 3J"
+            ),
+            "memoria_unificada",
+            r"Capítulo 13",
         ),
     )
     milestones: list[dict[str, Any]] = []

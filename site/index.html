@@ -68,7 +68,7 @@
 
   <section class="honesty-strip" aria-label="Estado científico MARS-TITAN V15">
     <div class="honesty-inner">
-      <p class="honesty-copy"><strong>Estado verificado V15 — Consolidación <span class="mono">bf59da91</span> (<span class="mono">42</span> módulos <span class="mono">2/2</span>, CTest <span class="mono">6/6</span>):</strong> <span class="mono">8</span> campañas <span class="mono">5/5</span> en <span class="mono">RTX PRO 6000</span> (Olas 3C/3D/3F) + <span class="mono">Ola 4C</span> real-OOS <span class="mono">0-femto</span> (<span class="mono">0/5</span> promovidas) · <strong>Olas 3G/3H con 4 curas EN EJECUCIÓN</strong> · <span class="mono">Mode B (2024+)</span> 100 % sellado.</p>
+      <p class="honesty-copy"><strong>Estado verificado V15 — Commit <span class="mono">#5 (23443003)</span> (<span class="mono">56</span> módulos <span class="mono">2/2</span>, <span class="mono">6.506</span> pruebas <span class="mono">0</span> fallos, CTest <span class="mono">6/6</span>):</strong> <span class="mono">20/20</span> Wave 3J <span class="mono">D=128 Top-512</span> + <span class="mono">10/10</span> Wave 3G+3H+VolStd (<span class="mono">L//2=3</span> supera a <span class="mono">2</span> en <span class="mono">4/5</span> familias) en <span class="mono">RTX PRO 6000</span> · <span class="mono">Mode B (2024+)</span> 100 % sellado.</p>
       <div class="honesty-actions">
         <button class="button honesty-cta" id="open-memories" type="button">Memoria I+D</button>
         <button class="button honesty-cta" id="open-atlas" type="button">Atlas V15</button>
@@ -290,8 +290,8 @@
       </header>
 
       <div class="atlas-honesty-callout" role="note" aria-label="Declaración de honestidad científica y alcance actual">
-        <h2 class="h3">Estado empírico actual: Consolidación bf59da91 · 8 campañas 5/5 en RTX PRO 6000 · Ola 4C 0-femto (0/5 promovidas) · Mode B sellado</h2>
-        <p>El repositorio integra 42 módulos con doble certificación (Gemini 4 Neon XHigh + Carbon High), 6/6 suites nativas C++20 y 8 campañas 5/5 en Google Cloud RTX PRO 6000 (Olas 3C, 3D y 3F). La Ola 3F redujo FP ECE_lo entre 19 % y 73 % en 5/5 familias pero empeoró el CRPS (+0,95..+1,98 %) y Ola 4C rechazó 5/5 familias en puerta 11+1; las 4 curas de Olas 3G + 3H + 3E VolStd están EN EJECUCIÓN y Mode B (2024+) sigue 100 % sellado.</p>
+        <h2 class="h3">Estado empírico actual: Commit #5 (23443003) · 56 módulos 2/2 · 6.506 pruebas 0 fallos · 20/20 Wave 3J + 10/10 Wave 3G/3H · Mode B sellado</h2>
+        <p>El repositorio integra 56 módulos con doble certificación (Gemini 4 Neon XHigh + Carbon High), 381 módulos importables, 18/18 módulos Triton cero-.ftz, 6/6 suites nativas C++20, 3/3 Z3, 17/17 comprobaciones matemáticas y 0 CVEs en 240 paquetes. En RTX PRO 6000 cerramos 20/20 Wave 3J D=128 Top-512 (CN F1 R² +0,00411 / RankIC +0,07542; CN F4 +4,0x / SR2x +0,028) y ambas campañas 5/5 Wave 3G+3H+VolStd (L//2=3 supera a 2 en 4/5 familias para MSE y CRPS, con advertencia honesta de PICP90 conservadora y RankIC negativo sin preentrenamiento). Mode B (2024+) sigue 100 % sellado.</p>
       </div>
 
       <section class="atlas-block" aria-labelledby="atlas-stack-heading">
@@ -480,11 +480,11 @@
       <section class="atlas-block" id="atlas-evidence" aria-labelledby="atlas-evidence-heading">
         <div class="atlas-block-head">
           <div>
-            <h2 id="atlas-evidence-heading">Consolidación bf59da91 (Olas 3B–4C en RTX PRO 6000), Fase 2A Run 1, Ola 2, 45 Métricas y SOTA</h2>
-            <p class="caption">Recibos verificados con SHA-256 en Google Cloud RTX PRO 6000 y RTX 5050 local (Olas 3B–4C), histórico completo de Fases 0–2A, reconciliación de 45 métricas + 9 protocolos y SOTA internacional; Olas 3G/3H EN EJECUCIÓN y Mode B 100 % sellado.</p>
+            <h2 id="atlas-evidence-heading">Commit #5 (23443003 · Olas 3B–5E en RTX PRO 6000), Fase 2A Run 1, Ola 2, 45 Métricas y SOTA</h2>
+            <p class="caption">Recibos verificados con SHA-256 en RTX PRO 6000 y RTX 5050 local (Olas 3B–5E, 20/20 Wave 3J, L//2=2 vs 3, Wave 4F R3 y 6.506 pruebas sin fallos), histórico de Fases 0–2A, reconciliación de 45 métricas + 9 protocolos y SOTA internacional; Mode B 100 % sellado.</p>
           </div>
           <div class="segmented atlas-segmented" role="radiogroup" id="atlas-evidence-tabs" aria-label="Bloque de evidencia verificada">
-            <button type="button" role="radio" data-evidence="waves3b4c" aria-checked="true">Olas 3B–4C · bf59da91</button>
+            <button type="button" role="radio" data-evidence="waves3b4c" aria-checked="true">Olas 3B–5E · 23443003</button>
             <button type="button" role="radio" data-evidence="phase2a" aria-checked="false">Fase 2A · Run 1 F1/F3</button>
             <button type="button" role="radio" data-evidence="phase1" aria-checked="false">Fase 1 + Ola 2 · 1d7483dc</button>
             <button type="button" role="radio" data-evidence="phase0" aria-checked="false">Fase 0 · 2b3e3102</button>
@@ -627,7 +627,7 @@
       <section class="atlas-docs" aria-labelledby="atlas-docs-heading">
         <h2 class="h3" id="atlas-docs-heading">Memoria unificada y documentos verificados en el repositorio</h2>
         <ul class="plain-list caption">
-          <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/memoria_investigacion_unificada_mars_titan.md">Memoria Unificada de Investigación (Noviembre – Diciembre 2026, Capítulos 1–12: Google Cloud RTX PRO 6000, consolidación bf59da91, Olas 3B–4C, RTX 5050, DGX Spark y agenda JEPA V2)</a></li>
+          <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/memoria_investigacion_unificada_mars_titan.md">Memoria Unificada de Investigación (Noviembre – Diciembre 2026, Capítulos 1–13: Commit #5 23443003, Olas 3J–5E, RL 4D–4F R3, purificador .v15b, escala 7B &lt;= 91 EUR, RTX PRO 6000 y RTX 5050)</a></li>
           <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/v15_wave4_baremetal_geometry_bughunt_and_tracing_dossier_es.md">Dossier detallado Ola 4 en español (geometría, caza de errores, trazado y pruebas 35 ép / 1B / 4B)</a></li>
           <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/v15_wave3_architectural_innovations_and_invariants_dossier_es.md">Dossier detallado Ola 3 en español (35 innovaciones matemáticas, invariantes demostrados y 13 diagramas)</a></li>
           <li><a href="https://github.com/GonxKZ/mars-titan/blob/main/docs/research/v15_wave2_innovations_and_architecture_dossier_es.md">Dossier detallado Ola 2 en español (datos bitemporales DS1/DS2, aislamiento de 9 mercados y limpieza causal)</a></li>

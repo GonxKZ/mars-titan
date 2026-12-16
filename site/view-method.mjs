@@ -23,6 +23,7 @@ import {
   ROBUSTNESS_9_PROTOCOLS,
   EXTERNAL_SOTA_BASELINES,
   WAVES_3B_TO_4C_RECEIPTS,
+  WAVES_3J_TO_5E_RECEIPTS,
   getFamily,
   getDataset,
   getHardware,
@@ -851,6 +852,49 @@ function renderEvidenceExplorer({ animate = false } = {}) {
 
   if (atlasSelection.evidenceTab === "waves3b4c") {
     const w = WAVES_3B_TO_4C_RECEIPTS;
+    const w5 = WAVES_3J_TO_5E_RECEIPTS;
+    const w3jTable = el("div", { className: "table-scroll atlas-table-wrap", tabindex: "0", role: "region", "aria-label": "Cosecha 20/20 Wave 3J D=128 Top-512 en RTX PRO 6000" }, [
+      el("table", {}, [
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { text: "Corrida Wave 3J (D=128 Top-512)" }),
+            el("th", { text: "Resultados pareados OFF -> ON verificados" }),
+            el("th", { text: "SHA-256" }),
+          ]),
+        ]),
+        el("tbody", {}, w5.wave3jHighlights.map(row =>
+          el("tr", {}, [
+            el("td", { className: "mono small", text: row.label }),
+            el("td", { className: "small", text: row.metric }),
+            el("td", { className: "mono small", text: `${row.sha256.slice(0, 12)}…` }),
+          ])
+        )),
+      ]),
+    ]);
+
+    const w3gTable = el("div", { className: "table-scroll atlas-table-wrap", tabindex: "0", role: "region", "aria-label": "Comparativa L//2=2 vs L//2=3 Wave 3G+3H+VolStd" }, [
+      el("table", {}, [
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { text: "Variante Wave 3G+3H+VolStd" }),
+            el("th", { className: "num", text: "Δ MSE (5/5)" }),
+            el("th", { className: "num", text: "Δ CRPS (5/5)" }),
+            el("th", { text: "Lectura honesta" }),
+            el("th", { text: "SHA-256" }),
+          ]),
+        ]),
+        el("tbody", {}, w5.wave3g3hVolStd.map(row =>
+          el("tr", {}, [
+            el("td", { className: "mono small", text: row.variant }),
+            el("td", { className: "num mono", text: row.mse }),
+            el("td", { className: "num mono", text: row.crps }),
+            el("td", { className: "small", text: row.note }),
+            el("td", { className: "mono small", text: `${row.sha256.slice(0, 12)}…` }),
+          ])
+        )),
+      ]),
+    ]);
+
     const commitsTable = el("div", { className: "table-scroll atlas-table-wrap", tabindex: "0", role: "region", "aria-label": "Consolidación V15 commits 1A a 2" }, [
       el("table", {}, [
         el("thead", {}, [
@@ -958,18 +1002,23 @@ function renderEvidenceExplorer({ animate = false } = {}) {
 
     panel.replaceChildren(
       el("div", { className: "evidence-head" }, [
-        el("h3", { className: "atlas-subtitle", text: `Consolidación V15 (${w.consolidationCommit}) · ${w.dualCertifiedModules} módulos · CTest ${w.ctestSuites.length}/6` }),
-        statusPill(w.certificationGate, "verified"),
+        el("h3", { className: "atlas-subtitle", text: `Commit #5 (${w5.commitSha}) · ${w5.dualCertifiedModulesTotal} módulos 2/2 · ${w5.makeCheckPassed.toLocaleString("es-ES")} pruebas (${w5.makeCheckFailed} fallos)` }),
+        statusPill(`CTest ${w5.ctestSuites}/6 · 0 CVEs`, "verified"),
       ]),
-      el("p", { className: "caption", text: `Rama ${w.branch}: ${w.importableModules} módulos importables, ${w.repoFilesVerified} archivos verificados y suites nativas ${w.ctestSuites.join(", ")}.` }),
+      el("p", { className: "caption", text: `Rama ${w5.branch}: ${w5.importableModules} módulos importables, ${w5.tritonZeroFtzModules}/18 Triton cero-.ftz (SIGReg sm_120 ${w5.siliconTritonSm120.sigregMaxErrFp64}, 0 B derrames), Wave 4F R3 (${w5.wave4fR3.mutantsKilled} mutantes, ${w5.wave4fR3.firewallBlocked} cortafuegos, ${w5.wave4fR3.whiteNoiseSeedsZeroTurnover} ruido blanco 0,0), .v15b ${w5.scaleGuard2xPro6000.v15bOpenSecUs15300}s y arquitectura 2× RTX PRO 6000 <= ${w5.scaleGuard2xPro6000.budgetCapEur} EUR (7B en ${w5.scaleGuard2xPro6000.fit7bRangeGibPerGpu}; Spot ${w5.scaleGuard2xPro6000.spotMaxHours}h / Standard ${w5.scaleGuard2xPro6000.standardMaxHours}h).` }),
+      el("h3", { className: "h3 atlas-subhead", text: `Cosecha completa ${w5.wave3jD128Top512Completed} Wave 3J (D=128 Top-512, US y China real) en RTX PRO 6000` }),
+      w3jTable,
+      el("h3", { className: "h3 atlas-subhead", text: "Ambas campañas 5/5 Wave 3G + 3H + Wave 3E VolStd (L//2 = 2 vs. L//2 = 3 · advertencias honestas)" }),
+      w3gTable,
+      el("h3", { className: "h3 atlas-subhead", text: `Base consolidada previa (${w.consolidationCommit} · ${w.dualCertifiedModules} módulos · CTest ${w.ctestSuites.length}/6)` }),
       commitsTable,
-      el("h3", { className: "h3 atlas-subhead", text: "Ocho campañas 5/5 completas en Google Cloud G4 (NVIDIA RTX PRO 6000 sm_120)" }),
+      el("h3", { className: "h3 atlas-subhead", text: "Ocho campañas 5/5 iniciales en RTX PRO 6000 sm_120 (Olas 3C, 3D y 3F)" }),
       g4Table,
-      el("h3", { className: "h3 atlas-subhead", text: "Ola 3F Top-1024 (12 épocas, pareado): avance 5/5 en primer paso y regresión honesta en CRPS" }),
+      el("h3", { className: "h3 atlas-subhead", text: "Ola 3F Top-1024 (12 épocas, pareado): avance 5/5 en primer paso y diagnóstico del CRPS" }),
       w3fTable,
       el("h3", { className: "h3 atlas-subhead", text: `Ola 4C RL C++20 real-OOS (${w.wave4cRealOos.domain} · ${w.wave4cRealOos.assets}×${w.wave4cRealOos.sessions} · ${w.wave4cRealOos.maxResidualFemto} femto · SHA ${w.wave4cRealOos.reportSha256.slice(0, 12)}…)` }),
       w4cTable,
-      el("h3", { className: "h3 atlas-subhead", text: "Trabajo en ejecución, en auditoría y pendiente (cero cifras proyectadas)" }),
+      el("h3", { className: "h3 atlas-subhead", text: "Trabajo pendiente y sellos permanentes (cero cifras proyectadas)" }),
       pendingList
     );
   } else if (atlasSelection.evidenceTab === "phase2a") {

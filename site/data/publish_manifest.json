@@ -11,8 +11,8 @@
     },
     {
       "path": "atlas.mjs",
-      "bytes": 87454,
-      "sha256": "974e2cbf7d8f4de55d64f9640d5ddf13abd5e17fcecdf68258e1b721367f0b9f"
+      "bytes": 90530,
+      "sha256": "6d31f0539b97b7ca28d35c8a2e260af4889f045a8c9c498c96ebb515f809e73d"
     },
     {
       "path": "charts.mjs",
@@ -26,8 +26,8 @@
     },
     {
       "path": "data/research_memories.json",
-      "bytes": 370752,
-      "sha256": "7ab1654f2b5e68feb180c96c710f973e53ea129db6cc6b1490e5c3b2572f0255"
+      "bytes": 431118,
+      "sha256": "d1e05195174aae5956ede11903c3ed47e16681c13680e2fbdf0bea528040d528"
     },
     {
       "path": "decimate.mjs",
@@ -76,8 +76,8 @@
     },
     {
       "path": "index.html",
-      "bytes": 47932,
-      "sha256": "af17fa06e6bfeedfe3a8d64f65463af69bc32cec9a6208c0abc16debffb97c20"
+      "bytes": 48176,
+      "sha256": "675fe230c49f133396d7c3951b4fcd643799ef78df73bede646b87fefb8f2761"
     },
     {
       "path": "model.mjs",
@@ -151,8 +151,8 @@
     },
     {
       "path": "view-method.mjs",
-      "bytes": 63486,
-      "sha256": "3ba39a3dc8a77aa462c1a497adb0d7299a79afd7157ad5a22760385b904c775d"
+      "bytes": 66465,
+      "sha256": "e7115909af67cc75066c9110858061c90174edd47a2f2846d2bfdfa97c068a1d"
     },
     {
       "path": "view-policies.mjs",

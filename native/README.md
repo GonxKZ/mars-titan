@@ -23,10 +23,10 @@ Este árbol independiente de CMake ([`CMakeLists.txt`](CMakeLists.txt) y [`CMake
   - [`src/v15_multiagent_sim.cpp`](src/v15_multiagent_sim.cpp) — Motor `MultiAgent` `SoA` (`384×–441×` speedup verificado).
   - [`src/v15_rollout_soa.cpp`](src/v15_rollout_soa.cpp) — Motor de *rollout* multi-episodio con árbol `DD64` de `8` carriles y planificación OpenMP dinámica (`6.21×–7.83×` adicional en `20` núcleos).
   - [`src/wave4_v15_sim_upgrade.cpp`](src/wave4_v15_sim_upgrade.cpp) — Biblioteca `libv15_wave4_sim_upgrade.so` (`1.457×–3.272×` en `SInt256`, `0` arbitraje en `1,6M` barras `OW2 Q32`).
-  - [`src/wave4c_native_cpp20_accel.cpp`](src/wave4c_native_cpp20_accel.cpp) — Biblioteca `libv15_wave4c_accel.so` (aceleración de microestructura `OW3 + Bucci` con paridad exacta `0`-femto en `188 × 1.001` pasos OOS reales y `ASan/UBSan` limpio en `N = 15.000`).
+  - [`src/wave4c_native_cpp20_accel.cpp`](src/wave4c_native_cpp20_accel.cpp) — Biblioteca `libv15_wave4c_accel.so` (aceleración de microestructura `OW3 + Bucci` con paridad exacta `0`-femto en `188 × 1.001` pasos OOS reales, integración directa con la arena multiagente `Wave 4F R3` y `ASan/UBSan` limpio en `N = 15.000`).
   - [`src/accurate_sum.hpp`](src/accurate_sum.hpp) y [`src/simulation.cpp`](src/simulation.cpp) — Acumulador exacto de referencia y simulador base C++17.
   - *(Complementario en calibración Python/C++):* [`../src/mars_titan/calibration/native/pareto_aligner_omp.cpp`](../src/mars_titan/calibration/native/pareto_aligner_omp.cpp) implementa el alineador Pareto `Native-SoA9`, `K-REPRO-EFT` (`55.6×` frente a `AccurateSum`) y `DM-OCO-Q`.
-- **Suite nativa CTest (`tests/`, `6/6 PASS` en `bf59da91`):**
+- **Suite nativa CTest (`tests/`, `6/6 PASS` en Commit `#5` `23443003`, limpio bajo `GCC-12` AVX-512 `-Werror` y `ASan/UBSan`):**
   - [`tests/test_v15_world_sim_core.cpp`](tests/test_v15_world_sim_core.cpp) (`v15_world_sim_core`)
   - [`tests/test_v15_multiagent_sim.cpp`](tests/test_v15_multiagent_sim.cpp) (`v15_multiagent_sim`)
   - [`tests/test_v15_rollout_soa.cpp`](tests/test_v15_rollout_soa.cpp) (`v15_rollout_soa`)

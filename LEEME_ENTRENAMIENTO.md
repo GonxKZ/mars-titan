@@ -77,18 +77,18 @@ Todas las mejoras recientes se activan de forma independiente manteniendo parida
 
 ---
 
-## 4. Flujos Operativos de 1 Comando por Entorno GPU (100 % NVIDIA Blackwell)
+## 4. Flujos Operativos de 1 Comando por Nivel de Hardware (100 % NVIDIA Blackwell)
 
-> **Estado verificado (`bf59da91` · Consolidación Ola 5 `#1A–#2`):** **`42` módulos V15 promovidos con certificación dual**, **`17/17` módulos Triton cero-`.ftz`**, **`6/6` suites CTest C++20** (incl. `wave4c_native_cpp20_accel.cpp` `OW3+Bucci`), **`0` CVEs abiertos** (`240` paquetes), **`3/3` pruebas Z3**, **`17/17` comprobaciones matemáticas externas**, desbloqueo `Mode A` de **`US + CN`** y **`8` campañas `5/5` verificadas con `SHA-256` en Google Cloud `1×/2× RTX PRO 6000` (`Wave 3C..4C`)**. Siguen pendientes/en auditoría `Wave 4D` KKT (`[EN AUDITORÍA 2/2]`), el desbloqueo empírico `Wave 3G/3H`, `JEPA V2` completo y las corridas `DS1`/`DS2` sin tope; **`Mode B (2024+)` sigue `100 %` SELLADO**. Configura siempre `REPO_DIR` hacia la raíz del clon y usa el entorno bloqueado `uv` (`.venv/bin/python`).
+> **Estado verificado (Commit `#5` `23443003` · Consolidación Completa Ola 5):** **`56` módulos V15 promovidos con doble certificación `2/2` (`Olas 3J–5E`)**, **`6.506` pruebas pasadas con `0` fallos y `0` errores** (`make check`), **`381/381` módulos importables**, **`18/18` módulos Triton cero-`.ftz`** (`Wave 3K-Triton` validado en silicio `sm_120`: `SIGReg 1,63e-11`, `0 B` derrames), **`6/6` suites CTest C++20**, **`3/3` pruebas Z3**, **`17/17` comprobaciones matemáticas externas**, **`0` CVEs abiertos** (`240` paquetes), cargador real multi-mercado **`US + CN + CRYPTO`** + purificador `.v15b` Active-CSR (`0,0081 s` en `N = 15.300`), y cosecha completa **`20/20` `Wave 3J` (`D = 128 Top-512`) + `10/10` `Wave 3G + 3H + VolStd` (`L//2 = 2` vs. `3`)** en `RTX PRO 6000`. Siguen **`[PENDIENTE]`** las corridas completas de las `4` fases sobre `.v15b` universo entero (`DS1 + DS2`), y **`Mode B (2024+)` sigue `100 %` SELLADO**. Configura siempre `REPO_DIR` hacia la raíz del clon y usa el entorno bloqueado `uv` (`.venv/bin/python`).
 
-### Entorno 1 — Laboratorio Local WSL2: NVIDIA GeForce RTX 5050 Laptop (`sm_120`, `8 GiB`, perfil `rtx5050_8g`, `C_alloc = 5.400 MiB`, `K <= 4` `CUDAGraph`)
+### Nivel 1 — Laboratorio Local WSL2: NVIDIA GeForce RTX 5050 Laptop (`sm_120`, `8 GiB`, Dual-MPS `<= 3,6 GiB/trabajador` o `C_alloc = 5.400 MiB`, modelos compactos `45M–140M`)
 ```bash
 cd "${REPO_DIR:-$PWD}"
 export CUBLAS_WORKSPACE_CONFIG=:4096:8
 export PYTHONPATH=src
 PY="${MARS_TITAN_PYTHON:-.venv/bin/python}"
 
-# 1. Puertas obligatorias en CPU + C++20 (6/6) + Web (94+) + Z3/oracles/deps antes de tocar GPU:
+# 1. Puertas obligatorias en CPU + C++20 (6/6) + Web (95+) + Z3/referencias/deps antes de tocar GPU:
 CUDA_VISIBLE_DEVICES="" make check
 CUDA_VISIBLE_DEVICES="" make test-native
 CUDA_VISIBLE_DEVICES="" make docs
@@ -96,17 +96,17 @@ CUDA_VISIBLE_DEVICES="" make audit-z3
 CUDA_VISIBLE_DEVICES="" make audit-oracles
 CUDA_VISIBLE_DEVICES="" make audit-deps
 
-# 2. Compuerta 17/17 Triton Zero-FTZ y regresión GPU en RTX 5050 (C_alloc <= 5400 MiB):
+# 2. Compuerta 18/18 Triton Zero-FTZ y regresión GPU en RTX 5050 (C_alloc <= 5400 MiB):
 "$PY" -m pytest -q -W error \
   tests/v15/test_strict_fp32_ptx_gate.py \
   tests/models/titans/test_fused_memory_write.py
 
-# 3. Receta 1-comando local (RTX 5050 8 GiB, US o CN en Mode A):
+# 3. Receta 1-comando local (RTX 5050 8 GiB, US / CN / CRYPTO reales en Mode A):
 "$PY" scripts/run_wave3f_5family_predictive_breakthrough_campaign.py \
   --hardware-profile rtx5050_8g --market US --families F1,F2,F3,F4,F5 \
   --seeds 42 --breadth 64 --epochs 8 --mps-workers 1 --out-dir ./artifacts/local_rtx5050_w3f
 
-# 4. Receta 1-comando multi-mercado CN (desbloqueado en bf59da91) y entrenador canónico smoke:
+# 4. Receta 1-comando multi-mercado CN o bloque .v15b Active-CSR y entrenador canónico smoke:
 "$PY" scripts/run_wave3d_5family_mastery_campaign.py \
   --market CN --families F1,F2,F3,F4,F5 --seeds 42 --breadth 64 --epochs 8 --mps-workers 1 --dry-run
 
@@ -122,25 +122,23 @@ CUDA_VISIBLE_DEVICES="" make audit-deps
 
 ---
 
-### Entorno 2 — Producción Google Cloud G4 (`g4-standard-48` `1× 96 GiB` / `g4-standard-96` `2× 192 GiB` NVIDIA RTX PRO 6000 Blackwell `sm_120`) y Contingencia A4 (`HGX B200`, `sm_100`, `180 GiB`)
-El lanzador unificado [`scripts/launch_v15_blackwell_gcp_dgx_autosize.sh`](scripts/launch_v15_blackwell_gcp_dgx_autosize.sh) y los lanzadores promovidos de campaña exigen hardware Blackwell verificado (`PROHIBIDO` para generaciones no-Blackwell), ejecutan la **compuerta pre-paso-0 cero-FTZ PTX** antes de entrenar, validan por AST las banderas del entrenador y sincronizan artefactos hacia Drive/GCS con exclusión *case-insensitive* (`--ignore-case` + `<pat>/**`) de `Mode B` (`2024/2025/2026/holdout`) y secretos, emitiendo el relevo atómico `_SYNC_OK.json` + `.sha256` estrictamente tras confirmar el volcado remoto:
+### Nivel 2 — Producción `1× NVIDIA RTX PRO 6000` (`96 GiB`, `sm_120`, `1,0B–3,2B` / techo `4,0B`, `P_active 0,22B–0,65B`) y Nivel 3 — Arquitectura `2× NVIDIA RTX PRO 6000` (`192 GiB`, `FSDP2` estricto `FP32` `4,0B–7,0B` con guarda dura `<= 91 EUR`)
+Los lanzadores promovidos y el módulo **`Wave 5C`** (física de memoria `FSDP2` + guarda de presupuesto en aritmética racional exacta `fractions.Fraction`, `<= 91 EUR` -> tope duro **`77,35 EUR`** con `15 %` de margen: **`18,76 h`** en `SPOT` / **`8,21 h`** en `STANDARD`, corte automático en `4` capas sin sobrecoste posible) exigen silicio Blackwell verificado (`7,0B` encaja en **`59,01–87,69 GiB/GPU <= 90 GiB/GPU`** con `NorMuon FP32` `12,06 B/p`; `9,0B+` queda rechazado con fallo cerrado):
 ```bash
-# 1. Sincronizar repositorio limpio y datasets Mode A sellados en SSD NVMe local:
-rclone copy gdrive2:mars-titan-v15/full_local_repo ./mars-titan --transfers 8 --checkers 16 --ignore-case
-cd mars-titan
-export CUBLAS_WORKSPACE_CONFIG=:4096:8
-export PYTHONPATH=src
-
-# 2. Compuerta pre-paso-0 Zero-FTZ + monitor TUI en vivo (en otra terminal):
-.venv/bin/python -m pytest -q -W error tests/v15/test_strict_fp32_ptx_gate.py
+# 1. Compuerta pre-paso-0 Zero-FTZ (18/18) + verificación Wave 5C/5D/5E + monitor TUI (en otra terminal):
+.venv/bin/python -m pytest -q -W error \
+  tests/v15/test_strict_fp32_ptx_gate.py \
+  tests/ops/test_wave5c_gcp_credit_guard_and_fsdp2_sizer.py \
+  tests/ops/test_wave5d_blackwell_baremetal_zerocopy_and_profiler.py \
+  tests/v15/test_wave5e_ds1_ds2_purifier_and_v15b_builder.py
 make monitor
 
-# 3. Receta 1-comando en 1x G4 RTX PRO 6000 (96 GiB, Wave 3F Top-1024, 5 familias en paralelo):
+# 2. Receta 1-comando Nivel 2 (1× RTX PRO 6000 96 GiB, US / CN / CRYPTO, 5 trabajadores MPS):
 .venv/bin/python scripts/run_wave3f_5family_predictive_breakthrough_campaign.py \
   --hardware-profile g4_pro6000_96g --market US --families F1,F2,F3,F4,F5 \
   --seeds 42 --breadth 1024 --epochs 12 --mps-workers 5 --out-dir ./artifacts/g4_1x_w3f_1024
 
-# 4. Receta 1-comando en 2x G4 RTX PRO 6000 (192 GiB, Wave 3F / 3D / evaluación OOS real C++20):
+# 3. Receta 1-comando Nivel 3 (2× RTX PRO 6000 192 GiB, FSDP2 <= 90 GiB/GPU + evaluación C++20 0-femto):
 .venv/bin/python scripts/run_wave3f_5family_predictive_breakthrough_campaign.py \
   --hardware-profile g4_2x_pro6000_192g --market US --families F1,F2,F3,F4,F5 \
   --seeds 42 --breadth 1024 --epochs 12 --mps-workers 5 --out-dir ./artifacts/g4_2x_w3f_1024
@@ -148,7 +146,7 @@ make monitor
 CUDA_VISIBLE_DEVICES="" .venv/bin/python scripts/run_wave3e_wave4_wave4b_real_oos_eval.py \
   --require-native-cpp20 --enabled
 
-# 5. Producción autosized DS1/DS2 en 1x / 2x RTX PRO 6000 (shard_workers o DDP/ZeRO-2):
+# 4. Dry-run del lanzador autosized DS1/DS2 en 1× / 2× RTX PRO 6000 (shard_workers o DDP/ZeRO-2):
 bash scripts/launch_v15_blackwell_gcp_dgx_autosize.sh \
   --hardware g4-standard-48 --dataset ds1 --stage full \
   --market ALL_WITH_CRYPTO --families F1,F2,F3,F4,F5,OMNI_5FAM --seeds 42 \
@@ -160,9 +158,9 @@ bash scripts/launch_v15_blackwell_gcp_dgx_autosize.sh \
   --market ALL_WITH_CRYPTO --families F1,F2,F3,F4,F5,OMNI_5FAM --seeds 42,43,44 \
   --gcs-uri gs://<tu-bucket>/mars-titan-v15/runs --resume
 ```
-*(En contingencia **Google Cloud A4 `HGX B200` (`180 GiB` HBM3e)**, cambia `--hardware g4-standard-48` por `--hardware a4-highgpu`; `4B` cabe íntegro en `1× GPU` a `28 B/p` sin offload a host.)*
+*(En contingencia **A4 `HGX B200` (`180 GiB` HBM3e)**, cambia `--hardware g4-standard-48` por `--hardware a4-highgpu`; `4B` cabe íntegro en `1× GPU` a `28 B/p` sin offload a host.)*
 
-- **Protocolo atómico de staging local y relevo (`_SYNC_OK.json` post-sync):** trabaja siempre sobre disco NVMe local (jamás escribas *checkpoints* sobre montajes FUSE remotos), valida `ModeAAllowlist` (`< 2024-01-01Z`), genera `resume_manifest.json` + `.sha256` (64 hex), ejecuta `rclone copy --ignore-case` / `gcloud storage rsync` excluyendo `Mode B` (`*2024*`, `*2025*`, `*2026*`, `*holdout*`, `*mode_b*`) y secretos (`.env*`, `*.key`, `*.pem`, `*.p8`, `*service-account*`, `*api_key*`, `rclone.conf`), y emite `_SYNC_OK.json` **solo tras confirmar el volcado remoto**.
+- **Protocolo atómico de staging local y relevo (`_SYNC_OK.json` post-sync):** trabaja siempre sobre disco NVMe local con bloques `.v15b` Active-CSR (`0,0081 s` en US `15.300`, copia cero `mmap`), valida `ModeAAllowlist` (`< 2024-01-01Z`), genera `resume_manifest.json` + `.sha256` (64 hex), ejecuta volcado cifrado excluyendo `Mode B` (`*2024*`, `*2025*`, `*2026*`, `*holdout*`, `*mode_b*`) y secretos (`.env*`, `*.key`, `*.pem`, `*.p8`, `*service-account*`, `*api_key*`, `rclone.conf`), y emite `_SYNC_OK.json` **solo tras confirmar el volcado remoto**. En la arquitectura de `2× RTX PRO 6000 <= 91 EUR`, el interruptor de hombre muerto (`systemd` + `at`) sincroniza y apaga el nodo `15` minutos antes del límite duro de borrado automático.
 
 ---
 
@@ -230,11 +228,11 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 PYTHONPATH=src .venv/bin/python -m pytest -q -W 
   tests/v15/test_f1_f5_fm8_and_scientific_invariants.py \
   tests/v15/test_f4_32tools_and_ode_invariants.py
 ```
-Si estas compuertas —junto a `make test-native` (`6/6` C++20), `make docs` (`94+` pruebas), `make check`, `make audit-z3` (`3/3`), `make audit-oracles` (`17/17`) y `make audit-deps` (`0` CVEs)— pasan con `0` avisos (`-W error`), quedan garantizados:
-- **`17/17` módulos Triton cero-`.ftz` (cubins Blackwell `sm_120`/`sm_100`)**: `0` PTX `.ftz`, `0` `.approx`, `0` SASS `.FTZ` prohibido, `0` Tensor-Core MMA, `AUDIT-13/14/15` en `FP64` (`18/18` PASS en `RTX 5050`) y `5/5` sondas subnormales vivas.
+Si estas compuertas —junto a `make test-native` (`6/6` C++20), `make docs` (`95+` pruebas), `make check` (`6.506` pruebas `0` fallos), `make audit-z3` (`3/3`), `make audit-oracles` (`17/17`) y `make audit-deps` (`0` CVEs)— pasan con `0` avisos (`-W error`), quedan garantizados:
+- **`18/18` módulos Triton cero-`.ftz` (cubins Blackwell `sm_120`/`sm_100`)**: `0` PTX `.ftz`, `0` `.approx`, `0` SASS `.FTZ` prohibido, `0` Tensor-Core MMA, `Wave 3K-Triton` (`SIGReg 1,63e-11`, `0 B` derrames en `sm_120`), `AUDIT-13/14/15` en `FP64` y `5/5` sondas subnormales vivas.
 - **`5/5` familias `F1–F5` `0-ULP` en `CUDAGraph` (`train + eval`) y `0`-sync** con aislamiento `FM-8` estricto (`0-ULP`) en `t=0` y `step_matured`.
-- **Simuladores `C++20` `WorldStepperV3SoA` (`ow_impact_mode = 1`, Gatheral 2010) y `wave4c_native_cpp20_accel` (`OW3 + Bucci`)**, `DoubleEntryAccountingVerifier` `0`-femto (`188 × 1.001` pasos OOS reales) y paridad `0`-bit Py/C++20.
-- **Registro canónico de `18` horizontes (`O20 != O2O`)**, primer paso conjunto $u_j + d_j + s_j = 1$ y sello *fail-closed* `ModeAAllowlist` (`< 2024-01-01Z`, rechazo automático ante `2024+`, `2025`, `2026`, `holdout` y secretos).
+- **Simuladores `C++20` `WorldStepperV3SoA` (`ow_impact_mode = 1`, Gatheral 2010) y `wave4c_native_cpp20_accel` (`OW3 + Bucci`) + arena `Wave 4F R3`**, `DoubleEntryAccountingVerifier` `0`-femto (`188 × 1.001` pasos OOS reales) y paridad `0`-bit Py/C++20.
+- **Registro canónico de `18` horizontes (`O20 != O2O`)**, cargador real `US / CN / CRYPTO` + purificador `.v15b` Active-CSR (`Wave 5E`), primer paso conjunto $u_j + d_j + s_j = 1$ y sello *fail-closed* `ModeAAllowlist` (`< 2024-01-01Z`, rechazo automático ante `2024+`, `2025`, `2026`, `holdout` y secretos).
 - **`ET-BLoM` (`L//2`, `F3`, `F5` y `OMNI_5FAM`)**, carga diferida PEP 562 en `ops`/`rl_worlds`/`stats` y paridad exacta `0,000e+00` cuando los interruptores opcionales permanecen apagados.
 
 ---
