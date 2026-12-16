@@ -70,6 +70,15 @@ CANONICAL_V15_MODULE_MAP: dict[str, str] = {
     "wave4_sim_exact_math_v3_upgrade": _P_RL + "wave4_sim_exact_math_v3_upgrade",
     "wave4b_deep_rl_per_family_per_domain": _P_RL + "wave4b_deep_rl_per_family_per_domain",
     "wave4c_microstructure_and_cvar_rl": _P_RL + "wave4c_microstructure_and_cvar_rl",
+    "wave3e_vol_std_conformal_upgrade": _P_STAT + "wave3e_vol_std_conformal_upgrade",
+    "wave3h_contrastive_mtl_5families": _P_FAM + "wave3h_contrastive_mtl_5families",
+    "wave3h_f1_precision_and_error_collapse_engine": _P_STAT
+    + "wave3h_f1_precision_and_error_collapse_engine",
+    "wave3h_max_context_conditioning_5families": _P_FAM
+    + "wave3h_max_context_conditioning_5families",
+    "wave3h_specialization_and_posttrain_5families": _P_FAM
+    + "wave3h_specialization_and_posttrain_5families",
+    "wave4c_native_cpp20_bridge": _P_RL + "wave4c_native_cpp20_bridge",
 }
 
 

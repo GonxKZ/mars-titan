@@ -921,8 +921,8 @@ class Wave3DCampaignConfig:
 
     def __post_init__(self) -> None:
         hw = validate_hardware_profile(self.hardware_profile)
-        if str(self.market).strip().upper() != "US":
-            raise Wave3DSealError(f"ONLY_US_DISCOVERY_SUPPORTED: got market={self.market!r}")
+        if str(self.market).strip().upper() not in ("US", "CN"):
+            raise Wave3DSealError(f"ONLY_US_OR_CN_DISCOVERY_SUPPORTED: got market={self.market!r}")
         if not self.families:
             raise ValueError("families must be non-empty")
         seen: set[str] = set()
