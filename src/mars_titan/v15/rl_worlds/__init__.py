@@ -16,6 +16,8 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
         "cheater_mutation_suite",
         "exact_math_py",
         "exchange_laws",
+        "wave4c_native_cpp20_bridge",
+        "wave4d_adaptive_deadzone_and_5family_rl_tuning",
         "world_stepper_v3",
     }
 )
