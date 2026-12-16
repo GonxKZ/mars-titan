@@ -21,6 +21,14 @@ const SAFE_URL_RE = /^https?:\/\//i;
 const CHUNK_INITIAL = 18;
 const CHUNK_STEP = 28;
 
+// Contador monotónico de marcadores SVG: dos diagramas con el mismo número de nodos y
+// aristas ya no comparten `id`, así que ocultar uno nunca borra las flechas del otro.
+let diagramMarkerSeq = 0;
+export function nextDiagramMarkerId() {
+  diagramMarkerSeq += 1;
+  return `rd-arrow-${diagramMarkerSeq}`;
+}
+
 // ============================================================================
 // Funciones puras de indexación, búsqueda y tokenización (testables en Node.js)
 // ============================================================================
@@ -351,9 +359,11 @@ function svgEl(tag, attrs = {}, children = []) {
 
 function renderDiagramBlock(block) {
   const layout = computeDiagramLayout(block);
-  const markerId = `rd-arrow-${layout.nodes.length}-${layout.edges.length}`;
+  const markerId = nextDiagramMarkerId();
   const svg = svgEl("svg", {
     viewBox: `0 0 ${layout.width} ${layout.height}`,
+    width: layout.width,
+    height: layout.height,
     role: "img",
     class: "research-diagram-svg",
     "aria-label": layout.groups[0]?.label || "Diagrama arquitectónico de investigación",
@@ -539,6 +549,42 @@ const researchState = {
 
 let activeCtx = null;
 let searchDebounce = null;
+let scrollSpy = null;
+
+// Devuelve el índice del hito cuya sección coincide con `sectionId` (o -1). Pura y testeable.
+export function milestoneIndexForSection(milestones, sectionId) {
+  if (!Array.isArray(milestones) || !sectionId) return -1;
+  return milestones.findIndex(m => m?.section_id === sectionId);
+}
+
+// Seguimiento pasivo de la lectura: sincroniza el índice lateral y el scrubber con la
+// tarjeta visible sin escuchar `scroll` (0 reflujos) y sin interferir con un arrastre.
+function bindScrollSpy(streamEl, tocEl, items) {
+  scrollSpy?.disconnect();
+  scrollSpy = null;
+  if (typeof IntersectionObserver !== "function" || !streamEl || !tocEl) return;
+  const ids = items.map(({ section }) => section.id);
+  scrollSpy = new IntersectionObserver(entries => {
+    const visible = entries
+      .filter(e => e.isIntersecting)
+      .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+    const sectionId = visible[0]?.target?.dataset?.sectionId;
+    if (!sectionId || sectionId === researchState.activeSection) return;
+    researchState.activeSection = sectionId;
+    const pos = ids.indexOf(sectionId);
+    tocEl.querySelectorAll(".research-toc-btn").forEach((btn, i) => {
+      btn.setAttribute("aria-current", i === pos ? "true" : "false");
+    });
+    const scrubber = researchState.scrubber;
+    const idx = milestoneIndexForSection(researchState.payload?.milestones, sectionId);
+    if (idx >= 0 && scrubber && !scrubber.isDragging?.() && idx !== researchState.milestoneIndex) {
+      researchState.milestoneIndex = idx;
+      scrubber.setIndex(idx, { immediate: false, notify: false });
+      updateMilestoneReadout(researchState.payload.milestones[idx]);
+    }
+  }, { rootMargin: "-18% 0px -68% 0px", threshold: 0 });
+  for (const card of streamEl.querySelectorAll(".research-card")) scrollSpy.observe(card);
+}
 
 function cancelChunkRender(sectionId) {
   const token = researchState.chunkTokens.get(sectionId);
@@ -877,6 +923,8 @@ function renderActiveDocument(ctx, { scrollToSection = "", animateFlip = false }
 
   // Estado vacío si no hay resultados
   if (!filtered.items.length) {
+    scrollSpy?.disconnect();
+    scrollSpy = null;
     streamEl.replaceChildren(
       el("div", { className: "empty research-empty", role: "status" }, [
         el("h3", { className: "h3", text: "Sin coincidencias en este documento" }),
@@ -910,6 +958,7 @@ function renderActiveDocument(ctx, { scrollToSection = "", animateFlip = false }
       className: `research-card${isExpanded ? " is-expanded" : ""}${section.id === researchState.activeSection ? " is-target" : ""}`,
       id: `rc-${doc.id}-${section.id}`,
       "data-section-id": section.id,
+      "data-flip-key": key,
     });
 
     const toggleBtn = el("button", {
@@ -918,7 +967,7 @@ function renderActiveDocument(ctx, { scrollToSection = "", animateFlip = false }
       "aria-expanded": String(isExpanded),
       "aria-controls": `rc-body-${doc.id}-${section.id}`,
     }, [
-      el("span", { className: "research-card-chevron", "aria-hidden": "true", text: isExpanded ? "▾" : "▸" }),
+      el("span", { className: "research-card-chevron", "aria-hidden": "true", text: "▸" }),
       el("span", { className: "research-card-heading" }, [
         el("span", { className: "research-card-title" }),
         el("span", {
@@ -961,7 +1010,6 @@ function renderActiveDocument(ctx, { scrollToSection = "", animateFlip = false }
       }
       card.classList.toggle("is-expanded", nextOpen);
       toggleBtn.setAttribute("aria-expanded", String(nextOpen));
-      toggleBtn.querySelector(".research-card-chevron").textContent = nextOpen ? "▾" : "▸";
       bodyEl.hidden = !nextOpen;
       if (nextOpen && !bodyEl.childElementCount) {
         renderBlocksProgressive(bodyEl, section.blocks, filtered.terms, key);
@@ -975,6 +1023,7 @@ function renderActiveDocument(ctx, { scrollToSection = "", animateFlip = false }
 
   streamEl.replaceChildren(...cards);
   if (beforeCards) playFlipSpring(beforeCards, cards, { preset: SPRING_PRESETS.fluid });
+  bindScrollSpy(streamEl, tocEl, filtered.items);
 
   if (scrollToSection) {
     const targetCard = document.getElementById(`rc-${doc.id}-${scrollToSection}`);

@@ -533,9 +533,16 @@ async function detectLive() {
   }
 }
 
-function applyTheme(theme) {
-  if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
-  else delete document.documentElement.dataset.theme;
+function applyTheme(theme, { instant = false } = {}) {
+  const root = document.documentElement;
+  if (instant) {
+    // Un fotograma sin transiciones: el cambio claro/oscuro es nítido, sin fundidos escalonados.
+    root.classList.add("theme-switching");
+    void root.offsetWidth;
+    requestAnimationFrame(() => requestAnimationFrame(() => root.classList.remove("theme-switching")));
+  }
+  if (theme === "light" || theme === "dark") root.dataset.theme = theme;
+  else delete root.dataset.theme;
   const labels = { system: "Tema: según el sistema", light: "Tema: claro", dark: "Tema: oscuro" };
   byId("theme").setAttribute("aria-label", labels[theme] ?? labels.system);
   byId("theme").title = labels[theme] ?? labels.system;
@@ -570,7 +577,7 @@ function bindControls() {
     const order = ["system", "light", "dark"];
     const next = order[(order.indexOf(storedTheme()) + 1) % order.length];
     try { localStorage.setItem("mars-titan-theme", next); } catch { /* sin almacenamiento */ }
-    applyTheme(next);
+    applyTheme(next, { instant: true });
     invalidateAll();
   });
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => invalidateAll());

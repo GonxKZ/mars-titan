@@ -990,3 +990,202 @@ flowchart TD
 | **Ola 3 (Mejoras `F1..F5`, `F4` Liquid ODE y `SSL` `5..30` épocas)** | `RTX 5050 (sm_120, K=4)` | `F1..F5` (`TA`, `TB`, `E`, `F`) | **`[PENDIENTE]`** | Ganancia neta por arquitectura, rango efectivo `r_eff`, curva `SSL` por épocas |
 | **Ola 4 (RL *offline* causal `6.048` trans., `ow_impact_mode=1`)** | `RTX 5050 (sm_120)` | `F1..F5` (núcleo congelado vs. entrenable) | **`[PENDIENTE]`** | `||Δθ_core|| > 1e-3`, `Δ_specific > 0`, `0` femto, `10` estrés + `M0..M5` |
 | **Ola 5 / Promoción Escala Definitiva (`500M` / `1B` / `4B`)** | `Google Cloud G4 (1×/2× RTX PRO 6000 Blackwell)` | Super-campeonas promovidas (`DS1+DS2`) | **`[BLOQUEADO hasta Puerta 2 PASS]`** | Paquete Local-to-Definitive verificado + certificación completa Mode A (`2024+` sellado) |
+
+---
+
+## Capítulo 12 — Consolidación V15 (`bf59da91`), Olas 3B–3H y 4–4C en Silicio NVIDIA Blackwell, Cadena de Descubrimiento por Primeros Principios y Agenda JEPA V2 (13–16 de diciembre de 2026)
+
+> **Nota de continuidad y transparencia:** este capítulo continúa de forma estrictamente aditiva la Memoria Unificada tras el Capítulo 11 (sin modificar ni una sola línea anterior). Todas las cifras proceden de recibos verificados con huella `SHA-256` sobre `Mode A` (`TRAIN <= 17149`, `DEV 17533..18627` o `17150..18627` según la campaña, `0` días de la reserva `13149..14609`, `0` días de `EVAL 2021–2023` y `0` días de `Mode B >= 19723`). La producción se ejecuta en **Google Cloud G4 con NVIDIA RTX PRO 6000 Blackwell Server Edition (`sm_120`, `97.887 MiB` visibles por GPU)** y la verificación local en **NVIDIA GeForce RTX 5050 Laptop (`sm_120`, techo útil `5.400 MiB`)**. Lo que todavía no se ha medido figura como **`[PENDIENTE]`** y **`Mode B (2024+)` sigue `100 %` sellado**.
+
+En estos cuatro días el proyecto pasó de tener muchas piezas certificadas en un directorio de trabajo a tener **un único repositorio consolidado, compilado y probado** (`bf59da91`, rama `wave5/v15-master-integration`), **ocho campañas `5/5` completas en RTX PRO 6000**, la primera campaña de aprendizaje por refuerzo con simulador `C++20` exacto sobre datos fuera de muestra reales y una explicación causal, medida en silicio, de por qué algunas mejoras no funcionaron todavía. Desde el 15 de diciembre la certificación hostil de cada pieza exige dos auditores independientes (**`Gemini 4 Neon (XHigh)` + `Gemini 4 Carbon (High)`**, veredicto conjunto `2/2 NEON_GO + CARBON_GO`) porque la cuota semanal de la revisión `gpt-6.3-astra` quedó agotada; la regla de rigor no cambió: pruebas `pytest -W error`, mutantes eliminados en `/tmp`, `0-ULP` con todo apagado y sellos `Mode A` comprobados.
+
+```mermaid
+flowchart LR
+    subgraph Cons["12.1 Consolidacion del repositorio"]
+        C1A["1A 9cddf0e6\n32 modulos + Wave 4 C++20\n13 ficheros muertos fuera"]
+        C1B["1B e205a8e6\n4 herramientas + PEP 735\n240 paquetes sin CVE"]
+        C1C["1C 3c43a4ad\nregistro + runtime Mode A\n4 lanzadores de campana"]
+        C2["2 bf59da91\n6 modulos + 6 CTest\nUS + CN Mode A"]
+    end
+    subgraph Evid["12.2 Evidencia en silicio Blackwell"]
+        E3C["Ola 3C\n3 campanas 5/5 G4"]
+        E3D["Ola 3D\n3 campanas pareadas G4"]
+        E3F["Ola 3F\n2 campanas pareadas G4"]
+        E4C["Ola 4C real-OOS\nC++20 0 femto"]
+    end
+    subgraph Cura["12.3 Diagnostico y curas"]
+        SG["3 pruebas forenses\nreinicio EB, SNR F1, colas CRPS"]
+        FIX["Olas 3G + 3H + 3E VolStd\n4 curas en ejecucion"]
+    end
+    C1A --> C1B --> C1C --> C2
+    C2 --> E3C --> E3D --> E3F --> SG --> FIX
+    C2 --> E4C --> SG
+```
+
+### 12.1 Consolidación V15: de `a950e444` a `bf59da91` en cuatro commits limpios
+
+La consolidación siguió un orden estricto de dependencias: primero el código y las pruebas, después las herramientas, después los lanzadores y por último los módulos más recientes, de modo que cada commit dejara el repositorio en verde por sí mismo.
+
+| Commit | Contenido verificado | Recibos de verificación del propio commit |
+|---|---|---|
+| **`#1A` `9cddf0e6`** | Poda de `13` ficheros previos a V15 sin ningún llamador (`2.942` líneas, `3` islas cerradas de código muerto); promoción de `32` módulos de biblioteca con doble certificación (Olas 3B–4C: saneador `DS1`/`DS2`, señales simétricas, fiabilidad `ORTHO-3L`, `AutoSize-V15`, caché `.v15b`, núcleos Triton, piezas `Wave 3D` `F1..F5`, calibración `Wave 3E`, núcleo `Wave 3F` `M1..M4`, rescate `V15.5`, aceleraciones `F4`/`F5`, plasticidad `Wave 3G`, señales `Wave 3H`, `AutoSize-V15.5` y RL `Wave 4`/`4B`/`4C`) con `31` suites de pruebas emparejadas; simulador nativo `Wave 4` Pilar A (`OW2 Q32` + `SInt256`); compuerta PTX/SASS ampliada de `16` a `17` módulos Triton propios; carga perezosa PEP 562 en `mars_titan.ops` y `mars_titan.v15.rl_worlds` | `make lint` `0` errores; `0` `assert` desnudos en `37` módulos de `src`; **`703/703`** pruebas promovidas (`-W error`); CTest `4 -> 5` suites (`Release 5/5` + `ASan/UBSan -Werror 5/5`); `91` ficheros (`+181.599 / -3.149` líneas) |
+| **`#1B` `e205a8e6`** | `4` herramientas de nivel 1 (monitor TUI fuera de proceso, arnés `proton`/`memray`, gancho de telemetría GPU sin `torch` y módulo de referencias matemáticas externas con `Z3`); grupos opcionales PEP 735 (`dev-prof`, `dev-monitor`, `dev-verify` con `z3-solver>=5.5,<6`, `dev-native`) sin engordar `make setup`; objetivos `make monitor`, `make audit-z3`, `make audit-oracles` y `make audit-deps`; opción nativa `MARS_TITAN_BUILD_NANOBIND` apagada por defecto | `0/18` derivas en los paquetes de tiempo de ejecución y de referencia del `uv.lock`; `30` CVE de `filelock` (`4.2.1 -> 4.3.3`) y la CVE de `msgpack` (`1.2.2 -> 1.2.3+`) cerradas con cuarentena PyPI `>= 7` días; `make audit-z3` `3/3`, `make audit-oracles` `17/17`, `make audit-deps` con `pip-audit --strict` sobre los `240` paquetes congelados sin vulnerabilidades; `12` ficheros (`+6.417 / -443`) |
+| **`#1C` `3c43a4ad`** | Registro canónico de módulos en Python puro (`src/mars_titan/v15/campaigns/registry.py`, `--dry-run <= 45 MiB` sin `torch` ni `numpy`), runtime `Mode A` consolidado (`mode_a_campaign_runtime.py`) y `9` auxiliares transitivos; los `4` lanzadores certificados pasan a `scripts/` (`run_wave3c_5family_mastery_campaign.py`, `run_wave3d_5family_mastery_campaign.py`, `run_wave3e_wave4_wave4b_real_oos_eval.py`, `run_wave3f_5family_predictive_breakthrough_campaign.py`) | **`87/87`** pruebas de lanzadores (`-W error`); recorrido `pkgutil` de `361` módulos sin errores; `scripts/check_repository.py` con `935` ficheros; `23` ficheros (`+57.345 / -2`) |
+| **`#2` `bf59da91`** | `6` módulos más con doble certificación (`#1599` `6/6 NEON_GO` + `#1601` `6/6 CARBON_GO`): calibración multiplicativa `VolStd` (`Wave 3E`), motor de precisión `F1` y colapso de error (`Wave 3H`), contraste + multitarea, contexto máximo, especialización + post-entrenamiento (`Wave 3H`) y puente nativo `Wave 4C` con su biblioteca `C++20`; `mars_titan.v15.stats` con carga perezosa PEP 562 (`67` exportaciones, `0` importaciones ansiosas de `torch`); descubrimiento canónico `Mode A` para **US y CN** en el lanzador `Wave 3D` | **`93/93`** pruebas de los `6` módulos (`-W error`, `ruff` triple `0/0/0`); **CTest `6/6`**; `111/111` pruebas promovidas + `Wave 3D`; `pkgutil` con **`367` módulos** y `0` errores; `scripts/check_repository.py` con **`949` ficheros**; `18` ficheros (`+27.080 / -111`) |
+
+- **Balance de la consolidación:** `32 + 4 + 6 = 42` módulos de biblioteca con doble certificación, más el registro, el runtime `Mode A`, `9` auxiliares y `4` lanzadores, acompañados de sus suites de pruebas (`31` en `#1A`, `2` en `#1B`, `4` en `#1C` y `6` en `#2`). Las piezas de modelo permanecen **`0-ULP` cuando están apagadas** (`enabled=False` no crea parámetros, ni búferes, ni consume números aleatorios).
+- **Las `6/6` suites nativas `C++20` (re-ejecutadas el 16 de diciembre sobre `bf59da91` con `make test-native`, `100 %` superadas en `2,90 s`):** `v15_world_sim_core`, `v15_multiagent_sim`, `v15_rollout_soa`, `v15_baremetal_w3b`, `v15_wave4_cpp20_sim_upgrade` (`2,38 s`) y `v15_wave4c_cpp20_accel`. Las cinco primeras pasaron además bajo `ASan + UBSan -Werror` en `#1A`, y la biblioteca `Wave 4C` fue compilada y ejecutada bajo `ASan + UBSan` con `N = 15.000` por los dos auditores independientes (`#1599`, `#1601`).
+- **Por qué importa la carga perezosa PEP 562:** un lanzador `--dry-run` o una herramienta de auditoría que solo necesita estadística en `NumPy` ya no arrastra la inicialización de `torch` ni del controlador CUDA. Esto mantiene las comprobaciones previas por debajo de `45 MiB` y hace imposible que una auditoría de CPU toque la GPU por accidente.
+
+### 12.2 Evidencia empírica real en silicio Blackwell
+
+#### 12.2.1 Ocho campañas `5/5` completas en Google Cloud G4 (`RTX PRO 6000`, `sm_120`)
+
+Todas usan el núcleo líquido de acciones de EE. UU. (`disk_panel`, `N_eff = 254,92` activos por sesión, `192.210` observaciones fuera de muestra por familia en `DEV`) y las cinco familias **estrictamente independientes** (`F1..F5`, sin mezcla entre ellas). Pedir `--breadth 1024` amplía la capacidad de la memoria (`titans_table_cap 512 -> 2.048`), no el universo evaluado: lo declaramos para no inflar la anchura real.
+
+| # | Campaña (etiqueta) | Configuración | Pared total | SM pico / medio | VRAM pico | Huella `SHA-256` del JSON combinado |
+|---|---|---|---:|---|---:|---|
+| 1 | `wave3c_top1024_s42` | Ola 3C, `16` épocas + `5` SSL, historia `recent_1008`, `CUDAGraph` activo | `4.572,8 s` | `100 % / 92,54 %` | `10.663 MiB` | `7ab58f655e248b7e35caf9fad08272d1328d370e832cea77c6975438035a67a9` |
+| 2 | `wave3c_top256_s42_clean` | Ola 3C, `16 + 5`, `recent_1008`, ejecución inmediata | `7.133,7 s` | `100 % / 73,89 %` | `10.739 MiB` | `f21224a3a56bd155c3538382d2dd09662c90d6ef74027f06d15362a165efd6dd` |
+| 3 | `wave3c_top256_modern1764_s42` | Ola 3C, `16 + 5`, historia `modern_1764` | `10.384,0 s` | `100 % / 73,78 %` | `11.695 MiB` | `47cd706371ea488713446084da02e74e7102fb6ac61c9c8390b3d8833fc56ed9` |
+| 4 | `wave3d_paired_top256_s42` | Ola 3D pareada `ANTES -> DESPUÉS`, `4` épocas, `5` procesos CUDA MPS | `3.591,1 s` | `100 % / 61,90 %` | `3.811 MiB` | `4954d810a574885aae9bb72f69662f55e04ab21a79480673a79ac6baa3f455e8` |
+| 5 | `wave3d_paired_top1024_s42` | Ola 3D pareada, `4` épocas, memoria `2.048` | `3.601,8 s` | `100 % / 61,75 %` | `3.811 MiB` | `e987388ae7c61e22a44138de52b90d83950a6da3d3be6c34a3b5e3a986466218` |
+| 6 | `wave3d_paired_top256_ep12_s42` | Ola 3D pareada, `12` épocas | `10.056,7 s` | `100 % / 62,29 %` | `4.063 MiB` | `3489a57a45bc51d28a91434cffdd4dc179f0d29bef7e4f28ea520db78beabd1b` |
+| 7 | `wave3f_paired_us_top256_ep12_s42` | Ola 3F pareada (`ANTES` = control 3D, `DESPUÉS` = `M1..M5`), `12` épocas | `9.622,3 s` | `100 % / 63,29 %` | `4.047 MiB` | `1abeaaa58a80f5335394b62002331a79fef5ff9372f5ff67441d5b655876e9cd` |
+| 8 | `wave3f_paired_us_top1024_ep12_s42` | Ola 3F pareada, `12` épocas, memoria `2.048` | `9.708,5 s` | `100 % / 63,14 %` | `4.047 MiB` | `09d26fe826cd4f089475d96be225fc8338040d59be70598f942f02357de9caa7` |
+
+Las `8/8` campañas terminaron con `all_5_ok = True`; las cinco pareadas (`4–8`) superaron además la integridad de campaña en `5/5` familias y la prueba **`0-ULP` apagado** (diferencia máxima `0,0`, retirada reversible y `0` deriva del generador aleatorio).
+
+**Ola 3C — primer salto económico honesto.** Frente a la línea base congelada `#1071` (`Top-256`), la campaña 1 elevó la razón de Sharpe neta del simulador `C++20` con contabilidad `0-femto` (`2×` de coste) entre **`+3,84` y `+5,47` puntos en las `5/5` familias** (por ejemplo `F4`: `-4,284 -> +1,188`, que se mantiene en `+1,156` con coste `3×`), llevó a positivo el `R²` fuera de muestra en `4/5` familias y redujo la caída máxima entre `4,0×` y `6,7×`. La campaña 2 (sin `CUDAGraph`) reprodujo el patrón con `3/5` familias superando la puerta de costes `GP-01` (`F1`, `F3`, `F5`) y `F3` con `RankIC = +0,02297`. La campaña 3 aisló el efecto del régimen histórico: con `modern_1764` el `RankIC` crudo subió en `5/5` familias (por ejemplo `F2`: `+0,00740 -> +0,02714`, `F4`: `+0,00391 -> +0,01898`) y `F3` alcanzó `+0,982 / +0,952 / +0,922` de Sharpe neto a `1× / 2× / 3×`. Las brechas abiertas también quedaron medidas: `RankIC <= 0,027`, `CRPS ≈ 0,0120` y selección temprana de época en varias familias.
+
+**Ola 3D — pareado estricto y una lección sobre el número de épocas.** Con `4` épocas (campañas 4 y 5), `F1` ganó en las cinco métricas predictivas a la vez (`MSE -0,01 %`, `RankIC +0,0205 -> +0,0215` y `+0,0215 -> +0,0225`, `R²`, `Brier3`, `FP NLL`) y `F3` obtuvo el mejor `RankIC` (`+0,0243` y `+0,0256`). Con `12` épocas (campaña 6) la lectura cambió: el control `ANTES` de `F1` llegó a `RankIC = +0,03197`, `F2 DESPUÉS` pasó a ganar en `RankIC` (`+0,01724`) y en Sharpe (`-0,008 -> +0,380`), mientras `F3` (`MSE +3,43 %`, `R² -0,03988`) y `F5` (`R² -0,0464`) **sobre-amplificaron** su predicción. Esta medida en silicio es la que motivó la calibración de amplitud de la Ola 3F y la plasticidad de la Ola 3G.
+
+**Ola 3F — la probabilidad de primer paso mejora en `5/5`; la cola del `CRPS` empeora en `5/5`.**
+
+| Familia | `MSE` (Top-256 · Top-1024) | `RankIC` Top-1024 (`ANTES -> DESPUÉS`) | Sharpe Top-1024 | `FP ECE_lo` Top-1024 | `CRPS` Top-1024 |
+|---|---|---|---|---|---|
+| `F1` | `+0,11 %` · `+0,11 %` | `+0,02110 -> +0,01205` | `-0,111 -> -0,428` | `0,0494 -> 0,0401` | `+1,33 %` |
+| `F2` | `-0,01 %` · `-0,00 %` | `+0,01982 -> +0,01923` | `+0,249 -> +0,160` | `0,0692 -> 0,0186` (`3,72×` menor) | `+1,98 %` |
+| `F3` | `+0,04 %` · `+0,05 %` | `+0,02176 -> +0,02025` | `-0,054 -> +0,336` | `0,0445 -> 0,0329` | `+1,21 %` |
+| `F4` | `-0,02 %` · `-0,03 %` | `+0,01148 -> +0,01529` | `-0,777 -> -0,158` | `0,0425 -> 0,0330` | `+1,25 %` |
+| `F5` | `-0,55 %` · `-0,51 %` | `+0,01692 -> +0,02139` | `-0,337 -> +0,448` | `0,0572 -> 0,0223` (`2,57×` menor) | `+1,01 %` |
+
+En las dos campañas la `NLL` de primer paso bajó en `5/5` familias y su error de calibración `ECE_lo` cayó entre un `19 %` y un `73 %`; `F4` multiplicó su `R²` (`+0,00011 -> +0,00038` en Top-1024) y `F5` recuperó un `82 %` de su `R²` negativo en Top-256 (`-0,00669 -> -0,00117`). En sentido contrario, el `CRPS` empeoró entre `+0,95 %` y `+1,98 %` en las `5/5` familias y en ambas GPU, y `F1` retrocedió en `R²` (`+0,00046 -> -0,00067`). El apartado 12.3 explica la causa exacta.
+
+#### 12.2.2 Laboratorio local `RTX 5050` (`8 GiB`, `sm_120`)
+
+- **Ola 3A en cuarentena permanente y Ola 3B limpia (`20/20`):** la capa intradía `US/intraday_10tf_v2` tenía sesgo de supervivencia (`4.213/4.213` supervivientes con señal frente a `0/11.087` deslistadas), por lo que la Ola 3A quedó marcada como no promovible y nació la ley `INV-85-R2` (cobertura simétrica entre emisores activos y deslistados). La Ola 3B la sustituyó por un extractor simétrico `OHLCV` (`max_col_cov_gap = 0,043789`) y completó `20/20` entrenamientos limpios con pico de `1.768 MiB` (`32,7 %` del techo) y `0/0/0` recapturas `CUDAGraph` en la campaña `Top-256`.
+- **Ola 3C `Top-64` (`wave3c_5family_mastery_report.json`, `SHA-256` `8bd9d570f68be7a6111912b8e111ea3863ff2d5795974197cb3389b1bc30ac59`):** `5/5` familias con `RankIC` positivo (`+0,0139..+0,0228`), `4/5` con `R²` positivo y `5/5` con Sharpe `C++20` positivo incluso con coste `3×` (`+0,634..+0,848`), usando solo `422–658 MiB` de VRAM.
+- **Ola 3F `Top-64`, `8` épocas (`combined_wave3f_paired_us_top64_ep8_s42.json`, `SHA-256` `80d2381cb6d8ed7dd2fee305fb8647d8d24728ff9214403517cae5f94cb5aa35`):** `F1` (`MSE -0,08 %`, `R² -0,00029 -> +0,00050`) y `F2` (`MSE -0,07 %`, `R² +0,00152 -> +0,00220`, `RankIC +0,0366 -> +0,0379`) mejoraron y `F3` terminó con integridad; **`F4` y `F5` no terminaron** (`cudaErrorUnknown` del controlador WDDM tras unas cinco horas). Lo registramos tal cual: la `RTX 5050` es el laboratorio de depuración, no el silicio de producción. El `CRPS` también empeoró aquí (`F1 +1,36 %`, `F2 +1,67 %`), lo que confirma que el efecto no depende de la GPU.
+
+#### 12.2.3 Primera campaña RL con simulador `C++20` exacto sobre datos fuera de muestra reales (Ola 4C)
+
+Lanzador `run_wave4c_5family_multidomain_rl_campaign.py` (`SHA-256` `322d00a52ad8ede9973f9bf35f7b185d4a896b46dcc49237a25db182c81951d4`) con `--real-oos --require-native-cpp20` sobre **`188` activos × `1.001` sesiones × `40` épocas RL** en CPU (`245,8 s`); informe `wave4c_multidomain_rl_report.json` (`SHA-256` `e91b6e04fba95d06b2198dd6c2255905af8f8f17e81e4370dd9cc3285933f760`). Las dos contabilidades nativas coincidieron con **residuo máximo de `0` femto-unidades**.
+
+| Familia | Sharpe `2×` antes | Sharpe `2×` tras RL | Caída máxima | Rotación | `PBO` | Puerta `11+1` |
+|---|---:|---:|---|---:|---:|---|
+| `F1` | `-0,154` | **`+0,764`** (`+0,918`) | `0,239 -> 0,076` (`3,14×` menor) | `0,002` | `0,200` | `REJECT` (`HAC t = +1,25`, `DSR = 0,059`) |
+| `F2` | `+1,299` | `+0,000` | `0,080 -> 0,000` | `0,000` | `0,100` | `REJECT` |
+| `F3` | `+1,294` | `+0,000` | `0,134 -> 0,000` | `0,000` | `0,000` | `REJECT` |
+| `F4` | `+0,680` | `-0,539` | `0,082 -> 0,004` | `0,000` | `0,400` | `REJECT` |
+| `F5` | `-1,055` | `-0,809` | `0,792 -> 0,642` | `0,270` | `0,200` | `REJECT` |
+
+La puerta de promoción rechazó a las cinco familias y eso es lo correcto: `F1` muestra un giro real (`+0,918` de Sharpe y caída máxima `3,14×` menor) pero con una rotación tan baja (`0,002`) que la evidencia estadística no alcanza el umbral. En `F2`, `F3` y `F4` la política se abstuvo por completo: la **zona muerta `L1` fija** suprime cualquier operación cuando la señal antes del RL ya era buena (`+0,68..+1,30`). Esta es la motivación directa de la Ola 4D: una zona muerta adaptativa obtenida de las condiciones `KKT` del problema de rotación, calibrada solo en `CAL` y con costes físicos reales en lugar de un umbral constante. El módulo ya está construido (`6/6` pruebas `-W error` y `4/4` teoremas `Z3` con testigo y contraejemplo) y queda **`[EN AUDITORÍA 2/2]`**: sus cifras no se publican hasta superar la doble certificación hostil.
+
+### 12.3 Cadena de descubrimiento por primeros principios: qué falló, por qué y cómo se cura
+
+#### 12.3.1 Tres pruebas forenses medidas en silicio (`#1591`, verificadas sobre los JSON de las `8` ejecuciones Ola 3F)
+
+1. **El calibrador de amplitud llegaba "frío" al periodo de evaluación.** El lanzador Ola 3F calienta el estado causal con las últimas `128` sesiones de `TRAIN` (día `17149`), pero `DEV` empieza en `17533`: el salto de `384 > 30` días (el año de calibración `2017` queda en medio) activaba el reinicio por hueco y borraba el calibrador empírico-bayesiano (`eb_cal_dev_first_n_sess = 0,0` en `8/8` ejecuciones). Cada familia entraba en la tormenta de volatilidad de febrero de 2018 (día `17567`, unas `23` sesiones después) con amplitud `beta = 1,0` y escala constante.
+2. **El gradiente útil de `F1` se desvanecía.** `F1` usaba el Muon de polar "duro" con el ritmo más alto de las cinco familias (`1,0e-3`) y un `79 %` más de matrices (`14 -> 25`) a anchura `64`; entre las épocas `4` y `12` la razón señal/ruido del gradiente del tronco cayó `48×` (`1,7587 -> 0,0365`) y la covarianza entre predicción y resultado bajó un `45,5 %`. Con el calibrador activo, la amplitud óptima `a* = C/Q = 0,3203` habría bastado para devolver a `F1` un `R²` de `+0,000173`.
+3. **Las colas de la distribución se estrechaban.** La pérdida `CRPS` estandarizada (`M1`) eliminó el prior de colas pesadas Student-`t` del control, ajustó los cuantiles extremos en un periodo tranquilo (`2013–2016`) y siguió los saltos de `2018`/`2020` con un único reloj de volatilidad (vida media `21` días), mientras la función de dispersión causal ya existente (`fit_causal_dispersion_scalar_fp64`) no tenía **ningún** llamador. Resultado: cuantiles `q01 ≈ 3,8 %` y `q99 ≈ 96,7 %` en lugar de `1 %` y `99 %`. A la vez, la cabeza de primer paso (dos relojes) ganó en `5/5`.
+
+Una cuarta observación explica el `Macro-F1` de `~0,17–0,25` en la clasificación de tres clases: la desviación típica óptima de la predicción (`8,8–13,6 bps`) es entre `4,5` y `13,4` veces menor que la zona neutra (`52–118 bps`), así que la regla ingenua "signo con umbral" predice la clase neutra en `>= 98 %` de los días y el `Macro-F1` tiende a `1/6`.
+
+#### 12.3.2 Las cuatro curas, cableadas y certificadas (`#1595`, `14/14` pruebas, `0-ULP` apagadas una a una)
+
+| Cura | Mecanismo exacto | Por qué funciona |
+|---|---|---|
+| **1. Puente continuo `CAL -> DEV`** | El calibrador empírico-bayesiano recorre `2017` sin reinicio (`is_segment_start = False`) y llega a `DEV` con historia (`eb_cal_dev_first_n_sess > 0` comprobado en `5/5`) | Solo se observan resultados ya madurados (`mat_day < cur_day`), así que no hay fuga; simplemente se deja de tirar información causal legítima |
+| **2. Dispersión causal + reloj rápido + `VolStd`** | Se conecta `fit_causal_dispersion_scalar_fp64` (`a_s ∈ [0,25, 4,0]`), un reloj de volatilidad de vida media `3` días y el calibrador multiplicativo `VolStdMultiplicativeDtACI3E` | Ensancha o estrecha toda la distribución con un único factor de escala por cohorte `FM-8` (`kappa = exp(delta)`), anclando la mediana a la predicción; un retardo de dos sesiones evita perseguir el movimiento del mercado |
+| **3. Selección de época solo con `CAL`** | Cada época se puntúa exclusivamente en `2017` y se restaura la mejor antes de `DEV`, junto con el Muon amortiguado | Elimina el sobreajuste tardío sin mirar `DEV`; la amortiguación espectral recupera la señal del gradiente de `F1` |
+| **4. Decisión de tres clases sobre la distribución completa** | Se integra la distribución predicha para obtener las tres probabilidades y un optimizador de Dinkelbach elige los umbrales en `CAL` | La regla ya no depende de la amplitud del punto medio; la cabeza principal no cambia ni un bit (`XOR` del canal `A` igual a `0,0`) |
+
+El lanzador unificado `Wave 3G + 3H + 3E VolStd` con las cuatro curas está **en ejecución** en RTX PRO 6000 (US y CN, `L//2` con `2` y `3` pasadas) y en cola en la `RTX 5050`; sus cifras quedan **`[PENDIENTE]`** hasta que existan recibos.
+
+#### 12.3.3 Por qué funciona cada mecanismo nuevo (Olas 3G, 3H, 3E y 4C)
+
+- **Muon amortiguado y cauto (`Wave3GDampedCautiousMuon`).** El Muon clásico sustituye el gradiente `G = U S V^T` por `U V^T`: todos los valores singulares pasan a valer `1`, también los del ruido de Marchenko–Pastur. La variante de Tikhonov aplica $f(s) = s / \sqrt{s^2 + \tau^2}$ con $\tau = 1{,}5 \cdot \operatorname{mediana}(s)$ en `FP64`: los modos de ruido (`s << tau`) se atenúan y los de señal (`s >> tau`) se normalizan. La máscara cauta solo aplica coordenadas cuyo signo coincide con el gradiente (descenso garantizado) y el modo Schedule-Free evalúa en el promedio; la cola `WSD + BEMA` queda prohibida porque producía el escalón `12 -> 13` medido en `5/5` familias.
+- **Recurrencia `L//2` con pesos compartidos (`2` o `3` pasadas).** La primera mitad de la red se recorre varias veces con los mismos pesos pesados (mismo `data_ptr()`, `+0 B` de VRAM pesada) pero con normas, puertas y enrutadores propios de cada pasada, más una puerta de segunda pasada que empieza en cero (paso `0` idéntico al modelo sin bucle). Así se gana profundidad efectiva sin multiplicar parámetros en un régimen donde los datos son escasos.
+- **Contraste polar `PolarRDVolRnCLoss3H` + `CAGrad`.** El contraste se aplica solo a la dirección `u = h/||h||`; como `u(c·h) = u(h)` para todo `c > 0`, el gradiente del contraste es ortogonal a `h` y **no puede deformar la confianza** (la norma) que usan las cabezas de predicción, que era el fallo de `InfoNCE`. `CAGrad` (`c = 0,5`) actúa solo sobre el experto compartido para que las tareas auxiliares no empujen en contra del retorno.
+- **Contexto en cinco capas con elemento nulo.** El contexto (memoria propia, pares del sector sin incluirse a sí mismo, factores `MP-RMT` sin ninguna matriz `[N, N]`, mercados cruzados con hora `UTC` estricta y régimen macro) entra por atención cruzada diferencial con un elemento nulo de valor exactamente cero: si el contexto no aporta, la atención puede descansar en él en lugar de inyectar ruido. El régimen macro pasa además por un cuello de botella informativo (`r_c = 4`, presupuesto de grados de libertad `<= 0,04`) y una modulación `FiLM` que empieza en la identidad, de modo que el paso `0` es idéntico al modelo sin contexto.
+- **Especialización sin olvido (`EWC` + `WiSE-FT` + adaptación en prueba con retardo `2`).** La penalización de Fisher protege los pesos importantes para lo aprendido, la interpolación `theta = (1 - alpha) theta_0 + alpha theta_1` elige `alpha` solo en `CAL` (con corte automático a `alpha = 0`) y la adaptación diaria solo usa resultados madurados.
+- **Microestructura `OW3 + Bucci` en `C++20` (`Wave 4C`).** El impacto de mercado combina un modo permanente y tres modos transitorios completamente monótonos (núcleo de Prony con `rho = 1,32985 / 0,17405 / 0,01196`) y el coste de ejecución pasa de lineal a raíz cuadrada de la cantidad con aritmética entera acotada: no existe ningún ciclo de compra-venta con beneficio sin riesgo y las dos contabilidades coinciden al femto.
+
+#### 12.3.4 Límites honestos de la predecibilidad
+
+El estudio de frontera (`#1468`, `#1471`) separa lo que se puede mejorar mucho de lo que no. Los objetivos estructurales (volatilidad realizada del mercado a `1` día, volumen negociado en dólares, liquidez) alcanzan `R²` fuera de muestra de **`0,90–0,96`** con una conexión lineal tipo `HAR` más un residuo no lineal acotado, porque son procesos persistentes. En cambio, el retorno diario de una acción individual está acotado por la ausencia de arbitraje: el techo medido es de **`0,002–0,008`** de `R²`. Las ganancias de varios órdenes de magnitud son reales en la ruta "objetivo estructural -> representación -> retorno" y en la separación nocturna/intradía (`3,6×–13×` de `R²` al recombinar dos cabezas), pero cualquier afirmación de `R²` diario de una acción muy por encima de ese techo debe tratarse como una fuga hasta que se demuestre lo contrario.
+
+### 12.4 Agenda arquitectónica: preentrenamiento `JEPA V2` y mejoras internas de las cinco familias (con foco en `F1`)
+
+> **Estado:** agenda de diseño **`[PENDIENTE]`**. Nada de este apartado está implementado ni medido; cada pilar entrará solo con su prueba de falsación, apagado `0-ULP` reversible y doble auditoría hostil `2/2` (`Neon XHigh` + `Carbon High`).
+
+#### 12.4.1 Qué existe hoy (verificado en el código)
+
+- **`MarketPhysicsJEPA`** (`src/mars_titan/v15/tier_b/market_physics_jepa.py`, clase en la línea `2118`, `4.784` líneas) ya sirve a las **cinco familias** y a los `12` horizontes canónicos: un codificador de contexto predice estados latentes futuros de un codificador objetivo con media exponencial y sin gradiente, con `4` cabezas físicas (cambio del espectro `RMT`, volatilidad/saltos/prima de varianza, flujo de órdenes/liquidez y forma de la cola) y antidegeneración `VICReg + SIGReg` en `FP64`. Su propia documentación deja las reglas de puntuación distribucionales estrictamente propias (`CRPS`, `FZ0`) como trabajo futuro.
+- **`PretrainWorldModelEngine`** (`src/mars_titan/v15/tier_b/pretrain_world_model_curriculum.py`, línea `4162`) aplica una receta por familia a través de `FamilyPretrainRecipe` y `FAMILY_PRETRAIN_RECIPES` (línea `1372`).
+- **La brecha concreta en `F1`** (`FAMILY_PRETRAIN_RECIPES["F1"]`, líneas `1374–1405`): `jepa_geometry = "euclidean"`, `enable_loo_mc_jepa = False`, `enable_quantile_crps_head = False`, `enable_b1_oof_distillation = False` y `default_family_aux_weight = 0,05`. Es decir, la familia de memoria más rica se preentrena con un `JEPA` plano y sin acoplar a sus tres memorias. Hoy solo `F3` usa el `JEPA` transversal con exclusión de sí mismo (`enable_loo_mc_jepa = True`), solo `F5` tiene cabeza de cuantiles `CRPS` y destilación `B1`, y solo `F2` usa geometría geodésica `SO(2)`.
+
+#### 12.4.2 Los siete pilares de `JEPA V2` (solo en preentrenamiento)
+
+1. **Energía multifuturo distribucional (`K = 4`):** el predictor emite `K` futuros latentes y se entrena con la puntuación de energía, una regla estrictamente propia que premia la dispersión correcta y no solo la media.
+2. **Grafo de contagio transversal enmascarado en `O(N·K)`:** se ocultan activos completos y se reconstruyen desde sus `K` vecinos causales dentro de la misma cohorte `FM-8` (nunca entre mercados).
+3. **Reloj intrínseco de volatilidad `Δτ_vol`:** el paso de predicción se mide en tiempo de volatilidad acumulada y no en días de calendario, de modo que un día de crisis cuenta más que un día tranquilo.
+4. **Subespacio predictivo ortogonal (`z_macro_physics ⊥ z_idio_manifold`):** la parte común del mercado y la parte propia de cada activo se predicen por separado, con ponderación causal por precisión.
+5. **Despliegue en semigrupo `1d -> 5d -> 21d`:** la predicción a `5` días debe coincidir con aplicar cinco veces el paso diario (consistencia temporal medible).
+6. **Multimodal con reloj cruzado + `CRPS/FZ0` + `4` cabezas físicas ocultas nuevas:** completa las reglas propias que el `JEPA` actual dejó como trabajo futuro.
+7. **Invariancia adversaria a escala y a la retirada de parte del universo:** la representación no debe cambiar si se reescala el precio o si desaparece un subconjunto aleatorio de activos.
+
+```mermaid
+flowchart LR
+    subgraph Pre["JEPA V2 preentrenamiento"]
+        EN["Energia multifuturo K=4"]
+        CG["Contagio transversal O(N K)"]
+        VC["Reloj de volatilidad"]
+        OR["Subespacio macro y propio"]
+        SG2["Semigrupo 1d 5d 21d"]
+    end
+    subgraph F1C["F1 Titans tres memorias"]
+        SUR["Sorpresa latente JEPA"]
+        GATE["EpistemicPrecisionWriteGate"]
+        MEM["Memorias rapida media lenta"]
+        BIND["UnitaryFHRRPhaseBinder"]
+    end
+    EN --> SUR
+    CG --> SUR
+    VC --> MEM
+    OR --> SUR
+    SG2 --> MEM
+    SUR --> GATE --> MEM --> BIND
+```
+
+#### 12.4.3 Plano de `F1` (joya de la corona: tres memorias Titans + Transformer + `JEPA`)
+
+- **Piezas reales sobre las que se construye:** `MarsTitanThreeMemoryV3` (`src/mars_titan/models/mmarrs/mars_titan_3mem_sota.py`, línea `3247`) con memoria rápida/episódica (decaimiento `alpha_1 ∈ [0,18, 0,55]`), media/semántica (`alpha_2 ∈ [0,04, 0,14]`) y lenta/estructural; `EpistemicPrecisionWriteGate` (línea `372`), que reduce las escrituras en las memorias lenta y media cuando la sesión es ruidosa (sensibilidad lenta > media > rápida > `0`); `UnitaryFHRRPhaseBinder` (línea `254`), que liga clave, papel temporal y régimen con rotaciones de Givens ortogonales; y la atención cruzada diferencial `DiffInducedFactorCrossAttention` (`frontier_modules_sota.py`, línea `1493`, coste `O(N·R)`).
+- **Propuesta:** resonancia `1` a `1` entre escalas (`rápida` ↔ `1–5` días, `media` ↔ `7` días–`1` mes, `lenta` ↔ `3` meses–`1` año); la **sorpresa latente del `JEPA`** alimenta la puerta de precisión, de modo que solo lo inesperado y fiable se escribe en memoria (cero sobrescrituras por ruido); el despliegue del Transformer recorre `L//2` y la consolidación hacia la memoria lenta usa el ligado de fase unitario.
+- **Mapeos nativos para las demás familias:** `F2` con geometría `SO(2)` (pérdida geodésica `1 - cos(Δθ)`, que ya usa), `F3` con `L//2` y expertos `MoE` sobre el `JEPA` transversal que ya tiene, `F4` integrando su ODE líquida sobre `Δτ_vol` y `F5` interpretando sus `K` miembros `TabM` como los `K` escenarios de la energía multifuturo.
+- **Pruebas de falsación exigidas:** (a) con todos los pilares apagados, igualdad bit a bit con la receta actual; (b) mejora de la pérdida de preentrenamiento **y** de las métricas fuera de muestra de ajuste fino (`MSE`, `CRPS`, `RankIC`, `FP NLL`) frente al mismo presupuesto sin `JEPA V2`, con prueba Diebold–Mariano `HAC`; (c) `0` lecturas posteriores a `TRAIN` durante el preentrenamiento y sondas de fuga deliberadas que deben fallar; (d) rango efectivo de la representación sin colapso; (e) aislamiento `FM-8` exacto.
+
+### 12.5 Matriz de estado verificado frente a pendiente
+
+| Elemento | Estado | Recibo |
+|---|---|---|
+| Consolidación `#1A -> #2` (`42` módulos, `6/6` CTest, `367` módulos, `949` ficheros) | **Verificado** | commits `9cddf0e6`, `e205a8e6`, `3c43a4ad`, `bf59da91`; `make test-native` `6/6` re-ejecutado |
+| Ocho campañas `5/5` en RTX PRO 6000 (Olas 3C, 3D y 3F) | **Verificado** | `8` huellas `SHA-256` de la tabla 12.2.1 |
+| Ola 3F `Top-64` en `RTX 5050` | **Parcial** (`F1`–`F3` completas; `F4`/`F5` interrumpidas por el controlador) | `80d2381c…` |
+| Ola 4C real-OOS `US` (`188 × 1.001`) | **Verificado** (`0` femto; `0/5` promovidas) | `e91b6e04…` |
+| Olas 3G + 3H + 3E `VolStd` con las `4` curas (US/CN, `L//2 = 2/3`) | **`[EN EJECUCIÓN]`** | — |
+| Ola 4D (zona muerta adaptativa `KKT`) | **`[EN AUDITORÍA 2/2]`** (módulo construido, cifras sin publicar) | — |
+| `JEPA V2` y plano `F1` | **`[PENDIENTE]`** (agenda) | — |
+| Campañas de universo completo `DS1 + DS2` (`N = 4.000–15.000`) en `1×/2×` RTX PRO 6000 | **`[PENDIENTE]`** | — |
+| `Mode B (2024+)` | **`100 %` sellado** | `0` lecturas |

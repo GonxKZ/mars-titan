@@ -33,7 +33,7 @@ function statusSection(ctx, run) {
   const state = displayStatus(run, ctx.now(), ctx.staleAfter());
   const progress = progressPercent(run);
   const bar = el("div", { className: "progress", attrs: { role: "progressbar", "aria-label": "Avance confirmado", "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": progress === null ? null : Math.round(progress) } }, el("span"));
-  bar.firstChild.style.width = `${progress ?? 0}%`;
+  bar.firstChild.style.transform = `scaleX(${(Math.max(0, Math.min(100, progress ?? 0)) / 100).toFixed(4)})`;
   const heartbeat = Date.parse(run.heartbeat_at ?? "");
   return section("Estado y avance",
     el("div", { className: "drawer-status" }, stateBadge(state), el("span", { className: "mono", text: progress === null ? "Avance no informado" : `${fmt.number(run.completed_steps)} de ${fmt.number(run.total_steps)} pasos · ${fmt.number(progress, 0)} %` })),

@@ -5,7 +5,7 @@
 const GIB = 1024 ** 3;
 
 export const SCIENTIFIC_STATUS = Object.freeze({
-  version: "V15 Fase 1 CLEAR (Astra #3) · Run 1 Auditado · Run 2 EN CURSO",
+  version: "V15 Consolidada bf59da91 · 8 campañas 5/5 en RTX PRO 6000 · Olas 3G/3H EN EJECUCIÓN",
   phase0Commit: "2b3e3102",
   phase1Commit: "ceddf98f",
   wave2Commit: "1d7483dc",
@@ -25,7 +25,14 @@ export const SCIENTIFIC_STATUS = Object.freeze({
   expBVerdict: "NO_INCREMENTAL_INFO_OVER_PERMUTATION (FAIL 0/5)",
   expB2DflC20Receipt: "+22,65 % (1x) / +21,32 % (2x) · 0-femto · 0-bit",
   astraReview2ThreadId: "01a26ea7-dff7-7693-8169-03576f0064ea",
+  // Campañas completas de universo DS1+DS2 sin tope (N = 4.000–15.000): aún ninguna.
   predictiveTrainingsExecuted: 0,
+  fullUniverseDs1Ds2CampaignsCompleted: 0,
+  modeACampaigns5of5Completed: 8,
+  consolidationCommit: "bf59da91",
+  dualCertifiedModules: 42,
+  nativeCtestSuites: "6/6",
+  certificationGate: "2/2 NEON_GO + CARBON_GO",
   controlledModeACertifications: 5,
   modeACutoffIso: "2024-01-01T00:00:00Z",
   modeACutoffNs: "1704067200000000000",
@@ -49,9 +56,9 @@ export const SCIENTIFIC_STATUS = Object.freeze({
   v15TestsCount: 2890,
   v15HypothesisPropertiesCount: 1005,
   honestyHeadline:
-    "GPT-6.3 Astra Max #3: Cierre Formal Fase 1 CLEAR (8/8 C1–C8 ACCEPTED) · Run 1 (F1+F3, PBO 0,2266): Ingeniería GO / Valor económico FAIL TO ESTABLISH / Promoción BLOCK · 4 reparaciones obligatorias del evaluador + Run 2 restringido EN CURSO · Mode B 100 % sellado",
+    "Consolidación V15 bf59da91 (42 módulos con doble certificación, CTest 6/6) · 8 campañas 5/5 en RTX PRO 6000 (Olas 3C, 3D y 3F) · Ola 4C real-OOS C++20 con 0 femto y 0/5 promovidas · Olas 3G/3H con 4 curas EN EJECUCIÓN · Mode B 100 % sellado",
   entropyExplanation:
-    "Astra Review #3 aprobó formalmente el cierre de ingeniería Fase 1 (8/8 C1–C8) y determinó que el principal hallazgo empírico actual es el valor económico del control de rotación (B5). En Run 1 las 12/12 trayectorias neuronales perdieron frente a B5/B0b en DEV y 2021–2023 queda consumido como desarrollo inspeccionado; Run 2 restringido (P0 F1/F3 -> F2 TA -> F5 TA) está EN CURSO tras reparar 4 defectos del evaluador.",
+    "La Ola 3F mejoró la probabilidad de primer paso en 5/5 familias (ECE_lo entre -19 % y -73 %) pero empeoró el CRPS entre +0,95 % y +1,98 %. La forense en silicio identificó tres causas (calibrador reiniciado antes de DEV, colapso 48x de la señal del gradiente de F1 y colas estrechadas) y las cuatro curas se ejecutan ahora con Olas 3G + 3H + 3E VolStd; aún no hay campañas de universo completo DS1+DS2.",
 });
 
 export const LEGAL_FM8_PARTITIONS = Object.freeze([
@@ -1076,6 +1083,71 @@ export const EXTERNAL_SOTA_BASELINES = Object.freeze([
     receipt: "Referencia clásica de RL financiero en Tabla 2 primaria; referencia histórica frente a nuestra política Phase 1 Zero-RL DFL -> IQL.",
   },
 ]);
+
+// Recibos verificados de la consolidación V15 (bf59da91) y de las Olas 3B–4C en silicio
+// Blackwell. Solo cifras con huella SHA-256 en disco; lo no medido queda marcado como pendiente.
+export const WAVES_3B_TO_4C_RECEIPTS = Object.freeze({
+  consolidationCommit: "bf59da91",
+  branch: "wave5/v15-master-integration",
+  dualCertifiedModules: 42,
+  importableModules: 367,
+  repoFilesVerified: 949,
+  certificationGate: "2/2 NEON_GO + CARBON_GO (Gemini 4 Neon XHigh + Gemini 4 Carbon High)",
+  commits: Object.freeze([
+    { id: "#1A", sha: "9cddf0e6", summary: "32 módulos Olas 3B–4C, simulador Wave 4 C++20 y poda de 13 ficheros muertos", receipt: "703/703 pruebas · CTest 5/5 + ASan/UBSan 5/5" },
+    { id: "#1B", sha: "e205a8e6", summary: "4 herramientas, grupos PEP 735 y objetivos make monitor/audit-*", receipt: "audit-z3 3/3 · audit-oracles 17/17 · 240 paquetes sin CVE" },
+    { id: "#1C", sha: "3c43a4ad", summary: "Registro canónico, runtime Mode A y 4 lanzadores de campaña", receipt: "87/87 pruebas · 361 módulos · 935 ficheros" },
+    { id: "#2", sha: "bf59da91", summary: "6 módulos Olas 3E/3H/4C, 6.ª suite CTest y descubrimiento US + CN", receipt: "93/93 pruebas · CTest 6/6 · 367 módulos · 949 ficheros" },
+  ]),
+  ctestSuites: Object.freeze([
+    "v15_world_sim_core",
+    "v15_multiagent_sim",
+    "v15_rollout_soa",
+    "v15_baremetal_w3b",
+    "v15_wave4_cpp20_sim_upgrade",
+    "v15_wave4c_cpp20_accel",
+  ]),
+  g4Campaigns: Object.freeze([
+    { tag: "wave3c_top1024_s42", wave: "Ola 3C", config: "16 ép + 5 SSL · CUDAGraph", wallS: 4572.82, smPeakMean: "100 % / 92,54 %", vramMib: 10663, sha256: "7ab58f655e248b7e35caf9fad08272d1328d370e832cea77c6975438035a67a9", headline: "Sharpe C++20 2x +3,84..+5,47 puntos en 5/5" },
+    { tag: "wave3c_top256_s42_clean", wave: "Ola 3C", config: "16 ép + 5 SSL · inmediata", wallS: 7133.71, smPeakMean: "100 % / 73,89 %", vramMib: 10739, sha256: "f21224a3a56bd155c3538382d2dd09662c90d6ef74027f06d15362a165efd6dd", headline: "GP-01 PASS 3/5 · F3 RankIC +0,02297" },
+    { tag: "wave3c_top256_modern1764_s42", wave: "Ola 3C", config: "16 ép + 5 SSL · modern_1764", wallS: 10383.96, smPeakMean: "100 % / 73,78 %", vramMib: 11695, sha256: "47cd706371ea488713446084da02e74e7102fb6ac61c9c8390b3d8833fc56ed9", headline: "RankIC crudo sube en 5/5 frente a historia completa" },
+    { tag: "wave3d_paired_top256_s42", wave: "Ola 3D", config: "pareada · 4 ép · 5 MPS", wallS: 3591.11, smPeakMean: "100 % / 61,90 %", vramMib: 3811, sha256: "4954d810a574885aae9bb72f69662f55e04ab21a79480673a79ac6baa3f455e8", headline: "F1 gana 5/5 métricas · F3 RankIC +0,0243" },
+    { tag: "wave3d_paired_top1024_s42", wave: "Ola 3D", config: "pareada · 4 ép · memoria 2.048", wallS: 3601.79, smPeakMean: "100 % / 61,75 %", vramMib: 3811, sha256: "e987388ae7c61e22a44138de52b90d83950a6da3d3be6c34a3b5e3a986466218", headline: "F3 RankIC +0,0256 · F1 +0,0225" },
+    { tag: "wave3d_paired_top256_ep12_s42", wave: "Ola 3D", config: "pareada · 12 ép", wallS: 10056.7, smPeakMean: "100 % / 62,29 %", vramMib: 4063, sha256: "3489a57a45bc51d28a91434cffdd4dc179f0d29bef7e4f28ea520db78beabd1b", headline: "F2 gana Sharpe +0,380 · F3/F5 sobre-amplifican" },
+    { tag: "wave3f_paired_us_top256_ep12_s42", wave: "Ola 3F", config: "pareada · 12 ép · M1..M5", wallS: 9622.28, smPeakMean: "100 % / 63,29 %", vramMib: 4047, sha256: "1abeaaa58a80f5335394b62002331a79fef5ff9372f5ff67441d5b655876e9cd", headline: "FP ECE_lo -19..-73 % en 5/5 · CRPS +0,95..+1,97 %" },
+    { tag: "wave3f_paired_us_top1024_ep12_s42", wave: "Ola 3F", config: "pareada · 12 ép · memoria 2.048", wallS: 9708.5, smPeakMean: "100 % / 63,14 %", vramMib: 4047, sha256: "09d26fe826cd4f089475d96be225fc8338040d59be70598f942f02357de9caa7", headline: "F5 Sharpe -0,337 -> +0,448 · CRPS +1,01..+1,98 %" },
+  ]),
+  wave3fTop1024: Object.freeze([
+    { family: "F1", mse: "+0,11 %", rankIc: "+0,02110 -> +0,01205", sharpe: "-0,111 -> -0,428", eceLo: "0,0494 -> 0,0401", crps: "+1,33 %", tone: "pending" },
+    { family: "F2", mse: "-0,00 %", rankIc: "+0,01982 -> +0,01923", sharpe: "+0,249 -> +0,160", eceLo: "0,0692 -> 0,0186", crps: "+1,98 %", tone: "pending" },
+    { family: "F3", mse: "+0,05 %", rankIc: "+0,02176 -> +0,02025", sharpe: "-0,054 -> +0,336", eceLo: "0,0445 -> 0,0329", crps: "+1,21 %", tone: "pending" },
+    { family: "F4", mse: "-0,03 %", rankIc: "+0,01148 -> +0,01529", sharpe: "-0,777 -> -0,158", eceLo: "0,0425 -> 0,0330", crps: "+1,25 %", tone: "verified" },
+    { family: "F5", mse: "-0,51 %", rankIc: "+0,01692 -> +0,02139", sharpe: "-0,337 -> +0,448", eceLo: "0,0572 -> 0,0223", crps: "+1,01 %", tone: "verified" },
+  ]),
+  wave4cRealOos: Object.freeze({
+    domain: "US",
+    assets: 188,
+    sessions: 1001,
+    rlEpochs: 40,
+    elapsedS: 245.77,
+    maxResidualFemto: 0,
+    reportSha256: "e91b6e04fba95d06b2198dd6c2255905af8f8f17e81e4370dd9cc3285933f760",
+    families: Object.freeze([
+      { family: "F1", before2x: "-0,154", after2x: "+0,764", maxDd: "0,239 -> 0,076", turnover: "0,002", pbo: "0,200", gate: "REJECT" },
+      { family: "F2", before2x: "+1,299", after2x: "+0,000", maxDd: "0,080 -> 0,000", turnover: "0,000", pbo: "0,100", gate: "REJECT" },
+      { family: "F3", before2x: "+1,294", after2x: "+0,000", maxDd: "0,134 -> 0,000", turnover: "0,000", pbo: "0,000", gate: "REJECT" },
+      { family: "F4", before2x: "+0,680", after2x: "-0,539", maxDd: "0,082 -> 0,004", turnover: "0,000", pbo: "0,400", gate: "REJECT" },
+      { family: "F5", before2x: "-1,055", after2x: "-0,809", maxDd: "0,792 -> 0,642", turnover: "0,270", pbo: "0,200", gate: "REJECT" },
+    ]),
+  }),
+  pending: Object.freeze([
+    { item: "Olas 3G + 3H + 3E VolStd con las 4 curas (US/CN, L//2 = 2/3)", status: "EN EJECUCIÓN" },
+    { item: "Ola 4D: zona muerta adaptativa KKT", status: "EN AUDITORÍA 2/2" },
+    { item: "Preentrenamiento JEPA V2 y plano F1 de tres memorias", status: "PENDIENTE" },
+    { item: "Campañas de universo completo DS1 + DS2 en 1×/2× RTX PRO 6000", status: "PENDIENTE" },
+  ]),
+  modeBSealed: true,
+});
 
 export function getFamily(id) {
   return CANONICAL_FAMILIES.find(item => item.id === id) ?? CANONICAL_FAMILIES[0];

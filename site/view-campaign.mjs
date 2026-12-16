@@ -29,7 +29,7 @@ function seriesList(ctx, current) {
   const items = summaries.map(summary => {
     const share = summary.planned ? summary.completed / summary.planned : 0;
     const meter = el("span", { className: summary.status === "running" ? "meter-active" : ["paused", "failed"].includes(summary.status) ? "meter-warn" : "" });
-    meter.style.width = `${Math.round(share * 1000) / 10}%`;
+    meter.style.transform = `scaleX(${Math.max(0, Math.min(1, share)).toFixed(4)})`;
     return el("li", {}, el("button", {
       attrs: { type: "button", "aria-current": String(summary.id === current) },
       on: { click: () => ctx.set({ serie: summary.id, celda: "" }) },
@@ -63,7 +63,7 @@ function pipeline(ctx, members) {
     const paused = campaigns.reduce((sum, c) => sum + (c.counts?.paused ?? 0), 0);
     const blockedBy = [...new Set(campaigns.filter(c => c.status === "blocked").flatMap(c => c.dependencies ?? []))];
     const meter = el("span", { className: paused ? "meter-warn" : "" });
-    meter.style.width = planned ? `${Math.round(done / planned * 1000) / 10}%` : "0";
+    meter.style.transform = `scaleX(${planned ? Math.max(0, Math.min(1, done / planned)).toFixed(4) : "0"})`;
     const state = Object.entries(statuses).map(([status, count]) => `${count} ${(STATUS_LABELS[status] ?? status).toLowerCase()}`).join(" · ");
     return el("li", {},
       el("div", { className: "stage-name", text: STAGES[stage] ?? "Sin etapa declarada" }),

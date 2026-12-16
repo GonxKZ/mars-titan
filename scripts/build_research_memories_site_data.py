@@ -43,8 +43,9 @@ DOC_SPECS: tuple[dict[str, str], ...] = (
             "Relato completo en español llano de toda la investigación: producción en "
             "Google Cloud (NVIDIA RTX PRO 6000 Blackwell sm_120), laboratorio local "
             "(NVIDIA RTX 5050 sm_120), contingencia A4 (B200 sm_100), recibos históricos "
-            "DGX Spark (GB10 sm_121), Olas 1–5, Fase 0, Fase 1 CLEAR (Astra #3, 8/8 C1–C8), "
-            "Fase 2A Run 1 auditado y Run 2 restringido EN CURSO."
+            "DGX Spark (GB10 sm_121), Olas 1–5, Fases 0–2A, consolidación V15 bf59da91 "
+            "(42 módulos, 6/6 CTest), ocho campañas 5/5 en RTX PRO 6000, RL C++20 0-femto "
+            "fuera de muestra y agenda JEPA V2."
         ),
         "rel_path": "docs/research/memoria_investigacion_unificada_mars_titan.md",
         "repo_url": (
@@ -60,6 +61,18 @@ DATE_RE = re.compile(
 )
 
 WAVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "Olas 3B–3H · Blackwell",
+        re.compile(r"\b(?:olas 3b|olas? 3[c-h]|bf59da91)\b", re.I),
+    ),
+    (
+        "Olas 4–4C · RL C++20",
+        re.compile(r"\b(?:olas 4–4c|olas 4-4c|ola 4c|4–4c)\b", re.I),
+    ),
+    (
+        "JEPA V2 · F1..F5",
+        re.compile(r"\bjepa v2\b", re.I),
+    ),
     (
         "Fase 1 · ceddf98f",
         re.compile(r"\b(?:fase 1|ceddf98f|exp a|41/41|221/221|453,7)\b", re.I),
@@ -855,6 +868,17 @@ def build_milestones(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             ),
             "memoria_unificada",
             r"Capítulo 11",
+        ),
+        (
+            "olas-3b-4c-blackwell",
+            "Olas 3B–4C · G4",
+            "2026-12-16",
+            (
+                "Consolidación bf59da91 (42 módulos, 6/6 CTest), ocho campañas 5/5 en "
+                "RTX PRO 6000, RL C++20 0-femto real-OOS y agenda JEPA V2"
+            ),
+            "memoria_unificada",
+            r"Capítulo 12",
         ),
     )
     milestones: list[dict[str, Any]] = []

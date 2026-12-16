@@ -6,13 +6,13 @@
   "files": [
     {
       "path": "app.js",
-      "bytes": 30401,
-      "sha256": "b95d21016066e010b2f76a024f26abf1d66557008ed014ecd957af2530697d4a"
+      "bytes": 30741,
+      "sha256": "b74a5eb88b9bdf986f897330fcace7705c0603df0d708ec521e30cc2dccf6659"
     },
     {
       "path": "atlas.mjs",
-      "bytes": 81077,
-      "sha256": "942d33b1150c584e37729679a7dad7111e0a829c17273b8d9d7f4e0ff4d4493a"
+      "bytes": 87454,
+      "sha256": "974e2cbf7d8f4de55d64f9640d5ddf13abd5e17fcecdf68258e1b721367f0b9f"
     },
     {
       "path": "charts.mjs",
@@ -26,8 +26,8 @@
     },
     {
       "path": "data/research_memories.json",
-      "bytes": 323584,
-      "sha256": "1731b3af471ee274f8b83cdde28352bab4b0e8afbf267612f5d2f59ae959c7b3"
+      "bytes": 370752,
+      "sha256": "7ab1654f2b5e68feb180c96c710f973e53ea129db6cc6b1490e5c3b2572f0255"
     },
     {
       "path": "decimate.mjs",
@@ -36,8 +36,8 @@
     },
     {
       "path": "drawer.mjs",
-      "bytes": 12016,
-      "sha256": "e5e729cb6cf28af1a305bd2c874f48731dd11a3cb44a790b24a0e0167c3ecb8f"
+      "bytes": 12074,
+      "sha256": "c3fba95c1416e18c66206c213363188d7ec4d15973f8e029b77c182aa4e10340"
     },
     {
       "path": "fonts/atkinson-hyperlegible-mono-latin-wght-normal.woff2",
@@ -76,8 +76,8 @@
     },
     {
       "path": "index.html",
-      "bytes": 47797,
-      "sha256": "891d19f0d7effd61cd2f70e83d29caa919b070e2b75dc163b00390ee1ed9899b"
+      "bytes": 47932,
+      "sha256": "af17fa06e6bfeedfe3a8d64f65463af69bc32cec9a6208c0abc16debffb97c20"
     },
     {
       "path": "model.mjs",
@@ -86,8 +86,8 @@
     },
     {
       "path": "physics.mjs",
-      "bytes": 18748,
-      "sha256": "4eeaf0c520eee82fe4f9d1705e120dec9288b74d99b6399106be0356a6097f3e"
+      "bytes": 19116,
+      "sha256": "66b9df9c4adc01e358888071950cca2a7b75fae202f58af22765782ba9ad3e1e"
     },
     {
       "path": "scheduler.mjs",
@@ -106,8 +106,8 @@
     },
     {
       "path": "styles.css",
-      "bytes": 53882,
-      "sha256": "fa01400696ced98c54508e634da2b11a4ae4a9de398eeb526580f8e563eb2121"
+      "bytes": 54818,
+      "sha256": "db965b4d917ff9ed810be81473483a04ac0c92e4ddfa75e32fd4eeed5c65f65d"
     },
     {
       "path": "traces.mjs",
@@ -141,8 +141,8 @@
     },
     {
       "path": "view-campaign.mjs",
-      "bytes": 23320,
-      "sha256": "e569a517456fa7b2070f84696d30d4120cbe47843dcc132d2db104868e88663d"
+      "bytes": 23368,
+      "sha256": "3a79d655ac3d67405c638d9aa8d8467c962fee40c820586122efb08ce48429b7"
     },
     {
       "path": "view-curves.mjs",
@@ -151,8 +151,8 @@
     },
     {
       "path": "view-method.mjs",
-      "bytes": 57162,
-      "sha256": "314744e4efd95a589f719851bd95fc508e38b63a07f66e2d9d572c54e480f79b"
+      "bytes": 63486,
+      "sha256": "3ba39a3dc8a77aa462c1a497adb0d7299a79afd7157ad5a22760385b904c775d"
     },
     {
       "path": "view-policies.mjs",
@@ -166,8 +166,8 @@
     },
     {
       "path": "view-research.mjs",
-      "bytes": 40834,
-      "sha256": "a9d15d9f32e3c829a493c29f7561adc57ec49f9c20cc4f3243d19f37063a768e"
+      "bytes": 43023,
+      "sha256": "fef81c659e35246dad1e9e428df6ac885e4fad9ff1f43d9d7754487e169c0d2f"
     },
     {
       "path": "view-resources.mjs",

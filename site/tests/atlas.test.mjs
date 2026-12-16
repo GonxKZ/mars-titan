@@ -21,6 +21,7 @@ import {
   WAVE2_SILICON_RECEIPTS,
   PHASE2A_RUN1_RECEIPTS,
   PHASE0_RTX5050_BASELINE,
+  WAVES_3B_TO_4C_RECEIPTS,
   CANONICAL_45_METRICS_GROUPS,
   ROBUSTNESS_9_PROTOCOLS,
   EXTERNAL_SOTA_BASELINES,
@@ -357,8 +358,90 @@ test("index.html mantiene CSP estricta 'self', cero estilos inline y las 8 pesta
   assert.ok(html.includes('id="atlas-dataset-tabs"'));
   assert.ok(html.includes('id="atlas-hw-tabs"'));
   assert.ok(html.includes('id="atlas-evidence-tabs"'));
+  assert.ok(html.includes('data-evidence="waves3b4c"'));
   assert.ok(html.includes('id="atlas-evidence-panel"'));
   assert.ok(html.includes('id="flow-diagram"'));
   assert.ok(html.includes('id="flow-token"'));
   assert.ok(html.includes('id="flow-play"'));
+});
+
+test("WAVES_3B_TO_4C_RECEIPTS certifica bf59da91, 4 commits, 6/6 CTest, 8 campañas G4 con SHA-256 reales y Wave 4C 0-femto", () => {
+  assert.equal(WAVES_3B_TO_4C_RECEIPTS.consolidationCommit, "bf59da91");
+  assert.equal(WAVES_3B_TO_4C_RECEIPTS.modeBSealed, true);
+  assert.equal(WAVES_3B_TO_4C_RECEIPTS.dualCertifiedModules, 42);
+  assert.equal(WAVES_3B_TO_4C_RECEIPTS.commits.length, 4);
+  assert.deepEqual(
+    WAVES_3B_TO_4C_RECEIPTS.ctestSuites,
+    [
+      "v15_world_sim_core",
+      "v15_multiagent_sim",
+      "v15_rollout_soa",
+      "v15_baremetal_w3b",
+      "v15_wave4_cpp20_sim_upgrade",
+      "v15_wave4c_cpp20_accel",
+    ]
+  );
+  assert.equal(WAVES_3B_TO_4C_RECEIPTS.g4Campaigns.length, 8);
+  for (const run of WAVES_3B_TO_4C_RECEIPTS.g4Campaigns) {
+    assert.match(run.sha256, /^[0-9a-f]{64}$/, `${run.tag} debe portar SHA-256 hex64 real`);
+    assert.ok(run.wave.length > 0 && run.headline.length > 0);
+  }
+  assert.equal(WAVES_3B_TO_4C_RECEIPTS.wave3fTop1024.length, 5);
+  assert.equal(WAVES_3B_TO_4C_RECEIPTS.wave4cRealOos.assets, 188);
+  assert.equal(WAVES_3B_TO_4C_RECEIPTS.wave4cRealOos.sessions, 1001);
+  assert.equal(WAVES_3B_TO_4C_RECEIPTS.wave4cRealOos.maxResidualFemto, 0);
+  assert.match(WAVES_3B_TO_4C_RECEIPTS.wave4cRealOos.reportSha256, /^[0-9a-f]{64}$/);
+  assert.equal(WAVES_3B_TO_4C_RECEIPTS.wave4cRealOos.families.length, 5);
+  assert.ok(WAVES_3B_TO_4C_RECEIPTS.pending.length >= 4);
+});
+
+test("SCIENTIFIC_STATUS sincroniza base bf59da91 manteniendo Mode B sellado y cero tokens prohibidos en site/", () => {
+  assert.equal(SCIENTIFIC_STATUS.consolidationCommit, "bf59da91");
+  assert.equal(SCIENTIFIC_STATUS.modeBSealed, true);
+  assert.equal(SCIENTIFIC_STATUS.dualCertifiedModules, 42);
+  assert.equal(SCIENTIFIC_STATUS.nativeCtestSuites, "6/6");
+  assert.equal(SCIENTIFIC_STATUS.modeACampaigns5of5Completed, 8);
+
+  const activeFiles = [
+    "index.html",
+    "atlas.mjs",
+    "view-method.mjs",
+    "view-research.mjs",
+    "view-campaign.mjs",
+    "physics.mjs",
+    "app.js",
+    "drawer.mjs",
+    "README.md",
+  ];
+  const banned = [
+    /\bcolab\b/i,
+    /\b(?:h1000|h100|sm_90)\b/i,
+    /\bnvidia\s+h200\b|\bh200\s+/i,
+    /\bhopper\b/i,
+    /\bbrazos?\b|\bor[aá]culos?\b|\bguionizad[oa]s?\b|\bcanarios?\b/i,
+    /issues\/448|#448\b/i,
+  ];
+  for (const fname of activeFiles) {
+    const raw = fs.readFileSync(path.join(SITE_DIR, fname), "utf8");
+    for (const rx of banned) {
+      assert.equal(rx.test(raw), false, `${fname} no debe contener patrón prohibido ${rx}`);
+    }
+  }
+});
+
+test("styles.css implementa supresión de transición al cambiar tema, GPU scaleX y responsive scrubber <= 1360px", () => {
+  const css = fs.readFileSync(path.join(SITE_DIR, "styles.css"), "utf8");
+  assert.ok(css.includes(":root.theme-switching"), "debe suprimir flash de transición al cambiar tema");
+  assert.ok(css.includes("transform-origin: 0 50%; transform: scaleX(0);"), "las barras deben animarse por scaleX en GPU");
+  assert.ok(css.includes("@media (max-width: 1360px)"), "el scrubber debe evitar colisión de 13 etiquetas en <= 1360px");
+});
+
+test("view-method.mjs renderiza el recibo waves3b4c por defecto sin innerHTML y mantiene los 6 sub-tabs de evidencia", () => {
+  const vm = fs.readFileSync(path.join(SITE_DIR, "view-method.mjs"), "utf8");
+  assert.ok(vm.includes("WAVES_3B_TO_4C_RECEIPTS"));
+  assert.ok(vm.includes('evidenceTab: "waves3b4c"'));
+  assert.ok(vm.includes('atlasSelection.evidenceTab === "waves3b4c"'));
+  const html = fs.readFileSync(path.join(SITE_DIR, "index.html"), "utf8");
+  const evidenceTabs = [...html.matchAll(/data-evidence="([^"]+)"/g)].map(m => m[1]);
+  assert.deepEqual(evidenceTabs, ["waves3b4c", "phase2a", "phase1", "phase0", "metrics45", "sota"]);
 });

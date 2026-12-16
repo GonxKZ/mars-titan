@@ -22,6 +22,7 @@ import {
   CANONICAL_45_METRICS_GROUPS,
   ROBUSTNESS_9_PROTOCOLS,
   EXTERNAL_SOTA_BASELINES,
+  WAVES_3B_TO_4C_RECEIPTS,
   getFamily,
   getDataset,
   getHardware,
@@ -49,7 +50,7 @@ const atlasSelection = {
   dataset: "DS1",
   hardware: "g4-epyc-rtx6000",
   stackNode: "triton-opt",
-  evidenceTab: "phase2a",
+  evidenceTab: "waves3b4c",
   explorer: {
     scale: "4B",
     family: "F1",
@@ -848,7 +849,130 @@ function renderEvidenceExplorer({ animate = false } = {}) {
   syncRadioGroup("atlas-evidence-tabs", atlasSelection.evidenceTab, "data-evidence");
   const before = animate ? captureFlipRects([panel]) : null;
 
-  if (atlasSelection.evidenceTab === "phase2a") {
+  if (atlasSelection.evidenceTab === "waves3b4c") {
+    const w = WAVES_3B_TO_4C_RECEIPTS;
+    const commitsTable = el("div", { className: "table-scroll atlas-table-wrap", tabindex: "0", role: "region", "aria-label": "Consolidación V15 commits 1A a 2" }, [
+      el("table", {}, [
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { text: "Commit" }),
+            el("th", { text: "Hash" }),
+            el("th", { text: "Contenido promovido" }),
+            el("th", { text: "Recibo verificado" }),
+          ]),
+        ]),
+        el("tbody", {}, w.commits.map(row =>
+          el("tr", {}, [
+            el("td", { className: "mono", text: row.id }),
+            el("td", { className: "mono", text: row.sha }),
+            el("td", { className: "small", text: row.summary }),
+            el("td", { className: "mono small", text: row.receipt }),
+          ])
+        )),
+      ]),
+    ]);
+
+    const g4Table = el("div", { className: "table-scroll atlas-table-wrap", tabindex: "0", role: "region", "aria-label": "Ocho campañas 5/5 verificadas en RTX PRO 6000" }, [
+      el("table", {}, [
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { text: "Campaña (RTX PRO 6000)" }),
+            el("th", { text: "Ola y configuración" }),
+            el("th", { className: "num", text: "Pared (s)" }),
+            el("th", { text: "SM pico / medio" }),
+            el("th", { className: "num", text: "VRAM" }),
+            el("th", { text: "Hallazgo medido" }),
+            el("th", { text: "SHA-256" }),
+          ]),
+        ]),
+        el("tbody", {}, w.g4Campaigns.map(row =>
+          el("tr", {}, [
+            el("td", { className: "mono small", text: row.tag }),
+            el("td", { className: "small", text: `${row.wave} · ${row.config}` }),
+            el("td", { className: "num mono", text: row.wallS.toFixed(1).replace(".", ",") }),
+            el("td", { className: "mono small", text: row.smPeakMean }),
+            el("td", { className: "num mono", text: `${row.vramMib.toLocaleString("es-ES")} MiB` }),
+            el("td", { className: "small", text: row.headline }),
+            el("td", { className: "mono small", text: `${row.sha256.slice(0, 12)}…` }),
+          ])
+        )),
+      ]),
+    ]);
+
+    const w3fTable = el("div", { className: "table-scroll atlas-table-wrap", tabindex: "0", role: "region", "aria-label": "Ola 3F Top-1024 ep12 pareada antes y después" }, [
+      el("table", {}, [
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { text: "Familia" }),
+            el("th", { className: "num", text: "Δ MSE" }),
+            el("th", { text: "RankIC (Antes -> Después)" }),
+            el("th", { text: "Sharpe (Antes -> Después)" }),
+            el("th", { text: "FP ECE_lo (Antes -> Después)" }),
+            el("th", { className: "num", text: "Δ CRPS" }),
+          ]),
+        ]),
+        el("tbody", {}, w.wave3fTop1024.map(row =>
+          el("tr", {}, [
+            el("td", { className: "mono", text: row.family }),
+            el("td", { className: "num mono", text: row.mse }),
+            el("td", { className: "mono small", text: row.rankIc }),
+            el("td", { className: "mono small", text: row.sharpe }),
+            el("td", { className: "mono small", text: row.eceLo }),
+            el("td", { className: "num mono", text: row.crps }),
+          ])
+        )),
+      ]),
+    ]);
+
+    const w4cTable = el("div", { className: "table-scroll atlas-table-wrap", tabindex: "0", role: "region", "aria-label": "Ola 4C RL C++20 0-femto real-OOS US" }, [
+      el("table", {}, [
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { text: "Familia" }),
+            el("th", { className: "num", text: "Sharpe 2x antes" }),
+            el("th", { className: "num", text: "Sharpe 2x tras RL" }),
+            el("th", { text: "Caída máxima" }),
+            el("th", { className: "num", text: "Rotación" }),
+            el("th", { className: "num", text: "PBO" }),
+            el("th", { text: "Puerta 11+1" }),
+          ]),
+        ]),
+        el("tbody", {}, w.wave4cRealOos.families.map(row =>
+          el("tr", {}, [
+            el("td", { className: "mono", text: row.family }),
+            el("td", { className: "num mono", text: row.before2x }),
+            el("td", { className: "num mono", text: row.after2x }),
+            el("td", { className: "mono small", text: row.maxDd }),
+            el("td", { className: "num mono", text: row.turnover }),
+            el("td", { className: "num mono", text: row.pbo }),
+            el("td", {}, [statusPill(row.gate, "pending")]),
+          ])
+        )),
+      ]),
+    ]);
+
+    const pendingList = el("ul", { className: "plain-list caption" }, [
+      ...w.pending.map(p => el("li", {}, [statusPill(p.status, "pending"), " ", p.item])),
+      el("li", {}, [statusPill("MODE B SELLADO", "sealed"), " Periodo 2024+ con 0 lecturas en todas las campañas."]),
+    ]);
+
+    panel.replaceChildren(
+      el("div", { className: "evidence-head" }, [
+        el("h3", { className: "atlas-subtitle", text: `Consolidación V15 (${w.consolidationCommit}) · ${w.dualCertifiedModules} módulos · CTest ${w.ctestSuites.length}/6` }),
+        statusPill(w.certificationGate, "verified"),
+      ]),
+      el("p", { className: "caption", text: `Rama ${w.branch}: ${w.importableModules} módulos importables, ${w.repoFilesVerified} archivos verificados y suites nativas ${w.ctestSuites.join(", ")}.` }),
+      commitsTable,
+      el("h3", { className: "h3 atlas-subhead", text: "Ocho campañas 5/5 completas en Google Cloud G4 (NVIDIA RTX PRO 6000 sm_120)" }),
+      g4Table,
+      el("h3", { className: "h3 atlas-subhead", text: "Ola 3F Top-1024 (12 épocas, pareado): avance 5/5 en primer paso y regresión honesta en CRPS" }),
+      w3fTable,
+      el("h3", { className: "h3 atlas-subhead", text: `Ola 4C RL C++20 real-OOS (${w.wave4cRealOos.domain} · ${w.wave4cRealOos.assets}×${w.wave4cRealOos.sessions} · ${w.wave4cRealOos.maxResidualFemto} femto · SHA ${w.wave4cRealOos.reportSha256.slice(0, 12)}…)` }),
+      w4cTable,
+      el("h3", { className: "h3 atlas-subhead", text: "Trabajo en ejecución, en auditoría y pendiente (cero cifras proyectadas)" }),
+      pendingList
+    );
+  } else if (atlasSelection.evidenceTab === "phase2a") {
     const r1 = PHASE2A_RUN1_RECEIPTS;
     const incTable = el("div", { className: "table-scroll atlas-table-wrap", tabindex: "0", role: "region", "aria-label": "Los 8 incumbentes Fase 2A Run 1 DEV y CONF" }, [
       el("table", {}, [
@@ -1290,7 +1414,7 @@ export function bindMethodAtlas() {
     renderHardwarePanel();
   });
   bindRadioGroup("atlas-evidence-tabs", "data-evidence", nextTab => {
-    atlasSelection.evidenceTab = ["phase2a", "phase1", "phase0", "metrics45", "sota"].includes(nextTab) ? nextTab : "phase2a";
+    atlasSelection.evidenceTab = ["waves3b4c", "phase2a", "phase1", "phase0", "metrics45", "sota"].includes(nextTab) ? nextTab : "waves3b4c";
     renderEvidenceExplorer({ animate: true });
   });
 

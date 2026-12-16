@@ -8,8 +8,10 @@ import {
   nearestDetentIndex,
   applyMagneticPull,
   SpringDriver,
+  flipKeyOf,
   captureFlipRects,
   playFlipSpring,
+  createMagneticScrubber,
 } from "../physics.mjs";
 
 test("stepSpring converge al objetivo, es estable con dt grande y preserva velocidad al vuelo", () => {
@@ -131,4 +133,46 @@ test("captureFlipRects registra rectángulos no vacíos y playFlipSpring tolera 
   // Sin desplazamiento (before == after) no crea drivers innecesarios.
   const drivers = playFlipSpring(rects, [fakeEl]);
   assert.equal(drivers.length, 0);
+});
+
+test("flipKeyOf y captureFlipRects preservan continuidad FLIP al reemplazar nodos DOM por data-flip-key", () => {
+  const oldNode = {
+    id: "rc-memoria-cap12",
+    dataset: { flipKey: "memoria_unificada:cap12" },
+    getBoundingClientRect: () => ({ left: 10, top: 20, width: 320, height: 80 }),
+    style: { transform: "" },
+  };
+  const newNode = {
+    id: "rc-memoria-cap12",
+    dataset: { flipKey: "memoria_unificada:cap12" },
+    getBoundingClientRect: () => ({ left: 10, top: 180, width: 320, height: 80 }),
+    style: { transform: "" },
+  };
+  assert.equal(flipKeyOf(oldNode), "memoria_unificada:cap12");
+  assert.equal(flipKeyOf(oldNode), flipKeyOf(newNode));
+
+  const before = captureFlipRects([oldNode]);
+  assert.equal(before.get("memoria_unificada:cap12").top, 20);
+  const queued = [];
+  const fakeEnv = {
+    raf: fn => {
+      queued.push(fn);
+      return queued.length;
+    },
+    caf: () => {},
+    now: () => 0,
+    reducedMotion: () => false,
+  };
+  const drivers = playFlipSpring(before, [newNode], { env: fakeEnv });
+  assert.equal(drivers.length, 1);
+  assert.equal(queued.length, 1);
+  // Avanza un frame sintético de 16 ms para verificar el transform GPU translate3d.
+  queued[0](16);
+  assert.match(newNode.style.transform, /^translate3d\(/);
+  drivers[0].stop();
+});
+
+test("createMagneticScrubber expone isDragging() seguro incluso en el respaldo sin DOM", () => {
+  const noop = createMagneticScrubber({ trackEl: null, fillEl: null, thumbEl: null, milestones: [] });
+  assert.equal(noop.isDragging(), false);
 });
