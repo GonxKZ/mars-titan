@@ -572,11 +572,18 @@ Cierra los 3 defectos de build_session_store_v14.py:183 *(referencia histórica 
 ```python
 @dataclass(frozen=True, slots=True)
 class HorizonLabelSpec:
-    asset_uid: int; market_id: MarketId; horizon_id: HorizonId  # 10 ranuras TradingView: H_5M..H_1Y + H_O2O
-    return_kind: ReturnKind; execution_clock: ExecutionClock
-    decision_ts_ns: int; label_start_ts_ns: int; label_end_ts_ns: int
-    matured_at_ts_ns: int; as_of_cutoff_ts_ns: int
-    is_matured: bool; value_fp64: float  # NaN si inmadura/ausente (JAMAS 0.0 ni y1*sqrt(h)!); simple=-1.0 si quiebra exacta G==0, G-1 si 0<G<=eps_ruin!
+    asset_uid: int
+    market_id: MarketId
+    horizon_id: HorizonId  # 10 ranuras TradingView: H_5M..H_1Y + H_O2O
+    return_kind: ReturnKind
+    execution_clock: ExecutionClock
+    decision_ts_ns: int
+    label_start_ts_ns: int
+    label_end_ts_ns: int
+    matured_at_ts_ns: int
+    as_of_cutoff_ts_ns: int
+    is_matured: bool
+    value_fp64: float  # NaN si inmadura/ausente (JAMAS 0.0 ni y1*sqrt(h)!); simple=-1.0 si quiebra exacta G==0, G-1 si 0<G<=eps_ruin!
     is_ruin_terminal: bool = False  # True si G <= eps_ruin (quiebra total G==0 o casi-ruina 0<G<=eps_ruin): NUNCA descartada por finite(log(G))!
     ruin_recovery_factor: float = 0.0  # Factor G in [0, eps_ruin] cuando is_ruin_terminal=True (0.0 si DLRET=-100%, >0 si recuperacion residual!)
     dlret_provenance: str = "NONE"  # {NONE, OBSERVED_TERMINAL, SEC_MERGER_CASH, CNINFO_MERGER_CASH, SHUMWAY_CALIBRATED_PRIOR, UNOBSERVED_DLRET}

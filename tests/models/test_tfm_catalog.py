@@ -188,10 +188,7 @@ def test_zero_omission_four_family_catalog_coverage() -> None:
         "h4_asset_groups",
         "hsi_session_hologram",
         "csrf_hadamard_resonator",
-    } | {
-        preset if preset.startswith("nb_") else f"nb_{preset}"
-        for preset in NEURO_BRAIN_ABLATIONS
-    }
+    } | {preset if preset.startswith("nb_") else f"nb_{preset}" for preset in NEURO_BRAIN_ABLATIONS}
     assert expected_f2.issubset(f2_ids)
     assert not any(vid.startswith("nb_nb_") for vid in f2_ids)
     assert {

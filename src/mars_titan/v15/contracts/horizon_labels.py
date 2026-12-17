@@ -407,7 +407,7 @@ HORIZON_DEFINITIONS: Mapping[HorizonId, HorizonDefinition] = {
         ExecutionClock.NEXT_OPEN,
         slot_index_12=7,
         code_12="H_O2O",
-        min_era_year=1926,
+        min_era_year=1992,
     ),
     HorizonId.H_7D: HorizonDefinition(
         HorizonId.H_7D,
@@ -513,6 +513,11 @@ def resolve_horizon_id(
             eff_vocab = "strict"
 
         key = horizon.strip().upper()
+        if key in ("O20", "H_O20"):
+            raise ValueError(
+                f"FORBIDDEN HORIZON TYPO {horizon!r}: canonical open-to-open horizon is "
+                "strictly 'H_O2O' (letter O, never digit 0)"
+            )
         if eff_vocab == "strict":
             if key in AMBIGUOUS_HORIZON_STRINGS:
                 raise ValueError(

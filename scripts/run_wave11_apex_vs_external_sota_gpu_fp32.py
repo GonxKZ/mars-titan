@@ -799,9 +799,20 @@ def compute_matched_vs_expanded_universe_attribution(
         market=mkt,
     )
 
-    if keep_idx:
+    def _m(rep: Mapping[str, Any] | None) -> dict[str, float | None]:
+        if rep is None:
+            return {"rank_ic": None, "sr_1x": None, "sr_2x": None}
+        return {
+            "rank_ic": _safe_round(rep["dim2_ranking"].get("rank_ic_mean"), 5),
+            "sr_1x": _safe_round(rep["dim6_economics"].get("net_sharpe_1x"), 3),
+            "sr_2x": _safe_round(rep["dim6_economics"].get("net_sharpe_2x"), 3),
+        }
+
+    # E03 fail-closed fix: NEVER fall back to rep_b_full when keep_idx is empty (0 matched rows)!
+    matched_cohort_valid = bool(keep_idx)
+    if matched_cohort_valid:
         idx = np.asarray(keep_idx, dtype=np.int64)
-        rep_b_matched = evaluate_granular_six_dimensions(
+        rep_b_matched: Mapping[str, Any] | None = evaluate_granular_six_dimensions(
             y=b_y[idx],
             pred=b_pred[idx],
             bounds=matched_bounds,
@@ -812,14 +823,7 @@ def compute_matched_vs_expanded_universe_attribution(
             market=mkt,
         )
     else:
-        rep_b_matched = rep_b_full
-
-    def _m(rep: Mapping[str, Any]) -> dict[str, float | None]:
-        return {
-            "rank_ic": _safe_round(rep["dim2_ranking"].get("rank_ic_mean"), 5),
-            "sr_1x": _safe_round(rep["dim6_economics"].get("net_sharpe_1x"), 3),
-            "sr_2x": _safe_round(rep["dim6_economics"].get("net_sharpe_2x"), 3),
-        }
+        rep_b_matched = None
 
     ma, mb_m, mb_f = _m(rep_a), _m(rep_b_matched), _m(rep_b_full)
 
@@ -828,6 +832,8 @@ def compute_matched_vs_expanded_universe_attribution(
 
     return {
         "market": mkt,
+        "matched_cohort_valid": matched_cohort_valid,
+        "na_reason": None if matched_cohort_valid else "ZERO_MATCHED_ROWS",
         "dataset_a_rows": int(len(a_pred)),
         "dataset_b_full_rows": int(len(b_pred)),
         "dataset_b_matched_rows": int(len(keep_idx)),
@@ -856,19 +862,29 @@ def extract_session_eval_series(
     npz_path: Path,
     *,
     market: str,
-    spread_bps: float = 5.0,
-    impact_eta: float = 0.15,
-    aum_musd: float = 50.0,
-    cn_stamp_tax_bps: float = 10.0,
+    spread_bps: float | None = None,
+    impact_eta: float | None = None,
+    aum_musd: float | None = None,
+    cn_stamp_tax_bps: float | None = None,
 ) -> dict[str, np.ndarray]:
     """Compute exact per-session aligned RankIC & 1x/2x net-return series from a 20-key NPZ."""
     _ensure_paths()
-    from mars_titan.models.baselines.master_cross_stock_sota import _rank_ic_np
+    from datetime import date, timedelta
 
-    mkt = "CN" if market.upper() == "CN" else "US"
-    spread_rate = float(spread_bps) * 1e-4
-    stamp_rate = (float(cn_stamp_tax_bps) * 1e-4) if mkt == "CN" else 0.0
-    aum_usd = float(aum_musd) * 1e6
+    from mars_titan.evaluation.granular_evaluator import get_market_cost_profile
+    from mars_titan.models.baselines.master_cross_stock_sota import _rank_ic_np
+    from mars_titan.v15.rl_worlds.exchange_laws import CNAshareExchangeLaw
+
+    mkt_raw = market.strip().upper()
+    mkt = "CN" if mkt_raw == "CN" else ("CRYPTO" if mkt_raw == "CRYPTO" else "US")
+    prof = get_market_cost_profile(mkt)
+    spread_rate = float(prof["spread_bps"] if spread_bps is None else spread_bps) * 1e-4
+    eff_impact_eta = float(prof["impact_eta"] if impact_eta is None else impact_eta)
+    use_dated_cn_stamp = mkt == "CN" and cn_stamp_tax_bps is None
+    fixed_stamp_rate = (
+        (float(cn_stamp_tax_bps) * 1e-4) if (mkt == "CN" and cn_stamp_tax_bps is not None) else 0.0
+    )
+    aum_usd = float(prof["aum_musd"] if aum_musd is None else aum_musd) * 1e6
 
     with np.load(str(npz_path), allow_pickle=False) as z:
         pred = np.asarray(z["ev_pred"], dtype=np.float64)
@@ -903,24 +919,40 @@ def extract_session_eval_series(
         wt = (z_s / denom) if denom > 1e-12 else np.zeros_like(ps)
         g_ret = float(np.dot(wt, ys))
 
-        # E04 fix: include exiting/delisted assets (`prev_w.keys() - curr_ids`) so liquidations
+        # E04 + CUR-07 fix: dated CN stamp duty (10 -> 5 bps on 2023-08-28) + exiting assets
         # pay exact spread, CN stamp tax, and Almgren-Chriss impact!
+        if use_dated_cn_stamp:
+            sess_dt = date(1970, 1, 1) + timedelta(days=d_i)
+            buy_ppb, sell_ppb = CNAshareExchangeLaw.stamp_duty_ppb(sess_dt)
+            tr_rate = float(CNAshareExchangeLaw.transfer_fee_ppb(sess_dt)) * 1e-9
+            buy_stamp_rate = float(buy_ppb) * 1e-9 + tr_rate
+            sell_stamp_rate = float(sell_ppb) * 1e-9 + tr_rate
+        else:
+            buy_stamp_rate = 0.0
+            sell_stamp_rate = fixed_stamp_rate
+
         curr_id_set = {int(k) for k in ids}
         w_prev_al = np.array([prev_w.get(int(k), 0.0) for k in ids], dtype=np.float64)
         dw = np.abs(wt - w_prev_al)
         sell = np.maximum(w_prev_al - wt, 0.0)
+        buy = np.maximum(wt - w_prev_al, 0.0)
         part = np.clip((dw * aum_usd) / advs, 0.0, 1.0)
-        c_lin = float(np.sum(dw) * spread_rate + np.sum(sell) * stamp_rate)
-        c_imp = float(np.sum(dw * impact_eta * vs * np.sqrt(part)))
+        c_lin = float(
+            np.sum(dw) * spread_rate + np.sum(sell) * sell_stamp_rate + np.sum(buy) * buy_stamp_rate
+        )
+        c_imp = float(np.sum(dw * eff_impact_eta * vs * np.sqrt(part)))
         for old_id, old_w in prev_w.items():
             if old_id not in curr_id_set and abs(old_w) > 1e-12:
                 exit_dw = abs(old_w)
                 exit_sell = max(old_w, 0.0)
+                exit_buy = max(-old_w, 0.0)
                 exit_v = prev_vol.get(old_id, 0.02)
                 exit_adv = prev_adv.get(old_id, 1e7)
                 exit_part = min(1.0, max(0.0, (exit_dw * aum_usd) / max(exit_adv, 1e4)))
-                c_lin += exit_dw * spread_rate + exit_sell * stamp_rate
-                c_imp += exit_dw * impact_eta * exit_v * math.sqrt(exit_part)
+                c_lin += (
+                    exit_dw * spread_rate + exit_sell * sell_stamp_rate + exit_buy * buy_stamp_rate
+                )
+                c_imp += exit_dw * eff_impact_eta * exit_v * math.sqrt(exit_part)
         c_tot = c_lin + c_imp
 
         prev_w = {int(k): float(wv) for k, wv in zip(ids, wt, strict=True)}
@@ -1080,23 +1112,35 @@ def compute_campaign_multiplicity_dsr(
             sd = float(np.std(r1, ddof=1)) if len(r1) > 1 else 0.0
             trial_session_sharpes.append(float(np.mean(r1) / sd) if sd > 1e-12 else 0.0)
 
+        from mars_titan.evaluation.granular_evaluator import get_market_cost_profile
+
+        mkt_u = str(mkt).strip().upper()
+        eff_mkt_k = mkt_u if mkt_u in ("US", "CN", "CRYPTO") else "US"
+        ppy = float(get_market_cost_profile(eff_mkt_k)["periods_per_year"])
         n_total = max(2, len(items))
         for rid, r1 in series_map.items():
             dsr_res = deflated_sharpe_ratio(
                 r1,
                 n_trials=n_total,
-                periods_per_year=252.0,
+                periods_per_year=ppy,
                 trial_sharpes=trial_session_sharpes,
                 trial_sharpes_annualized=False,
             )
-            sr_thresh_sess = dsr_res.get("sr_threshold")
-            if sr_thresh_sess is None:
-                sr_thresh_sess = dsr_res.get("sr0") or 0.0
+            # E16 fix: deflated_sharpe_ratio ALREADY returns annualized `sr_threshold`;
+            # do NOT multiply by sqrt(252) a second time!
+            sr_thresh_ann = dsr_res.get("sr_threshold")
+            if sr_thresh_ann is None:
+                sr_thresh_sess = dsr_res.get("sr_threshold_session")
+                sr_thresh_ann = (
+                    float(sr_thresh_sess) * math.sqrt(ppy)
+                    if sr_thresh_sess is not None
+                    else float(dsr_res.get("sr0") or 0.0)
+                )
             out[rid] = {
                 "market": mkt,
                 "n_trials_campaign": n_total,
                 "dsr_multiplicity_adjusted": _safe_round(dsr_res.get("dsr"), 4),
-                "sr0_threshold_ann": _safe_round(float(sr_thresh_sess) * math.sqrt(252.0), 3),
+                "sr0_threshold_ann": _safe_round(float(sr_thresh_ann), 3),
             }
     return out
 

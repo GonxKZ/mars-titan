@@ -329,9 +329,7 @@ def _rolling_bivariate_63_fused(
             cxd = torch.where(cxd <= 1e-12 * s2xd, 0.0, cxd)
             cnt_dn[b0:b1] = cd_loc.to(dtype)
             css_x_dn[b0:b1] = cxd.to(dtype)
-            css_xy_dn[b0:b1] = torch.where(
-                cxd == 0.0, 0.0, sxyd - (s1xd * s1yd) / dd_loc
-            ).to(dtype)
+            css_xy_dn[b0:b1] = torch.where(cxd == 0.0, 0.0, sxyd - (s1xd * s1yd) / dd_loc).to(dtype)
 
             # 3) Upside beta 63d (x > 0)
             m_up = m_blk & (x_blk > 0.0)
@@ -351,9 +349,7 @@ def _rolling_bivariate_63_fused(
             cxu = torch.where(cxu <= 1e-12 * s2xu, 0.0, cxu)
             cnt_up[b0:b1] = cu_loc.to(dtype)
             css_x_up[b0:b1] = cxu.to(dtype)
-            css_xy_up[b0:b1] = torch.where(
-                cxu == 0.0, 0.0, sxyu - (s1xu * s1yu) / du_loc
-            ).to(dtype)
+            css_xy_up[b0:b1] = torch.where(cxu == 0.0, 0.0, sxyu - (s1xu * s1yu) / du_loc).to(dtype)
 
     st_full = dict(
         cnt=cnt,
@@ -626,9 +622,9 @@ def batched_institutional_alpha_v5_torch(
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         ok_b = (st["cnt"] >= 15.0) & (st["css_x"] > 1e-12)
         beta = torch.where(ok_b, st["css_xy"] / (st["css_x"] + 1e-10), 0.0)
-        rss_raw = (
-            st["css_y"] - 2.0 * beta * st["css_xy"] + beta * beta * st["css_x"]
-        ).clamp_min(0.0)
+        rss_raw = (st["css_y"] - 2.0 * beta * st["css_xy"] + beta * beta * st["css_x"]).clamp_min(
+            0.0
+        )
         rss = torch.where(st["css_y"] == 0.0, 0.0, rss_raw)
         idio_var = torch.where(st["cnt"] >= 15.0, rss / (st["cnt"] - 2.0).clamp_min(1.0), 0.0)
         idio_std = torch.sqrt(idio_var)
@@ -832,9 +828,7 @@ def causal_feature_quality_audit(
             names = tuple(f"feat_{i}" for i in range(n_feats))
     else:
         if len(feature_names) != n_feats:
-            raise ValueError(
-                f"len(feature_names)={len(feature_names)} no coincide con F={n_feats}"
-            )
+            raise ValueError(f"len(feature_names)={len(feature_names)} no coincide con F={n_feats}")
         names = tuple(str(n) for n in feature_names)
 
     # 1) Finitud y colapso de varianza
@@ -948,9 +942,7 @@ def causal_feature_quality_audit(
 
     denom_v = torch.sqrt((vx_ij * vy_ij).clamp_min(0.0))
     ok_pair = (pair_cnt >= 3.0) & (denom_v > 1e-12)
-    corr_t = torch.where(
-        ok_pair, cov_ij / denom_v.clamp_min(1e-12), 0.0
-    ).clamp(-1.0, 1.0)
+    corr_t = torch.where(ok_pair, cov_ij / denom_v.clamp_min(1e-12), 0.0).clamp(-1.0, 1.0)
     corr_np = corr_t.detach().cpu().numpy().astype(np.float32)
     np.fill_diagonal(corr_np, 1.0)
 

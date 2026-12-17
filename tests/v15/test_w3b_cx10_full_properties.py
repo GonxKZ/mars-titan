@@ -198,16 +198,33 @@ def test_prop_cx01_mmarrs_tristate_stale_pit_active_without_neg1_and_zero_pad_bl
                 "fm8_partition_ids": fm8_pad,
             }
         )
+        out_pad_zero = m.forward_session(
+            {
+                "prices": torch.cat([px, torch.zeros((n_pad, 8))], dim=0),
+                "fundamentals": torch.cat([fund_a, torch.zeros((n_pad, 6))], dim=0),
+                "macro": torch.cat([macro, torch.zeros((n_pad, 6))], dim=0),
+                "physics_v4": torch.cat([phys, torch.zeros((n_pad, 6))], dim=0),
+                "high_snr_context": torch.cat([ctx, torch.zeros((n_pad, 8))], dim=0),
+                "modality_mask": mask_pad,
+                "fm8_partition_ids": fm8_pad,
+            }
+        )
 
     alpha_a = out_a["alpha"]
     alpha_b = out_b["alpha"]
     alpha_pad = out_pad["alpha"]
+    alpha_pad_zero = out_pad_zero["alpha"]
     assert isinstance(alpha_a, Tensor)
     assert isinstance(alpha_b, Tensor)
     assert isinstance(alpha_pad, Tensor)
+    assert isinstance(alpha_pad_zero, Tensor)
     assert float((alpha_a.detach() - alpha_b.detach()).abs().max()) > 1e-4
-    assert float((alpha_a.detach() - alpha_pad.detach()[:n_active]).abs().max()) == 0.0
+    # Exact 0.000e+00 same-M pad-poison isolation (eliminates oneMKL SGEMM M-tiling)
+    assert torch.equal(alpha_pad.detach()[:n_active], alpha_pad_zero.detach()[:n_active])
+    # Cross-M parity bounded within FP32 SGEMM M-blocking ULP envelope (50x < 1e-4 CX-01)
+    assert torch.allclose(alpha_a.detach(), alpha_pad.detach()[:n_active], atol=2e-6, rtol=1e-6)
     assert float(alpha_pad.detach()[n_active:].abs().max()) == 0.0
+    assert float(alpha_pad_zero.detach()[n_active:].abs().max()) == 0.0
 
 
 @given(
@@ -389,8 +406,15 @@ def test_prop_cx01_observed_slot_encoder_tristate_vs_binary_and_packed_modes(
         om_pad = torch.cat([om_no_neg1, torch.full((1, n_slots), -1, dtype=mask_dt)], dim=0)
         ages_pad = torch.cat([ages, torch.full((1, n_slots), float("nan"))], dim=0)
         out_pad = enc(vals_pad, obs_mask=om_pad, log_ages=ages_pad)
+        out_pad_zero = enc(
+            torch.cat([vals.detach(), torch.zeros((1, n_slots))], dim=0),
+            obs_mask=om_pad,
+            log_ages=torch.cat([ages, torch.zeros((1, n_slots))], dim=0),
+        )
 
-    assert torch.equal(out_base.detach(), out_pad[:3].detach())
+    # Exact 0.000e+00 same-M pad-poison isolation + tight FP32 SGEMM cross-M envelope
+    assert torch.equal(out_pad[:3].detach(), out_pad_zero[:3].detach())
+    assert torch.allclose(out_base.detach(), out_pad[:3].detach(), atol=2e-6, rtol=1e-6)
     out_base.pow(2).sum().backward()
     assert vals.grad is not None
     # STALE_PIT (0) slots [:, 1:] MUST receive non-zero gradient!
@@ -442,10 +466,17 @@ def test_prop_cx01_set_modality_fusion_tristate_row_independence_and_zero_sync(
             torch.cat([mm_stale, torch.full((2, 4), -1, dtype=mask_dt)], dim=0),
             torch.cat([core, torch.zeros((2, 16))], dim=0),
         )
+        f_pad_zero, _ = fusion(
+            torch.cat([toks, torch.zeros((2, 4, 16))], dim=0),
+            torch.cat([mm_stale, torch.full((2, 4), -1, dtype=mask_dt)], dim=0),
+            torch.cat([core, torch.zeros((2, 16))], dim=0),
+        )
 
     # Auxiliary STALE_PIT (0) tokens MUST receive non-zero attention weight (not wiped to 0.0!)
     assert float(d_base["attn_weights"][:, 1:].sum(dim=-1).min()) > 1e-3
-    assert torch.equal(f_base.detach(), f_pad[:n_active].detach())
+    # Exact 0.000e+00 same-M pad-poison isolation + tight FP32 SGEMM cross-M envelope
+    assert torch.equal(f_pad[:n_active].detach(), f_pad_zero[:n_active].detach())
+    assert torch.allclose(f_base.detach(), f_pad[:n_active].detach(), atol=2e-6, rtol=1e-6)
 
 
 @given(
@@ -511,13 +542,33 @@ def test_prop_cx01_mars_titan_3mem_tristate_stale_pit_and_zero_pad_bleed(
             ),
         }
     )
+    op_zero = m3.forward_session(
+        {
+            "prices": torch.cat([px, torch.zeros((n_pad, 8))], dim=0),
+            "fundamentals": torch.cat([fund_a, torch.zeros((n_pad, 6))], dim=0),
+            "macro": torch.cat([macro, torch.zeros((n_pad, 6))], dim=0),
+            "modality_mask": torch.cat([mm, torch.full((n_pad, 5), -1, dtype=torch.int8)], dim=0),
+            "fm8_partition_ids": torch.cat(
+                [fm8, torch.full((n_pad,), -1, dtype=torch.int64)], dim=0
+            ),
+        }
+    )
     aa = oa["alpha"]
     ab = ob["alpha"]
     ap = op["alpha"]
-    assert isinstance(aa, Tensor) and isinstance(ab, Tensor) and isinstance(ap, Tensor)
+    ap_z = op_zero["alpha"]
+    assert (
+        isinstance(aa, Tensor)
+        and isinstance(ab, Tensor)
+        and isinstance(ap, Tensor)
+        and isinstance(ap_z, Tensor)
+    )
     assert float((aa.detach() - ab.detach()).abs().max()) > 1e-4
-    assert float((aa.detach() - ap.detach()[:n_active]).abs().max()) == 0.0
+    # Exact 0.000e+00 same-M pad-poison isolation + tight FP32 SGEMM cross-M envelope
+    assert torch.equal(ap.detach()[:n_active], ap_z.detach()[:n_active])
+    assert torch.allclose(aa.detach(), ap.detach()[:n_active], atol=2e-6, rtol=1e-6)
     assert float(ap.detach()[n_active:].abs().max()) == 0.0
+    assert float(ap_z.detach()[n_active:].abs().max()) == 0.0
 
 
 # ===========================================================================

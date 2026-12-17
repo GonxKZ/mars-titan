@@ -632,6 +632,122 @@ class _F5MoETrunkWrapper(nn.Module):
         return y
 
 
+class _F5TabMMiniHead(nn.Module):
+    """Component 4: Strict-FP32 2-layer rank-1 TabM-mini (`K=4`, `d_m=48`) BatchEnsemble head.
+
+    Exact parameter budget (`K=4, d_m=48, n_h=6`):
+      - `D=96`:  `5,904` params (`< 8,000`)
+      - `D=128`: `7,568` params (`< 8,000`)
+    100% row-wise (`0-ULP` FM-8 isolated via `_fm8_demean_zero_sync`), zero host syncs,
+    emitting `tabm_mini_members [N, K, n_h]`, `alpha [N, n_h]`, and free unbiased FP64
+    `tabm_epistemic_std [N, n_h]`.
+    """
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        n_horizons: int,
+        *,
+        k: int = 4,
+        bottleneck: int = 48,
+    ) -> None:
+        super().__init__()
+        self.hidden_dim = int(hidden_dim)
+        self.n_horizons = int(n_horizons)
+        self.k = max(2, int(k))
+        self.bottleneck = max(4, int(bottleneck))
+
+        self.w1 = nn.Parameter(torch.empty(self.bottleneck, self.hidden_dim, dtype=torch.float32))
+        self.r1 = nn.Parameter(torch.empty(self.k, self.hidden_dim, dtype=torch.float32))
+        self.s1 = nn.Parameter(torch.ones(self.k, self.bottleneck, dtype=torch.float32))
+        self.b1 = nn.Parameter(torch.zeros(self.k, self.bottleneck, dtype=torch.float32))
+
+        self.w2 = nn.Parameter(torch.empty(self.n_horizons, self.bottleneck, dtype=torch.float32))
+        self.r2 = nn.Parameter(torch.empty(self.k, self.bottleneck, dtype=torch.float32))
+        self.s2 = nn.Parameter(torch.ones(self.k, self.n_horizons, dtype=torch.float32))
+        self.b2 = nn.Parameter(torch.zeros(self.k, self.n_horizons, dtype=torch.float32))
+
+        nn.init.kaiming_uniform_(self.w1, a=math.sqrt(5.0))
+        nn.init.normal_(self.w2, mean=0.0, std=0.02)
+        with torch.no_grad():
+            self.r1.normal_(mean=1.0, std=0.15)
+            self.r2.normal_(mean=1.0, std=0.15)
+
+    def forward(
+        self,
+        h: Tensor,
+        *,
+        fm8_partition_ids: Tensor | None = None,
+        single_part_legacy_parity: bool = False,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        if h.dtype not in (torch.float32, torch.float64):
+            raise TypeError(
+                f"STRICT_FP32_POLICY_VIOLATION (#1934): _F5TabMMiniHead rejects {h.dtype}"
+            )
+        device, orig_dtype = h.device, h.dtype
+        n_assets = int(h.shape[0])
+        if n_assets == 0:
+            z_a = torch.zeros((0, self.n_horizons), device=device, dtype=orig_dtype)
+            z_m = torch.zeros((0, self.k, self.n_horizons), device=device, dtype=orig_dtype)
+            return z_a, z_m, z_a
+
+        from .granular_heads import _fm8_demean_zero_sync, _prepare_fm8_buckets
+
+        vp: Tensor | None = None
+        h_in = h
+        if fm8_partition_ids is not None:
+            _, vp, _ = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+            h_in = torch.where(vp.unsqueeze(-1) & torch.isfinite(h), h, torch.zeros_like(h))
+        else:
+            h_in = torch.where(torch.isfinite(h), h, torch.zeros_like(h))
+
+        # Parameter-free row-wise RMS normalization (0 extra params, 0-ULP FM-8 isolated)
+        rms = torch.sqrt(h_in.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        hn = h_in / rms
+        if vp is not None:
+            hn = torch.where(vp.unsqueeze(-1), hn, torch.zeros_like(hn))
+
+        w1 = self.w1.to(device=device, dtype=orig_dtype)
+        r1 = self.r1.to(device=device, dtype=orig_dtype)
+        s1 = self.s1.to(device=device, dtype=orig_dtype)
+        b1 = self.b1.to(device=device, dtype=orig_dtype)
+        w2 = self.w2.to(device=device, dtype=orig_dtype)
+        r2 = self.r2.to(device=device, dtype=orig_dtype)
+        s2 = self.s2.to(device=device, dtype=orig_dtype)
+        b2 = self.b2.to(device=device, dtype=orig_dtype)
+
+        x_k = hn.unsqueeze(1).expand(-1, self.k, -1)  # [N, K, D] zero-copy view
+        h_k = F.silu(F.linear(x_k * r1.unsqueeze(0), w1, None) * s1.unsqueeze(0) + b1.unsqueeze(0))
+        raw_k = F.linear(h_k * r2.unsqueeze(0), w2, None) * s2.unsqueeze(0) + b2.unsqueeze(0)
+
+        if fm8_partition_ids is not None:
+            alpha_members = _fm8_demean_zero_sync(
+                raw_k,
+                fm8_partition_ids,
+                single_part_legacy_parity=single_part_legacy_parity,
+            )
+            if vp is not None:
+                alpha_members = torch.where(
+                    vp.view(n_assets, 1, 1), alpha_members, torch.zeros_like(alpha_members)
+                )
+        elif n_assets > 1:
+            alpha_members = raw_k - raw_k.mean(dim=0, keepdim=True)
+        else:
+            alpha_members = raw_k
+
+        alpha_mean = alpha_members.mean(dim=1)  # [N, n_h]
+        am64 = alpha_members.to(dtype=torch.float64)
+        epist_var = (am64 - am64.mean(dim=1, keepdim=True)).pow(2).sum(dim=1) / float(
+            max(self.k - 1, 1)
+        )
+        tabm_epistemic_std = torch.sqrt(epist_var + 1e-12).to(dtype=orig_dtype)
+        if vp is not None:
+            tabm_epistemic_std = torch.where(
+                vp.unsqueeze(-1), tabm_epistemic_std, torch.zeros_like(tabm_epistemic_std)
+            )
+        return alpha_mean, alpha_members, tabm_epistemic_std
+
+
 class _F5PhaseDemodHead(nn.Module):
     """Wraps `WhitenedOrthoAlphaHead` with `CrossSectionalPhaseDemodulator` or Holonic Tower.
 
@@ -646,11 +762,13 @@ class _F5PhaseDemodHead(nn.Module):
         whitened_head: WhitenedOrthoAlphaHead,
         phase_demod: CrossSectionalPhaseDemodulator | None,
         holonic_tower: MultiScaleHolonicPhaseTower | None = None,
+        tabm_mini_head: _F5TabMMiniHead | None = None,
     ) -> None:
         super().__init__()
         self.phase_demod = phase_demod
         self.holonic_tower = holonic_tower
         self.whitened_head = whitened_head
+        self.tabm_mini_head = tabm_mini_head
         self._last_coherence: list[Tensor] = []
         self._holonic_diags: list[dict[str, Tensor]] = []
         self._step_mod_mask: list[Tensor | None] = []
@@ -772,7 +890,7 @@ class _F5PhaseDemodHead(nn.Module):
             else:
                 scope_upd = True if scope is None else bool(scope.get("update_buffers", True))
                 h_eff, h_diag = self.holonic_tower(
-                    h, modality_mask=mm_val, update_persistence=bool(self.training and scope_upd)
+                    h, modality_mask=mm_val, update_persistence=bool(scope_upd)
                 )
             if scope is not None and not is_recomp:
                 scope["holonic_diags"].append(h_diag)
@@ -799,13 +917,36 @@ class _F5PhaseDemodHead(nn.Module):
         else:
             h_eff = h
         if fm8_partition_ids is not None:
-            return self.whitened_head(
+            out = self.whitened_head(
                 h_eff,
                 exposures=exposures,
                 fm8_partition_ids=fm8_partition_ids,
                 single_part_legacy_parity=single_part_legacy_parity,
             )
-        return self.whitened_head(h_eff, exposures=exposures)
+        else:
+            out = self.whitened_head(h_eff, exposures=exposures)
+        if self.tabm_mini_head is not None:
+            legacy_alpha = out["alpha"]
+            alpha_tm, members_tm, std_tm = self.tabm_mini_head(
+                h_eff,
+                fm8_partition_ids=fm8_partition_ids,
+                single_part_legacy_parity=single_part_legacy_parity,
+            )
+            # Zero-valued DDP autograd anchor prevents unused-parameter hang on whitened_head
+            # under DDP(find_unused_parameters=False) while keeping 0-ULP output & 0*NaN safety!
+            legacy_safe = torch.where(
+                torch.isfinite(legacy_alpha), legacy_alpha, torch.zeros_like(legacy_alpha)
+            )
+            ddp_anchor = 0.0 * legacy_safe.sum()
+            alpha_tm = alpha_tm + ddp_anchor
+            members_tm = members_tm + ddp_anchor
+            out = dict(out)
+            out["alpha"] = alpha_tm
+            out["alpha_members"] = members_tm
+            out["tabm_mini_members"] = members_tm
+            out["tabm_epistemic_std"] = std_tm
+            out["pred_return"] = out["factor_return"] + alpha_tm
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -1780,6 +1921,10 @@ class MarsTitanF5Config:
     extreme_noise_sv_rank: int = 16
     extreme_noise_vib_beta: float = 1e-3
     use_regime_gated_ttc: bool = False
+    # Component 4: Toggleable <8K-param TabM-mini (K=4) BatchEnsemble head (0-ULP OFF!)
+    use_f5_tabm_mini_head: bool = False
+    f5_tabm_mini_k: int = 4
+    f5_tabm_mini_bottleneck: int = 48
     use_fused_blackwell_kernels: bool = True
     max_asset_table: int = 32768
     aum_usd: float = 50_000_000.0
@@ -1791,6 +1936,12 @@ class MarsTitanF5Config:
             raise ValueError(f"hidden_dim must be >= 8; got {self.hidden_dim}")
         if self.max_loops < 1:
             raise ValueError(f"max_loops must be >= 1; got {self.max_loops}")
+        if self.f5_tabm_mini_k < 2:
+            raise ValueError(f"f5_tabm_mini_k must be >= 2; got {self.f5_tabm_mini_k}")
+        if self.f5_tabm_mini_bottleneck < 4:
+            raise ValueError(
+                f"f5_tabm_mini_bottleneck must be >= 4; got {self.f5_tabm_mini_bottleneck}"
+            )
 
 
 def _resolve_f5_safe_head_count(hidden_dim: int, requested_heads: int) -> int:
@@ -1929,7 +2080,22 @@ class MarsTitanF5ApexAgentic(nn.Module):
             if (config.use_phase_demod and holonic_tower is None)
             else None
         )
-        self.f5_head = _F5PhaseDemodHead(whitened_head, phase_demod, holonic_tower=holonic_tower)
+        tabm_mini_head = (
+            _F5TabMMiniHead(
+                hidden_dim=d,
+                n_horizons=len(config.horizons),
+                k=int(config.f5_tabm_mini_k),
+                bottleneck=int(config.f5_tabm_mini_bottleneck),
+            )
+            if config.use_f5_tabm_mini_head
+            else None
+        )
+        self.f5_head = _F5PhaseDemodHead(
+            whitened_head,
+            phase_demod,
+            holonic_tower=holonic_tower,
+            tabm_mini_head=tabm_mini_head,
+        )
         self.core.head = self.f5_head  # type: ignore[assignment]
 
         # Pillar 3: Agentic Tool-Using Core (Wave-6B T1..T6 + optional Massive 32-Tool Arsenal)
@@ -2705,7 +2871,10 @@ class MarsTitanF5ApexAgentic(nn.Module):
                     )
                     for b_ref, b_pre in upd_bufs:
                         b_ref.copy_(torch.where(has_any, b_ref, b_pre))
-                if self.f5_head.holonic_tower is not None:
+                if (
+                    self.f5_head.holonic_tower is not None
+                    and self.f5_head.holonic_tower.use_phase_persistence
+                ):
                     ht_snaps = [
                         (b, b.detach().clone())
                         for _, b in self.f5_head.holonic_tower.named_buffers()
@@ -3092,7 +3261,7 @@ class MarsTitanF5ApexAgentic(nn.Module):
                 context=ctx_t,
                 prev_alpha=pa_prev if isinstance(pa_prev, Tensor) else None,
                 update_balance_bias=bool(self.training and update_persistent_buffers),
-                update_domain_inertia=bool(self.training and update_persistent_buffers),
+                update_domain_inertia=bool(update_persistent_buffers),
                 **ars_kw,
             )
             last_l = dict(loop_outs[-1])
@@ -3223,6 +3392,10 @@ class MarsTitanF5ApexAgentic(nn.Module):
         out["vol_pred"] = blended["vol_pred"]
         out["epistemic_logvar"] = ep_logvar
         out["epistemic_error"] = ep_err
+        if "tabm_mini_members" in final_loop:
+            out["tabm_mini_members"] = final_loop["tabm_mini_members"]
+        if "tabm_epistemic_std" in final_loop:
+            out["tabm_epistemic_std"] = final_loop["tabm_epistemic_std"]
         out["loop_outputs"] = [*loop_outs[:-1], final_loop]
         out["loop_simplex_weights"] = s_diag["loop_simplex_weights"]
         out["loop_expected_depth"] = s_diag["loop_expected_depth"]

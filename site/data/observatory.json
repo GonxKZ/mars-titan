@@ -1,1 +1,29 @@
-{"generated_at": "2026-09-18T21:13:27.747001Z", "models": [{"id": "B0", "kind": "baseline", "name": "Residual cero y media histórica"}, {"id": "B1", "kind": "baseline", "name": "Ridge con variables históricas"}, {"id": "B2", "kind": "baseline", "name": "Boosting tabular compacto"}, {"id": "B3", "kind": "baseline", "name": "GRU compacta"}, {"id": "B6", "kind": "baseline", "name": "Memoria asociativa con regla delta"}, {"id": "M0", "kind": "ablation", "name": "Codificador sin memoria"}, {"id": "M1", "kind": "ablation", "name": "Memoria global y escritura uniforme"}, {"id": "M2", "kind": "ablation", "name": "Escritura por error maduro"}, {"id": "M3", "kind": "candidate", "name": "Sorpresa, régimen e incertidumbre"}], "notes": [], "poll_interval_seconds": 60, "project": "MARS-TITAN", "runs": [], "schema_version": 1, "source_status": "no_runs_registered", "stale_after_seconds": 180}
+{
+  "generated_at": "2026-12-13T16:36:00Z",
+  "models": [
+    {"id": "F1", "kind": "candidate", "name": "F1 · Titans MAC y Memoria 3-Niveles"},
+    {"id": "F2", "kind": "candidate", "name": "F2 · Holonic SO(2) Real e Hipergrafo FHRR"},
+    {"id": "F3", "kind": "candidate", "name": "F3 · Looped Transformer, DCA y CKS-MoE"},
+    {"id": "F4", "kind": "candidate", "name": "F4 · Núcleo Cognitivo y Arsenal de Herramientas"},
+    {"id": "F5", "kind": "candidate", "name": "F5 · Tabular CAT-TabM y Ejecución Agentic"},
+    {"id": "B0", "kind": "baseline", "name": "B0 · Residual cero / Cash"},
+    {"id": "B0b", "kind": "baseline", "name": "B0b · Pasivo equiponderado 64 PIT"},
+    {"id": "B1", "kind": "baseline", "name": "B1 · Momentum 20d PIT (FP32 estricto)"},
+    {"id": "B2", "kind": "baseline", "name": "B2 · Ridge-5 lineal PIT (FP32 estricto)"},
+    {"id": "B3", "kind": "baseline", "name": "B3 · GBDT-32 compacto PIT (FP32 estricto)"},
+    {"id": "B5", "kind": "baseline", "name": "B5 · Zero-RL DFL consciente de costes (banda causal)"},
+    {"id": "B6", "kind": "baseline", "name": "B6 · Behavior Cloning continuo FP32"}
+  ],
+  "notes": [
+    "GPT-6.3 Astra Max Review #3 (thread 01a26fff-aeec-7b23-8716-1c1b53658067, 10m 11s, 12.684 tok. razon.): Cierre Formal Fase 1 = CLEAR (8/8 C1-C8 ACCEPTED) sobre 1d7483dc + 66c706f2.",
+    "Run 1 (F1+F3, 3h 56m 41s, 194,3 MiB, PBO 0,2266): Ingeniería GO / Valor económico FAIL TO ESTABLISH / Promoción BLOCK (12/12 perdieron en DEV vs B5/B0b; 2021-2023 consumido como desarrollo inspeccionado).",
+    "Run 2 restringido (P0 F1/F3 -> F2 TA -> F5 TA) tras 4 reparaciones obligatorias del evaluador (bootstrap unilateral, 5 sesiones bursátiles, vol cap causal 10 %, calibradores cal_stage2 a>=0/b=0/lambda=2 y T>0): EN CURSO (IN_PROGRESS); 0 campañas DS1/DS2 completas en nube.",
+    "Periodo Mode B (>= 2024-01-01T00:00:00Z) permanece 100 % sellado."
+  ],
+  "poll_interval_seconds": 60,
+  "project": "MARS-TITAN V15",
+  "runs": [],
+  "schema_version": 1,
+  "source_status": "no_runs_registered",
+  "stale_after_seconds": 180
+}

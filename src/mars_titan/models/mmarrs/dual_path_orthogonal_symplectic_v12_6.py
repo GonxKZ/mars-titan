@@ -471,6 +471,7 @@ def _segmented_ema_scan_fp32(
                 num_warps=n_warps,
                 num_stages=2,
                 enable_fp_fusion=False,
+                enable_reflect_ftz=False,
             )
         p_after = tmp_tbl[group_id]
         seen_after = tmp_seen[group_id] != 0
@@ -719,6 +720,7 @@ class CausalMultiScaleAssetMemoryBank:
                         num_warps=n_warps,
                         num_stages=2,
                         enable_fp_fusion=False,
+                        enable_reflect_ftz=False,
                     )
                 return out
 
@@ -794,6 +796,7 @@ class CausalMultiScaleAssetMemoryBank:
                     num_warps=n_warps,
                     num_stages=2,
                     enable_fp_fusion=False,
+                    enable_reflect_ftz=False,
                 )
             return out
 

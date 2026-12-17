@@ -44,20 +44,12 @@ from mars_titan.models.mmarrs.multimodal_sota import (
 )
 
 
-def _skew_t_pdf_reference(
-    y: float, loc: float, scale: float, df: float, skew: float
-) -> float:
+def _skew_t_pdf_reference(y: float, loc: float, scale: float, df: float, skew: float) -> float:
     """Densidad exacta de referencia Two-Piece Skew Student-t (Hansen 1994 / Fernández-Steel)."""
     z = (y - loc) / scale
     s = (1.0 + skew) if z >= 0.0 else (1.0 - skew)
-    log_c = (
-        math.lgamma(0.5 * (df + 1.0))
-        - math.lgamma(0.5 * df)
-        - 0.5 * math.log(math.pi * df)
-    )
-    return math.exp(
-        log_c - math.log(scale) - 0.5 * (df + 1.0) * math.log1p(((z / s) ** 2) / df)
-    )
+    log_c = math.lgamma(0.5 * (df + 1.0)) - math.lgamma(0.5 * df) - 0.5 * math.log(math.pi * df)
+    return math.exp(log_c - math.log(scale) - 0.5 * (df + 1.0) * math.log1p(((z / s) ** 2) / df))
 
 
 def test_cross_modal_conflict_fusion_strict_mask_safety_zero_bit_leakage():
@@ -118,9 +110,7 @@ def test_cross_modal_conflict_fusion_strict_mask_safety_zero_bit_leakage():
         age_poison = age.clone()
         age_poison[absent] = poison_val
         with torch.no_grad():
-            fused_p, conf_p, diag_p = fusion(
-                tokens_poison, mask, phys, modality_age=age_poison
-            )
+            fused_p, conf_p, diag_p = fusion(tokens_poison, mask, phys, modality_age=age_poison)
         torch.testing.assert_close(fused_clean, fused_p, atol=0.0, rtol=0.0)
         torch.testing.assert_close(conf_clean, conf_p, atol=0.0, rtol=0.0)
         for key in diag_clean:
@@ -197,9 +187,7 @@ def test_cross_modal_conflict_fusion_detector_sensitivity_equivariance_and_low_p
     age = torch.rand(n_assets, n_mod) * 4.0
     with torch.no_grad():
         f1, c1, d1 = fusion(tokens_conflict, mask, phys, modality_age=age)
-        fp, cp, dp = fusion(
-            tokens_conflict[perm], mask[perm], phys[perm], modality_age=age[perm]
-        )
+        fp, cp, dp = fusion(tokens_conflict[perm], mask[perm], phys[perm], modality_age=age[perm])
     torch.testing.assert_close(f1[perm], fp, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(c1[perm], cp, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(
@@ -287,9 +275,7 @@ def test_self_supervised_alignment_loss_reconstruction_vicreg_barlow_and_missing
             tok_mut[:, m, :] = tok_mut[:, m, :] + 100.0
             pred_mut, _ = ssl.reconstruct_masked_modalities(tok_mut, mask_full, phys.detach())
             # Mutar modalidad `m` NO altera ni un bit de su propia reconstrucción `pred[:, m]`
-            torch.testing.assert_close(
-                pred_base[:, m, :], pred_mut[:, m, :], atol=0.0, rtol=0.0
-            )
+            torch.testing.assert_close(pred_base[:, m, :], pred_mut[:, m, :], atol=0.0, rtol=0.0)
 
     # 2) Cero fuga de modalidades ausentes en las pérdidas SSL
     with torch.no_grad():
@@ -848,4 +834,3 @@ def test_p0_2_skew_t_head_registers_taus_buffer_and_no_forward_tensor_alloc():
             d_c2 = compiled(torch.randn(64, 32, device="cuda"), compute_tail_risk=True)
         assert torch.isfinite(d_c1["quantiles"]).all()
         assert torch.isfinite(d_c2["quantiles"]).all()
-

@@ -3584,29 +3584,77 @@ class HighDensitySourceBundle:
 
         def _load_verified_manifest(base_dir: Path, tag: str) -> dict[str, Any]:
             mf_path = base_dir / "manifest_sha256.json"
-            if not mf_path.is_file():
-                raise FileNotFoundError(f"{tag} manifest missing: {mf_path}")
-            sidecar_path = base_dir / "manifest_sha256.sha256"
-            if not sidecar_path.is_file():
-                raise FileNotFoundError(
-                    f"{tag} manifest SHA-256 sidecar missing (fail-closed): {sidecar_path}"
+            if mf_path.is_file():
+                sidecar_path = base_dir / "manifest_sha256.sha256"
+                if not sidecar_path.is_file():
+                    raise FileNotFoundError(
+                        f"{tag} manifest SHA-256 sidecar missing (fail-closed): {sidecar_path}"
+                    )
+                sidecar_tokens = sidecar_path.read_text(encoding="utf-8").strip().split()
+                if not sidecar_tokens:
+                    raise ChecksumMismatchError(f"{tag} manifest sidecar is empty: {sidecar_path}")
+                expected_mf_sha = sidecar_tokens[0].lower()
+                actual_mf_sha = sha256_file(mf_path)
+                if actual_mf_sha != expected_mf_sha:
+                    raise ChecksumMismatchError(
+                        f"{tag} manifest sidecar SHA-256 mismatch: "
+                        f"expected {expected_mf_sha}, got {actual_mf_sha}"
+                    )
+                return dict(
+                    json.loads(
+                        mf_path.read_text(encoding="utf-8"),
+                        parse_constant=_reject_json_nonfinite,
+                    ).get("files", {})
                 )
-            sidecar_tokens = sidecar_path.read_text(encoding="utf-8").strip().split()
-            if not sidecar_tokens:
-                raise ChecksumMismatchError(f"{tag} manifest sidecar is empty: {sidecar_path}")
-            expected_mf_sha = sidecar_tokens[0].lower()
-            actual_mf_sha = sha256_file(mf_path)
-            if actual_mf_sha != expected_mf_sha:
-                raise ChecksumMismatchError(
-                    f"{tag} manifest sidecar SHA-256 mismatch: "
-                    f"expected {expected_mf_sha}, got {actual_mf_sha}"
-                )
-            return dict(
-                json.loads(
-                    mf_path.read_text(encoding="utf-8"),
-                    parse_constant=_reject_json_nonfinite,
-                ).get("files", {})
+
+            # Standalone sealed corpus layout: verify README_SEAL-pinned consolidated manifest
+            sealed_root = root.parent
+            sealed_mf_name = (
+                "manifest_modeA_pre2024_sha256.json"
+                if tag == "modeA"
+                else "manifest_modeB_2024plus_sha256.json"
             )
+            sealed_mf_path = sealed_root / "manifests" / sealed_mf_name
+            readme_path = sealed_root / "README_SEAL.json"
+            if sealed_mf_path.is_file() and readme_path.is_file():
+                readme_doc = json.loads(
+                    readme_path.read_text(encoding="utf-8"),
+                    parse_constant=_reject_json_nonfinite,
+                )
+                readme_key = "mode_a_sha256" if tag == "modeA" else "mode_b_sha256"
+                expected_mf_sha = (
+                    str(readme_doc.get("manifests", {}).get(readme_key, "")).strip().lower()
+                )
+                if len(expected_mf_sha) != 64:
+                    raise ChecksumMismatchError(
+                        f"{tag} README_SEAL.json missing valid {readme_key}: {readme_path}"
+                    )
+                actual_mf_sha = sha256_file(sealed_mf_path)
+                if actual_mf_sha != expected_mf_sha:
+                    raise ChecksumMismatchError(
+                        f"{tag} sealed manifest SHA-256 mismatch against README_SEAL.json: "
+                        f"expected {expected_mf_sha}, got {actual_mf_sha}"
+                    )
+                sealed_doc = json.loads(
+                    sealed_mf_path.read_text(encoding="utf-8"),
+                    parse_constant=_reject_json_nonfinite,
+                )
+                prefix = f"{root.name}/{base_dir.name}/"
+                files_map: dict[str, Any] = {}
+                for ent in sealed_doc.get("entries", []):
+                    rel_p = str(ent.get("rel_path", ""))
+                    if rel_p.startswith(prefix):
+                        files_map[rel_p[len(prefix) :]] = {
+                            "sha256": str(ent["sha256"]),
+                            "size_bytes": int(ent["size_bytes"]),
+                        }
+                if not files_map:
+                    raise FileNotFoundError(
+                        f"{tag} sealed manifest has 0 entries for {prefix!r}: {sealed_mf_path}"
+                    )
+                return files_map
+
+            raise FileNotFoundError(f"{tag} manifest missing: {mf_path}")
 
         manifest_a: dict[str, Any] = {}
         if verify_hashes:
@@ -3618,7 +3666,10 @@ class HighDensitySourceBundle:
             cand_b = root / "modeB_2024plus"
             if cand_b.is_dir():
                 mode_b_dir = cand_b
-                if verify_hashes and (cand_b / "manifest_sha256.json").is_file():
+                if verify_hashes and (
+                    (cand_b / "manifest_sha256.json").is_file()
+                    or (root.parent / "manifests" / "manifest_modeB_2024plus_sha256.json").is_file()
+                ):
                     manifest_b = _load_verified_manifest(cand_b, "modeB")
 
         hashes: dict[str, str] = {}

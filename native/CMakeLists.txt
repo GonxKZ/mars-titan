@@ -14,6 +14,7 @@ option(MARS_TITAN_ENABLE_CUDA "Configurar las herramientas de CUDA" OFF)
 option(MARS_TITAN_WARNINGS_AS_ERRORS "Tratar avisos propios como errores" OFF)
 option(MARS_TITAN_BUILD_SIMULATION "Compilar la biblioteca de simulación base" ON)
 option(MARS_TITAN_BUILD_V15_ENGINES "Compilar los motores C++20 canónicos V15" ON)
+option(MARS_TITAN_BUILD_NANOBIND "Habilitar compilacion opcional de enlace acompanante C++20 nanobind (Tier 2, OFF por defecto)" OFF)
 set(MARS_TITAN_SANITIZER "none" CACHE STRING "Sanitizador nativo: none, address-undefined, address, thread, memory")
 set_property(CACHE MARS_TITAN_SANITIZER PROPERTY STRINGS none address-undefined address thread memory)
 option(MARS_TITAN_ENABLE_COVERAGE "Instrumentar cobertura de líneas y ramas" OFF)
@@ -131,9 +132,10 @@ function(mars_titan_configure_target target)
 endfunction()
 
 if(MARS_TITAN_ENABLE_CUDA)
-    # Arquitecturas declaradas explícitamente: sm_89 (Ada), sm_90 (H100 Hopper), sm_120
-    # (RTX PRO 6000 Blackwell) y sm_121 (DGX Spark GB10). Solo SASS, sin PTX.
-    set(CMAKE_CUDA_ARCHITECTURES "89-real;90-real;120-real;121-real" CACHE STRING "Arquitecturas CUDA declaradas")
+    # Arquitecturas Blackwell declaradas explícitamente: sm_100 (B200 A4 contingencia),
+    # sm_120 (RTX 5050 / RTX PRO 6000 Blackwell) y sm_121 (DGX Spark GB10). Solo SASS, sin PTX.
+    # Hopper (sm_90) y Ada (sm_89) excluidos de forma estricta (fail-closed Blackwell-only).
+    set(CMAKE_CUDA_ARCHITECTURES "100-real;120-real;121-real" CACHE STRING "Arquitecturas CUDA Blackwell declaradas")
     if(CMAKE_CUDA_ARCHITECTURES MATCHES "^(native|all|all-major)$")
         message(FATAL_ERROR "Las arquitecturas CUDA se declaran una a una para no depender de la máquina")
     endif()
@@ -143,6 +145,12 @@ if(MARS_TITAN_ENABLE_CUDA)
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
     target_compile_features(mars_titan_native_options INTERFACE cuda_std_20)
+    # Strict IEEE-754 FP32 on Blackwell CUDA: --ftz=false --prec-div=true --prec-sqrt=true.
+    # IEEE fma.rn.f32 remains allowed on GPU neural/Kahan kernels (no blanket --fmad=false);
+    # CPU C/C++ keeps -ffp-contract=off for cross-ISA exact parity.
+    target_compile_options(mars_titan_native_options INTERFACE
+        $<$<COMPILE_LANGUAGE:CUDA>:--ftz=false;--prec-div=true;--prec-sqrt=true>
+    )
     message(STATUS "CUDA configurada con las herramientas ${CUDAToolkit_VERSION}")
 endif()
 
@@ -179,6 +187,14 @@ if(MARS_TITAN_BUILD_V15_ENGINES)
     endif()
     mars_titan_configure_target(v15_rollout_soa)
 
+    add_library(v15_wave4_sim_upgrade SHARED src/wave4_v15_sim_upgrade.cpp)
+    target_include_directories(v15_wave4_sim_upgrade PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(v15_wave4_sim_upgrade PRIVATE v15_world_sim_core)
+    mars_titan_configure_target(v15_wave4_sim_upgrade)
+
+    add_library(v15_wave4c_accel SHARED src/wave4c_native_cpp20_accel.cpp)
+    mars_titan_configure_target(v15_wave4c_accel)
+
     if(BUILD_TESTING)
         add_executable(test_v15_world_sim_core tests/test_v15_world_sim_core.cpp)
         target_link_libraries(test_v15_world_sim_core PRIVATE v15_world_sim_core mars_titan_simulation)
@@ -207,5 +223,17 @@ if(MARS_TITAN_BUILD_V15_ENGINES)
         mars_titan_configure_target(test_v15_baremetal_w3b)
         add_test(NAME v15_baremetal_w3b COMMAND test_v15_baremetal_w3b)
         set_tests_properties(v15_baremetal_w3b PROPERTIES TIMEOUT 120 LABELS "unit;v15")
+
+        add_executable(test_wave4_cpp20_sim_upgrade tests/test_wave4_cpp20_sim_upgrade.cpp)
+        target_link_libraries(test_wave4_cpp20_sim_upgrade PRIVATE v15_wave4_sim_upgrade v15_world_sim_core)
+        mars_titan_configure_target(test_wave4_cpp20_sim_upgrade)
+        add_test(NAME v15_wave4_cpp20_sim_upgrade COMMAND test_wave4_cpp20_sim_upgrade)
+        set_tests_properties(v15_wave4_cpp20_sim_upgrade PROPERTIES TIMEOUT 180 LABELS "unit;v15;wave4")
+
+        add_executable(test_wave4c_cpp20_accel tests/test_wave4c_cpp20_accel.cpp)
+        target_link_libraries(test_wave4c_cpp20_accel PRIVATE v15_wave4c_accel)
+        mars_titan_configure_target(test_wave4c_cpp20_accel)
+        add_test(NAME v15_wave4c_cpp20_accel COMMAND test_wave4c_cpp20_accel)
+        set_tests_properties(v15_wave4c_cpp20_accel PROPERTIES TIMEOUT 180 LABELS "unit;v15;wave4")
     endif()
 endif()

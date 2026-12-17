@@ -616,21 +616,15 @@ class IntermediateDepthComputeConfig:
                     f"q_exit_threshold must be in (0, 1] when set, got {self.q_exit_threshold!r}"
                 )
         if not (0.0 <= self.depth_scale_alpha <= 2.0):
-            raise ValueError(
-                f"depth_scale_alpha must be in [0, 2], got {self.depth_scale_alpha!r}"
-            )
+            raise ValueError(f"depth_scale_alpha must be in [0, 2], got {self.depth_scale_alpha!r}")
         if self.marginal_gain_weight < 0.0:
             raise ValueError(
                 f"marginal_gain_weight must be >= 0, got {self.marginal_gain_weight!r}"
             )
         if self.marginal_gain_gamma < 0.0:
-            raise ValueError(
-                f"marginal_gain_gamma must be >= 0, got {self.marginal_gain_gamma!r}"
-            )
+            raise ValueError(f"marginal_gain_gamma must be >= 0, got {self.marginal_gain_gamma!r}")
         if self.marginal_gain_slope <= 0.0:
-            raise ValueError(
-                f"marginal_gain_slope must be > 0, got {self.marginal_gain_slope!r}"
-            )
+            raise ValueError(f"marginal_gain_slope must be > 0, got {self.marginal_gain_slope!r}")
         if not (0.0 < self.bottleneck_ratio <= 4.0):
             raise ValueError(f"bottleneck_ratio must be in (0, 4], got {self.bottleneck_ratio!r}")
         if not (0.0 < self.lcka_target < 1.0):
@@ -1339,10 +1333,7 @@ class IntermediateLatentLoopCell(nn.Module):
                 raw_next = _sanitize(raw_curr + 0.15 * delta_k * h_rms)
 
                 # Huginn TBPTT: detach recurrent carry on early steps while keeping z_anchor live!
-                if (
-                    self.tbptt_grad_steps is not None
-                    and k < self.max_loops - self.tbptt_grad_steps
-                ):
+                if self.tbptt_grad_steps is not None and k < self.max_loops - self.tbptt_grad_steps:
                     z_curr = z_next.detach()
                     prev_delta = None
                     raw_curr = raw_next.detach()

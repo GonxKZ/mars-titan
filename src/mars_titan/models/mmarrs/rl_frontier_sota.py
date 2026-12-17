@@ -357,6 +357,7 @@ class _BatchedBoxNeutralProjFn(torch.autograd.Function):
                     BLOCK_N=block_n,
                     ACC_DTYPE=tl_acc,
                     num_warps=num_warps,
+                    enable_reflect_ftz=False,
                 )
             else:
                 n_act = af.sum(dim=-1, keepdim=True)

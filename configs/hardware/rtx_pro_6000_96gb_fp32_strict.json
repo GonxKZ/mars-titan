@@ -4,10 +4,26 @@
   "hardware_flag": "rtx_pro_6000",
   "hardware_aliases": [
     "rtx_pro_6000",
+    "rtx_pro_6000_96gb",
+    "g4_standard_48",
+    "g4_standard_96",
     "colab_g4",
-    "colab_g4_rtx_pro_6000",
-    "sm_120"
+    "colab_g4_rtx_pro_6000"
   ],
+  "gcp_g4_profiles": {
+    "g4-standard-48": {
+      "num_gpus": 1,
+      "total_vram_gb": 96.0,
+      "usable_vram_gb": 84.0,
+      "launcher": "single_gpu"
+    },
+    "g4-standard-96": {
+      "num_gpus": 2,
+      "total_vram_gb": 192.0,
+      "usable_vram_gb": 168.0,
+      "launcher": "torchrun --standalone --nproc_per_node=2"
+    }
+  },
   "target": "sm_120",
   "compute_capability": [
     12,
@@ -31,6 +47,7 @@
     "torch_dtype": "float32",
     "autocast": false,
     "allow_tf32": false,
+    "enable_reflect_ftz": false,
     "float32_matmul_precision": "highest",
     "sdp_backend": "math",
     "zero_quality_loss": true
@@ -112,6 +129,16 @@
       "git_sha",
       "sm_arch",
       "D_bucket"
+    ],
+    "device_cache_key_tuple": [
+      "git_sha",
+      "sm_arch",
+      "device_slug",
+      "sm_count",
+      "vram_gb",
+      "ftz0",
+      "D_bucket",
+      "precision"
     ],
     "d_buckets": [
       256,

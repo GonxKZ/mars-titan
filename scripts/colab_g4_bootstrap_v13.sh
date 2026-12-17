@@ -1428,9 +1428,12 @@ step_code() {
 }
 
 ensure_zstd() { # bundles are tar + zstd: a zstd binary or the python module is enough
-  command -v zstd >/dev/null 2>&1 && return 0
+  local mode="${V13_ZSTD_MODE:-auto}"
+  if [[ "$mode" != "python" ]]; then
+    command -v zstd >/dev/null 2>&1 && return 0
+  fi
   python3 -c 'import zstandard' >/dev/null 2>&1 && return 0
-  if command -v apt-get >/dev/null 2>&1 && [[ "$(id -u)" == "0" ]]; then
+  if [[ "$mode" != "python" ]] && command -v apt-get >/dev/null 2>&1 && [[ "$(id -u)" == "0" ]]; then
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq zstd >"$LOGS/apt_zstd.log" 2>&1 || true
     command -v zstd >/dev/null 2>&1 && return 0
   fi
@@ -1674,6 +1677,13 @@ set_launcher_env() { # KEY VALUE  (persisted for cmd_launch and for the notebook
   mv -f "$file.tmp" "$file"
 }
 
+unset_launcher_env() { # KEY  (remove persisted key from launcher.env)
+  local file="$STATE/launcher.env"
+  [[ -f "$file" ]] || return 0
+  grep -v "^$1=" "$file" >"$file.tmp" || true
+  mv -f "$file.tmp" "$file"
+}
+
 kernel_names() {
   KERNEL_ROOT="$WORK/kernels"
   TRITON_CACHE="$KERNEL_ROOT/triton"
@@ -1822,6 +1832,9 @@ step_native() {
   local soabi source_hash dir lib ext archive remote
   kernel_names
   if [[ "${V13_NATIVE:-required}" == "skip" ]]; then
+    unset_launcher_env MARS_TITAN_NATIVE_LIBRARY
+    unset_launcher_env MARS_TITAN_EPISODIC_NATIVE
+    unset MARS_TITAN_NATIVE_LIBRARY MARS_TITAN_EPISODIC_NATIVE
     log "native library skipped (V13_NATIVE=skip): the launcher kernel gate decides what to do"
     return 0
   fi
@@ -2093,6 +2106,9 @@ cmd_launch() {
     export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-$worker_threads}"
     export NUMEXPR_NUM_THREADS="${NUMEXPR_NUM_THREADS:-$worker_threads}"
     unset TORCH_ALLOW_TF32_CUBLAS_OVERRIDE
+    if [[ "${V13_NATIVE:-required}" == "skip" ]]; then
+      unset MARS_TITAN_NATIVE_LIBRARY MARS_TITAN_EPISODIC_NATIVE
+    fi
     setsid nohup bash "$SELF_COPY" _run-launcher "$VENV/bin/python" "$LAUNCHER_REL" "${args[@]}" >>"$LAUNCHER_LOG" 2>&1 </dev/null &
   )
   while [[ ! -s "$STATE/launcher.pid" ]] && ((waited < 50)); do

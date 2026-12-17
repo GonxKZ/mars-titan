@@ -31,7 +31,9 @@ This module enforces:
 
 from __future__ import annotations
 
+import bisect
 import datetime as dt
+import functools
 import hashlib
 import os
 import re
@@ -472,11 +474,43 @@ def assert_no_lookahead_columns(
             )
 
 
+_EPOCH_DATE = dt.date(1970, 1, 1)
+_NS_PER_SEC = 1_000_000_000
+
+
+def _iso_utc_to_ns(iso_date: str, *, hour: int = 0, minute: int = 0) -> int:
+    """Convert UTC ISO date (+ optional hour/minute) to exact integer nanoseconds (0 drift)."""
+    days = (dt.date.fromisoformat(iso_date) - _EPOCH_DATE).days
+    return (days * 86_400 + hour * 3_600 + minute * 60) * _NS_PER_SEC
+
+
+@functools.lru_cache(maxsize=1)
+def _xshg_session_isos() -> tuple[str, ...]:
+    """Sorted official XSHG trading session ISO dates via exchange_calendars."""
+    try:
+        import exchange_calendars as xcals
+
+        cal = xcals.get_calendar("XSHG")
+        return tuple(ts.strftime("%Y-%m-%d") for ts in cal.sessions)
+    except Exception:
+        return ()
+
+
 def _next_weekday_iso(iso_date: str) -> str:
     d = dt.date.fromisoformat(iso_date) + dt.timedelta(days=1)
     while d.weekday() >= 5:
         d += dt.timedelta(days=1)
     return d.isoformat()
+
+
+def _next_xshg_session_iso(iso_date: str) -> str:
+    """Strictly next XSHG trading session > ``iso_date`` (skips CN statutory holidays)."""
+    sessions = _xshg_session_isos()
+    if sessions and sessions[0] <= iso_date < sessions[-1]:
+        idx = bisect.bisect_right(sessions, iso_date)
+        if idx < len(sessions):
+            return sessions[idx]
+    return _next_weekday_iso(iso_date)
 
 
 def _parse_iso_date_strict(series: pd.Series) -> tuple[pd.Series, pd.Series]:
@@ -590,10 +624,10 @@ def _apply_clock_validation_and_mode_seal(
 
     work = df.loc[clock_ok].copy()
     ann_ok = ann_date.loc[clock_ok].astype(str).to_list()
-    # Conservative T+1 CN session open (09:30 CST = 01:30 UTC) availability clock
-    av_dates = [_next_weekday_iso(d) for d in ann_ok]
+    # Conservative T+1 XSHG session open (09:30 CST = 01:30 UTC) availability clock (CN-01)
+    av_dates = [_next_xshg_session_iso(d) for d in ann_ok]
     av_ts = np.array(
-        [int(dt.datetime.fromisoformat(f"{d}T01:30:00+00:00").timestamp() * 1e9) for d in av_dates],
+        [_iso_utc_to_ns(d, hour=1, minute=30) for d in av_dates],
         dtype=np.int64,
     )
     work["announcement_date"] = pd.Series(ann_ok, index=work.index, dtype="string")
@@ -605,7 +639,7 @@ def _apply_clock_validation_and_mode_seal(
         return work.reset_index(drop=True), 0, n_undated, n_unparseable
 
     if mode == "modeA_pre2024":
-        seal_ts_ns = int(dt.datetime.fromisoformat(f"{seal_date}T00:00:00+00:00").timestamp() * 1e9)
+        seal_ts_ns = _iso_utc_to_ns(seal_date)
         keep = pd.Series(
             work["avail_ts_ns"].to_numpy(dtype=np.int64) < seal_ts_ns,
             index=work.index,
@@ -619,7 +653,7 @@ def _apply_clock_validation_and_mode_seal(
         return sealed, int(len(work) - len(sealed)), n_undated, n_unparseable
 
     # Mode B: rows where announcement/availability or event date >= seal_date
-    seal_ts_ns = int(dt.datetime.fromisoformat(f"{seal_date}T00:00:00+00:00").timestamp() * 1e9)
+    seal_ts_ns = _iso_utc_to_ns(seal_date)
     has_post = pd.Series(
         work["avail_ts_ns"].to_numpy(dtype=np.int64) >= seal_ts_ns, index=work.index
     )

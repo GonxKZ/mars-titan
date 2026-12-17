@@ -329,9 +329,7 @@ def build_modern_panel_v14_from_arrays(
     h_adj = np.asarray(high_adj, dtype=np.float32)
     l_adj = np.asarray(low_adj, dtype=np.float32)
     c_adj = np.asarray(close_adj, dtype=np.float32)
-    v_adj = np.nan_to_num(
-        np.asarray(vol_adj, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0
-    )
+    v_adj = np.nan_to_num(np.asarray(vol_adj, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     p_raw = np.asarray(price_raw, dtype=np.float32)
     # 8A-P0-2: Preserve ±inf in v_raw_in BEFORE compute_causal_microcap_flags so +inf volume
     # is NEVER clamped to FLT_MAX (~3.4e38) by np.nan_to_num and misclassified as traded!
@@ -367,9 +365,7 @@ def build_modern_panel_v14_from_arrays(
             dl_m = np.asarray(dlret_valid_mask, dtype=bool)
             dl_r = np.asarray(dlret_returns, dtype=np.float64)
             if dl_m.shape != (t_len, n_a) or dl_r.shape != (t_len, n_a):
-                raise ValueError(
-                    f"dlret_valid_mask/dlret_returns shape must match {(t_len, n_a)}"
-                )
+                raise ValueError(f"dlret_valid_mask/dlret_returns shape must match {(t_len, n_a)}")
             dl_good = dl_m[1:] & np.isfinite(dl_r[1:]) & (dl_r[1:] >= -1.0)
             has_observed_dlret[:-1] = dl_good
             # 6A-P0-2: Flagged delisting with NaN/inf/<-1 DLRET MUST invalidate exit_tradable

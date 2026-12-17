@@ -1238,6 +1238,13 @@ class MMARRSMultiTaskLoss(nn.Module):
         self.register_buffer(
             "taus", torch.tensor(quantile_levels, dtype=torch.float32).view(1, 1, -1)
         )
+        self.register_buffer(
+            "_horizon_sqrt_buf",
+            torch.tensor(
+                [math.sqrt(max(float(hv), 1.0)) for hv in horizons], dtype=torch.float32
+            ).view(1, -1),
+            persistent=False,
+        )
         self.register_buffer("_ema_ic", torch.zeros((), dtype=torch.float32))
         self.register_buffer("_ema_ic_initialized", torch.zeros((), dtype=torch.float32))
         self.register_buffer("_ema_ic_fm8", torch.zeros((_FM8_NUM_BUCKETS,), dtype=torch.float32))
@@ -2021,13 +2028,15 @@ class MMARRSMultiTaskLoss(nn.Module):
         # 4) Volatilidad y calibración de auto-error epistémico (enmascarado exacto por celda)
         if "vol" in targets and targets["vol"] is not None:
             y_vol_raw = targets["vol"]
-            was_1d_vol = y_vol_raw.ndim == 1
-            if was_1d_vol:
+            is_single_vol = (y_vol_raw.ndim == 1) or (
+                y_vol_raw.ndim == 2 and int(y_vol_raw.shape[-1]) == 1
+            )
+            if y_vol_raw.ndim == 1:
                 y_vol_raw = y_vol_raw.unsqueeze(-1)
             y_vol_t = y_vol_raw[:, :n_h].to(device=device, dtype=dtype)
-            # FIX-02: Scale 1D daily realized_vol [N] by sqrt(horizons) across multi-horizon targets
-            # (zero runtime torch.tensor allocation via registered `_horizon_sqrt_buf`).
-            if was_1d_vol and n_h > 1:
+            # FIX-02 / P0-4: Scale daily realized_vol ([N] or [N, 1]) by sqrt(horizons)
+            # across multi-horizon targets (0-ULP unchanged at n_h=1; zero runtime alloc).
+            if is_single_vol and n_h > 1:
                 h_buf = getattr(self, "_horizon_sqrt_buf", None)
                 if isinstance(h_buf, torch.Tensor) and int(h_buf.shape[-1]) >= n_h:
                     h_sqrt = h_buf[:, :n_h].to(device=device, dtype=dtype)

@@ -370,9 +370,9 @@ def test_observed_slot_encoder_eliminates_cn_sparse_gain_blowup_and_isolates_nan
     n_assets = 252
     vals = torch.randn(n_assets, n_slots)
     obs = torch.zeros(n_assets, n_slots)
-    obs[0, :] = 1.0          # dense 26/26
-    obs[1, :3] = 1.0         # sparse 3/26
-    obs[2, :3] = 1.0         # sparse 3/26 (2/252 ~= 0.8% observed, 99.2% missing!)
+    obs[0, :] = 1.0  # dense 26/26
+    obs[1, :3] = 1.0  # sparse 3/26
+    obs[2, :3] = 1.0  # sparse 3/26 (2/252 ~= 0.8% observed, 99.2% missing!)
     log_ages = torch.where(obs > 0.5, torch.full_like(obs, math.log1p(30.0)), torch.zeros_like(obs))
     triplet_clean = torch.cat([vals * obs, obs, log_ages], dim=-1)
 

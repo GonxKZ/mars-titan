@@ -334,12 +334,13 @@ class HighSNRMoELayer(nn.Module):
                 flat_e = flat_e - flat_e.mean(dim=1, keepdim=True)
                 norms = flat_e.norm(dim=1, keepdim=True).clamp_min(1e-8)
                 corr_m = (flat_e / norms) @ (flat_e / norms).T
-                off_diag = corr_m[~torch.eye(self.n_routed, dtype=torch.bool, device=x.device)]
-                mean_corr = (
-                    off_diag.mean().to(dtype=x.dtype)
-                    if off_diag.numel()
-                    else torch.zeros((), device=x.device, dtype=x.dtype)
-                )
+                if self.n_routed > 1:
+                    mean_corr = (
+                        (corr_m.sum() - corr_m.diagonal().sum())
+                        / float(self.n_routed * (self.n_routed - 1))
+                    ).to(dtype=x.dtype)
+                else:
+                    mean_corr = torch.zeros((), device=x.device, dtype=x.dtype)
 
         diag: dict[str, object] = dict(
             router_probs=probs,
@@ -1762,6 +1763,22 @@ def _run_cf_sim_fm8(
         return {k: torch.where(single_p, single_out[k], part_out[k]) for k in part_out}
 
 
+_SHARED_XATTN_PROJ_NAMES: tuple[str, ...] = (
+    "f_k",
+    "f_v",
+    "q1",
+    "k1",
+    "v1",
+    "qm",
+    "km",
+    "vm",
+    "q2",
+    "k2",
+    "v2",
+    "out_proj",
+)
+
+
 class InducedFactorCrossAttention(nn.Module):
     """Atención transversal `O(N * R)` estrictamente invariante a `F` con QK-RMSNorm y gate 0.05."""
 
@@ -1776,6 +1793,7 @@ class InducedFactorCrossAttention(nn.Module):
         use_post_sdpa_gate: str = "off",
         use_loop_value_residual: bool = False,
         use_peri_ln: bool = False,
+        _shared_qkv_source: InducedFactorCrossAttention | None = None,
     ) -> None:
         super().__init__()
         if hidden_dim < 4:
@@ -1809,35 +1827,64 @@ class InducedFactorCrossAttention(nn.Module):
             nn.Linear(self.context_dim, self.hidden_dim) if self.context_dim > 0 else None
         )
 
+        # Heavy Q/K/V/Out projections: truly SHARED (`data_ptr()` identical, +0 B QKV VRAM!) when
+        # `_shared_qkv_source` is supplied by `enable_expert_tied_block_loop()` (ETBLOM-01).
+        src = _shared_qkv_source
         # Fase 0 (F-invariante): landmarks aprendidos atienden tokens factoriales `B_n^T @ h / N`
-        self.f_k = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
-        self.f_v = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        self.f_k = (
+            src.f_k if src is not None else nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        )
+        self.f_v = (
+            src.f_v if src is not None else nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        )
         self.qf_norm = _RMSNorm(self.head_dim)
         self.kf_norm = _RMSNorm(self.head_dim)
 
         # Fase 1: Asset -> Landmark Gather O(N * R * D)
-        self.q1 = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
-        self.k1 = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
-        self.v1 = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        self.q1 = (
+            src.q1 if src is not None else nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        )
+        self.k1 = (
+            src.k1 if src is not None else nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        )
+        self.v1 = (
+            src.v1 if src is not None else nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        )
         self.q1_norm = _RMSNorm(self.head_dim)
         self.k1_norm = _RMSNorm(self.head_dim)
 
         # Fase 2: Landmark <-> Landmark Reasoning O(R^2 * D)
         self.norm_m = _RMSNorm(self.hidden_dim)
-        self.qm = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
-        self.km = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
-        self.vm = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        self.qm = (
+            src.qm if src is not None else nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        )
+        self.km = (
+            src.km if src is not None else nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        )
+        self.vm = (
+            src.vm if src is not None else nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        )
         self.qm_norm = _RMSNorm(self.head_dim)
         self.km_norm = _RMSNorm(self.head_dim)
 
         # Fase 3: Landmark -> Asset Broadcast O(N * R * D)
         self.norm_b = _RMSNorm(self.hidden_dim)
-        self.q2 = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
-        self.k2 = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
-        self.v2 = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        self.q2 = (
+            src.q2 if src is not None else nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        )
+        self.k2 = (
+            src.k2 if src is not None else nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        )
+        self.v2 = (
+            src.v2 if src is not None else nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        )
         self.q2_norm = _RMSNorm(self.head_dim)
         self.k2_norm = _RMSNorm(self.head_dim)
-        self.out_proj = nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        self.out_proj = (
+            src.out_proj
+            if src is not None
+            else nn.Linear(self.hidden_dim, self.hidden_dim, bias=False)
+        )
 
         # Compuerta `single_zero_v1` (`0.05`): casi identidad al nacer con gradiente paso-0 vivo
         self.out_gate = nn.Parameter(torch.full((), float(init_gate), dtype=torch.float32))
@@ -2184,6 +2231,7 @@ class LoopedCrossAssetTransformer(nn.Module):
         use_decoupled_v3_balance: bool = False,
         loop_integrator_kind: str = "banach_tanh",
         expert_tied_block_loop: bool = False,
+        use_f3_stress_abstention: bool = False,
     ) -> None:
         super().__init__()
         if hidden_dim < 8 or context_dim < 1:
@@ -2215,6 +2263,7 @@ class LoopedCrossAssetTransformer(nn.Module):
         self.use_peri_ln = bool(use_peri_ln)
         self.use_decoupled_v3_balance = bool(use_decoupled_v3_balance)
         self.loop_integrator_kind = str(loop_integrator_kind)
+        self.use_f3_stress_abstention = bool(use_f3_stress_abstention)
 
         # Compatibilidad de estado con `model.py:step_matured` (`layer_precision <= 1.0`)
         self.register_buffer("layer_precision", torch.ones(self.hidden_dim, dtype=torch.float32))
@@ -2333,6 +2382,16 @@ class LoopedCrossAssetTransformer(nn.Module):
 
         # Simulador contrafactual compartido (0 parámetros) + compuerta humana de parada por activo
         self.cf_sim = CounterfactualStressSimulator(pos_cap=pos_cap, placebo_mode=self.placebo_mode)
+        # Component 2B: Toggleable 129-param row-wise 2-pass stress abstention head (0-ULP OFF!)
+        if self.use_f3_stress_abstention:
+            _ab_l1 = nn.Linear(6, 16)
+            _ab_l2 = nn.Linear(16, 1)
+            nn.init.constant_(_ab_l2.bias, 2.2)
+            self.stress_abstain_head: nn.Sequential | None = nn.Sequential(
+                _ab_l1, nn.SiLU(), _ab_l2
+            )
+        else:
+            self.stress_abstain_head = None
         self.halt_gate = AdaptiveLoopHaltGate(
             self.hidden_dim,
             self.context_dim,
@@ -2340,19 +2399,179 @@ class LoopedCrossAssetTransformer(nn.Module):
             gate_dim=24,
             halt_threshold=self.halt_threshold,
         )
+        self.register_load_state_dict_post_hook(self._retie_etblom_after_load)
         if self.expert_tied_block_loop:
             self.enable_expert_tied_block_loop()
 
-    def enable_expert_tied_block_loop(self) -> None:
-        """Activate ET-BLoM per-pass decoupled norms/attention/gates sharing routed experts."""
-        import copy as _copy
+    @staticmethod
+    def _clone_norm_lightweight(
+        src_norm: nn.Module, *, norm_kind: str, hidden_dim: int, device: torch.device
+    ) -> nn.Module:
+        """Construct an independent per-pass norm module without `copy.deepcopy`."""
+        if isinstance(src_norm, _RMSNorm):
+            dst: nn.Module = _RMSNorm(hidden_dim, eps=float(src_norm.eps))
+        elif isinstance(src_norm, nn.LayerNorm):
+            dst = nn.LayerNorm(
+                src_norm.normalized_shape,
+                eps=float(src_norm.eps),
+                elementwise_affine=bool(src_norm.elementwise_affine),
+            )
+        else:
+            dst = build_norm_layer(norm_kind, hidden_dim)  # type: ignore[arg-type]
+        dst = dst.to(device=device)
+        with torch.no_grad():
+            dst.load_state_dict(
+                {k: v.detach().to(device=device) for k, v in src_norm.state_dict().items()},
+                strict=True,
+            )
+        return dst
 
+    @staticmethod
+    def _build_shared_qkv_pass_xattn(
+        base_attn: InducedFactorCrossAttention | DiffInducedFactorCrossAttention,
+        *,
+        device: torch.device,
+    ) -> InducedFactorCrossAttention | DiffInducedFactorCrossAttention:
+        """Build a per-pass cross-asset attention sharing heavy QKV/Out `data_ptr()` (ETBLOM-01).
+
+        Zero `copy.deepcopy`: per-pass lightweight controls (norms, landmarks, gates, diff-lambda
+        ops) are freshly allocated and copied from `base_attn`, while all 12 heavy `[D, D]` linear
+        projections (`f_k, f_v, q1, k1, v1, qm, km, vm, q2, k2, v2, out_proj`) reference the exact
+        same `nn.Linear` submodules owned by `base_attn` (`+0 B` QKV VRAM, deduplicated params,
+        summed multi-pass gradients, and `assign=True` load-safe tying!).
+        """
+        if isinstance(base_attn, InducedFactorCrossAttention):
+            pass_attn: InducedFactorCrossAttention | DiffInducedFactorCrossAttention = (
+                InducedFactorCrossAttention(
+                    base_attn.hidden_dim,
+                    n_landmarks=base_attn.n_landmarks,
+                    n_heads=base_attn.n_heads,
+                    context_dim=base_attn.context_dim,
+                    init_gate=0.05,
+                    use_post_sdpa_gate=base_attn.use_post_sdpa_gate,
+                    use_loop_value_residual=base_attn.use_loop_value_residual,
+                    use_peri_ln=base_attn.use_peri_ln,
+                    _shared_qkv_source=base_attn,
+                ).to(device=device)
+            )
+            ctrl_submodules = (
+                "in_norm",
+                "regime_to_land",
+                "qf_norm",
+                "kf_norm",
+                "q1_norm",
+                "k1_norm",
+                "norm_m",
+                "qm_norm",
+                "km_norm",
+                "norm_b",
+                "q2_norm",
+                "k2_norm",
+                "post_sdpa_gate_proj",
+                "post_norm",
+            )
+        elif isinstance(base_attn, DiffInducedFactorCrossAttention):
+            pass_attn = DiffInducedFactorCrossAttention(
+                base_attn.hidden_dim,
+                n_landmarks=base_attn.n_landmarks,
+                n_heads=base_attn.n_heads,
+                context_dim=base_attn.context_dim,
+                init_gate=0.05,
+                lambda_init=base_attn.lambda_init,
+                softcap=base_attn.softcap,
+                zero_lambda_control=base_attn.zero_lambda_control,
+            ).to(device=device)
+            ctrl_submodules = (
+                "in_norm",
+                "regime_to_land",
+                "qf_norm",
+                "kf_norm",
+                "norm_m",
+                "norm_b",
+                "gather_attn",
+                "mix_attn",
+                "broadcast_attn",
+            )
+        else:
+            raise TypeError(
+                "Unsupported cross_asset_attn type for ET-BLoM QKV sharing: "
+                f"{type(base_attn).__name__}"
+            )
+
+        # Bind shared `nn.Linear` module instances AFTER `.to(device)` -> identical `data_ptr()`!
+        for proj_name in _SHARED_XATTN_PROJ_NAMES:
+            setattr(pass_attn, proj_name, getattr(base_attn, proj_name))
+
+        with torch.no_grad():
+            pass_attn.landmarks.copy_(base_attn.landmarks.detach().to(device=device))
+            pass_attn.out_gate.copy_(base_attn.out_gate.detach().to(device=device))
+            if (
+                isinstance(pass_attn, InducedFactorCrossAttention)
+                and isinstance(base_attn, InducedFactorCrossAttention)
+                and pass_attn.v_res_logit is not None
+                and base_attn.v_res_logit is not None
+            ):
+                pass_attn.v_res_logit.copy_(base_attn.v_res_logit.detach().to(device=device))
+            for sub_name in ctrl_submodules:
+                src_sub = getattr(base_attn, sub_name, None)
+                dst_sub = getattr(pass_attn, sub_name, None)
+                if isinstance(src_sub, nn.Module) and isinstance(dst_sub, nn.Module):
+                    dst_sub.load_state_dict(
+                        {k: v.detach().to(device=device) for k, v in src_sub.state_dict().items()},
+                        strict=True,
+                    )
+        return pass_attn
+
+    @staticmethod
+    def _retie_etblom_after_load(module: nn.Module, incompatible_keys: object) -> None:
+        """Preserve shared QKV and pass-0 tying after `load_state_dict(..., assign=True)`."""
+        _ = incompatible_keys
+        if not isinstance(module, LoopedCrossAssetTransformer):
+            return
+        if module.step_u_norms is not None and len(module.step_u_norms) > 0:
+            module.step_u_norms[0] = module.u_norm
+        if module.cross_asset_attn is not None and module.step_xasset_attns is not None:
+            for p_i in range(len(module.step_xasset_attns)):
+                if p_i == 0:
+                    module.step_xasset_attns[0] = module.cross_asset_attn
+                else:
+                    pass_attn = module.step_xasset_attns[p_i]
+                    for proj_name in _SHARED_XATTN_PROJ_NAMES:
+                        if hasattr(module.cross_asset_attn, proj_name):
+                            setattr(
+                                pass_attn,
+                                proj_name,
+                                getattr(module.cross_asset_attn, proj_name),
+                            )
+        if module.use_moe and isinstance(module.shared_moe, HighSNRMoELayer):
+            if (
+                module.step_moe_in_norms is not None
+                and len(module.step_moe_in_norms) > 0
+                and hasattr(module.shared_moe, "in_norm")
+            ):
+                module.step_moe_in_norms[0] = module.shared_moe.in_norm
+            if (
+                module.step_moe_mix_gates is not None
+                and len(module.step_moe_mix_gates) > 0
+                and hasattr(module.shared_moe, "mix_gate")
+            ):
+                module.step_moe_mix_gates[0] = module.shared_moe.mix_gate
+
+    def enable_expert_tied_block_loop(self) -> None:
+        """Activate ET-BLoM decoupled norms/controls while truly sharing QKV & MoE experts."""
         dev = self.step_embed.weight.device
         self.expert_tied_block_loop = True
         if self.step_u_norms is None:
             self.step_u_norms = nn.ModuleList(
                 [
-                    self.u_norm if p_i == 0 else _copy.deepcopy(self.u_norm).to(device=dev)
+                    self.u_norm
+                    if p_i == 0
+                    else self._clone_norm_lightweight(
+                        self.u_norm,
+                        norm_kind=self.norm_kind,
+                        hidden_dim=self.hidden_dim,
+                        device=dev,
+                    )
                     for p_i in range(self.max_loops)
                 ]
             )
@@ -2361,7 +2580,7 @@ class LoopedCrossAssetTransformer(nn.Module):
                 [
                     self.cross_asset_attn
                     if p_i == 0
-                    else _copy.deepcopy(self.cross_asset_attn).to(device=dev)
+                    else self._build_shared_qkv_pass_xattn(self.cross_asset_attn, device=dev)
                     for p_i in range(self.max_loops)
                 ]
             )
@@ -2371,7 +2590,12 @@ class LoopedCrossAssetTransformer(nn.Module):
                     [
                         self.shared_moe.in_norm
                         if p_i == 0
-                        else _copy.deepcopy(self.shared_moe.in_norm).to(device=dev)
+                        else self._clone_norm_lightweight(
+                            self.shared_moe.in_norm,
+                            norm_kind=self.norm_kind,
+                            hidden_dim=self.hidden_dim,
+                            device=dev,
+                        )
                         for p_i in range(self.max_loops)
                     ]
                 )
@@ -2723,6 +2947,7 @@ class LoopedCrossAssetTransformer(nn.Module):
         halt_probs_list: list[torch.Tensor] = []
         accept_list: list[torch.Tensor] = []
 
+        pred_k0: dict[str, torch.Tensor] | None = None
         best_risk: torch.Tensor | None = None
         best_pred: dict[str, torch.Tensor] | None = None
         best_energy: dict[str, torch.Tensor] | None = None
@@ -2881,6 +3106,7 @@ class LoopedCrossAssetTransformer(nn.Module):
             )
 
             if k == 0:
+                pred_k0 = pred_cand
                 e_cf_k0 = e_cf_cand
                 risk_k0_det = risk_cand.detach()
                 best_risk = risk_k0_det
@@ -3130,6 +3356,43 @@ class LoopedCrossAssetTransformer(nn.Module):
             diagnostics["diff_lambda_mean"] = (
                 torch.stack(diff_lambdas, dim=0).detach().mean().to(dtype=dtype)
             )
+        # Component 2B: Row-wise 2-pass stress abstention gate (0-ULP no-op when OFF!)
+        abstain_gate: torch.Tensor | None = None
+        stress_features: torch.Tensor | None = None
+        if self.stress_abstain_head is not None and pred_k0 is not None:
+            da_norm = (final_pred["alpha"][:, 0] - pred_k0["alpha"][:, 0]).abs() / (
+                pred_k0["vol_pred"][:, 0].clamp_min(1e-4)
+            )
+            ep_raw = final_pred.get("epistemic_error")
+            if isinstance(ep_raw, torch.Tensor) and ep_raw.ndim >= 2:
+                e_epist = ep_raw[:, 0]
+            elif isinstance(ep_raw, torch.Tensor):
+                e_epist = ep_raw.reshape(n_assets)
+            else:
+                e_epist = torch.zeros(n_assets, device=device, dtype=dtype)
+            r_raw = torch.stack(
+                [
+                    best_e_cf.clamp(0.0, 20.0),
+                    best_p_flip.clamp(0.0, 1.0),
+                    best_scen_dd.max(dim=-1).values.clamp(0.0, 5.0),
+                    e_epist.clamp(0.0, 20.0),
+                    da_norm.clamp(0.0, 20.0),
+                    eff_diag4[:, 0].clamp(0.0, 20.0),
+                ],
+                dim=-1,
+            ).to(dtype=dtype)
+            r_clean = torch.where(torch.isfinite(r_raw), r_raw, torch.zeros_like(r_raw))
+            if eff_v_nat is not None:
+                r_clean = torch.where(eff_v_nat.unsqueeze(-1), r_clean, torch.zeros_like(r_clean))
+            g_raw = torch.sigmoid(self.stress_abstain_head(r_clean).squeeze(-1)).to(dtype=dtype)
+            abstain_gate = (
+                torch.where(eff_v_nat, g_raw, torch.zeros_like(g_raw))
+                if eff_v_nat is not None
+                else g_raw
+            )
+            stress_features = r_clean.detach()
+            diagnostics["abstain_gate_mean"] = abstain_gate.detach().mean().to(dtype=dtype)
+
         res: dict[str, object] = dict(
             final_pred=final_pred,
             final_hidden=final_hidden,
@@ -3139,6 +3402,10 @@ class LoopedCrossAssetTransformer(nn.Module):
             ponder_kl_loss=ponder_kl_loss,
             cf_fragility_loss=cf_fragility_loss,
         )
+        if abstain_gate is not None:
+            res["abstain_gate"] = abstain_gate
+        if stress_features is not None:
+            res["stress_features"] = stress_features
         if v15_diag is not None:
             v15_moe_steps = [
                 d["v15_moe"] for d in router_diags if isinstance(d, dict) and "v15_moe" in d

@@ -1,6 +1,7 @@
 // Vista «Memoria I+D» del Observatorio MARS-TITAN V15.
-// Presenta la Memoria Unificada de Investigación (sin jergas, con foco protagonista en la DGX Spark)
-// con scrubber cronológico magnético, pill deslizante físico, continuidad espacial FLIP,
+// Presenta la Memoria Unificada de Investigación (sin jergas, con foco en Google Cloud
+// RTX PRO 6000 Blackwell, laboratorio local RTX 5050 y recibos históricos DGX Spark)
+// con scrubber cronológico magnético, diagramas Mermaid->SVG CSP-safe, FLIP,
 // búsqueda instantánea y renderizado Markdown progresivo 100 % seguro (0 innerHTML).
 
 import {
@@ -15,9 +16,18 @@ export const RESEARCH_DOC_IDS = Object.freeze([
   "memoria_unificada",
 ]);
 
+const SVG_NS = "http://www.w3.org/2000/svg";
 const SAFE_URL_RE = /^https?:\/\//i;
 const CHUNK_INITIAL = 18;
 const CHUNK_STEP = 28;
+
+// Contador monotónico de marcadores SVG: dos diagramas con el mismo número de nodos y
+// aristas ya no comparten `id`, así que ocultar uno nunca borra las flechas del otro.
+let diagramMarkerSeq = 0;
+export function nextDiagramMarkerId() {
+  diagramMarkerSeq += 1;
+  return `rd-arrow-${diagramMarkerSeq}`;
+}
 
 // ============================================================================
 // Funciones puras de indexación, búsqueda y tokenización (testables en Node.js)
@@ -52,6 +62,11 @@ export function extractBlockText(block) {
     case "code":
     case "formula":
       return block.text ?? "";
+    case "diagram": {
+      const sgText = (block.subgraphs ?? []).map(s => s.label ?? "").join(" ");
+      const nodeText = (block.nodes ?? []).map(n => (n.lines ?? []).join(" ")).join(" ");
+      return `${sgText} ${nodeText} ${block.text ?? ""}`.trim();
+    }
     default:
       return "";
   }
@@ -235,6 +250,206 @@ function renderInlineRuns(parent, runs, terms) {
   }
 }
 
+export function computeDiagramLayout(block) {
+  const nodes = Array.isArray(block?.nodes) ? block.nodes : [];
+  const subgraphs = Array.isArray(block?.subgraphs) ? block.subgraphs : [];
+  const edges = Array.isArray(block?.edges) ? block.edges : [];
+  const pad = 16;
+  const sgPad = 14;
+  const sgHeader = 28;
+  const gapX = 24;
+  const gapY = 14;
+
+  // Agrupar nodos en columnas por subgrafo (o fila única si hay 1 subgrafo horizontal).
+  const groups = [];
+  if (subgraphs.length > 1) {
+    const assigned = new Set();
+    for (const sg of subgraphs) {
+      const members = nodes.filter(n => n.subgraph === sg.id);
+      for (const m of members) assigned.add(m.id);
+      if (members.length) groups.push({ id: sg.id, label: sg.label, members, vertical: true });
+    }
+    const loose = nodes.filter(n => !assigned.has(n.id));
+    if (loose.length) groups.push({ id: "_other", label: "", members: loose, vertical: true });
+  } else {
+    const sg = subgraphs[0] ?? null;
+    groups.push({ id: sg?.id ?? "_all", label: sg?.label ?? "", members: nodes, vertical: false });
+  }
+
+  const placedNodes = new Map();
+  const placedGroups = [];
+  let cursorX = pad;
+  let maxBottom = pad + 80;
+
+  for (const grp of groups) {
+    if (!grp.vertical) {
+      // Disposición en rejilla 3 columnas x N filas para evitar cajas comprimidas en móvil/desktop.
+      const cols = Math.min(3, Math.max(1, grp.members.length));
+      const boxW = 276;
+      const gx = cursorX;
+      const gy = pad;
+      const headerOff = grp.label ? sgHeader : 0;
+      const rowHeights = [];
+      grp.members.forEach((n, idx) => {
+        const row = Math.floor(idx / cols);
+        const h = Math.max(66, 22 + (n.lines?.length ?? 1) * 16);
+        rowHeights[row] = Math.max(rowHeights[row] ?? 0, h);
+      });
+      const rowYs = [];
+      let yAcc = gy + sgPad + headerOff;
+      for (let r = 0; r < rowHeights.length; r++) {
+        rowYs[r] = yAcc;
+        yAcc += rowHeights[r] + gapY;
+      }
+      grp.members.forEach((n, idx) => {
+        const col = idx % cols;
+        const row = Math.floor(idx / cols);
+        const x = gx + sgPad + col * (boxW + gapX);
+        const y = rowYs[row];
+        const h = rowHeights[row];
+        placedNodes.set(n.id, { ...n, x, y, w: boxW, h });
+      });
+      const gw = sgPad * 2 + cols * boxW + (cols - 1) * gapX;
+      const gh = Math.max(96, yAcc - gapY + sgPad - gy);
+      if (grp.label) placedGroups.push({ id: grp.id, label: grp.label, x: gx, y: gy, w: gw, h: gh });
+      cursorX = gx + gw + gapX;
+      maxBottom = Math.max(maxBottom, gy + gh + pad);
+    } else {
+      const boxW = 264;
+      const gx = cursorX;
+      const gy = pad;
+      const headerOff = grp.label ? sgHeader : 0;
+      let yAcc = gy + sgPad + headerOff;
+      for (const n of grp.members) {
+        const h = Math.max(64, 22 + (n.lines?.length ?? 1) * 16);
+        placedNodes.set(n.id, { ...n, x: gx + sgPad, y: yAcc, w: boxW, h });
+        yAcc += h + gapY;
+      }
+      const gw = boxW + sgPad * 2;
+      const gh = Math.max(96, yAcc - gapY + sgPad - gy);
+      if (grp.label) placedGroups.push({ id: grp.id, label: grp.label, x: gx, y: gy, w: gw, h: gh });
+      cursorX = gx + gw + gapX;
+      maxBottom = Math.max(maxBottom, gy + gh + pad);
+    }
+  }
+
+  const width = Math.max(360, cursorX - gapX + pad);
+  const height = Math.max(140, maxBottom);
+  const placedEdges = [];
+  for (const edge of edges) {
+    const src = placedNodes.get(edge.from);
+    const dst = placedNodes.get(edge.to);
+    if (!src || !dst) continue;
+    placedEdges.push({ ...edge, src, dst });
+  }
+  return { width, height, groups: placedGroups, nodes: [...placedNodes.values()], edges: placedEdges };
+}
+
+function svgEl(tag, attrs = {}, children = []) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (value !== null && value !== undefined) node.setAttribute(key, String(value));
+  }
+  for (const child of children) {
+    if (typeof child === "string") node.appendChild(document.createTextNode(child));
+    else if (child) node.appendChild(child);
+  }
+  return node;
+}
+
+function renderDiagramBlock(block) {
+  const layout = computeDiagramLayout(block);
+  const markerId = nextDiagramMarkerId();
+  const svg = svgEl("svg", {
+    viewBox: `0 0 ${layout.width} ${layout.height}`,
+    width: layout.width,
+    height: layout.height,
+    role: "img",
+    class: "research-diagram-svg",
+    "aria-label": layout.groups[0]?.label || "Diagrama arquitectónico de investigación",
+  });
+  svg.appendChild(svgEl("title", {}, [layout.groups.map(g => g.label).join(" · ") || "Diagrama de flujo MARS-TITAN V15"]));
+  svg.appendChild(
+    svgEl("defs", {}, [
+      svgEl("marker", { id: markerId, viewBox: "0 0 8 8", refX: "7", refY: "4", markerWidth: "7", markerHeight: "7", orient: "auto" }, [
+        svgEl("path", { d: "M0 0L8 4L0 8z", class: "rd-arrow-head" }),
+      ]),
+    ])
+  );
+
+  for (const grp of layout.groups) {
+    svg.appendChild(
+      svgEl("g", { class: "rd-group" }, [
+        svgEl("rect", { x: grp.x, y: grp.y, width: grp.w, height: grp.h, rx: 4 }),
+        svgEl("text", { x: grp.x + 12, y: grp.y + 20, class: "rd-group-label" }, [grp.label]),
+      ])
+    );
+  }
+
+  for (const edge of layout.edges) {
+    const { src, dst } = edge;
+    const sameCol = Math.abs(src.x - dst.x) < 20;
+    const sameRow = Math.abs(src.y - dst.y) < 20;
+    let d;
+    if (sameRow && dst.x > src.x) {
+      d = `M${src.x + src.w} ${src.y + src.h / 2} H${dst.x - 3}`;
+    } else if (sameCol && dst.y > src.y) {
+      d = `M${src.x + src.w / 2} ${src.y + src.h} V${dst.y - 3}`;
+    } else if (dst.x >= src.x + src.w) {
+      const x1 = src.x + src.w;
+      const y1 = src.y + src.h / 2;
+      const x2 = dst.x - 3;
+      const y2 = dst.y + dst.h / 2;
+      const midX = (x1 + x2) / 2;
+      d = `M${x1} ${y1} C${midX} ${y1} ${midX} ${y2} ${x2} ${y2}`;
+    } else {
+      // Salto de fila derecha -> izquierda en rejilla 3x2
+      const x1 = src.x + src.w / 2;
+      const y1 = src.y + src.h;
+      const x2 = dst.x + dst.w / 2;
+      const y2 = dst.y - 3;
+      const midY = (y1 + y2) / 2;
+      d = `M${x1} ${y1} V${midY} H${x2} V${y2}`;
+    }
+    svg.appendChild(
+      svgEl("path", {
+        d,
+        class: edge.dashed ? "rd-edge is-dashed" : "rd-edge",
+        "marker-end": `url(#${markerId})`,
+      })
+    );
+  }
+
+  for (const node of layout.nodes) {
+    const textChildren = (node.lines ?? []).map((line, i) =>
+      svgEl("text", {
+        x: node.x + 11,
+        y: node.y + 21 + i * 15,
+        class: i === 0 ? "rd-node-title" : "rd-node-sub",
+      }, [line])
+    );
+    svg.appendChild(
+      svgEl("g", { class: "rd-node" }, [
+        svgEl("title", {}, [(node.lines ?? []).join(" — ")]),
+        svgEl("rect", { x: node.x, y: node.y, width: node.w, height: node.h, rx: 3 }),
+        ...textChildren,
+      ])
+    );
+  }
+
+  const caption = layout.groups.length
+    ? `Diagrama interactivo SVG (CSP estricta · ${layout.nodes.length} bloques)`
+    : "Diagrama arquitectónico SVG (CSP estricta)";
+  return el("figure", { className: "research-diagram" }, [
+    el("figcaption", { className: "research-code-lang mono small", text: caption }),
+    el("div", { className: "research-diagram-scroll" }, [svg]),
+    el("details", { className: "research-diagram-source" }, [
+      el("summary", { text: "Ver fuente Mermaid estructurada" }),
+      el("pre", {}, [el("code", { text: block.text ?? "" })]),
+    ]),
+  ]);
+}
+
 function renderSingleBlock(block, terms) {
   switch (block.t) {
     case "p": {
@@ -293,6 +508,8 @@ function renderSingleBlock(block, terms) {
       table.appendChild(tbody);
       return el("div", { className: "table-scroll research-table-wrap", tabindex: "0", role: "region", "aria-label": "Tabla de resultados de investigación" }, [table]);
     }
+    case "diagram":
+      return renderDiagramBlock(block);
     case "code": {
       const lang = block.lang || "text";
       const label = lang === "mermaid" ? "Diagrama Mermaid (fuente estructurada)" : lang;
@@ -332,6 +549,42 @@ const researchState = {
 
 let activeCtx = null;
 let searchDebounce = null;
+let scrollSpy = null;
+
+// Devuelve el índice del hito cuya sección coincide con `sectionId` (o -1). Pura y testeable.
+export function milestoneIndexForSection(milestones, sectionId) {
+  if (!Array.isArray(milestones) || !sectionId) return -1;
+  return milestones.findIndex(m => m?.section_id === sectionId);
+}
+
+// Seguimiento pasivo de la lectura: sincroniza el índice lateral y el scrubber con la
+// tarjeta visible sin escuchar `scroll` (0 reflujos) y sin interferir con un arrastre.
+function bindScrollSpy(streamEl, tocEl, items) {
+  scrollSpy?.disconnect();
+  scrollSpy = null;
+  if (typeof IntersectionObserver !== "function" || !streamEl || !tocEl) return;
+  const ids = items.map(({ section }) => section.id);
+  scrollSpy = new IntersectionObserver(entries => {
+    const visible = entries
+      .filter(e => e.isIntersecting)
+      .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+    const sectionId = visible[0]?.target?.dataset?.sectionId;
+    if (!sectionId || sectionId === researchState.activeSection) return;
+    researchState.activeSection = sectionId;
+    const pos = ids.indexOf(sectionId);
+    tocEl.querySelectorAll(".research-toc-btn").forEach((btn, i) => {
+      btn.setAttribute("aria-current", i === pos ? "true" : "false");
+    });
+    const scrubber = researchState.scrubber;
+    const idx = milestoneIndexForSection(researchState.payload?.milestones, sectionId);
+    if (idx >= 0 && scrubber && !scrubber.isDragging?.() && idx !== researchState.milestoneIndex) {
+      researchState.milestoneIndex = idx;
+      scrubber.setIndex(idx, { immediate: false, notify: false });
+      updateMilestoneReadout(researchState.payload.milestones[idx]);
+    }
+  }, { rootMargin: "-18% 0px -68% 0px", threshold: 0 });
+  for (const card of streamEl.querySelectorAll(".research-card")) scrollSpy.observe(card);
+}
 
 function cancelChunkRender(sectionId) {
   const token = researchState.chunkTokens.get(sectionId);
@@ -431,9 +684,10 @@ function renderScrubber(ctx) {
     ]),
     ...milestones.map((m, idx) => {
       const pct = milestones.length > 1 ? (idx / (milestones.length - 1)) * 100 : 0;
+      const isMid = idx === Math.floor((milestones.length - 1) / 2);
       const tick = el("button", {
         type: "button",
-        className: `scrubber-tick${idx === researchState.milestoneIndex ? " is-active" : ""}`,
+        className: `scrubber-tick${idx === researchState.milestoneIndex ? " is-active" : ""}${isMid ? " is-midpoint" : ""}`,
         "data-milestone-index": String(idx),
         "aria-label": `${m.label}: ${m.note}`,
       }, [
@@ -512,6 +766,9 @@ function renderSubtabs(ctx) {
   const container = document.getElementById("research-subtabs");
   const payload = researchState.payload;
   if (!container || !payload) return;
+
+  const subnav = container.closest(".research-subnav");
+  if (subnav) subnav.hidden = (payload.documents?.length ?? 0) <= 1;
 
   const counts = countMatchesAcrossDocs(payload, { query: researchState.query, tag: researchState.tag });
   const hasFilter = Boolean(researchState.query.trim() || researchState.tag);
@@ -666,6 +923,8 @@ function renderActiveDocument(ctx, { scrollToSection = "", animateFlip = false }
 
   // Estado vacío si no hay resultados
   if (!filtered.items.length) {
+    scrollSpy?.disconnect();
+    scrollSpy = null;
     streamEl.replaceChildren(
       el("div", { className: "empty research-empty", role: "status" }, [
         el("h3", { className: "h3", text: "Sin coincidencias en este documento" }),
@@ -699,6 +958,7 @@ function renderActiveDocument(ctx, { scrollToSection = "", animateFlip = false }
       className: `research-card${isExpanded ? " is-expanded" : ""}${section.id === researchState.activeSection ? " is-target" : ""}`,
       id: `rc-${doc.id}-${section.id}`,
       "data-section-id": section.id,
+      "data-flip-key": key,
     });
 
     const toggleBtn = el("button", {
@@ -707,7 +967,7 @@ function renderActiveDocument(ctx, { scrollToSection = "", animateFlip = false }
       "aria-expanded": String(isExpanded),
       "aria-controls": `rc-body-${doc.id}-${section.id}`,
     }, [
-      el("span", { className: "research-card-chevron", "aria-hidden": "true", text: isExpanded ? "▾" : "▸" }),
+      el("span", { className: "research-card-chevron", "aria-hidden": "true", text: "▸" }),
       el("span", { className: "research-card-heading" }, [
         el("span", { className: "research-card-title" }),
         el("span", {
@@ -750,7 +1010,6 @@ function renderActiveDocument(ctx, { scrollToSection = "", animateFlip = false }
       }
       card.classList.toggle("is-expanded", nextOpen);
       toggleBtn.setAttribute("aria-expanded", String(nextOpen));
-      toggleBtn.querySelector(".research-card-chevron").textContent = nextOpen ? "▾" : "▸";
       bodyEl.hidden = !nextOpen;
       if (nextOpen && !bodyEl.childElementCount) {
         renderBlocksProgressive(bodyEl, section.blocks, filtered.terms, key);
@@ -764,6 +1023,7 @@ function renderActiveDocument(ctx, { scrollToSection = "", animateFlip = false }
 
   streamEl.replaceChildren(...cards);
   if (beforeCards) playFlipSpring(beforeCards, cards, { preset: SPRING_PRESETS.fluid });
+  bindScrollSpy(streamEl, tocEl, filtered.items);
 
   if (scrollToSection) {
     const targetCard = document.getElementById(`rc-${doc.id}-${scrollToSection}`);

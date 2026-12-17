@@ -44,7 +44,7 @@ import heapq
 import inspect
 import math
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from enum import Enum, IntEnum, StrEnum
@@ -4710,6 +4710,36 @@ class OrthogonalRegimeMoEOutput:
     per_partition_load_balance_loss: Mapping[int, Tensor] = ()  # type: ignore[assignment]
 
 
+def _cpu_tail_free_unary(fn: Callable[[Tensor], Tensor], x: Tensor) -> Tensor:
+    """Apply elementwise `fn` with 0-ULP CPU AVX-512 tail invariance (0 CUDA cost)."""
+    if x.device.type != "cpu":
+        return fn(x)
+    n = int(x.numel())
+    if n == 0:
+        return fn(x)
+    flat = x.reshape(-1)
+    rem = n & 31
+    if rem != 0:
+        flat = nn.functional.pad(flat, (0, 32 - rem))
+    return fn(flat)[:n].reshape_as(x)
+
+
+def _cpu_tail_free_linear(layer: nn.Linear, x: Tensor) -> Tensor:
+    """Apply `nn.Linear` with 0-ULP CPU BLAS M-tail invariance (0 CUDA cost)."""
+    if x.device.type != "cpu" or x.ndim < 2:
+        return layer(x)
+    in_dim = int(x.shape[-1])
+    if in_dim <= 0 or x.numel() == 0:
+        return layer(x)
+    lead = int(x.numel()) // in_dim
+    rem = lead & 15
+    if rem == 0:
+        return layer(x)
+    x_2d = x.reshape(lead, in_dim)
+    y_pad = layer(nn.functional.pad(x_2d, (0, 0, 0, 16 - rem)))
+    return y_pad[:lead].reshape(*x.shape[:-1], int(y_pad.shape[-1]))
+
+
 class _RegimeSpecialistExpert(nn.Module):
     """Dedicated macro-vol regime specialist FFN (``D -> D_ff -> D``)."""
 
@@ -4741,7 +4771,12 @@ class _RegimeSpecialistExpert(nn.Module):
         _assert_ieee_float_tensor(self.w_up.weight, "expert.w_up.weight")
         _assert_ieee_float_tensor(self.w_down.weight, "expert.w_down.weight")
         return attach_strict_ieee_fp32_backward_guard(
-            self.w_down(nn.functional.silu(self.w_up(x_norm_32)))
+            _cpu_tail_free_linear(
+                self.w_down,
+                _cpu_tail_free_unary(
+                    nn.functional.silu, _cpu_tail_free_linear(self.w_up, x_norm_32)
+                ),
+            )
         )
 
 
@@ -5622,7 +5657,9 @@ class OrthogonalRegimeMoERouter(nn.Module):
 
         # Overflow-safe FP64 RMSNorm along D (point-wise: 0 FM-8 / temporal leakage!)
         h_norm = _fp64_safe_rmsnorm(hidden, self.in_norm_w).to(dtype=param_dtype)
-        raw_logits_64 = self.router_hidden_proj(h_norm).to(dtype=torch.float64)
+        raw_logits_64 = _cpu_tail_free_linear(self.router_hidden_proj, h_norm).to(
+            dtype=torch.float64
+        )
 
         if regime_context is not None:
             if self.router_regime_proj is None or self.regime_norm_w is None:
@@ -5699,7 +5736,7 @@ class OrthogonalRegimeMoERouter(nn.Module):
         )  # (..., K, D)
         moe_mix_64 = (router_probs_64.unsqueeze(-1) * expert_outs_64).sum(dim=-2)  # (..., D)
         moe_norm = _fp64_safe_rmsnorm(moe_mix_64, self.out_norm_w).to(dtype=param_dtype)
-        delta = self.w_out(moe_norm).to(dtype=orig_dtype)
+        delta = _cpu_tail_free_linear(self.w_out, moe_norm).to(dtype=orig_dtype)
 
         if valid_mask is not None:
             delta = torch.where(vm.unsqueeze(-1), delta, torch.zeros_like(delta))

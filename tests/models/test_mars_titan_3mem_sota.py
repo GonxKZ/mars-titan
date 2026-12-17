@@ -93,9 +93,7 @@ def _make_synthetic_batch(
     def _rn(*shape: int) -> torch.Tensor:
         return torch.randn(shape, generator=gen, dtype=torch.float32).to(device=dev, dtype=dtype)
 
-    aids = torch.arange(
-        asset_id_offset, asset_id_offset + n_assets, dtype=torch.long, device=dev
-    )
+    aids = torch.arange(asset_id_offset, asset_id_offset + n_assets, dtype=torch.long, device=dev)
     if n_assets > 0:
         perm = torch.randperm(n_assets, generator=gen)
         aids = aids[perm.to(dev)]
@@ -807,8 +805,11 @@ def test_p1_step_matured_lagged_batch_and_none_state_exact_parity() -> None:
         )
         for mk in ("M_fast", "M_med", "M_slow", "B_fast", "B_med", "B_slow"):
             diff = (
-                st_lag_diff["mem_3_state"][mk] - st_lag_diff_ref["mem_3_state"][mk]
-            ).abs().max().item()
+                (st_lag_diff["mem_3_state"][mk] - st_lag_diff_ref["mem_3_state"][mk])
+                .abs()
+                .max()
+                .item()
+            )
             assert diff == 0.0, f"Lagged N!=N mismatch on {mk}: {diff}"
 
         # 3) Lagged matured_batch with EQUAL N (18 == 18): must NOT silently use session t features!
@@ -826,8 +827,11 @@ def test_p1_step_matured_lagged_batch_and_none_state_exact_parity() -> None:
         )
         for mk in ("M_fast", "M_med", "M_slow", "B_fast", "B_med", "B_slow"):
             diff = (
-                st_lag_same["mem_3_state"][mk] - st_lag_same_ref["mem_3_state"][mk]
-            ).abs().max().item()
+                (st_lag_same["mem_3_state"][mk] - st_lag_same_ref["mem_3_state"][mk])
+                .abs()
+                .max()
+                .item()
+            )
             assert diff == 0.0, f"Lagged equal-N mismatch on {mk}: {diff}"
         assert (
             st_lag_same["mem_3_state"]["M_fast"] - st_from_cached["mem_3_state"]["M_fast"]
@@ -846,12 +850,8 @@ def test_p1_step_matured_lagged_batch_and_none_state_exact_parity() -> None:
         s1_c = m1.step_matured(
             o1["state"], matured_batch=b_cur, matured_targets=b_cur["target_returns"]
         )
-        s1_n = m1.step_matured(
-            None, matured_batch=b_cur, matured_targets=b_cur["target_returns"]
-        )
-        m1_diff = (
-            (s1_c["mem_3_state"]["M_fast"] - s1_n["mem_3_state"]["M_fast"]).abs().max().item()
-        )
+        s1_n = m1.step_matured(None, matured_batch=b_cur, matured_targets=b_cur["target_returns"])
+        m1_diff = (s1_c["mem_3_state"]["M_fast"] - s1_n["mem_3_state"]["M_fast"]).abs().max().item()
         assert m1_diff == 0.0
 
 
@@ -1014,9 +1014,7 @@ def test_google_dca_qkv_3mem_causality_init_identity_overhead_and_grads() -> Non
         groups = apply_mup_init_and_param_groups(
             m_dca_128, base_width=128, width=128, base_lr=1e-3, weight_decay=1e-2
         )
-        dca_ptrs = {
-            id(p) for n, p in m_dca_128.named_parameters() if "depth_router" in n
-        }
+        dca_ptrs = {id(p) for n, p in m_dca_128.named_parameters() if "depth_router" in n}
         assert len(dca_ptrs) >= 13
         for grp in groups:
             for p in grp["params"]:
@@ -1067,9 +1065,7 @@ def test_google_dca_qkv_3mem_causality_init_identity_overhead_and_grads() -> Non
         assert (o0_a["alpha"] - o0_b["alpha"]).abs().max().item() == 0.0
         assert (o1_a["alpha"] - o1_b["alpha"]).abs().max().item() == 0.0
         for mk in ("M_fast", "M_med", "M_slow", "B_fast", "B_med", "B_slow"):
-            assert (
-                s2_a["mem_3_state"][mk] - s2_b["mem_3_state"][mk]
-            ).abs().max().item() == 0.0
+            assert (s2_a["mem_3_state"][mk] - s2_b["mem_3_state"][mk]).abs().max().item() == 0.0
 
         # Live step-0 gradients into EVERY DCA Q/K/V, FFN, and readout depth_router parameter!
         model.train()
@@ -1083,9 +1079,7 @@ def test_google_dca_qkv_3mem_causality_init_identity_overhead_and_grads() -> Non
         )
         o1_tr = model(b1, state=s1_tr)
         (o0_tr["alpha"].pow(2).mean() + o1_tr["alpha"].pow(2).mean()).backward()
-        dca_params = [
-            (n, p) for n, p in model.named_parameters() if "depth_router" in n
-        ]
+        dca_params = [(n, p) for n, p in model.named_parameters() if "depth_router" in n]
         assert len(dca_params) >= 13
         for pname, p in dca_params:
             assert p.grad is not None, f"{dca_arm}: dead DCA param {pname}"
@@ -1656,16 +1650,16 @@ def test_cuda_gb10_latency_vram_microbenchmark_and_compile_safety() -> None:
 
     # P1-1 live CPU vs CUDA FP32 forward parity check (same checkpoint -> same math!)
     b_par_cpu = _make_synthetic_batch(32, seed=909, device="cpu")
-    b_par_gpu = {
-        k: (v.to(dev) if isinstance(v, torch.Tensor) else v) for k, v in b_par_cpu.items()
-    }
+    b_par_gpu = {k: (v.to(dev) if isinstance(v, torch.Tensor) else v) for k, v in b_par_cpu.items()}
     torch.manual_seed(909)
     m_cpu = build_mars_titan_3mem_v3(
         "M5_mars_titan_v3_unified", market="US", hidden_dim=32, **dims
     ).eval()
-    m_gpu = build_mars_titan_3mem_v3(
-        "M5_mars_titan_v3_unified", market="US", hidden_dim=32, **dims
-    ).to(dev).eval()
+    m_gpu = (
+        build_mars_titan_3mem_v3("M5_mars_titan_v3_unified", market="US", hidden_dim=32, **dims)
+        .to(dev)
+        .eval()
+    )
     m_gpu.load_state_dict({k: v.to(dev) for k, v in m_cpu.state_dict().items()})
     with torch.no_grad():
         o_cpu = m_cpu(b_par_cpu, state=None)

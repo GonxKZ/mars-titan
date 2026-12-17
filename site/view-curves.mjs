@@ -64,10 +64,10 @@ export function renderCurves(ctx, container) {
     ? `${fmt.number(lines)} ejecuciones y ${fmt.number(points)} observaciones de ${info.phrase}, en ${info.unit}. Se dibujan todos los puntos y los huecos no se interpolan. La mediana y los cuartiles se calculan en cada época con tres ejecuciones o más. El círculo marca la mejor época declarada por el entrenador.${loading}`
     : `No hay observaciones de ${info.phrase} con estos filtros.${metric !== "mae" ? " Las medidas de entrenamiento y por sesión solo existen en los registros publicados desde octubre de 2026." : ""}${loading}`;
   const common = ctx.state.comun !== "no";
-  const positive = facets.flatMap(f => [f.low, f.high]).filter(v => v > 0);
+  const positive = facets.map(f => f.minPositive).filter(v => v !== null && v > 0);
   const range = common && facets.length ? (() => {
     const low = Math.min(...facets.map(f => f.low)), high = Math.max(...facets.map(f => f.high));
-    if (ctx.state.escala === "log") return positive.length ? [Math.min(...positive) * .95, high * 1.05] : null;
+    if (ctx.state.escala === "log") return positive.length && high > 0 ? [Math.min(...positive) * .95, high * 1.05] : null;
     const pad = (high - low) * .05 || Math.abs(high) * .05 || 1;
     return [low - pad, high + pad];
   })() : null;

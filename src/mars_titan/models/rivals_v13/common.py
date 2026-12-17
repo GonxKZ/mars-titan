@@ -30,10 +30,27 @@ class SealViolationError(RuntimeError):
 
 
 def refuse_sealed_paths(*paths: Any) -> None:
-    """Fail closed when a path names the sealed 2024 holdout."""
+    """Fail closed when any path (or symlink target) matches a sealed Mode B / raw harvest token."""
+    from mars_titan.data.crypto_context_v13 import SEALED_MODE_B_PATH_TOKENS
+
     for raw in paths:
-        if raw is not None and SEALED_NAME in str(raw):
-            raise SealViolationError(f"the path {str(raw)!r} names {SEALED_NAME}: refused")
+        if raw is None:
+            continue
+        p = Path(str(raw))
+        candidates = (str(p),)
+        try:
+            resolved = str(p.resolve(strict=False))
+            if resolved != candidates[0]:
+                candidates = (candidates[0], resolved)
+        except OSError:
+            pass
+        for cand in candidates:
+            low = cand.lower().replace("\\", "/")
+            for tok in SEALED_MODE_B_PATH_TOKENS:
+                if tok in low:
+                    raise SealViolationError(
+                        f"the path {str(raw)!r} matches sealed Mode B token {tok!r}: refused"
+                    )
 
 
 def assert_days_sealed(days: Any, *, where: str) -> None:

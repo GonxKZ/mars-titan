@@ -760,6 +760,7 @@ class MMARRSConfig:
     use_looped_transformer: bool = False
     use_counterfactual_loop: bool = False
     cf_placebo_mode: bool = False
+    use_f3_stress_abstention: bool = False
     loop_use_cross_attn: bool = True
     loop_n_landmarks: int = 16
     w_cf_fragility: float = 0.05

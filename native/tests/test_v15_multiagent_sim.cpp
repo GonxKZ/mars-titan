@@ -852,7 +852,7 @@ void test_w2_s1_p1_15_and_batched_soa_parity() {
                         "AoS ref step ok");
                 v15_ma_sha256_state_digest(N, na.data(), &nacc, outs.data(), sd);
                 traj.update(sd, 32U);
-                ca = na;
+                ca.swap(na);
                 cacc = nacc;
             }
             std::memcpy(ref_term.data() + b * 32U, sd, 32U);

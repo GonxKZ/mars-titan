@@ -56,7 +56,7 @@ import enum
 import hashlib
 import math
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -4342,6 +4342,30 @@ class SpectralKellyOutput:
     tail_features: Tensor
 
 
+def _cpu_tail_free_unary(fn: Callable[[Tensor], Tensor], x: Tensor) -> Tensor:
+    """Apply elementwise `fn` with 0-ULP CPU AVX-512 tail invariance (`0` CUDA cost)."""
+    if x.device.type != "cpu":
+        return fn(x)
+    n = int(x.numel())
+    if n == 0:
+        return fn(x)
+    flat = x.reshape(-1)
+    rem = n & 31
+    if rem != 0:
+        flat = F.pad(flat, (0, 32 - rem))
+    return fn(flat)[:n].reshape_as(x)
+
+
+def _cpu_row_exact_linear_weights(x: Tensor, weight: Tensor, bias: Tensor | None = None) -> Tensor:
+    """Row-independent CPU linear projection (`0-ULP` across row order/M; `0` CUDA cost)."""
+    if x.device.type != "cpu" or x.numel() == 0:
+        return F.linear(x, weight, bias)
+    if int(x.numel()) * int(weight.shape[0]) <= 2_097_152:
+        y = (x.unsqueeze(-2) * weight).sum(dim=-1)
+        return y + bias if bias is not None else y
+    return F.linear(x, weight, bias)
+
+
 class DistributionalSpectralKellyHead(nn.Module):
     """Coherent 19Q Spectral-Risk & Wasserstein-DRO Fractional Kelly additive decision head.
 
@@ -4644,9 +4668,9 @@ class DistributionalSpectralKellyHead(nn.Module):
         in_w = self.in_proj.weight.to(device=device, dtype=torch.float64)
         in_b = self.in_proj.bias.to(device=device, dtype=torch.float64)
         out_w = self.out_proj.weight.to(device=device, dtype=torch.float64)
-        h = torch.tanh(F.linear(feats, in_w, in_b))
+        h = _cpu_tail_free_unary(torch.tanh, _cpu_row_exact_linear_weights(feats, in_w, in_b))
         # Gate the ENTIRE additive decision residual on abstention (p_abstain=1 => delta == 0.0!)
-        delta = (1.0 - pab64) * F.linear(h, out_w).squeeze(-1)
+        delta = (1.0 - pab64) * _cpu_row_exact_linear_weights(h, out_w).squeeze(-1)
         score_out = b64 + delta
 
         return SpectralKellyOutput(

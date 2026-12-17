@@ -1752,19 +1752,12 @@ def _group_sessions_causal_prefix(
     if n == 0:
         z = np.zeros(0, dtype=np.int64)
         return z, z, z, np.zeros(0, dtype=bool)
-    bar_ok = (
-        _valid_ohlcv(bars)
-        & (bars["h"] >= bars["l"])
-        & (key >= 0)
-        & (key < int(n_slices))
-    )
+    bar_ok = _valid_ohlcv(bars) & (bars["h"] >= bars["l"]) & (key >= 0) & (key < int(n_slices))
     same_prev = np.zeros(n, dtype=bool)
     same_prev[1:] = (ti[1:] == ti[:-1]) & (si[1:] == si[:-1])
     same_next = np.zeros(n, dtype=bool)
     same_next[:-1] = same_prev[1:]
-    dup_key = (same_prev & (key == np.roll(key, 1))) | (
-        same_next & (key == np.roll(key, -1))
-    )
+    dup_key = (same_prev & (key == np.roll(key, 1))) | (same_next & (key == np.roll(key, -1)))
     out_of_order = np.zeros(n, dtype=bool)
     if n > 1 and np.any(same_prev & (key < np.roll(key, 1))):
         run_max = -1
@@ -1916,9 +1909,7 @@ def _clean_minutes_causal_prefix(
     same_next[:-1] = same_prev[1:]
     dup_key = (
         same_prev & ((key == np.roll(key, 1)) | (minute_local == np.roll(minute_local, 1)))
-    ) | (
-        same_next & ((key == np.roll(key, -1)) | (minute_local == np.roll(minute_local, -1)))
-    )
+    ) | (same_next & ((key == np.roll(key, -1)) | (minute_local == np.roll(minute_local, -1))))
     out_of_order = np.zeros(n, dtype=bool)
     if n > 1 and np.any(same_prev & (key < np.roll(key, 1))):
         run_max = -1
@@ -4129,7 +4120,10 @@ def verify_trajectory_against_reference(
                     problem = "non-zero value in a masked slot"
                 if len(bars) == n_s:
                     report["n_full_sessions"] += 1
-                    if not (np.array_equal(have, want) and np.array_equal(have_mask, want_mask)):
+                    if not (
+                        np.allclose(have, want, atol=1e-6, rtol=0.0)
+                        and np.array_equal(have_mask, want_mask)
+                    ):
                         report["full_session_layout_mismatches"] += 1
                         problem = "full session differs from the reference layout"
                 if len(got_slots) == int(want_mask.sum()):

@@ -16,6 +16,7 @@ from __future__ import annotations
 import itertools
 import math
 from collections.abc import Sequence
+from datetime import date, timedelta
 from typing import Any, Literal
 
 import numpy as np
@@ -1555,6 +1556,8 @@ def evaluate_granular_six_dimensions(
     var_ewma_decay: float = 0.96,
     require_canonical_quantile_grid: bool = True,
     target_valid: np.ndarray | None = None,
+    day: np.ndarray | None = None,
+    limit_locked_open: np.ndarray | None = None,
 ) -> dict[str, dict[str, object]]:
     """Genera el tablero granular completo de 6 dimensiones (32+ métricas).
 
@@ -1862,6 +1865,24 @@ def evaluate_granular_six_dimensions(
     eq_impact_eta = float(eff_impact_eta)
     eq_stamp_rate = (float(eff_stamp_bps) * 1e-4) if mkt_u == "CN" else 0.0
     eq_lock_slip_rate = (float(eff_lock_slip_bps) * 1e-4) if mkt_u == "CN" else 0.0
+    # CUR-07: Dated China A-share stamp duty (10 bps <= 2023-08-27 -> 5 bps >= 2023-08-28)
+    # when `day` is provided and no explicit `cn_stamp_tax_bps` override was forced.
+    day_arr: np.ndarray | None = None
+    if day is not None:
+        day_arr = np.asarray(day, dtype=np.int64).reshape(-1)
+        if int(day_arr.shape[0]) != n:
+            raise ValueError(f"day length {day_arr.shape[0]} != n {n}")
+    use_dated_cn_stamp = mkt_u == "CN" and cn_stamp_tax_bps is None and day_arr is not None
+    ll_open_mask: np.ndarray | None = (
+        validate_bool_mask(limit_locked_open, n, name="limit_locked_open")
+        if limit_locked_open is not None
+        else None
+    )
+    cn_law_cls: Any | None = None
+    if use_dated_cn_stamp:
+        from mars_titan.v15.rl_worlds.exchange_laws import CNAshareExchangeLaw
+
+        cn_law_cls = CNAshareExchangeLaw
     cr_prof = MARKET_COST_PROFILES["CRYPTO"]
     cr_spread_rate = float(cr_prof["spread_bps"]) * 1e-4
     cr_impact_eta = float(cr_prof["impact_eta"])
@@ -1880,10 +1901,12 @@ def evaluate_granular_six_dimensions(
     limit_lock_rates: list[float] = []
 
     w_prev_seg: np.ndarray | None = None
+    prev_y_seg: np.ndarray | None = None
     prev_w_by_id: dict[Any, float] = {}
     prev_vol_by_id: dict[Any, float] = {}
     prev_adv_by_id: dict[Any, float] = {}
     prev_ic_by_id: dict[Any, bool] = {}
+    prev_y_by_id: dict[Any, float] = {}
 
     for lo, hi in bounds:
         wt = w_all[lo:hi]
@@ -1892,6 +1915,35 @@ def evaluate_granular_six_dimensions(
         vt = vol_all[lo:hi]
         adv_t = np.maximum(adv_usd[lo:hi], 1e4)
         gross_rets.append(float(np.dot(wt, yt)))
+
+        if use_dated_cn_stamp and day_arr is not None and cn_law_cls is not None and hi > lo:
+            sess_date = date(1970, 1, 1) + timedelta(days=int(day_arr[lo]))
+            buy_ppb, sell_ppb = cn_law_cls.stamp_duty_ppb(sess_date)
+            tr_rate = float(cn_law_cls.transfer_fee_ppb(sess_date)) * 1e-9
+            sess_buy_stamp_rate = float(buy_ppb) * 1e-9 + tr_rate
+            sess_sell_stamp_rate = float(sell_ppb) * 1e-9 + tr_rate
+        else:
+            sess_buy_stamp_rate = 0.0
+            sess_sell_stamp_rate = eq_stamp_rate
+
+        # Strictly causal CN limit-lock detection (never peeks at forward return `y_raw_s`!)
+        if mkt_u == "CN":
+            if ll_open_mask is not None:
+                base_locked = ll_open_mask[lo:hi]
+            elif aids_all is not None:
+                ids_chk = [
+                    x.item() if isinstance(x, np.generic) else x for x in aids_all[lo:hi].tolist()
+                ]
+                prev_y_vec = np.array(
+                    [prev_y_by_id.get(aid, 0.0) for aid in ids_chk], dtype=np.float64
+                )
+                base_locked = np.isfinite(prev_y_vec) & (np.abs(prev_y_vec) >= eff_lock_thr)
+            elif prev_y_seg is not None and len(prev_y_seg) == len(yt):
+                base_locked = np.isfinite(prev_y_seg) & (np.abs(prev_y_seg) >= eff_lock_thr)
+            else:
+                base_locked = np.zeros(len(yt), dtype=bool)
+        else:
+            base_locked = np.zeros(len(yt), dtype=bool)
 
         if ic_mask is not None:
             ic_s = ic_mask[lo:hi]
@@ -1902,23 +1954,17 @@ def evaluate_granular_six_dimensions(
             )
             sp_vec = np.where(ic_s, cr_spread_rate, eq_spread_rate)
             eta_vec = np.where(ic_s, cr_impact_eta, eq_impact_eta)
-            st_vec = np.where(ic_s, 0.0, eq_stamp_rate)
-            locked = (
-                np.isfinite(y_raw_s) & (np.abs(y_raw_s) >= eff_lock_thr) & (~ic_s)
-                if mkt_u == "CN"
-                else np.zeros(len(yt), dtype=bool)
-            )
+            st_vec = np.where(ic_s, 0.0, sess_sell_stamp_rate)
+            st_buy_vec = np.where(ic_s, 0.0, sess_buy_stamp_rate)
+            locked = base_locked & (~ic_s) if mkt_u == "CN" else base_locked
         else:
             ic_s = None
             sess_aum_usd = aum_usd
             sp_vec = eq_spread_rate
             eta_vec = eq_impact_eta
-            st_vec = eq_stamp_rate
-            locked = (
-                np.isfinite(y_raw_s) & (np.abs(y_raw_s) >= eff_lock_thr)
-                if mkt_u == "CN"
-                else np.zeros(len(yt), dtype=bool)
-            )
+            st_vec = sess_sell_stamp_rate
+            st_buy_vec = sess_buy_stamp_rate
+            locked = base_locked
         limit_lock_rates.append(float(np.mean(locked)) if len(locked) else 0.0)
 
         if execution_mode == "open_to_close_200pct":
@@ -1929,11 +1975,20 @@ def evaluate_granular_six_dimensions(
             part_raw = leg_usd / adv_t
             part = np.clip(part_raw, 0.0, 1.0)
             c_spread = float(2.0 * np.sum(abs_w * sp_vec))
-            c_stamp = float(np.sum(abs_w * st_vec))
+            c_stamp = float(np.sum(abs_w * st_vec) + np.sum(abs_w * st_buy_vec))
             c_lock = float(2.0 * np.sum(abs_w[locked]) * eq_lock_slip_rate)
             c_lin = c_spread + c_stamp + c_lock
             c_imp = float(2.0 * np.sum(abs_w * eta_vec * vt * np.sqrt(part)))
             max_part = float(np.max(part_raw)) if len(part_raw) else 0.0
+            if aids_all is not None:
+                ids_oc = [
+                    x.item() if isinstance(x, np.generic) else x for x in aids_all[lo:hi].tolist()
+                ]
+                prev_y_by_id = {
+                    aid: float(yv)
+                    for aid, yv in zip(ids_oc, y_raw_s, strict=True)
+                    if np.isfinite(yv)
+                }
         else:
             if aids_all is not None:
                 ids_t = aids_all[lo:hi]
@@ -1943,12 +1998,14 @@ def evaluate_granular_six_dimensions(
                 )
                 dw_act = np.abs(wt - w_prev_al)
                 sell_act = np.maximum(w_prev_al - wt, 0.0)
+                buy_act = np.maximum(wt - w_prev_al, 0.0)
                 curr_set = set(curr_keys)
                 ex_ids = [aid for aid in prev_w_by_id if aid not in curr_set]
                 if ex_ids:
                     ex_w = np.array([prev_w_by_id[aid] for aid in ex_ids], dtype=np.float64)
                     ex_dw = np.abs(ex_w)
                     ex_sell = np.maximum(ex_w, 0.0)
+                    ex_buy = np.maximum(-ex_w, 0.0)
                     ex_vol = np.array(
                         [prev_vol_by_id.get(aid, 0.02) for aid in ex_ids], dtype=np.float64
                     )
@@ -1967,13 +2024,17 @@ def evaluate_granular_six_dimensions(
                         )
                         ex_sp = np.where(ex_ic, cr_spread_rate, eq_spread_rate)
                         ex_eta = np.where(ex_ic, cr_impact_eta, eq_impact_eta)
-                        ex_st = np.where(ex_ic, 0.0, eq_stamp_rate)
+                        ex_st = np.where(ex_ic, 0.0, sess_sell_stamp_rate)
+                        ex_st_buy = np.where(ex_ic, 0.0, sess_buy_stamp_rate)
                         ex_c_spread = float(np.sum(ex_dw * ex_sp))
-                        ex_c_stamp = float(np.sum(ex_sell * ex_st))
+                        ex_c_stamp = float(np.sum(ex_sell * ex_st) + np.sum(ex_buy * ex_st_buy))
                         ex_c_imp = float(np.sum(ex_dw * ex_eta * ex_vol * np.sqrt(ex_part)))
                     else:
                         ex_c_spread = float(np.sum(ex_dw) * eq_spread_rate)
-                        ex_c_stamp = float(np.sum(ex_sell) * eq_stamp_rate)
+                        ex_c_stamp = float(
+                            np.sum(ex_sell) * sess_sell_stamp_rate
+                            + np.sum(ex_buy) * sess_buy_stamp_rate
+                        )
                         ex_c_imp = float(np.sum(ex_dw * eq_impact_eta * ex_vol * np.sqrt(ex_part)))
                     ex_max_part = float(np.max(ex_part_raw))
                 else:
@@ -1986,6 +2047,11 @@ def evaluate_granular_six_dimensions(
                 prev_w_by_id = {aid: float(wv) for aid, wv in zip(curr_keys, wt, strict=True)}
                 prev_vol_by_id = {aid: float(vv) for aid, vv in zip(curr_keys, vt, strict=True)}
                 prev_adv_by_id = {aid: float(av) for aid, av in zip(curr_keys, adv_t, strict=True)}
+                prev_y_by_id = {
+                    aid: float(yv)
+                    for aid, yv in zip(curr_keys, y_raw_s, strict=True)
+                    if np.isfinite(yv)
+                }
                 if ic_s is not None:
                     prev_ic_by_id = {
                         aid: bool(icv) for aid, icv in zip(curr_keys, ic_s.tolist(), strict=True)
@@ -1995,6 +2061,7 @@ def evaluate_granular_six_dimensions(
                 w_prev_al = w_prev_seg if same_prev else np.zeros_like(wt)
                 dw_act = np.abs(wt - w_prev_al)
                 sell_act = np.maximum(w_prev_al - wt, 0.0)
+                buy_act = np.maximum(wt - w_prev_al, 0.0)
                 exited_to = 0.0
                 ex_c_spread = 0.0
                 ex_c_stamp = 0.0
@@ -2006,7 +2073,7 @@ def evaluate_granular_six_dimensions(
             part_raw = trade_usd / adv_t
             part = np.clip(part_raw, 0.0, 1.0)
             c_spread = float(np.sum(dw_act * sp_vec)) + ex_c_spread
-            c_stamp = float(np.sum(sell_act * st_vec)) + ex_c_stamp
+            c_stamp = float(np.sum(sell_act * st_vec) + np.sum(buy_act * st_buy_vec)) + ex_c_stamp
             c_lock = float(np.sum(dw_act[locked]) * eq_lock_slip_rate)
             c_lin = c_spread + c_stamp + c_lock
             c_imp = float(np.sum(dw_act * eta_vec * vt * np.sqrt(part))) + ex_c_imp
@@ -2021,6 +2088,7 @@ def evaluate_granular_six_dimensions(
         max_parts.append(max_part)
         sess_aums_musd.append(sess_aum_usd / 1e6)
         w_prev_seg = wt
+        prev_y_seg = y_raw_s
 
     g_arr = np.asarray(gross_rets, dtype=np.float64)
     c_lin_arr = np.asarray(linear_costs_1x, dtype=np.float64)
@@ -2275,6 +2343,12 @@ def evaluate_granular_six_dimensions(
         sr_var=sr_var,
     )
 
+    calmar_1x: float | None = (
+        float(cagr_1x / max_dd)
+        if (max_dd > 1e-12 and math.isfinite(cagr_1x) and math.isfinite(cagr_1x / max_dd))
+        else None
+    )
+
     dim6 = dict(
         gross_mean_bps=float(np.mean(g_arr)) * 1e4,
         gross_sharpe=_sr(g_arr),
@@ -2286,7 +2360,7 @@ def evaluate_granular_six_dimensions(
         max_drawdown_1x=max_dd,
         max_drawdown_2x=max_dd_2x,
         max_drawdown_additive_1x=max_dd_add,
-        calmar_1x=float(cagr_1x / max(max_dd, 1e-6)),
+        calmar_1x=calmar_1x,
         insolvent_1x=bool(float(ws1["insolvent"]) >= 0.5),
         dsr_sr_std_used=float(dsr_out["sr_std_used"]),
         dsr_trial_sharpes_annualized=bool(eff_trial_annualized),

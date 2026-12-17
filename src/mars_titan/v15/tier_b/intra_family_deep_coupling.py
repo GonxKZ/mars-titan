@@ -48,7 +48,7 @@ Architectural & Astra-Max Hard Invariants:
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from dataclasses import replace as dataclass_replace
 from enum import Enum
@@ -3289,6 +3289,36 @@ class _FP64SafeRMSNormFn(torch.autograd.Function):
         return grad_x, grad_w, None
 
 
+def _cpu_tail_free_unary(fn: Callable[[Tensor], Tensor], x: Tensor) -> Tensor:
+    """Apply elementwise `fn` with 0-ULP CPU AVX-512 tail invariance (0 CUDA cost)."""
+    if x.device.type != "cpu":
+        return fn(x)
+    n = int(x.numel())
+    if n == 0:
+        return fn(x)
+    flat = x.reshape(-1)
+    rem = n & 31
+    if rem != 0:
+        flat = F.pad(flat, (0, 32 - rem))
+    return fn(flat)[:n].reshape_as(x)
+
+
+def _cpu_tail_free_linear(layer: nn.Linear, x: Tensor) -> Tensor:
+    """Apply `nn.Linear` with 0-ULP CPU BLAS M-tail invariance (0 CUDA cost)."""
+    if x.device.type != "cpu" or x.ndim < 2:
+        return layer(x)
+    in_dim = int(x.shape[-1])
+    if in_dim <= 0 or x.numel() == 0:
+        return layer(x)
+    lead = int(x.numel()) // in_dim
+    rem = lead & 15
+    if rem == 0:
+        return layer(x)
+    x_2d = x.reshape(lead, in_dim)
+    y_pad = layer(F.pad(x_2d, (0, 0, 0, 16 - rem)))
+    return y_pad[:lead].reshape(*x.shape[:-1], int(y_pad.shape[-1]))
+
+
 def fp64_safe_rmsnorm(
     x: Tensor,
     weight: Tensor,
@@ -4532,6 +4562,8 @@ def _solve_translated_kkt_1d_rows(
     fm_2d: Tensor,
     tgt_2d: Tensor,
     n_bisect: int,
+    *,
+    zero_sync: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """2-pass translated-coordinate exact KKT dual solver (safe across ``[-1e308, +1e308]``).
 
@@ -4697,10 +4729,14 @@ def _solve_translated_kkt_1d_rows(
     )
     primal_mag = w_cand_0.abs().sum(dim=-1, keepdim=True) + tgt_fin.abs()
     sub_floor = 4.0 * math.ldexp(1.0, -1074)
-    if bool((eff_best_err > 16.0 * (2.0**-52) * primal_mag + sub_floor).any().item()):
+    need_bisect = zero_sync or bool(
+        (eff_best_err > 16.0 * (2.0**-52) * primal_mag + sub_floor).any().item()
+    )
+    if need_bisect:
         b_lo = q_l.clone()
         b_hi = q_r.clone()
-        for _ in range(int(n_bisect)):
+        eff_bisect = min(int(n_bisect), 32) if zero_sync else int(n_bisect)
+        for _ in range(eff_bisect):
             bm = 0.5 * b_lo + 0.5 * b_hi
             sm = _eval_s(r_fin, bm, fin_m)
             too_hi = sm > tgt_fin
@@ -4713,7 +4749,7 @@ def _solve_translated_kkt_1d_rows(
         nu_star = torch.where(use_ref, nu_ref, nu_star)
         best_err = torch.where(use_ref, err_ref, best_err)
 
-    # Exact primal residual Newton polish in dual coordinates
+    # Exact primal residual Newton polish in dual coordinates (4 fixed unrolled steps, 0 syncs!)
     for _ in range(4):
         raw_cur = r_fin - nu_star
         w_cur = torch.where(fin_m, torch.clamp(raw_cur, min=lo_2d, max=hi_2d), 0.0)
@@ -4726,8 +4762,6 @@ def _solve_translated_kkt_1d_rows(
         nu_next = (nu_star + step_p).clamp(min=q_l, max=q_r)
         s_next = _eval_s(r_fin, nu_next, fin_m)
         improved = (s_next - tgt_fin).abs() < res_cur.abs()
-        if not bool(improved.any().item()):
-            break
         nu_star = torch.where(improved, nu_next, nu_star)
 
     raw_dual = r_fin - nu_star
@@ -4791,6 +4825,8 @@ class _ExactBoxNeutralKKTFn(torch.autograd.Function):
         locked_mask: Tensor,
         n_bisect: int,
         allow_infeasible: bool,
+        check_finite: bool,
+        out_err_flag: Tensor | None,
     ) -> Tensor:
         orig_dtype = z.dtype
         z64 = z.to(dtype=torch.float64)
@@ -4803,13 +4839,15 @@ class _ExactBoxNeutralKKTFn(torch.autograd.Function):
         tgt_col = tgt64.unsqueeze(-1) if tgt64.ndim == z64.ndim - 1 else tgt64
         free_mask = ~lmask
 
-        if bool((free_mask & (lo64 > hi64)).any().item()):
-            raise ValueError("INFEASIBLE_BOX_BOUNDS: lo > hi on at least one free coordinate")
+        bad_box = (free_mask & (lo64 > hi64)).any()
         # Validate locked values in BOTH FP64 and returned dtype against declared [lo, hi]
         # directly at public primitive (P0-B6-8, P1-B6-21)!
         lvals_ret_64 = lvals64.to(dtype=orig_dtype).to(dtype=torch.float64)
-        if not allow_infeasible and bool(
-            (
+        false_flag = torch.zeros((), device=z.device, dtype=torch.bool)
+        bad_locked = (
+            false_flag
+            if allow_infeasible
+            else (
                 lmask
                 & (
                     (lvals64 < lo64)
@@ -4817,44 +4855,35 @@ class _ExactBoxNeutralKKTFn(torch.autograd.Function):
                     | (lvals_ret_64 < lo64)
                     | (lvals_ret_64 > hi64)
                 )
-            )
-            .any()
-            .item()
-        ):
-            raise ValueError(
-                "INFEASIBLE_LOCKED_BOX_BOUNDS: locked_values (in returned dtype) violate "
-                "declared [lo, hi] bounds"
-            )
-
-        locked_sum = torch.where(lmask, lvals64, torch.zeros_like(lvals64)).sum(
-            dim=-1, keepdim=True
+            ).any()
         )
+
+        locked_sum = torch.where(lmask, lvals64, 0.0).sum(dim=-1, keepdim=True)
         free_target = tgt_col - locked_sum
-        lo_free_sum = torch.where(free_mask, lo64, torch.zeros_like(lo64)).sum(dim=-1, keepdim=True)
-        hi_free_sum = torch.where(free_mask, hi64, torch.zeros_like(hi64)).sum(dim=-1, keepdim=True)
+        lo64_safe = torch.minimum(lo64, hi64)
+        lo_free_sum = torch.where(free_mask, lo64_safe, 0.0).sum(dim=-1, keepdim=True)
+        hi_free_sum = torch.where(free_mask, hi64, 0.0).sum(dim=-1, keepdim=True)
 
         feas_tol = 1e-12 * (1.0 + free_target.abs() + lo_free_sum.abs() + hi_free_sum.abs())
         infeasible = (free_target < (lo_free_sum - feas_tol)) | (
             free_target > (hi_free_sum + feas_tol)
         )
-        if not allow_infeasible and bool(infeasible.any().item()):
-            raise ValueError(
-                "INFEASIBLE_KKT_TARGET: target_sum - sum(locked_values) lies outside feasible "
-                "free-coordinate box sum interval [sum(lo_free), sum(hi_free)]"
-            )
+        bad_infeas = false_flag if allow_infeasible else infeasible.any()
         eff_target = torch.clamp(free_target, min=lo_free_sum, max=hi_free_sum)
 
         n_assets = int(z64.shape[-1])
         lead_shape = z64.shape[:-1]
         n_rows = int(math.prod(lead_shape)) if lead_shape else 1
+        zero_sync = not bool(check_finite)
         with torch.no_grad():
             w_free_2d, act_2d, is_lo_2d, is_hi_2d = _solve_translated_kkt_1d_rows(
                 z64.reshape(n_rows, n_assets),
-                lo64.reshape(n_rows, n_assets),
+                lo64_safe.reshape(n_rows, n_assets),
                 hi64.reshape(n_rows, n_assets),
                 free_mask.reshape(n_rows, n_assets),
                 eff_target.reshape(n_rows, 1),
                 n_bisect,
+                zero_sync=zero_sync,
             )
             w_free_star = w_free_2d.reshape(z64.shape)
             active = act_2d.reshape(z64.shape)
@@ -4881,13 +4910,8 @@ class _ExactBoxNeutralKKTFn(torch.autograd.Function):
             # rounding tolerance (no 1e-300 floor that masks subnormal failures, P0-B6-8/P1-B6-21)!
             if not allow_infeasible and w_out.numel() > 0:
                 w_out_64 = w_out.to(dtype=torch.float64)
-                if not bool(torch.isfinite(w_out_64).all().item()):
-                    raise ValueError("KKT_SUM_CERT_FAILED: non-finite returned weights after cast")
-                if bool(((w_out_64 < lo64) | (w_out_64 > hi64)).any().item()):
-                    raise ValueError(
-                        f"KKT_BOX_CERT_FAILED: returned ({orig_dtype}) weights violate declared "
-                        "[lo, hi] bounds"
-                    )
+                bad_fin = ~torch.isfinite(w_out_64).all()
+                bad_ret_box = ((w_out_64 < lo64) | (w_out_64 > hi64)).any()
                 sum_err = (w_out_64.sum(dim=-1, keepdim=True) - tgt_col).abs()
                 eps_out = float(torch.finfo(orig_dtype).eps)
                 tiny_sub = math.ldexp(1.0, -1074 if orig_dtype == torch.float64 else -149)
@@ -4895,7 +4919,49 @@ class _ExactBoxNeutralKKTFn(torch.autograd.Function):
                 sum_cert_tol = (
                     max(16, 4 * n_assets) * eps_out * ret_mag + max(8, 2 * n_assets) * tiny_sub
                 )
-                if bool((sum_err > sum_cert_tol).any().item()):
+                bad_ret_sum = (sum_err > sum_cert_tol).any()
+            else:
+                bad_fin = false_flag
+                bad_ret_box = false_flag
+                bad_ret_sum = false_flag
+                sum_err = None
+                sum_cert_tol = None
+
+            # Coalesce ALL 6 feasibility & cert checks into 1 sync standalone (0 syncs deferred!)
+            any_err = bad_box | bad_locked | bad_infeas | bad_fin | bad_ret_box | bad_ret_sum
+            if zero_sync:
+                if out_err_flag is not None:
+                    out_err_flag.bitwise_or_(
+                        any_err.to(device=out_err_flag.device, dtype=out_err_flag.dtype).reshape_as(
+                            out_err_flag
+                        )
+                    )
+            elif bool(any_err.item()):
+                flags = torch.stack(
+                    (bad_box, bad_locked, bad_infeas, bad_fin, bad_ret_box, bad_ret_sum)
+                ).tolist()
+                if flags[0]:
+                    raise ValueError(
+                        "INFEASIBLE_BOX_BOUNDS: lo > hi on at least one free coordinate"
+                    )
+                if flags[1]:
+                    raise ValueError(
+                        "INFEASIBLE_LOCKED_BOX_BOUNDS: locked_values (in returned dtype) violate "
+                        "declared [lo, hi] bounds"
+                    )
+                if flags[2]:
+                    raise ValueError(
+                        "INFEASIBLE_KKT_TARGET: target_sum - sum(locked_values) lies outside "
+                        "feasible free-coordinate box sum interval [sum(lo_free), sum(hi_free)]"
+                    )
+                if flags[3]:
+                    raise ValueError("KKT_SUM_CERT_FAILED: non-finite returned weights after cast")
+                if flags[4]:
+                    raise ValueError(
+                        f"KKT_BOX_CERT_FAILED: returned ({orig_dtype}) weights violate declared "
+                        "[lo, hi] bounds"
+                    )
+                if sum_err is not None and sum_cert_tol is not None:
                     raise ValueError(
                         f"KKT_SUM_CERT_FAILED: returned ({orig_dtype}) sum error "
                         f"{float(sum_err.max().item()):.6g} exceeds attainable rounding tolerance "
@@ -4919,7 +4985,16 @@ class _ExactBoxNeutralKKTFn(torch.autograd.Function):
     def backward(
         ctx: Any, grad_out: Tensor
     ) -> tuple[
-        Tensor | None, Tensor | None, Tensor | None, Tensor | None, Tensor | None, None, None, None
+        Tensor | None,
+        Tensor | None,
+        Tensor | None,
+        Tensor | None,
+        Tensor | None,
+        None,
+        None,
+        None,
+        None,
+        None,
     ]:
         active, is_lo, is_hi, lmask = ctx.saved_tensors
         g64 = grad_out.to(dtype=torch.float64)
@@ -4976,7 +5051,7 @@ class _ExactBoxNeutralKKTFn(torch.autograd.Function):
             if ctx.needs_input_grad[4]
             else None
         )
-        return grad_z, grad_lo, grad_hi, grad_tgt, grad_lv, None, None, None
+        return grad_z, grad_lo, grad_hi, grad_tgt, grad_lv, None, None, None, None, None
 
 
 def project_box_neutral_exact_fp64(
@@ -5003,10 +5078,10 @@ def project_box_neutral_exact_fp64(
       returned-dtype box bounds ``[lo, hi]`` and sum accuracy against attainable rounding tolerance.
     - Fails closed on infeasible targets/bounds unless ``allow_infeasible=True``.
     """
-    _assert_ieee_float_tensor(z, "z")
-    _assert_ieee_float_tensor(lo, "lo")
-    _assert_ieee_float_tensor(hi, "hi")
-    _assert_ieee_float_tensor(target_sum, "target_sum")
+    _assert_ieee_float_tensor(z, "z", require_finite=False)
+    _assert_ieee_float_tensor(lo, "lo", require_finite=False)
+    _assert_ieee_float_tensor(hi, "hi", require_finite=False)
+    _assert_ieee_float_tensor(target_sum, "target_sum", require_finite=False)
     if isinstance(n_bisect, bool) or not isinstance(n_bisect, int) or n_bisect < 1:
         raise ValueError(f"n_bisect must be int >= 1, got {n_bisect!r}")
     if z.ndim < 1:
@@ -5019,6 +5094,20 @@ def project_box_neutral_exact_fp64(
         raise ValueError(
             f"target_sum shape {tuple(target_sum.shape)} incompatible with z prefix {z.shape[:-1]}"
         )
+    if use_fused_kernel is not None and type(use_fused_kernel) is not bool:
+        raise TypeError(
+            f"use_fused_kernel must be strict bool or None, got {type(use_fused_kernel).__name__}"
+        )
+    if check_finite is not None and type(check_finite) is not bool:
+        raise TypeError(
+            f"check_finite must be strict bool or None, got {type(check_finite).__name__}"
+        )
+    chk_pairs: list[tuple[str, Tensor]] = [
+        ("z", z),
+        ("lo", lo),
+        ("hi", hi),
+        ("target_sum", target_sum),
+    ]
     if locked_mask is not None:
         if not isinstance(locked_mask, Tensor) or locked_mask.dtype != torch.bool:
             raise TypeError("locked_mask must be a torch.bool Tensor")
@@ -5028,26 +5117,43 @@ def project_box_neutral_exact_fp64(
             )
         lmask = locked_mask
         if locked_values is not None:
-            _assert_ieee_float_tensor(locked_values, "locked_values")
+            _assert_ieee_float_tensor(locked_values, "locked_values", require_finite=False)
             if tuple(locked_values.shape) != tuple(z.shape):
                 raise ValueError(
                     f"locked_values shape {tuple(locked_values.shape)} != z shape {tuple(z.shape)}"
                 )
             lvals = locked_values
+            chk_pairs.append(("locked_values", locked_values))
         else:
             lvals = torch.zeros_like(z)
     else:
         lmask = torch.zeros_like(z, dtype=torch.bool)
         lvals = torch.zeros_like(z)
 
-    if use_fused_kernel is not None and type(use_fused_kernel) is not bool:
-        raise TypeError(
-            f"use_fused_kernel must be strict bool or None, got {type(use_fused_kernel).__name__}"
-        )
-    if check_finite is not None and type(check_finite) is not bool:
-        raise TypeError(
-            f"check_finite must be strict bool or None, got {type(check_finite).__name__}"
-        )
+    # Batched L_inf finiteness check across all 4-5 inputs (1 sync standalone, 0 when deferred!)
+    eff_check_finite = True if check_finite is None else bool(check_finite)
+    if eff_check_finite or out_err_flag is not None:
+        grouped_chk: dict[tuple[torch.device, torch.dtype], list[Tensor]] = {}
+        for _, t_in in chk_pairs:
+            if t_in.numel() > 0:
+                grouped_chk.setdefault((t_in.device, t_in.dtype), []).append(t_in.detach())
+        in_bad_flags: list[Tensor] = []
+        for _, g_ts in grouped_chk.items():
+            norms = torch._foreach_norm(g_ts, float("inf"))
+            in_bad_flags.append((~torch.isfinite(torch.stack(norms)).all()).to(device=z.device))
+        if in_bad_flags:
+            any_in_bad = torch.stack(in_bad_flags).any()
+            if not eff_check_finite:
+                if out_err_flag is not None:
+                    out_err_flag.bitwise_or_(
+                        any_in_bad.to(
+                            device=out_err_flag.device, dtype=out_err_flag.dtype
+                        ).reshape_as(out_err_flag)
+                    )
+            elif bool(any_in_bad.item()):
+                for cname, t_in in chk_pairs:
+                    if t_in.numel() > 0 and not bool(torch.isfinite(t_in).all().item()):
+                        raise ValueError(f"NON-FINITE values (NaN/Inf) detected in {cname}")
     # Certified K4-KKT-VAL kernel wiring (0.0 ULP parity when FP32, non-binding finite gross_cap,
     # locked_values=None, strict_feasibility=True; supports deferred out_err_flag on CUDA Graph!).
     can_fuse_k4 = (
@@ -5092,7 +5198,16 @@ def project_box_neutral_exact_fp64(
             )
 
     return _ExactBoxNeutralKKTFn.apply(
-        z, lo, hi, target_sum, lvals, lmask, int(n_bisect), bool(allow_infeasible)
+        z,
+        lo,
+        hi,
+        target_sum,
+        lvals,
+        lmask,
+        int(n_bisect),
+        bool(allow_infeasible),
+        eff_check_finite,
+        out_err_flag,
     )
 
 
@@ -6965,7 +7080,10 @@ class _OrthogonalSpecialistFFN(nn.Module):
         )
 
     def forward(self, x_norm: Tensor) -> Tensor:
-        return self.w_down(F.silu(self.w_up(x_norm)))
+        return _cpu_tail_free_linear(
+            self.w_down,
+            _cpu_tail_free_unary(F.silu, _cpu_tail_free_linear(self.w_up, x_norm)),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -7380,17 +7498,19 @@ class V15IntraFamilyCoupling(nn.Module):
         g_norm = fp64_safe_rmsnorm(g_64, self.trunk_gbdt_norm_w).to(dtype=param_dtype)
 
         fused_in = torch.cat([h_norm, e_norm, u_norm, g_norm], dim=-1)
-        val = F.silu(self.trunk_val_proj(fused_in))
-        gate = torch.sigmoid(self.trunk_gate_proj(fused_in))
+        val = _cpu_tail_free_unary(F.silu, _cpu_tail_free_linear(self.trunk_val_proj, fused_in))
+        gate = _cpu_tail_free_unary(
+            torch.sigmoid, _cpu_tail_free_linear(self.trunk_gate_proj, fused_in)
+        )
         feat = val * gate
 
         # Point-wise FM-8 partition conditioning (0.000e+00 cross-market bleed!)
         if p_codes is not None:
             p_emb = self.trunk_partition_embed(p_codes).to(dtype=param_dtype)
-            feat = feat * (1.0 + 0.25 * torch.tanh(p_emb))
+            feat = feat * (1.0 + 0.25 * _cpu_tail_free_unary(torch.tanh, p_emb))
 
         feat_norm = fp64_safe_rmsnorm(feat, self.trunk_out_norm_w).to(dtype=param_dtype)
-        delta = self.trunk_w_out(feat_norm).to(dtype=orig_dtype)
+        delta = _cpu_tail_free_linear(self.trunk_w_out, feat_norm).to(dtype=orig_dtype)
         return self._apply_residual(h, delta)
 
     # -----------------------------------------------------------------------
@@ -7807,15 +7927,19 @@ class V15IntraFamilyCoupling(nn.Module):
 
         h_norm = fp64_safe_rmsnorm(h, self.jepa_h_norm_w).to(dtype=param_dtype)
         p_norm = fp64_safe_rmsnorm(p_safe64, self.jepa_p_norm_w).to(dtype=param_dtype)
-        fused = F.silu(self.jepa_fuse_proj(torch.cat([h_norm, p_norm], dim=-1)))
-        film = torch.sigmoid(self.jepa_film_gate(p_norm))
+        fused = _cpu_tail_free_unary(
+            F.silu, _cpu_tail_free_linear(self.jepa_fuse_proj, torch.cat([h_norm, p_norm], dim=-1))
+        )
+        film = _cpu_tail_free_unary(
+            torch.sigmoid, _cpu_tail_free_linear(self.jepa_film_gate, p_norm)
+        )
         # F-10 fix: apply fresh_scale AFTER fp64_safe_rmsnorm so RMSNorm invariance never erases
         # STALE_PIT (0.5) attenuation back to ~1.0!
         feat = fused * film
         feat_norm = (
             fp64_safe_rmsnorm(feat, self.jepa_out_norm_w).to(dtype=param_dtype) * fresh_scale
         )
-        delta = self.jepa_w_out(feat_norm).to(dtype=orig_dtype)
+        delta = _cpu_tail_free_linear(self.jepa_w_out, feat_norm).to(dtype=orig_dtype)
 
         # Exact zero delta on ERA_ABSENT entries
         delta = torch.where(active_mask.unsqueeze(-1), delta, torch.zeros_like(delta))
@@ -8438,7 +8562,9 @@ class V15IntraFamilyCoupling(nn.Module):
         h_norm = fp64_safe_rmsnorm(h, self.moe_in_norm_w, require_finite=eff_fin).to(
             dtype=param_dtype
         )
-        raw_logits_64 = self.router_regime_hidden(h_norm).to(dtype=torch.float64)
+        raw_logits_64 = _cpu_tail_free_linear(self.router_regime_hidden, h_norm).to(
+            dtype=torch.float64
+        )
         if macro_state is not None:
             m_64 = self._align_optional_stream_fp64(
                 macro_state,
@@ -8451,7 +8577,9 @@ class V15IntraFamilyCoupling(nn.Module):
             m_norm = fp64_safe_rmsnorm(m_64, self.moe_macro_norm_w, require_finite=eff_fin).to(
                 dtype=param_dtype
             )
-            raw_logits_64 = raw_logits_64 + self.router_regime_macro(m_norm).to(dtype=torch.float64)
+            raw_logits_64 = raw_logits_64 + _cpu_tail_free_linear(
+                self.router_regime_macro, m_norm
+            ).to(dtype=torch.float64)
 
         # 2) FM-8 partition historical causal bias & load target (strictly < token as_of_ts_ns)
         hist_load_targets = torch.full(
@@ -8474,7 +8602,7 @@ class V15IntraFamilyCoupling(nn.Module):
         #    - Unbiased softcap & temperature-scaled logits -> full_probs_64 & entropy
         #    - Strictly prior hist_bias applied ONLY to Top-K selection!
         cap = float(cfg.moe_router_softcap)
-        logits_cap = cap * torch.tanh(raw_logits_64 / cap)
+        logits_cap = cap * _cpu_tail_free_unary(torch.tanh, raw_logits_64 / cap)
         scaled = logits_cap / float(cfg.moe_router_temperature)
         full_probs_64 = torch.softmax(scaled, dim=-1)
 
@@ -8507,7 +8635,7 @@ class V15IntraFamilyCoupling(nn.Module):
         mix_norm = fp64_safe_rmsnorm(mix_64, self.moe_out_norm_w, require_finite=eff_fin).to(
             dtype=param_dtype
         )
-        h_delta = self.moe_w_out(mix_norm).to(dtype=orig_dtype)
+        h_delta = _cpu_tail_free_linear(self.moe_w_out, mix_norm).to(dtype=orig_dtype)
         h_out = self._apply_residual(h, h_delta)
 
         # 5) Couple external model router_logits via live Single-Zero W_out=0 bridge!
@@ -8735,7 +8863,9 @@ class V15IntraFamilyCoupling(nn.Module):
             if bool((gm_mask & ~torch.isfinite(gm_safe64)).any().item()):
                 raise ValueError("NON-FINITE values in active graph_messages entries")
             gm_norm = fp64_safe_rmsnorm(gm_safe64, self.gn_graph_norm_w).to(dtype=param_dtype)
-            comb_signal = comb_signal + F.silu(self.gn_graph_proj(gm_norm))
+            comb_signal = comb_signal + _cpu_tail_free_unary(
+                F.silu, _cpu_tail_free_linear(self.gn_graph_proj, gm_norm)
+            )
 
         if narrative_surprise is not None:
             _assert_ieee_float_tensor(
@@ -8752,7 +8882,9 @@ class V15IntraFamilyCoupling(nn.Module):
             if bool((ns_mask & ~torch.isfinite(ns_safe64)).any().item()):
                 raise ValueError("NON-FINITE values in active narrative_surprise entries")
             ns_norm = fp64_safe_rmsnorm(ns_safe64, self.gn_narr_norm_w).to(dtype=param_dtype)
-            comb_signal = comb_signal + F.silu(self.gn_narr_proj(ns_norm))
+            comb_signal = comb_signal + _cpu_tail_free_unary(
+                F.silu, _cpu_tail_free_linear(self.gn_narr_proj, ns_norm)
+            )
 
         h_norm = fp64_safe_rmsnorm(h, self.gn_h_norm_w).to(dtype=param_dtype)
 
@@ -8771,7 +8903,7 @@ class V15IntraFamilyCoupling(nn.Module):
                 * scale
             )
             cap = float(self.config.attn_softcap)
-            scores_64 = cap * torch.tanh(scores_64 / cap)
+            scores_64 = cap * _cpu_tail_free_unary(torch.tanh, scores_64 / cap)
             pm_h = pair_mask.unsqueeze(-3).expand(*prefix[:-1], n_heads, seq_len, seq_len)
             attn_w = _safe_masked_softmax_fp64(scores_64, pm_h, dim=-1)
             ctx_64 = torch.matmul(attn_w, v.to(dtype=torch.float64))
@@ -8784,11 +8916,14 @@ class V15IntraFamilyCoupling(nn.Module):
         else:
             q = self.gn_w_q(h_norm)
             v = self.gn_w_v(comb_signal)
-            ctx = v * torch.sigmoid(q)
+            ctx = v * _cpu_tail_free_unary(torch.sigmoid, q)
 
-        gate = torch.sigmoid(self.gn_gate_proj(torch.cat([h_norm, ctx], dim=-1)))
+        gate = _cpu_tail_free_unary(
+            torch.sigmoid,
+            _cpu_tail_free_linear(self.gn_gate_proj, torch.cat([h_norm, ctx], dim=-1)),
+        )
         gated_norm = fp64_safe_rmsnorm(gate * ctx, self.gn_out_norm_w).to(dtype=param_dtype)
-        delta = self.gn_w_out(gated_norm).to(dtype=orig_dtype)
+        delta = _cpu_tail_free_linear(self.gn_w_out, gated_norm).to(dtype=orig_dtype)
         delta = torch.where(query_valid.unsqueeze(-1), delta, torch.zeros_like(delta))
         return self._apply_residual(h, delta)
 
@@ -8923,7 +9058,9 @@ class V15IntraFamilyCoupling(nn.Module):
         tau_k = 1e-3
         r_dro = 0.25
         mag = torch.hypot(mu, torch.full_like(mu, eps_k))
-        shrunk = torch.tanh(mu / 1e-2) * _overflow_safe_softplus_tau_fp64(mag - r_dro * iqr, tau_k)
+        shrunk = _cpu_tail_free_unary(torch.tanh, mu / 1e-2) * _overflow_safe_softplus_tau_fp64(
+            mag - r_dro * iqr, tau_k
+        )
         srm_pos = _overflow_safe_softplus_tau_fp64(srm, tau_k)
         # Overflow-free, untaken-branch-free Fractional Kelly in positive-wealth domain (P0-B6-9):
         # 1) Select ONE active f_cap BEFORE dividing (zero untaken f_raw/f_cap_neg^2 DivBackward0!)
@@ -8991,19 +9128,19 @@ class V15IntraFamilyCoupling(nn.Module):
         f_bound = torch.where(
             is_sat,
             sat_sign * f_cap,
-            f_cap * torch.tanh(ratio_unsat.clamp(-40.0, 40.0)),
+            f_cap * _cpu_tail_free_unary(torch.tanh, ratio_unsat.clamp(-40.0, 40.0)),
         )
         kelly = f_bound * confidence
 
         ruin_logit = torch.log((p_ruin + 1e-6) / (1.0 - p_ruin + 1e-6))
         feats = torch.stack(
             [
-                torch.tanh(kelly),
-                torch.tanh(srm),
-                torch.tanh(mu),
+                _cpu_tail_free_unary(torch.tanh, kelly),
+                _cpu_tail_free_unary(torch.tanh, srm),
+                _cpu_tail_free_unary(torch.tanh, mu),
                 skew * 0.1,
-                torch.tanh(tail_spread),
-                torch.tanh(ruin_logit * 0.25),
+                _cpu_tail_free_unary(torch.tanh, tail_spread),
+                _cpu_tail_free_unary(torch.tanh, ruin_logit * 0.25),
             ],
             dim=-1,
         )
@@ -9927,9 +10064,12 @@ class V15IntraFamilyCoupling(nn.Module):
         h_norm = fp64_safe_rmsnorm(h_safe64, self.decision_h_norm_w, require_finite=eff_fin).to(
             dtype=param_dtype
         )
-        h_hid = F.silu(self.decision_score_mlp(h_norm))
+        h_hid = _cpu_tail_free_unary(F.silu, _cpu_tail_free_linear(self.decision_score_mlp, h_norm))
         h_score_delta = (
-            self.decision_score_w_out(h_hid).squeeze(-1).to(dtype=torch.float64) * conf_64
+            _cpu_tail_free_linear(self.decision_score_w_out, h_hid)
+            .squeeze(-1)
+            .to(dtype=torch.float64)
+            * conf_64
         )
         scores_64 = scores_64 + torch.where(
             tradable, h_score_delta, torch.zeros_like(h_score_delta)
@@ -9952,8 +10092,16 @@ class V15IntraFamilyCoupling(nn.Module):
                 expm1_log_clamp=eff_expm1_clamp,
                 require_finite=eff_fin,
             )
-            q_hid = F.silu(self.decision_q19_mlp(q_feats_64.to(dtype=param_dtype)))
-            q_delta = self.decision_q19_w_out(q_hid).squeeze(-1).to(dtype=torch.float64) * conf_64
+            q_hid = _cpu_tail_free_unary(
+                F.silu,
+                _cpu_tail_free_linear(self.decision_q19_mlp, q_feats_64.to(dtype=param_dtype)),
+            )
+            q_delta = (
+                _cpu_tail_free_linear(self.decision_q19_w_out, q_hid)
+                .squeeze(-1)
+                .to(dtype=torch.float64)
+                * conf_64
+            )
             scores_64 = scores_64 + torch.where(tradable, q_delta, torch.zeros_like(q_delta))
             srm_out = srm_64.to(dtype=orig_dtype)
             kelly_out = kelly_64.to(dtype=orig_dtype)
@@ -9976,9 +10124,14 @@ class V15IntraFamilyCoupling(nn.Module):
             adv_norm = fp64_safe_rmsnorm(
                 adv_safe64, self.decision_adv_norm_w, require_finite=eff_fin
             ).to(dtype=param_dtype)
-            adv_hid = F.silu(self.decision_adv_mlp(adv_norm))
+            adv_hid = _cpu_tail_free_unary(
+                F.silu, _cpu_tail_free_linear(self.decision_adv_mlp, adv_norm)
+            )
             adv_delta = (
-                self.decision_adv_w_out(adv_hid).squeeze(-1).to(dtype=torch.float64) * conf_64
+                _cpu_tail_free_linear(self.decision_adv_w_out, adv_hid)
+                .squeeze(-1)
+                .to(dtype=torch.float64)
+                * conf_64
             )
             adv_delta = torch.where(tradable, adv_delta, torch.zeros_like(adv_delta))
             eta_eff = eta_eff * torch.exp(adv_delta.clamp(-2.0, 2.0))

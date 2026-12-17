@@ -201,11 +201,7 @@ def test_omni_zero_sync_dynamo_dead_params_gradcheck_f2_phase_and_beta_nll() -> 
         exposures=None,
     )
     assert torch.isfinite(mt_loss["total"])
-    loss = (
-        out_tr["omni_aux_loss"]
-        + mt_loss["total"]
-        + out_tr["final_hidden"].square().mean()
-    )
+    loss = out_tr["omni_aux_loss"] + mt_loss["total"] + out_tr["final_hidden"].square().mean()
     loss.backward()
     dead = [
         n
@@ -381,4 +377,3 @@ def test_omni_stage6_alias_sensitivity_and_zero_dead_aux_projs_p1_omni_keys() ->
         if p.requires_grad and (p.grad is None or float(p.grad.abs().max().detach()) == 0.0)
     ]
     assert dead_aux == [], f"Dead aux_projs params on real Stage-6 batch: {dead_aux}"
-

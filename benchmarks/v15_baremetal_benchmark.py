@@ -47,6 +47,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
+from mars_titan.v15.contracts.paths import resolve_sublayer_root  # noqa: E402
+
 V15_SRC_DIR = REPO_ROOT / "src" / "mars_titan" / "v15"
 NATIVE_INCLUDE_DIR = REPO_ROOT / "native" / "include"
 NATIVE_EXACT_HPP = NATIVE_INCLUDE_DIR / "v15_exact_math.hpp"
@@ -99,8 +101,8 @@ TIER_A_NATIVE_CPP_FILES: tuple[Path, ...] = (
 NATIVE_BUILD_DIR = Path("/tmp/v15_native_build")
 DEFAULT_JSON_OUT = Path("/tmp/v15_tier_a_bench.json")
 DEFAULT_REPORT_OUT = REPO_ROOT / "reports" / "v15_tier_a_benchmark_and_qa_report.md"
-DATASET_V14_DIR = Path("/home/gpic/.local/state/mars-titan/dataset_v14_complete")
-V15_CLEAN_DATA_DIR = Path("/home/gpic/.local/state/mars-titan/v15_clean_data_layer")
+DATASET_V14_DIR = resolve_sublayer_root("dataset_v14_complete")
+V15_CLEAN_DATA_DIR = resolve_sublayer_root("v15_clean_data_layer")
 
 LN2_Q32 = 0xB17217F8
 EXP_NEG_Q32_GOLDEN_VECTORS: tuple[tuple[int, int, str], ...] = (

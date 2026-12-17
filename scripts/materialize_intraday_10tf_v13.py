@@ -118,8 +118,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     trajectory = ns.block in (v13.TRAJ_BLOCK_NAME, v13.TRAJ_V15_BLOCK_NAME)
     causal_prefix = bool(ns.causal_prefix or ns.block == v13.TRAJ_V15_BLOCK_NAME)
-    verify_pairs = int(ns.verify_pairs) if ns.verify_pairs is not None else (
-        16 if (trajectory and causal_prefix) else 0
+    verify_pairs = (
+        int(ns.verify_pairs)
+        if ns.verify_pairs is not None
+        else (16 if (trajectory and causal_prefix) else 0)
     )
     if ns.causal_prefix and not trajectory:
         ap.error(

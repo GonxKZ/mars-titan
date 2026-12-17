@@ -1815,7 +1815,7 @@ def enforce_strict_ieee_fp32_knobs(
         if callable(use_det):
             use_det(True, warn_only=True)
         det_mod = getattr(torch.utils, "deterministic", None)
-        if det_mod is not None and hasattr(det_mod, "fill_uninitialized_memory"):
+        if det_mod is not None and getattr(det_mod, "fill_uninitialized_memory", None) is not None:
             det_mod.fill_uninitialized_memory = bool(fill_uninitialized_memory)
         cuda_be = getattr(torch.backends, "cuda", None)
         if cuda_be is not None:

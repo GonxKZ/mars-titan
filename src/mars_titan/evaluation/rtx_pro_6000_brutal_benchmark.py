@@ -429,9 +429,7 @@ def _simulate_panel_portfolio(
                             if np.any(free2):
                                 free_l1 = float(np.sum(np.abs(w_proj[free2])))
                                 if free_l1 > 1e-12:
-                                    scale_f = min(
-                                        3.0, 1.0 + (target_gross - cur_l1) / free_l1
-                                    )
+                                    scale_f = min(3.0, 1.0 + (target_gross - cur_l1) / free_l1)
                                     w_proj[free2] *= scale_f
                                     w_proj = np.clip(w_proj, -liq_cap, liq_cap)
                         elif cur_l1 > target_gross + 1e-6:
@@ -1221,9 +1219,7 @@ def evaluate_brutal_benchmark_cohort(
         }
 
     # Primary benchmark for Hansen SPA: best of matched baselines (hardest bar!)
-    best_base_id = max(
-        all_baseline_summary.keys(), key=lambda k: all_baseline_summary[k]["sr_2x"]
-    )
+    best_base_id = max(all_baseline_summary.keys(), key=lambda k: all_baseline_summary[k]["sr_2x"])
     bench_net2 = all_baseline_sims[best_base_id]["net2"]
 
     # Pass 1: Evaluate raw portfolio sims, ICs, HAC p-values, and AUM capacity per candidate
@@ -1747,10 +1743,7 @@ def load_brutal_panel_from_npz(
         raw_dates = np.asarray(z["session_dates"])
         if raw_dates.dtype.kind in ("U", "S", "O"):
             ev_day = np.asarray(
-                [
-                    _ymd_to_epoch_day(*map(int, str(d)[:10].split("-")))
-                    for d in raw_dates.tolist()
-                ],
+                [_ymd_to_epoch_day(*map(int, str(d)[:10].split("-"))) for d in raw_dates.tolist()],
                 dtype=np.int64,
             )
         else:
@@ -1776,9 +1769,7 @@ def load_brutal_panel_from_npz(
     )
     if il_depth is None and ov.get("interloop_mean_depth") is not None:
         il_depth = float(ov["interloop_mean_depth"])
-    il_lcka = _extract_opt_float(
-        z, ("interloop_lcka", "ev_interloop_lcka", "oos_interloop_lcka")
-    )
+    il_lcka = _extract_opt_float(z, ("interloop_lcka", "ev_interloop_lcka", "oos_interloop_lcka"))
     if il_lcka is None and ov.get("interloop_lcka") is not None:
         il_lcka = float(ov["interloop_lcka"])
     nz_acc = _extract_opt_float(z, ("noise_zone_rejection_acc", "oos_noise_zone_rejection_acc"))

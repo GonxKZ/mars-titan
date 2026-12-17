@@ -232,4 +232,23 @@ __all__ = [
     "telescoping_consistency_loss_fp64",
     "validate_asset_uid_range",
     "validate_original_market_and_instrument",
+    "wave3m_logsig_engram_prior_jepa_5families",
+    "wave3n_frontier_calibration_cautious_oplora_5families",
 ]
+
+_LAZY_SUBMODULES: frozenset[str] = frozenset(
+    {
+        "wave3m_logsig_engram_prior_jepa_5families",
+        "wave3n_frontier_calibration_cautious_oplora_5families",
+    }
+)
+
+
+def __getattr__(name: str) -> object:
+    if name in _LAZY_SUBMODULES:
+        import importlib
+
+        mod = importlib.import_module(f"mars_titan.v15.families.{name}")
+        globals()[name] = mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -978,6 +978,148 @@ class VectorizedMarketSandboxEnv:
 # ---------------------------------------------------------------------------
 
 
+_JACOBI_SCHEDULE_CACHE: dict[
+    tuple[int, int, str],
+    tuple[tuple[tuple[torch.Tensor, torch.Tensor], ...], torch.Tensor | None],
+] = {}
+
+
+def _get_jacobi_schedule(
+    k_dim: int,
+    n_sweeps: int,
+    device: torch.device,
+) -> tuple[tuple[tuple[torch.Tensor, torch.Tensor], ...], torch.Tensor | None]:
+    """Build & cache permutation-folded Brent-Luk round-robin Jacobi schedule on-device.
+
+    Uses strictly `torch.arange`/`cat`/`argsort` (ZERO `torch.tensor()`, ZERO H2D copies,
+    ZERO host-device syncs). Folding permutations into `(sp, sq)` eliminates `inv_perm`
+    gather ops on every rotation round.
+    """
+    key = (int(k_dim), int(n_sweeps), str(device))
+    cached = _JACOBI_SCHEDULE_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    k_pad = k_dim if (k_dim % 2 == 0) else (k_dim + 1)
+    half = k_pad // 2
+    ring = torch.arange(k_pad, device=device, dtype=torch.long)
+    base_rounds: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for _ in range(k_pad - 1):
+        base_rounds.append((ring[:half].clone(), torch.flip(ring[half:], dims=(0,)).clone()))
+        ring = torch.cat((ring[:1], ring[-1:], ring[1:-1]), dim=0)
+
+    cur_order = torch.arange(k_pad, device=device, dtype=torch.long)
+    folded: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for _ in range(n_sweeps):
+        for p_orig, q_orig in base_rounds:
+            pos = torch.argsort(cur_order)
+            sp = pos.index_select(0, p_orig)
+            sq = pos.index_select(0, q_orig)
+            folded.append((sp, sq))
+            cur_order = torch.cat(
+                (cur_order.index_select(0, sp), cur_order.index_select(0, sq)), dim=0
+            )
+    keep_cols: torch.Tensor | None = torch.argsort(cur_order)[:k_dim] if k_pad > k_dim else None
+    result = (tuple(folded), keep_cols)
+    if len(_JACOBI_SCHEDULE_CACHE) >= 64:
+        _JACOBI_SCHEDULE_CACHE.clear()
+    _JACOBI_SCHEDULE_CACHE[key] = result
+    return result
+
+
+def _symmetric_eigvalsh_cyclic_jacobi(
+    sym_mat: torch.Tensor,
+    *,
+    n_sweeps: int | None = None,
+) -> torch.Tensor:
+    """Zero-sync deterministic Cyclic Jacobi symmetric eigensolver (`[B, K, K] -> [B, K]`).
+
+    Eliminates cuSOLVER `syevd` host-device syncs on tiny `[B, K, K]` (`K <= 16`) SPD matrices.
+    Computes orthogonal eigenvectors `V` in `FP64` under `torch.no_grad()` (strict IEEE-754,
+    zero overflow/underflow via max-abs scaling), then returns sorted Rayleigh quotients
+    `diag(V^T A V)` for exact, smooth Hellmann-Feynman gradients even at repeated eigenvalues.
+    """
+    bsz, k_dim, _ = sym_mat.shape
+    if bsz == 0 or k_dim == 0:
+        return torch.empty((bsz, k_dim), device=sym_mat.device, dtype=sym_mat.dtype)
+    if k_dim == 1:
+        return sym_mat[:, 0, 0].unsqueeze(-1)
+    if k_dim > 16:
+        return torch.linalg.eigvalsh(sym_mat)
+
+    if n_sweeps is None:
+        if k_dim == 2:
+            eff_sweeps = 1
+        elif k_dim <= 4:
+            eff_sweeps = 4
+        elif k_dim <= 6:
+            eff_sweeps = 5
+        elif k_dim <= 8:
+            eff_sweeps = 7
+        else:
+            eff_sweeps = 10
+    else:
+        eff_sweeps = max(1, int(n_sweeps))
+
+    with torch.no_grad():
+        a_det = sym_mat.detach().to(dtype=torch.float64)
+        a64 = 0.5 * (a_det + a_det.transpose(-1, -2))
+        scale = a64.abs().amax(dim=(-2, -1), keepdim=True).clamp_min(1e-300)
+        w = a64 / scale
+        k_pad = k_dim if (k_dim % 2 == 0) else (k_dim + 1)
+        if k_pad > k_dim:
+            w_pad = torch.zeros((bsz, k_pad, k_pad), device=sym_mat.device, dtype=torch.float64)
+            w_pad[:, :k_dim, :k_dim] = w
+            w = w_pad
+        v = (
+            torch.eye(k_pad, device=sym_mat.device, dtype=torch.float64)
+            .unsqueeze(0)
+            .expand(bsz, k_pad, k_pad)
+            .clone()
+        )
+        rounds, keep_cols = _get_jacobi_schedule(k_dim, eff_sweeps, sym_mat.device)
+        for p, q in rounds:
+            a_pp = w[:, p, p]
+            a_qq = w[:, q, q]
+            a_pq = w[:, p, q]
+            abs_apq = a_pq.abs()
+            diff = a_qq - a_pp
+            no_rot = (abs_apq <= 1e-30 * (a_pp.abs() + a_qq.abs() + 1e-300)) | (
+                diff.abs() > 1e100 * abs_apq
+            )
+            safe_apq = torch.where(no_rot, 1.0, a_pq)
+            tau = torch.where(no_rot, 0.0, diff / (2.0 * safe_apq))
+            sgn = torch.where(tau >= 0.0, 1.0, -1.0)
+            t = torch.where(
+                no_rot,
+                0.0,
+                sgn / (tau.abs() + torch.sqrt(1.0 + tau * tau)),
+            )
+            c = 1.0 / torch.sqrt(1.0 + t * t)
+            s = t * c
+
+            c3 = c.unsqueeze(-1)
+            s3 = s.unsqueeze(-1)
+            a_p = w.index_select(1, p)
+            a_q = w.index_select(1, q)
+            w = torch.cat((c3 * a_p - s3 * a_q, s3 * a_p + c3 * a_q), dim=1)
+
+            wv = torch.cat((w, v), dim=1)
+            c2 = c.unsqueeze(1)
+            s2 = s.unsqueeze(1)
+            b_p = wv.index_select(2, p)
+            b_q = wv.index_select(2, q)
+            wv = torch.cat((c2 * b_p - s2 * b_q, s2 * b_p + c2 * b_q), dim=2)
+            w = wv[:, :k_pad, :]
+            v = wv[:, k_pad:, :]
+
+        v_use = v[:, :k_dim, :].index_select(2, keep_cols) if keep_cols is not None else v
+        v_use = v_use.to(dtype=sym_mat.dtype)
+
+    eigs_raw = torch.einsum("bji,bjk,bki->bi", v_use, sym_mat, v_use)
+    return torch.sort(eigs_raw, dim=-1).values
+
+
 class FactorDispersionRMTTool(nn.Module):
     """T1: Cross-Sectional Factor Dispersion & RMT Absorption Ratio (`O(K^2 N)`, 0 syncs)."""
 
@@ -1034,7 +1176,8 @@ class FactorDispersionRMTTool(nn.Module):
             eye_k = torch.eye(k_dim, device=x.device, dtype=calc_dt).unsqueeze(0)
             cov_reg = 0.5 * (cov + cov.transpose(1, 2)) + float(self.ridge) * eye_k
 
-            eigs = torch.linalg.eigvalsh(cov_reg).clamp_min(1e-8)  # ascending [B, K]
+            # Ascending [B, K] eigenvalues with 0 cuSOLVER host syncs
+            eigs = _symmetric_eigvalsh_cyclic_jacobi(cov_reg).clamp_min(1e-8)
             eig_sum = eigs.sum(dim=-1).clamp_min(1e-8)
             r_top = max(1, min(k_dim, int(math.ceil(self.top_fraction * float(k_dim)))))
             absorption = eigs[:, -r_top:].sum(dim=-1) / eig_sum

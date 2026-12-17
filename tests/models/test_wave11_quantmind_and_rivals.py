@@ -655,9 +655,7 @@ def test_tabular_rivals_zero_ridge_boosting_val_only_fit() -> None:
     assert r_info["backend"] == "sklearn_ridge_cholesky"
     r_pred = ridge.predict(x_ev)
     assert (
-        r_pred.shape == (n_ev,)
-        and r_pred.dtype == np.float32
-        and bool(np.isfinite(r_pred).all())
+        r_pred.shape == (n_ev,) and r_pred.dtype == np.float32 and bool(np.isfinite(r_pred).all())
     )
 
     boost = BoostingCrossSectionBaseline(seed=42)
@@ -673,9 +671,7 @@ def test_tabular_rivals_zero_ridge_boosting_val_only_fit() -> None:
     assert b_info["backend"] in ("lightgbm", "xgboost", "sklearn_hgb")
     b_pred = boost.predict(x_ev)
     assert (
-        b_pred.shape == (n_ev,)
-        and b_pred.dtype == np.float32
-        and bool(np.isfinite(b_pred).all())
+        b_pred.shape == (n_ev,) and b_pred.dtype == np.float32 and bool(np.isfinite(b_pred).all())
     )
 
 

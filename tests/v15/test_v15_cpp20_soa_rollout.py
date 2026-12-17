@@ -98,6 +98,7 @@ def _build_canonical_10step_fixture() -> tuple[
         ow_lambda_trans_q32=Q32_ONE // 2,
         ow_lambda_perm_q32=Q32_ONE // 4,
         backend="cpp",
+        enforce_margin_and_bankruptcy=False,  # Legacy ABI for frozen 08152b1b golden SHA
     )
     t_cnt, n_cnt = 10, 3
     dec_ts = np.empty(t_cnt, dtype=np.int64)

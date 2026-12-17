@@ -37,6 +37,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import time
 import urllib.parse
 import zipfile
@@ -49,6 +50,19 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
+
+
+def _resolve_wave2_default_roots() -> tuple[Path, Path]:
+    src_root = Path(__file__).resolve().parents[1] / "src"
+    if str(src_root) not in sys.path:
+        sys.path.insert(0, str(src_root))
+    from mars_titan.v15.contracts.paths import (
+        resolve_sealed_dataset_root,
+        resolve_state_root,
+    )
+
+    return resolve_state_root(), resolve_sealed_dataset_root()
+
 
 WAVE2_SCHEMA_VERSION = "v15.wave2_encyclopedia.5.0"
 SEAL_CUTOFF_TS_NS = 1_704_067_200_000_000_000  # 2024-01-01T00:00:00Z
@@ -66,8 +80,7 @@ PRESENCE_FRESH = np.int8(1)
 PRESENCE_STALE_PIT = np.int8(0)
 PRESENCE_ERA_ABSENT = np.int8(-1)
 
-DEFAULT_BASE_DIR = Path("/home/gpic/.local/state/mars-titan")
-DEFAULT_SEALED_ROOT = DEFAULT_BASE_DIR / "dataset_v15_purified_sealed"
+DEFAULT_BASE_DIR, DEFAULT_SEALED_ROOT = _resolve_wave2_default_roots()
 DEFAULT_STAGING_ROOT = DEFAULT_BASE_DIR / "v15_wave2_staging"
 DEFAULT_V14_DIR = DEFAULT_BASE_DIR / "external_v14"
 DEFAULT_V13_DIR = DEFAULT_BASE_DIR / "external_v13"

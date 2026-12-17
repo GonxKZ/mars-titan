@@ -551,9 +551,7 @@ def test_evidential_precision_fusion_monotonic_freshness_uncertainty_and_drop_st
     assert float(d_op["epistemic_disagreement"].mean()) > float(
         d_al["epistemic_disagreement"].mean()
     )
-    assert float(d_op["multimodal_confidence"].mean()) < float(
-        d_al["multimodal_confidence"].mean()
-    )
+    assert float(d_op["multimodal_confidence"].mean()) < float(d_al["multimodal_confidence"].mean())
 
     # N=0 and N=1 edge cases
     for n_edge in (0, 1):
@@ -564,9 +562,10 @@ def test_evidential_precision_fusion_monotonic_freshness_uncertainty_and_drop_st
             modality_age=torch.zeros(n_edge, 5),
         )
         assert o_e.shape == (n_edge, d) and torch.isfinite(o_e).all()
-        assert d_e["multimodal_confidence"].shape == (n_edge,) and torch.isfinite(
-            d_e["multimodal_confidence"]
-        ).all()
+        assert (
+            d_e["multimodal_confidence"].shape == (n_edge,)
+            and torch.isfinite(d_e["multimodal_confidence"]).all()
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -720,9 +719,7 @@ def test_all_five_families_attach_mask_isolation_drop_stress_n0_causality_and_de
         assert sum(p.numel() for p in model.parameters()) == base_params
 
     # 2) Attach full MM3_full_cm_align_drop arm and run full verification battery
-    handle = attach_multimodal_frontier_to_model(
-        model, family, arm="MM3_full_cm_align_drop"
-    )
+    handle = attach_multimodal_frontier_to_model(model, family, arm="MM3_full_cm_align_drop")
     model.eval()
 
     batch_clean = _make_synthetic_batch(n_assets=16, seed=61)

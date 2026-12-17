@@ -210,6 +210,134 @@ class _SwiGLUExpert(nn.Module):
         return self.w_down(F.silu(g) * u)
 
 
+class _ZeroSyncSparseSwiGLUMoEFn(torch.autograd.Function):
+    """Zero-sync sparse top-k SwiGLU MoE dispatch (`0` `.tolist()`/`.item()`, `0` `0.0*Inf=NaN`).
+
+    - Computes `route_mask` `[E, N]` and `active_e` `[E]` strictly on-device (`0` host syncs).
+    - Masks BOTH inactive expert weights (`where(active_e[e], w, 0)`) AND unrouted token rows
+      (`where(route_mask[e], xf, 0)`) BEFORE any matmul, eliminating `0.0 * Inf = NaN` in both
+      forward and backward even if an unrouted expert overflows to `+Inf`/`NaN`.
+    - Keeps peak hidden activation memory at `O(N * 2*d_ff)` (never materializes `[E, N, 2*d_ff]`).
+    """
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        xf: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_w: torch.Tensor,
+        n_routed: int,
+        *weights: torch.Tensor,
+    ) -> torch.Tensor:
+        dev = xf.device
+        n_tokens = int(xf.shape[0])
+        w_gu_list = weights[:n_routed]
+        w_dn_list = weights[n_routed:]
+
+        e_idx = topk_idx.transpose(0, 1)  # [k, N]
+        w_t = topk_w.transpose(0, 1)  # [k, N]
+        route_mask = torch.zeros((n_routed, n_tokens), device=dev, dtype=torch.bool)
+        route_mask.scatter_(0, e_idx, True)
+        route_w = torch.zeros((n_routed, n_tokens), device=dev, dtype=xf.dtype)
+        route_w.scatter_(0, e_idx, w_t)
+        active_e = route_mask.any(dim=1)  # [E] bool, zero host syncs!
+
+        zero = torch.zeros((), device=dev, dtype=xf.dtype)
+        h_routed = torch.zeros_like(xf)
+        for e_id in range(n_routed):
+            m_e = route_mask[e_id].unsqueeze(-1)  # [N, 1]
+            a_e = active_e[e_id]
+            w_gu_e = torch.where(a_e, w_gu_list[e_id], zero)
+            w_dn_e = torch.where(a_e, w_dn_list[e_id], zero)
+            x_e = torch.where(m_e, xf, zero)
+            gu = F.linear(x_e, w_gu_e)
+            g_e, u_e = gu.chunk(2, dim=-1)
+            out_e = F.linear(F.silu(g_e) * u_e, w_dn_e)
+            h_routed = h_routed + torch.where(m_e, out_e, zero) * route_w[e_id].unsqueeze(-1)
+
+        ctx.n_routed = n_routed
+        ctx.save_for_backward(xf, topk_idx, route_mask, route_w, active_e, *w_gu_list, *w_dn_list)
+        return h_routed
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any,
+        grad_out: torch.Tensor,
+    ) -> tuple[torch.Tensor | None, ...]:
+        n_routed: int = int(ctx.n_routed)
+        saved = ctx.saved_tensors
+        xf, topk_idx, route_mask, route_w, active_e = saved[:5]
+        w_gu_list = saved[5 : 5 + n_routed]
+        w_dn_list = saved[5 + n_routed :]
+
+        dev = xf.device
+        n_tokens = int(xf.shape[0])
+        go = grad_out.to(dtype=xf.dtype)
+        zero = torch.zeros((), device=dev, dtype=xf.dtype)
+
+        need_x = bool(ctx.needs_input_grad[0])
+        need_w = bool(ctx.needs_input_grad[2])
+        grad_xf = torch.zeros_like(xf) if need_x else None
+        grad_route_w = (
+            torch.zeros((n_routed, n_tokens), device=dev, dtype=xf.dtype) if need_w else None
+        )
+        grad_w_gu_list: list[torch.Tensor | None] = []
+        grad_w_dn_list: list[torch.Tensor | None] = []
+
+        for e_id in range(n_routed):
+            need_wgu = bool(ctx.needs_input_grad[4 + e_id])
+            need_wdn = bool(ctx.needs_input_grad[4 + n_routed + e_id])
+            m_e = route_mask[e_id].unsqueeze(-1)
+            a_e = active_e[e_id]
+            w_gu_e = torch.where(a_e, w_gu_list[e_id], zero)
+            w_dn_e = torch.where(a_e, w_dn_list[e_id], zero)
+            x_e = torch.where(m_e, xf, zero)
+            go_m = torch.where(m_e, go, zero)
+            go_e = go_m * route_w[e_id].unsqueeze(-1)
+
+            gu = F.linear(x_e, w_gu_e)
+            g_e, u_e = gu.chunk(2, dim=-1)
+            sig_g = torch.sigmoid(g_e)
+            silu_g = g_e * sig_g
+            act = silu_g * u_e
+
+            if grad_route_w is not None:
+                out_e = F.linear(act, w_dn_e)
+                grad_route_w[e_id] = torch.where(
+                    route_mask[e_id],
+                    (go_m * torch.where(m_e, out_e, zero)).sum(dim=-1),
+                    zero,
+                )
+
+            if need_wdn:
+                grad_w_dn_list.append(
+                    torch.where(a_e, torch.matmul(go_e.transpose(0, 1), act), zero)
+                )
+            else:
+                grad_w_dn_list.append(None)
+
+            if need_wgu or grad_xf is not None:
+                d_act = torch.matmul(go_e, w_dn_e)
+                d_u = d_act * silu_g
+                d_g = d_act * u_e * (sig_g * (1.0 + g_e * (1.0 - sig_g)))
+                d_gu = torch.where(m_e, torch.cat([d_g, d_u], dim=-1), zero)
+                if need_wgu:
+                    grad_w_gu_list.append(
+                        torch.where(a_e, torch.matmul(d_gu.transpose(0, 1), x_e), zero)
+                    )
+                else:
+                    grad_w_gu_list.append(None)
+                if grad_xf is not None:
+                    grad_xf = grad_xf + torch.where(m_e, torch.matmul(d_gu, w_gu_e), zero)
+            else:
+                grad_w_gu_list.append(None)
+
+        grad_topk_w = (
+            grad_route_w.transpose(0, 1).gather(1, topk_idx) if grad_route_w is not None else None
+        )
+        return (grad_xf, None, grad_topk_w, None, *grad_w_gu_list, *grad_w_dn_list)
+
+
 class DeepSeekAuxFreeSparseMoELayer(nn.Module):
     """DeepSeek-V3 Aux-Loss-Free Sparse Top-k MoE + Always-On Shared Expert + K7 RMSNorm."""
 
@@ -225,6 +353,7 @@ class DeepSeekAuxFreeSparseMoELayer(nn.Module):
         res_scale: float,
         bias_update_speed: float = 1e-3,
         drop_path: float = 0.0,
+        zero_sync_dispatch: bool = True,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
@@ -233,6 +362,7 @@ class DeepSeekAuxFreeSparseMoELayer(nn.Module):
         self.res_scale = float(res_scale)
         self.bias_update_speed = float(bias_update_speed)
         self.drop_path = float(drop_path)
+        self.zero_sync_dispatch = bool(zero_sync_dispatch)
 
         self.gamma = nn.Parameter(torch.ones(d_model, dtype=torch.float32))
         self.shared_experts = nn.ModuleList(
@@ -241,6 +371,9 @@ class DeepSeekAuxFreeSparseMoELayer(nn.Module):
         self.routed_experts = nn.ModuleList(
             [_SwiGLUExpert(d_model, d_ff_expert, res_scale) for _ in range(self.n_routed)]
         )
+        for _re in self.routed_experts:
+            _re.w_gate_up.weight._is_sparse_routed_expert = True  # type: ignore[attr-defined]
+            _re.w_down.weight._is_sparse_routed_expert = True  # type: ignore[attr-defined]
         # AGC=OFF router (no adaptive grad clipping on routers!) + DeepSeek aux-free dynamic bias
         self.router = nn.Linear(d_model, self.n_routed, bias=False)
         self.register_buffer("expert_bias", torch.zeros(self.n_routed, dtype=torch.float32))
@@ -265,31 +398,39 @@ class DeepSeekAuxFreeSparseMoELayer(nn.Module):
 
         h_routed = torch.zeros_like(xf)
         if n_tokens > 0:
-            # Batched token-dispatch: 1 sort + 1 bincount + 1 gather + 1 scatter (unused experts
-            # receive `grad=None`, preventing AdamW weight-decay drift on unrouted experts).
             flat_experts = topk_idx.reshape(-1)
-            flat_tokens = (
-                torch.arange(n_tokens, device=xf.device, dtype=torch.long)
-                .unsqueeze(1)
-                .expand(-1, self.top_k)
-                .reshape(-1)
-            )
-            flat_weights = topk_w.reshape(-1, 1)
-            order = torch.argsort(flat_experts, stable=True)
-            sorted_tokens = flat_tokens[order]
-            sorted_weights = flat_weights[order]
             counts = torch.bincount(flat_experts, minlength=self.n_routed)
             load_counts = counts.to(dtype=torch.float32)
-            sorted_x = xf.index_select(0, sorted_tokens)
-            sorted_out = torch.empty_like(sorted_x)
-            offset = 0
-            for e_id, cnt in enumerate(counts.tolist()):
-                if cnt == 0:
-                    continue
-                end = offset + cnt
-                sorted_out[offset:end] = self.routed_experts[e_id](sorted_x[offset:end])
-                offset = end
-            h_routed.index_add_(0, sorted_tokens, sorted_out * sorted_weights)
+            if self.zero_sync_dispatch:
+                # Zero-sync sparse SwiGLU MoE dispatch (0 `.tolist()`/`.item()` syncs, 0 `0*Inf`
+                # NaN poisoning on overflowing unrouted experts, O(N*2*d_ff) peak activation mem!).
+                w_gu_all = [e.w_gate_up.weight for e in self.routed_experts]
+                w_dn_all = [e.w_down.weight for e in self.routed_experts]
+                h_routed = _ZeroSyncSparseSwiGLUMoEFn.apply(
+                    xf, topk_idx, topk_w, self.n_routed, *w_gu_all, *w_dn_all
+                )
+            else:
+                # Legacy exact `counts.tolist()` reference loop (0-ULP toggle-off parity!)
+                flat_tokens = (
+                    torch.arange(n_tokens, device=xf.device, dtype=torch.long)
+                    .unsqueeze(1)
+                    .expand(-1, self.top_k)
+                    .reshape(-1)
+                )
+                flat_weights = topk_w.reshape(-1, 1)
+                order = torch.argsort(flat_experts, stable=True)
+                sorted_tokens = flat_tokens[order]
+                sorted_weights = flat_weights[order]
+                sorted_x = xf.index_select(0, sorted_tokens)
+                sorted_out = torch.empty_like(sorted_x)
+                offset = 0
+                for e_id, cnt in enumerate(counts.tolist()):
+                    if cnt == 0:
+                        continue
+                    end = offset + cnt
+                    sorted_out[offset:end] = self.routed_experts[e_id](sorted_x[offset:end])
+                    offset = end
+                h_routed.index_add_(0, sorted_tokens, sorted_out * sorted_weights)
         else:
             load_counts = torch.zeros(self.n_routed, device=xf.device, dtype=torch.float32)
 
@@ -1016,6 +1157,7 @@ class FactoredCautiousAdamWFP32(torch.optim.Optimizer):
                     )
                     if (
                         p.numel() > 0
+                        and not getattr(p, "_is_sparse_routed_expert", False)
                         and p.is_contiguous()
                         and g.is_contiguous()
                         and st["exp_avg"].is_contiguous()
@@ -1091,9 +1233,11 @@ class FactoredCautiousAdamWFP32(torch.optim.Optimizer):
             one_minus_b2 = 1.0 - b2
 
             for c_ps, c_gs, c_lrs, c_wds in chunks:
-                # 1. Per-parameter finiteness check via 1 fused _foreach_norm (0 host syncs!)
+                # 1. Per-parameter finiteness + nonzero-grad check via 1 fused _foreach_norm
+                #    (0 host syncs! Skips step/moment/weight-decay on zero-grad unrouted experts!)
                 g_norms = torch._foreach_norm(c_gs)
-                p_ok_vec = torch.isfinite(torch.stack(g_norms))
+                g_norm_vec = torch.stack(g_norms)
+                p_ok_vec = torch.isfinite(g_norm_vec) & (g_norm_vec > 0.0)
                 if global_ok is not None:
                     p_ok_vec = p_ok_vec & global_ok
                 p_ok_f_vec = p_ok_vec.to(dtype=torch.float32)
@@ -1249,6 +1393,7 @@ class FactoredCautiousAdamWFP32(torch.optim.Optimizer):
                             eps,
                             BLOCK=block,
                             num_warps=4,
+                            enable_reflect_ftz=False,
                         )
 
                 rem_ps: list[torch.Tensor] = []

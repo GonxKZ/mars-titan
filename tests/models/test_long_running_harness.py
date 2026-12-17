@@ -261,9 +261,7 @@ def test_incremental_run_stop_mid_run_and_resume_exact_continuity(tmp_path: Path
 
     h1 = LongRunningTitansHarness(res_cfg)
     h1.initialize(sample_session=sessions[0])
-    out1 = h1.run_incremental_sessions(
-        sessions, years, max_sessions=4, total_planned_steps=n_total
-    )
+    out1 = h1.run_incremental_sessions(sessions, years, max_sessions=4, total_planned_steps=n_total)
     assert out1["sessions_processed"] == 4
     assert out1["session_cursor"] == 4
 
@@ -271,9 +269,7 @@ def test_incremental_run_stop_mid_run_and_resume_exact_continuity(tmp_path: Path
     init2 = h2.initialize(sample_session=sessions[0])
     assert init2["resumed"] is True
     assert init2["session_cursor"] == 4
-    out2 = h2.run_incremental_sessions(
-        sessions, years, max_sessions=3, total_planned_steps=n_total
-    )
+    out2 = h2.run_incremental_sessions(sessions, years, max_sessions=3, total_planned_steps=n_total)
     assert out2["sessions_processed"] == 3
     assert out2["session_cursor"] == 7
 
@@ -798,9 +794,7 @@ def test_stage1_pretraining_vs_stage2_posttraining_separation_and_promotion(tmp_
     ok = h1.validate_and_record_gain(strong_candidate, controls)
     assert ok.verdict == "PASS"
     assert ok.promoted is True
-    m_after_ok = json.loads(
-        (tmp_path / "stage1_run" / "manifest.json").read_text(encoding="utf-8")
-    )
+    m_after_ok = json.loads((tmp_path / "stage1_run" / "manifest.json").read_text(encoding="utf-8"))
     assert m_after_ok["pipeline_stages"]["stage2_posttraining"]["status"] == "unlocked_ready"
 
     # En Stage 2 (post-training), intentar entrenar pesos del tronco (update_weights=True) falla
@@ -1271,9 +1265,7 @@ def test_p0_1_p0_7_p2_14_and_48_asset_ids_throttle_store_cuda_rng_and_gzip_ledge
     store_dir = tmp_path / "zc_store"
     store_years = [2020, 2020, 2021, 2021, 2022, 2022, 2023, 2023, 2023, 2023, 2023, 2023, 2024]
     raw_store_sessions = _make_synthetic_sessions(store_years, n_assets=12, seed=91)
-    store_sessions = [
-        {k: v for k, v in s.items() if v.shape[0] == 12} for s in raw_store_sessions
-    ]
+    store_sessions = [{k: v for k, v in s.items() if v.shape[0] == 12} for s in raw_store_sessions]
     store = ZeroCopySessionStore.from_sessions(store_dir, store_sessions, store_years)
     iter_spy = {"called": 0}
     orig_iter = store.iter_pinned_h2d
@@ -1539,9 +1531,7 @@ def test_p1_4_cuda_rng_resume_handles_multi_gpu_to_single_gpu_mismatch(
     h.initialize(sample_session=sessions[0])
 
     # Guardar checkpoint simulando 4 GPUs DGX
-    fake_4gpu_rng = [
-        torch.tensor([i, i + 1, i + 2, i + 3], dtype=torch.uint8) for i in range(4)
-    ]
+    fake_4gpu_rng = [torch.tensor([i, i + 1, i + 2, i + 3], dtype=torch.uint8) for i in range(4)]
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_rng_state_all", lambda: fake_4gpu_rng)
     ckpt_path = h.save_checkpoint(milestone=False, log_event=False)
@@ -1701,9 +1691,7 @@ def test_p1_4_sanitize_causal_state_masked_ragged_and_matured_preds_nan_safe(
             "asset_ids": torch.tensor([10, 30, 40, 50], dtype=torch.long),
         },
     }
-    san_ragged = _sanitize_causal_state_masked(
-        prev_state, next_state_ragged, torch.tensor(False)
-    )
+    san_ragged = _sanitize_causal_state_masked(prev_state, next_state_ragged, torch.tensor(False))
     ts_r = san_ragged["titans_state"]
     assert isinstance(ts_r, dict)
     assert torch.isfinite(ts_r["fast"]).all()
@@ -1805,6 +1793,3 @@ def test_p1_4_sanitize_causal_state_masked_ragged_and_matured_preds_nan_safe(
         "ema_b_finite": True,
         "ts_finite": True,
     }
-
-
-

@@ -625,9 +625,7 @@ def test_extreme_noise_abstention_shaper_gross_floor_causality_online_batch_and_
         shaper.transform_eval(ev_p, max_day=19723)
 
     # Zero-sync batch transform with host list bounds + API parity with tensor bounds
-    ev_p_host_bounds = dict(
-        ev_p, bounds=[(i * 24, (i + 1) * 24) for i in range(20)]
-    )
+    ev_p_host_bounds = dict(ev_p, bounds=[(i * 24, (i + 1) * 24) for i in range(20)])
     with ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True):
         out_clean = shaper.transform_eval(ev_p_host_bounds, max_day=19722)
     out_tensor_b = shaper.transform_eval(ev_p, max_day=19722)
@@ -872,9 +870,11 @@ def test_verifier_591_p1_regressions_nan_deadzone_empty_bounds_and_no_ttc_gate()
     target = torch.randn(n, 2) * 0.02
     nl = torch.randn(n, requires_grad=True)
     nl_bad = nl.clone()
-    nl_bad = torch.where(
-        torch.arange(n) == 0, torch.full_like(nl, float("nan")), nl
-    ).detach().requires_grad_(True)
+    nl_bad = (
+        torch.where(torch.arange(n) == 0, torch.full_like(nl, float("nan")), nl)
+        .detach()
+        .requires_grad_(True)
+    )
     pn_bad = torch.sigmoid(nl.detach()).clone()
     pn_bad[1] = float("inf")
     with ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True):
@@ -982,4 +982,3 @@ def test_redteam_661_p1_5_causal_optimal_sv_shrinkage_1e20_fp32_overflow() -> No
     o_c.abs().mean().backward()
     assert torch.isfinite(o_c).all() and torch.isfinite(d_c["mp_bulk_edge"]).all()
     assert x_c.grad is not None and torch.isfinite(x_c.grad).all()
-

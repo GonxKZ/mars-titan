@@ -241,51 +241,83 @@ def _verify_sha256_sidecar(sidecar_path: Path) -> None:
 
 
 def test_mode_a_pre2024_zero_holdout_leakage_and_manifest_sha256() -> None:
-    """Verify live D2 (48/48), D3 (14/14), and D9 (20/20, 3.932B bars) Mode A seals & SHA-256s."""
-    # --- D2: modeA_pre2024 macro & derived layer (48 parquets, 578,826 rows, 62,008,979 B) ---
+    """Verify live D2, D3 (14/14), and D9 Mode A seals & SHA-256s (legacy or sealed bundle)."""
     mode_a_dir = V15_CLEAN_DATA_DIR / "modeA_pre2024"
     assert mode_a_dir.exists(), f"Missing harvested Mode A directory: {mode_a_dir}"
 
+    is_legacy_layout = (V15_CLEAN_DATA_DIR / "manifest_sha256.json").is_file()
+    sealed_root = V15_CLEAN_DATA_DIR.parent
+
     parquets = sorted(mode_a_dir.rglob("*.parquet"))
-    assert len(parquets) == 48, f"Expected 48 Mode A parquets, found {len(parquets)}"
+    expected_d2_pqs = 48 if is_legacy_layout else 49  # +moodys_baa_aaa_spread_pct.parquet
+    assert len(parquets) == expected_d2_pqs, (
+        f"Expected {expected_d2_pqs} Mode A parquets, found {len(parquets)}"
+    )
 
     leaks: list[str] = []
     for pq_path in parquets:
         leaks.extend(_scan_mode_a_parquet_for_holdout_leakage(pq_path))
 
-    mode_a_manifest_path = mode_a_dir / "manifest_sha256.json"
-    assert mode_a_manifest_path.exists(), f"Missing {mode_a_manifest_path}"
-    mode_a_manifest_txt = mode_a_manifest_path.read_text(encoding="utf-8")
-    assert "modeB" not in mode_a_manifest_txt and "mode_b" not in mode_a_manifest_txt.lower()
-    mode_a_manifest = json.loads(mode_a_manifest_txt)
-    assert mode_a_manifest.get("seal_passed") is True
-    assert int(mode_a_manifest.get("n_parquets", 0)) == 48
-    assert int(mode_a_manifest.get("total_parquet_bytes", 0)) == 62_008_979
-    d2_total_rows = sum(int(m["n_rows"]) for m in mode_a_manifest["files"].values())
-    assert d2_total_rows == 578_826, f"Expected 578,826 D2 Mode A rows, got {d2_total_rows}"
+    sealed_man_a: dict[str, Any] = {}
+    if is_legacy_layout:
+        mode_a_manifest_path = mode_a_dir / "manifest_sha256.json"
+        assert mode_a_manifest_path.exists(), f"Missing {mode_a_manifest_path}"
+        mode_a_manifest_txt = mode_a_manifest_path.read_text(encoding="utf-8")
+        assert "modeB" not in mode_a_manifest_txt and "mode_b" not in mode_a_manifest_txt.lower()
+        mode_a_manifest = json.loads(mode_a_manifest_txt)
+        assert mode_a_manifest.get("seal_passed") is True
+        assert int(mode_a_manifest.get("n_parquets", 0)) == 48
+        assert int(mode_a_manifest.get("total_parquet_bytes", 0)) == 62_008_979
+        d2_total_rows = sum(int(m["n_rows"]) for m in mode_a_manifest["files"].values())
+        assert d2_total_rows == 578_826, f"Expected 578,826 D2 Mode A rows, got {d2_total_rows}"
 
-    # Verify 4/4 GNU sha256sum sidecars on root + modeA_pre2024
-    for sidecar in (
-        V15_CLEAN_DATA_DIR / "audit_summary.sha256",
-        V15_CLEAN_DATA_DIR / "manifest_sha256.sha256",
-        mode_a_dir / "audit_summary.sha256",
-        mode_a_dir / "manifest_sha256.sha256",
-    ):
-        _verify_sha256_sidecar(sidecar)
+        # Verify 4/4 GNU sha256sum sidecars on root + modeA_pre2024
+        for sidecar in (
+            V15_CLEAN_DATA_DIR / "audit_summary.sha256",
+            V15_CLEAN_DATA_DIR / "manifest_sha256.sha256",
+            mode_a_dir / "audit_summary.sha256",
+            mode_a_dir / "manifest_sha256.sha256",
+        ):
+            _verify_sha256_sidecar(sidecar)
 
-    # Verify root manifest_sha256.json SHA-256 integrity across ALL 48 recorded files
-    manifest_path = V15_CLEAN_DATA_DIR / "manifest_sha256.json"
-    assert manifest_path.exists(), f"Missing manifest_sha256.json at {manifest_path}"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    assert manifest.get("modeB_live_t0_enabled") is False
-    entries = _collect_manifest_sha256_entries(manifest, V15_CLEAN_DATA_DIR)
-    assert len(entries) == 48, f"Expected 48 SHA-256 manifest entries, got {len(entries)}"
-    for file_path, expected_sha in entries:
-        assert file_path.exists(), f"Manifest entry missing on disk: {file_path}"
-        actual_sha = hashlib.sha256(file_path.read_bytes()).hexdigest()
-        assert actual_sha == expected_sha, (
-            f"SHA-256 mismatch for {file_path}: expected {expected_sha}, got {actual_sha}"
+        # Verify root manifest_sha256.json SHA-256 integrity across ALL 48 recorded files
+        manifest_path = V15_CLEAN_DATA_DIR / "manifest_sha256.json"
+        assert manifest_path.exists(), f"Missing manifest_sha256.json at {manifest_path}"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert manifest.get("modeB_live_t0_enabled") is False
+        entries = _collect_manifest_sha256_entries(manifest, V15_CLEAN_DATA_DIR)
+        assert len(entries) == 48, f"Expected 48 SHA-256 manifest entries, got {len(entries)}"
+        for file_path, expected_sha in entries:
+            assert file_path.exists(), f"Manifest entry missing on disk: {file_path}"
+            actual_sha = hashlib.sha256(file_path.read_bytes()).hexdigest()
+            assert actual_sha == expected_sha, (
+                f"SHA-256 mismatch for {file_path}: expected {expected_sha}, got {actual_sha}"
+            )
+    else:
+        readme = json.loads((sealed_root / "README_SEAL.json").read_text(encoding="utf-8"))
+        man_a_p = sealed_root / "manifests" / "manifest_modeA_pre2024_sha256.json"
+        assert man_a_p.is_file(), f"Missing sealed Mode A manifest: {man_a_p}"
+        assert (
+            hashlib.sha256(man_a_p.read_bytes()).hexdigest() == readme["manifests"]["mode_a_sha256"]
         )
+        sealed_man_a = json.loads(man_a_p.read_text(encoding="utf-8"))
+        for ent in sealed_man_a["entries"]:
+            rp = ent["rel_path"]
+            assert "modeB" not in rp and "holdout_2024" not in rp
+        d2_ents = [
+            e
+            for e in sealed_man_a["entries"]
+            if e["rel_path"].startswith("v15_clean_data_layer/modeA_pre2024/")
+        ]
+        assert len(d2_ents) == 50, (
+            f"Expected 50 sealed D2 entries (49 pq + VIX flags), got {len(d2_ents)}"
+        )
+        for ent in d2_ents:
+            fp = sealed_root / ent["rel_path"]
+            assert fp.is_file(), f"Sealed D2 entry missing: {fp}"
+            raw = fp.read_bytes()
+            assert len(raw) == int(ent["size_bytes"])
+            assert hashlib.sha256(raw).hexdigest() == ent["sha256"]
 
     # --- D3: full_dataset_overlays (14/14 files SHA-256 verified, Mode B isolated) ---
     overlays_dir = V15_CLEAN_DATA_DIR / "full_dataset_overlays"
@@ -314,73 +346,114 @@ def test_mode_a_pre2024_zero_holdout_leakage_and_manifest_sha256() -> None:
     mode_b_inv = json.loads(mode_b_inv_path.read_text(encoding="utf-8"))
     assert mode_b_inv.get("mixed_into_mode_a") is False
 
-    # --- D9: intraday_1m_rescued (20/20 files, 19/19 hashed, 140,072,749 B, 3,932,326,404 bars) ---
+    # --- D9: intraday_1m_rescued Mode A seal & SHA-256 integrity ---
     rescued_root = V15_CLEAN_DATA_DIR / "intraday_1m_rescued"
     rescued_mode_a = rescued_root / "modeA_pre2024"
     assert rescued_mode_a.exists(), f"Missing rescued 1m Mode A directory: {rescued_mode_a}"
-    rescued_all_files = [p for p in rescued_root.rglob("*") if p.is_file()]
-    assert len(rescued_all_files) == 20, (
-        f"Expected 20 files in intraday_1m_rescued, got {len(rescued_all_files)}"
-    )
-    rescued_total_bytes = sum(p.stat().st_size for p in rescued_all_files)
-    assert rescued_total_bytes == 140_072_749, (
-        f"Expected 140,072,749 B in intraday_1m_rescued, got {rescued_total_bytes}"
-    )
+    if is_legacy_layout:
+        rescued_all_files = [p for p in rescued_root.rglob("*") if p.is_file()]
+        assert len(rescued_all_files) == 20, (
+            f"Expected 20 files in intraday_1m_rescued, got {len(rescued_all_files)}"
+        )
+        rescued_total_bytes = sum(p.stat().st_size for p in rescued_all_files)
+        assert rescued_total_bytes == 140_072_749, (
+            f"Expected 140,072,749 B in intraday_1m_rescued, got {rescued_total_bytes}"
+        )
 
-    master_1m_path = rescued_root / "manifest_1m_sha256.json"
-    assert master_1m_path.exists()
-    master_1m = json.loads(master_1m_path.read_text(encoding="utf-8"))
-    artifact_hashes = master_1m.get("all_artifact_hashes", {})
-    assert len(artifact_hashes) == 19, (
-        f"Expected 19 non-master artifact hashes in manifest_1m, got {len(artifact_hashes)}"
-    )
-    for rel_key, expected_meta in artifact_hashes.items():
-        fp = rescued_root / rel_key
-        assert fp.exists(), f"D9 artifact missing: {fp}"
-        expected_sha = (
-            expected_meta["sha256"] if isinstance(expected_meta, dict) else str(expected_meta)
+        master_1m_path = rescued_root / "manifest_1m_sha256.json"
+        assert master_1m_path.exists()
+        master_1m = json.loads(master_1m_path.read_text(encoding="utf-8"))
+        artifact_hashes = master_1m.get("all_artifact_hashes", {})
+        assert len(artifact_hashes) == 19, (
+            f"Expected 19 non-master artifact hashes in manifest_1m, got {len(artifact_hashes)}"
         )
-        raw_bytes = fp.read_bytes()
-        assert hashlib.sha256(raw_bytes).hexdigest() == expected_sha, (
-            f"D9 artifact SHA-256 mismatch: {fp}"
-        )
-        if isinstance(expected_meta, dict) and "size_bytes" in expected_meta:
-            assert len(raw_bytes) == int(expected_meta["size_bytes"]), (
-                f"D9 artifact size mismatch: {fp}"
+        for rel_key, expected_meta in artifact_hashes.items():
+            fp = rescued_root / rel_key
+            assert fp.exists(), f"D9 artifact missing: {fp}"
+            expected_sha = (
+                expected_meta["sha256"] if isinstance(expected_meta, dict) else str(expected_meta)
             )
+            raw_bytes = fp.read_bytes()
+            assert hashlib.sha256(raw_bytes).hexdigest() == expected_sha, (
+                f"D9 artifact SHA-256 mismatch: {fp}"
+            )
+            if isinstance(expected_meta, dict) and "size_bytes" in expected_meta:
+                assert len(raw_bytes) == int(expected_meta["size_bytes"]), (
+                    f"D9 artifact size mismatch: {fp}"
+                )
 
-    bar_total = (
-        int(master_1m["total_1m_bars_clean"])
-        + int(master_1m["total_1m_bars_quarantined"])
-        + int(master_1m["total_1m_bars_mode_a_boundary_excluded"])
-    )
-    assert bar_total == 3_932_326_404
-    assert bar_total == int(master_1m["catalog_summary"]["unique_1m_total_rows"])
-    assert master_1m["modeA_pre2024"]["seal_passed"] is True
-    assert len(master_1m["modeA_pre2024"]["seal_violations"]) == 0
-    assert master_1m["modeB_live_t0"]["mode_b_isolation_passed"] is True
-    assert len(master_1m["modeB_live_t0"]["pre2024_leaks"]) == 0
-    assert master_1m["gate_a_positive_control"]["passed"] is True
+        bar_total = (
+            int(master_1m["total_1m_bars_clean"])
+            + int(master_1m["total_1m_bars_quarantined"])
+            + int(master_1m["total_1m_bars_mode_a_boundary_excluded"])
+        )
+        assert bar_total == 3_932_326_404
+        assert bar_total == int(master_1m["catalog_summary"]["unique_1m_total_rows"])
+        assert master_1m["modeA_pre2024"]["seal_passed"] is True
+        assert len(master_1m["modeA_pre2024"]["seal_violations"]) == 0
+        assert master_1m["modeB_live_t0"]["mode_b_isolation_passed"] is True
+        assert len(master_1m["modeB_live_t0"]["pre2024_leaks"]) == 0
+        assert master_1m["gate_a_positive_control"]["passed"] is True
 
-    rescued_pqs = sorted(rescued_mode_a.rglob("*.parquet"))
-    assert len(rescued_pqs) == 8, f"Expected 8 rescued 1m Mode A parquets, got {len(rescued_pqs)}"
-    for pq_path in rescued_pqs:
-        leaks.extend(_scan_mode_a_parquet_for_holdout_leakage(pq_path))
+        rescued_pqs = sorted(rescued_mode_a.rglob("*.parquet"))
+        assert len(rescued_pqs) == 8, (
+            f"Expected 8 rescued 1m Mode A parquets, got {len(rescued_pqs)}"
+        )
+        for pq_path in rescued_pqs:
+            leaks.extend(_scan_mode_a_parquet_for_holdout_leakage(pq_path))
 
-    assert not leaks, "Mode A holdout >= 2024-01-01 leakage detected:\n" + "\n".join(leaks)
+        assert not leaks, "Mode A holdout >= 2024-01-01 leakage detected:\n" + "\n".join(leaks)
 
-    # Verify rescued 1m Mode A manifest SHA-256 and zero Mode B contamination
-    rescued_m_path = rescued_mode_a / "manifest_1m_sha256.json"
-    assert rescued_m_path.exists(), f"Missing {rescued_m_path}"
-    rescued_m_txt = rescued_m_path.read_text(encoding="utf-8")
-    assert "modeB" not in rescued_m_txt and "mode_b" not in rescued_m_txt.lower()
-    rescued_m = json.loads(rescued_m_txt)
-    rescued_entries = _collect_manifest_sha256_entries(rescued_m, rescued_mode_a)
-    assert len(rescued_entries) == 8
-    for file_path, expected_sha in rescued_entries:
-        assert file_path.exists(), f"1m manifest entry missing on disk: {file_path}"
-        actual_sha = hashlib.sha256(file_path.read_bytes()).hexdigest()
-        assert actual_sha == expected_sha, f"1m SHA-256 mismatch for {file_path}"
+        # Verify rescued 1m Mode A manifest SHA-256 and zero Mode B contamination
+        rescued_m_path = rescued_mode_a / "manifest_1m_sha256.json"
+        assert rescued_m_path.exists(), f"Missing {rescued_m_path}"
+        rescued_m_txt = rescued_m_path.read_text(encoding="utf-8")
+        assert "modeB" not in rescued_m_txt and "mode_b" not in rescued_m_txt.lower()
+        rescued_m = json.loads(rescued_m_txt)
+        rescued_entries = _collect_manifest_sha256_entries(rescued_m, rescued_mode_a)
+        assert len(rescued_entries) == 8
+        for file_path, expected_sha in rescued_entries:
+            assert file_path.exists(), f"1m manifest entry missing on disk: {file_path}"
+            actual_sha = hashlib.sha256(file_path.read_bytes()).hexdigest()
+            assert actual_sha == expected_sha, f"1m SHA-256 mismatch for {file_path}"
+    else:
+        d9_ents = [
+            e
+            for e in sealed_man_a["entries"]
+            if e["rel_path"].startswith("v15_clean_data_layer/intraday_1m_rescued/modeA_pre2024/")
+        ]
+        assert len(d9_ents) == 5, f"Expected 5 sealed D9 Mode A entries, got {len(d9_ents)}"
+        for ent in d9_ents:
+            fp = sealed_root / ent["rel_path"]
+            assert fp.is_file(), f"Sealed D9 entry missing: {fp}"
+            raw = fp.read_bytes()
+            assert len(raw) == int(ent["size_bytes"])
+            assert hashlib.sha256(raw).hexdigest() == ent["sha256"]
+            if fp.suffix == ".parquet":
+                leaks.extend(_scan_mode_a_parquet_for_holdout_leakage(fp))
+
+        extra_ma_dir = (
+            sealed_root / "intraday_1m_extra" / "modeA_pre2024" / "per_asset_session_rescued"
+        )
+        extra_ma_pqs = sorted(extra_ma_dir.glob("*.parquet"))
+        assert len(extra_ma_pqs) == 3, (
+            f"Expected 3 sealed Mode A 1m per-asset shards, got {len(extra_ma_pqs)}"
+        )
+        ds1_doc = json.loads(
+            (
+                sealed_root / "manifests" / "V15_DATASET_1_CENTURY_1926_HOY_manifest_sha256.json"
+            ).read_text(encoding="utf-8")
+        )
+        ds1_by_rel = {e["rel_path"]: e for e in ds1_doc["entries"]}
+        for pq_path in extra_ma_pqs:
+            rel_p = str(pq_path.relative_to(sealed_root))
+            assert rel_p in ds1_by_rel, f"Missing DS1 manifest entry for {rel_p}"
+            raw = pq_path.read_bytes()
+            assert len(raw) == int(ds1_by_rel[rel_p]["size_bytes"])
+            assert hashlib.sha256(raw).hexdigest() == ds1_by_rel[rel_p]["sha256"]
+            leaks.extend(_scan_mode_a_parquet_for_holdout_leakage(pq_path))
+
+        assert not leaks, "Mode A holdout >= 2024-01-01 leakage detected:\n" + "\n".join(leaks)
 
     # Verify total v15_clean_data_layer disk budget (< 1.6 GiB per #1565)
     total_bytes = sum(p.stat().st_size for p in V15_CLEAN_DATA_DIR.rglob("*") if p.is_file())
@@ -1126,7 +1199,59 @@ def test_full_10_layer_connected_e2e_causal_chain_zero_mocks() -> None:
         effective_horizon_sessions=1,
     )
     assert rcps_out.n_blocks >= 2 and ltt_out.n_blocks >= 2
-    assert "arch" not in sys.modules
+
+    # Clean-room subprocess proof (immune to pytest-xdist worker sys.modules pollution from
+    # dev-verify oracle suites): importing & invoking the full 10-layer E2E production stack
+    # MUST NEVER import `arch`, `statsmodels`, or `v15_external_math_oracles_and_z3`.
+    e2e_prod_modules = [
+        "mars_titan.v15.contracts.asset_uid",
+        "mars_titan.v15.contracts.fredholm_kkt",
+        "mars_titan.v15.contracts.horizon_labels",
+        "mars_titan.v15.contracts.indifference",
+        "mars_titan.v15.contracts.mt15_tlv",
+        "mars_titan.v15.contracts.types",
+        "mars_titan.v15.data_pipeline.causal_derived_indices",
+        "mars_titan.v15.data_pipeline.causal_intraday_prefix",
+        "mars_titan.v15.data_pipeline.eastmoney_allowlist",
+        "mars_titan.v15.data_pipeline.intraday_1m_rescue",
+        "mars_titan.v15.data_pipeline.multiscale_phd_context",
+        "mars_titan.v15.data_pipeline.quantmind_causal_v15",
+        "mars_titan.v15.data_pipeline.zero_noise_purifier",
+        "mars_titan.v15.families",
+        "mars_titan.v15.families.adapter_registry",
+        "mars_titan.v15.families.dataset_era_adapter",
+        "mars_titan.v15.rl_worlds.exact_math_py",
+        "mars_titan.v15.rl_worlds.world_stepper_v3",
+        "mars_titan.v15.stats.certification_v15",
+        "mars_titan.v15.stats.purged_scaler_v15",
+        "mars_titan.v15.stats.selective_conformal",
+    ]
+    cleanroom_probe = (
+        "import importlib, sys\n"
+        f"sys.path.insert(0, {str(REPO_ROOT / 'src')!r})\n"
+        "import numpy as np\n"
+        f"for mod_name in {e2e_prod_modules!r}:\n"
+        "    importlib.import_module(mod_name)\n"
+        "from mars_titan.v15.stats.certification_v15 import StatCertificationEngineV15\n"
+        "from mars_titan.v15.stats.selective_conformal import LTTCalibrator, RCPSCalibrator\n"
+        "eng = StatCertificationEngineV15(\n"
+        "    default_block_length=5.0, default_n_bootstrap=32, seed=7\n"
+        ")\n"
+        "res = eng.lo_sharpe(np.linspace(-0.01, 0.02, 40, dtype=np.float64), q=5)\n"
+        "assert np.isfinite(res.sharpe_lo)\n"
+        "assert 'arch' not in sys.modules, 'arch leaked into 10-layer E2E runtime'\n"
+        "assert 'statsmodels' not in sys.modules, 'statsmodels leaked into 10-layer E2E runtime'\n"
+        "assert 'mars_titan.v15.stats.v15_external_math_oracles_and_z3' not in sys.modules\n"
+    )
+    cleanroom_proc = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", cleanroom_probe],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cleanroom_proc.returncode == 0, (
+        f"10-layer E2E clean-room zero-arch/statsmodels check failed:\n{cleanroom_proc.stderr}"
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -1,0 +1,145 @@
+{
+  "schema_version": "1.0.0",
+  "profile_id": "b200_a4_180gb_fp32_strict",
+  "hardware_flag": "b200_a4",
+  "hardware_aliases": [
+    "b200",
+    "b200_a4",
+    "b200_180gb",
+    "hgx_b200",
+    "a4_highgpu",
+    "sm_100"
+  ],
+  "target": "sm_100",
+  "arch": "sm_100",
+  "compute_capability": [
+    10,
+    0
+  ],
+  "gpu_name": "NVIDIA B200 180GB HBM3e (GCP A4 Contingency)",
+  "die": "GB200",
+  "memory_topology": "discrete_hbm3",
+  "vram_gb": 180.0,
+  "usable_vram_gb": 160.0,
+  "sms": 148,
+  "cuda_cores": 18944,
+  "l2_cache_mb": 96,
+  "smem_kb_per_sm": 228,
+  "max_dynamic_smem_bytes_per_cta": 232448,
+  "bandwidth_gbs": 7700.0,
+  "fp32_strict_tflops": 75.0,
+  "fp32_ridge_flop_per_byte": 9.7,
+  "precision": {
+    "mode": "fp32_strict",
+    "torch_dtype": "float32",
+    "autocast": false,
+    "allow_tf32": false,
+    "enable_reflect_ftz": false,
+    "float32_matmul_precision": "highest",
+    "sdp_backend": "math",
+    "zero_quality_loss": true
+  },
+  "allocator": {
+    "pytorch_cuda_alloc_conf": "expandable_segments:True,garbage_collection_threshold:0.6",
+    "expandable_segments_allowed": true,
+    "expandable_segments_forbidden": false
+  },
+  "concurrency": {
+    "use_cuda_mps": false,
+    "mps_workers_default": 1,
+    "mps_workers_min": 1,
+    "mps_workers_max": 1,
+    "omp_num_threads": 4,
+    "mkl_num_threads": 4,
+    "torch_cuda_arch_list": "10.0"
+  },
+  "universe_and_seals": {
+    "max_assets": 0,
+    "max_asset_table": 32768,
+    "pre_2024_epoch_day_limit": 19723,
+    "strict_fm8_market_isolation": true,
+    "markets": [
+      "US",
+      "CN"
+    ],
+    "modalities_active": 5
+  },
+  "env_defaults": {
+    "NVIDIA_TF32_OVERRIDE": "0",
+    "TORCH_ALLOW_TF32_CUBLAS_OVERRIDE": "0",
+    "MARS_TITAN_PRECISION": "fp32_strict",
+    "MARS_TITAN_AUTOCAST": "0",
+    "MARS_TITAN_ALLOW_TF32": "0",
+    "MARS_TITAN_PRE_2024_DAY_LIMIT": "19723",
+    "CUDA_MODULE_LOADING": "LAZY",
+    "PYTHONHASHSEED": "42",
+    "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
+    "TORCH_CUDA_ARCH_LIST": "10.0",
+    "CMAKE_CUDA_ARCHITECTURES": "100",
+    "CUDA_DEVICE_MAX_CONNECTIONS": "8",
+    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True,garbage_collection_threshold:0.6",
+    "OMP_NUM_THREADS": "4",
+    "MKL_NUM_THREADS": "4",
+    "OPENBLAS_NUM_THREADS": "4",
+    "OMP_WAIT_POLICY": "PASSIVE",
+    "TORCHINDUCTOR_FX_GRAPH_CACHE": "1",
+    "TORCHINDUCTOR_AUTOGRAD_CACHE": "1"
+  },
+  "activation_checkpointing": {
+    "enabled_min_hidden_dim": 1536,
+    "peak_vram_trigger_fraction": 0.7,
+    "trigger_vram_gb": 112.0,
+    "usable_vram_gb": 160.0,
+    "min_headroom_gb": 20.0,
+    "use_reentrant": false,
+    "activation_retention_factor": 0.42
+  },
+  "torch_compile_inductor": {
+    "mode": "default",
+    "dynamic": true,
+    "forbid_reduce_overhead_with_dynamic": true,
+    "cache_key_tuple": [
+      "git_sha",
+      "sm_arch",
+      "D_bucket"
+    ],
+    "device_cache_key_tuple": [
+      "git_sha",
+      "sm_arch",
+      "device_slug",
+      "sm_count",
+      "vram_gb",
+      "ftz0",
+      "D_bucket",
+      "precision"
+    ],
+    "d_buckets": [
+      256,
+      384,
+      512,
+      768,
+      1024,
+      1280,
+      1536,
+      2048
+    ],
+    "fx_graph_cache": true,
+    "autograd_cache": true,
+    "persistent_cache_subdir": "inductor_cache_b200_sm100"
+  },
+  "session_store_crossover": {
+    "default_backend_small_d": "gpu_resident_preload",
+    "wide_backend": "gpu_resident_preload",
+    "gpu_preload_allowed": true,
+    "us_crossover_hidden_dim_to_zerocopy": 2048,
+    "cn_crossover_hidden_dim_to_zerocopy": 2048,
+    "rule": "B200 180 GiB HBM3e fits full GPU-resident preload up to D=2048; switch to ZeroCopySessionStore only if total VRAM exceeds 160 GiB usable."
+  },
+  "triton_wide_model_tuning": {
+    "max_dynamic_smem_bytes_per_cta": 232448,
+    "zero_register_spills_verified": true,
+    "zero_atomics_verified": true,
+    "zero_host_syncs_verified": true,
+    "k3_split_n_target_ctas": 148
+  }
+}

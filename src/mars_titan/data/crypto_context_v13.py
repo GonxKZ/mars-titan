@@ -58,6 +58,14 @@ __all__ = [
 
 PRE_2024_EPOCH_DAY: int = 19723  # 2024-01-01
 SEALED_NAME_TOKEN: str = "holdout_2024"
+SEALED_MODE_B_PATH_TOKENS: tuple[str, ...] = (
+    "holdout_2024",
+    "modeb",
+    "mode_b",
+    "2024plus",
+    "2024_plus",
+    "raw_harvest",
+)
 MS_PER_DAY: int = 86_400_000
 BLOCK_SCHEMA_VERSION: str = "v13_feature_block_1"
 MANIFEST_CORE_KEYS: frozenset[str] = frozenset(
@@ -141,10 +149,22 @@ class SealViolationError(ValueError):
 
 
 def refuse_sealed_path(path: Path | str) -> Path:
-    """Return ``path`` unless its name contains the sealed holdout token."""
+    """Return ``path`` unless its raw or symlink-resolved path matches any sealed Mode B token."""
     p = Path(path)
-    if SEALED_NAME_TOKEN in str(p):
-        raise SealViolationError(f"refusing to touch sealed path: {p}")
+    candidates = (str(p),)
+    try:
+        resolved = str(p.resolve(strict=False))
+        if resolved != candidates[0]:
+            candidates = (candidates[0], resolved)
+    except OSError:
+        pass
+    for cand in candidates:
+        low = cand.lower().replace("\\", "/")
+        for tok in SEALED_MODE_B_PATH_TOKENS:
+            if tok in low:
+                raise SealViolationError(
+                    f"refusing to touch sealed path ({tok!r} in {cand!r}): {p}"
+                )
     return p
 
 

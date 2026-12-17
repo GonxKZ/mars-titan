@@ -93,9 +93,7 @@ VALID_SOURCE_KINDS: frozenset[str] = frozenset(
 VALID_SENTIMENTS: frozenset[str] = frozenset({"positive", "neutral", "negative"})
 VALID_MATERIALITIES: frozenset[str] = frozenset({"low", "medium", "high"})
 VALID_CONFIDENCES: frozenset[str] = frozenset({"low", "medium", "high"})
-VALID_ITEM_TYPES: frozenset[str] = frozenset(
-    {"paper_structure_tree", "factor", "thesis", "news"}
-)
+VALID_ITEM_TYPES: frozenset[str] = frozenset({"paper_structure_tree", "factor", "thesis", "news"})
 
 _MATERIALITY_WEIGHT: dict[str, float] = {"low": 0.5, "medium": 1.0, "high": 1.5}
 _SENTIMENT_SIGN: dict[str, float] = {"positive": 1.0, "neutral": 0.0, "negative": -1.0}
@@ -126,8 +124,7 @@ _TAXONOMY_PATTERNS: dict[str, re.Pattern[str]] = {
         re.I,
     ),
     "mna_distress": re.compile(
-        _WORD_START
-        + r"(merger|acquir|acquisition|buyout|takeover|spin[- ]?off|divest|restructur|"
+        _WORD_START + r"(merger|acquir|acquisition|buyout|takeover|spin[- ]?off|divest|restructur|"
         r"bankrupt|chapter 11|default|insolvenc|delist|liquidation|distress|credit downgrade|"
         r"并购|收购|重组|兼并|剥离|破产|违约|退市|债务重组|重整|st警示)",
         re.I,
@@ -140,8 +137,7 @@ _TAXONOMY_PATTERNS: dict[str, re.Pattern[str]] = {
         re.I,
     ),
     "uncertainty_conflict": re.compile(
-        _WORD_START
-        + r"(war |conflict|geopolitic|missile|military|strike|lawsuit|sued|litigation|"
+        _WORD_START + r"(war |conflict|geopolitic|missile|military|strike|lawsuit|sued|litigation|"
         r"uncertainty|volatility spike|warning|recall|cyberattack|outage|disruption|shortage|"
         r"战争|冲突|地缘|诉讼|风险|警示|不确定性|波动|召回|停产|短缺|危机)",
         re.I,
@@ -798,9 +794,7 @@ def _coerce_citations(raw: Any) -> tuple[CitationRecord, ...]:
             CitationRecord(
                 source_id=str(item["source_id"]),
                 page=None if item.get("page") is None else int(item["page"]),
-                char_offset=(
-                    None if item.get("char_offset") is None else int(item["char_offset"])
-                ),
+                char_offset=(None if item.get("char_offset") is None else int(item["char_offset"])),
                 quote=item.get("quote"),
                 tree_id=None if item.get("tree_id") is None else str(item["tree_id"]),
                 node_id=None if item.get("node_id") is None else str(item["node_id"]),
@@ -850,9 +844,7 @@ def coerce_knowledge_record(raw: KnowledgeRecord | Mapping[str, Any] | Any) -> K
             nid_s = str(nid)
             nodes[nid_s] = TreeNodeRecord(
                 node_id=str(nd_map.get("node_id", nid_s)),
-                parent_id=(
-                    None if nd_map.get("parent_id") is None else str(nd_map["parent_id"])
-                ),
+                parent_id=(None if nd_map.get("parent_id") is None else str(nd_map["parent_id"])),
                 position=int(nd_map.get("position", 0)),
                 title=str(nd_map["title"]),
                 summary=str(nd_map["summary"]),
@@ -913,9 +905,7 @@ def coerce_knowledge_record(raw: KnowledgeRecord | Mapping[str, Any] | Any) -> K
             event_type=str(data.get("event_type", "general")),
             timestamp=data.get("timestamp", data.get("as_of")),  # type: ignore[arg-type]
             entities=tuple(
-                str(e).strip().upper()
-                for e in (data.get("entities") or ())
-                if str(e).strip()
+                str(e).strip().upper() for e in (data.get("entities") or ()) if str(e).strip()
             ),
             sentiment=str(data.get("sentiment", "neutral")),  # type: ignore[arg-type]
             materiality=str(data.get("materiality", "medium")),  # type: ignore[arg-type]
@@ -1005,9 +995,7 @@ class QuantMindSubprocessBridge:
         quantmind_root: Path | str | None = None,
         timeout_s: float = 30.0,
     ) -> None:
-        self.root = (
-            default_quantmind_root() if quantmind_root is None else Path(quantmind_root)
-        )
+        self.root = default_quantmind_root() if quantmind_root is None else Path(quantmind_root)
         self.python_executable = (
             default_quantmind_python(self.root)
             if quantmind_python is None
@@ -1314,11 +1302,7 @@ class CausalNewsFactorEnrichmentResult:
 
 
 def _normalize_raw_events(
-    events: (
-        CausalQuantMindKnowledgeIndex
-        | Sequence[NewsRecord | Mapping[str, Any]]
-        | Any
-    ),
+    events: (CausalQuantMindKnowledgeIndex | Sequence[NewsRecord | Mapping[str, Any]] | Any),
 ) -> list[dict[str, Any]]:
     """Normalize heterogeneous real news inputs (index, records, dicts, DataFrame) cleanly."""
     if isinstance(events, CausalQuantMindKnowledgeIndex):
@@ -1456,9 +1440,7 @@ def extract_causal_news_factor_enrichment(
             else parse_aware_utc(avail_raw, field_name=f"events[{idx}].available_at")
         )
         if avail_utc is not None and avail_utc < as_of_utc:
-            raise CausalViolationError(
-                f"events[{idx}].available_at precedes as_of"
-            )
+            raise CausalViolationError(f"events[{idx}].available_at precedes as_of")
         eff_time = max(as_of_utc, ts_utc, avail_utc or as_of_utc)
         if strictly_pre_2024 and eff_time >= PRE_2024_CUTOFF_UTC:
             if on_post_cutoff == "raise":
@@ -1476,9 +1458,7 @@ def extract_causal_news_factor_enrichment(
         headline = str(ev.get("headline") or ev.get("title") or "").strip()
         event_type = str(ev.get("event_type") or "").strip()
         tags_raw = ev.get("tags") or ()
-        tags = (
-            (tags_raw,) if isinstance(tags_raw, str) else tuple(str(t) for t in tags_raw)
-        )
+        tags = (tags_raw,) if isinstance(tags_raw, str) else tuple(str(t) for t in tags_raw)
         ents_raw = ev.get("entities")
         if ents_raw is None and ev.get("ticker") is not None:
             ents_raw = [ev["ticker"]]

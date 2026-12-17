@@ -35,13 +35,33 @@ export function m4Indices(x, y, x0, x1, columns) {
     for (let i = 0; i < all.length; i++) all[i] = start + i;
     return all;
   }
-  const output = new Uint32Array(columns * 6 + 4);
+  const output = new Uint32Array(columns * 9 + 4);
   let size = 0;
   const scale = columns / (x1 - x0);
   let bucket = -1, first = -1, last = -1, low = -1, high = -1, firstGap = -1, lastGap = -1;
   const flush = () => {
     if (first < 0 && firstGap < 0) return;
-    const picks = [first, low, high, last, firstGap, lastGap].filter(index => index >= 0).sort((a, b) => a - b);
+    if (first < 0) {
+      output[size++] = firstGap;
+      if (lastGap >= 0 && lastGap !== firstGap) output[size++] = lastGap;
+      return;
+    }
+    const finiteRaw = [first, low, high, last].filter(index => index >= 0).sort((a, b) => a - b);
+    const finite = [];
+    for (const index of finiteRaw) if (finite.at(-1) !== index) finite.push(index);
+    const picks = [...finite];
+    if (firstGap >= 0) {
+      if (firstGap < finite[0]) picks.push(firstGap);
+      if (lastGap > finite.at(-1)) picks.push(lastGap);
+      for (let k = 0; k + 1 < finite.length; k++) {
+        const a = finite[k], b = finite[k + 1];
+        if (lastGap <= a || firstGap >= b) continue;
+        for (let j = a + 1; j < b; j++) {
+          if (Number.isNaN(y[j])) { picks.push(j); break; }
+        }
+      }
+    }
+    picks.sort((a, b) => a - b);
     let previous = -1;
     for (const index of picks) if (index !== previous) { output[size++] = index; previous = index; }
   };

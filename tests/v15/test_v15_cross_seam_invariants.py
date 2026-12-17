@@ -1052,12 +1052,11 @@ def test_dataset_era_adapter_full_1934_9knobs_dtypes_buffers_and_backward_guard(
             dt_obj = getattr(torch, dt_name, None)
             if not isinstance(dt_obj, torch.dtype):
                 continue
-            if dt_name == "complex32":
-                with warnings.catch_warnings():
-                    warnings.filterwarnings("ignore", message="ComplexHalf support is experimental")
-                    bad_t = torch.empty((2,), dtype=dt_obj)
-            else:
-                bad_t = torch.empty((2,), dtype=dt_obj)
+            # Construct via uint8.view(dt_obj) so Float4_e2m1fn_x2/BComplex32 work even when
+            # torch.use_deterministic_algorithms(True) + fill_uninitialized_memory=True are active.
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message="ComplexHalf support is experimental")
+                bad_t = torch.zeros((2 * dt_obj.itemsize,), dtype=torch.uint8).view(dt_obj)
             with pytest.raises(TypeError, match="STRICT_FP32_POLICY_VIOLATION"):
                 _assert_no_autocast_active("probe_input", tensors=(bad_t,))
             holder = nn.Module()

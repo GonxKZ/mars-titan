@@ -72,6 +72,21 @@ class BlackwellTargetSpec:
 
 
 BLACKWELL_TARGET_SPECS: dict[str, BlackwellTargetSpec] = {
+    "RTX_5050_SM120": BlackwellTargetSpec(
+        name="NVIDIA GeForce RTX 5050 Laptop GPU",
+        arch="sm_120",
+        compute_capability=(12, 0),
+        sm_count=20,
+        vram_gb=8.0,
+        bandwidth_gbs=384.0,
+        fp32_ieee_tflops=13.63,
+        ridge_flop_per_byte=13_630.0 / 384.0,
+        max_dynamic_smem_bytes=MAX_DYNAMIC_SMEM_BYTES_SM12X,
+        l2_cache_mb=24.0,
+        max_parallel_slots=1,
+        per_slot_sm_budget=20,
+        per_slot_vram_gb=6.5,
+    ),
     "RTX_PRO_6000_SM120": BlackwellTargetSpec(
         name="NVIDIA RTX PRO 6000 Blackwell",
         arch="sm_120",
@@ -86,6 +101,21 @@ BLACKWELL_TARGET_SPECS: dict[str, BlackwellTargetSpec] = {
         max_parallel_slots=2,
         per_slot_sm_budget=94,
         per_slot_vram_gb=42.0,
+    ),
+    "B200_SM100": BlackwellTargetSpec(
+        name="NVIDIA B200 (A4 Contingency)",
+        arch="sm_100",
+        compute_capability=(10, 0),
+        sm_count=148,
+        vram_gb=180.0,
+        bandwidth_gbs=7700.0,
+        fp32_ieee_tflops=75.0,
+        ridge_flop_per_byte=75_000.0 / 7700.0,
+        max_dynamic_smem_bytes=227 * 1024,
+        l2_cache_mb=96.0,
+        max_parallel_slots=1,
+        per_slot_sm_budget=148,
+        per_slot_vram_gb=160.0,
     ),
     "GB10_SM121": BlackwellTargetSpec(
         name="NVIDIA GB10",
@@ -470,6 +500,43 @@ if _HAS_TRITON:
         triton.Config({"BLOCK_M": 16, "BLOCK_N": 16}, num_warps=4, num_stages=1),
     ]
 
+    @triton.jit
+    def _ssa_exp2_rn_f32(x):
+        """Strict IEEE-754 FP32 2**x via fma.rn.f32 + split power-of-2 scale (zero .ftz/.approx)."""
+        xc = tl.minimum(tl.maximum(x, -149.0), 128.0)
+        kf = libdevice.rint(xc)
+        r = libdevice.mul_rn(libdevice.add_rn(xc, -kf), 0.6931471824645996)
+        p = 0.001388894859701395
+        p = libdevice.fma_rn(p, r, 0.008333368226885796)
+        p = libdevice.fma_rn(p, r, 4.1666664183139801e-02)
+        p = libdevice.fma_rn(p, r, 1.6666667163372040e-01)
+        p = libdevice.fma_rn(p, r, 5.0000000000000000e-01)
+        p = libdevice.fma_rn(p, r, 1.0)
+        p = libdevice.fma_rn(p, r, 1.0)
+        ki = kf.to(tl.int32)
+        k1 = ki >> 1
+        k2 = ki - k1
+        s1 = ((k1 + 127) << 23).to(tl.float32, bitcast=True)
+        s2 = ((k2 + 127) << 23).to(tl.float32, bitcast=True)
+        y = libdevice.mul_rn(libdevice.mul_rn(p, s1), s2)
+        y = tl.where(x >= 128.0, float("inf"), y)
+        y = tl.where(x <= -150.0, 0.0, y)
+        return tl.where(x == x, y, x)
+
+    @triton.jit
+    def _ssa_tanh_rn_f32(x):
+        """Strict IEEE-754 FP32 tanh(x) via _ssa_exp2_rn_f32 + div.rn.f32 (zero .ftz/.approx)."""
+        ax = tl.abs(x)
+        e = _ssa_exp2_rn_f32(libdevice.mul_rn(tl.minimum(ax, 10.0), -2.885390043258667))
+        t = libdevice.div_rn(libdevice.add_rn(1.0, -e), libdevice.add_rn(1.0, e))
+        t = tl.where(ax >= 9.010913848876953, 1.0, t)
+        t_sm = libdevice.fma_rn(
+            libdevice.mul_rn(ax, libdevice.mul_rn(ax, ax)), -0.3333333432674408, ax
+        )
+        t = tl.where(ax < 0.0009765625, t_sm, t)
+        res = tl.where(x < 0.0, -t, t)
+        return tl.where(x == x, res, x)
+
     # -----------------------------------------------------------------------
     # Kernel 1A: Pure IEEE FP32 Causal T-SSA Forward & Zero-Atomic Backward
     # -----------------------------------------------------------------------
@@ -620,7 +687,7 @@ if _HAS_TRITON:
                 if ASSUME_FINITE:
                     s = tl.dot(q_blk, tl.trans(k_blk), input_precision="ieee") * sm_scale_f32
                     if USE_SOFTCAP:
-                        s = cap_f32 * libdevice.tanh(s * inv_cap_f32)
+                        s = cap_f32 * _ssa_tanh_rn_f32(s * inv_cap_f32)
                     if HAS_MASK:
                         pv = q_valid[:, None] & k_valid[None, :]
                         s_m = tl.where(pv, s, neg_inf_f32)
@@ -628,15 +695,15 @@ if _HAS_TRITON:
                         ra = m_new > neg_inf_f32
                         pa = m_i > neg_inf_f32
                         mns = tl.where(ra, m_new, 0.0)
-                        alpha = tl.where(pa & ra, tl.math.exp2((m_i - mns) * _SSA_LOG2E), 0.0)
+                        alpha = tl.where(pa & ra, _ssa_exp2_rn_f32((m_i - mns) * _SSA_LOG2E), 0.0)
                         p = tl.where(
-                            pv & ra[:, None], tl.math.exp2((s - mns[:, None]) * _SSA_LOG2E), 0.0
+                            pv & ra[:, None], _ssa_exp2_rn_f32((s - mns[:, None]) * _SSA_LOG2E), 0.0
                         )
                     else:
                         m_new = tl.maximum(m_i, tl.max(s, axis=1))
                         pa = m_i > neg_inf_f32
-                        alpha = tl.where(pa, tl.math.exp2((m_i - m_new) * _SSA_LOG2E), 0.0)
-                        p = tl.math.exp2((s - m_new[:, None]) * _SSA_LOG2E)
+                        alpha = tl.where(pa, _ssa_exp2_rn_f32((m_i - m_new) * _SSA_LOG2E), 0.0)
+                        p = _ssa_exp2_rn_f32((s - m_new[:, None]) * _SSA_LOG2E)
                     v_blk = tl.load(
                         v_base + offs_n[:, None] * stride_vt + offs_d[None, :] * stride_vd,
                         mask=(k_valid[:, None] & d_in_bounds[None, :])
@@ -660,7 +727,7 @@ if _HAS_TRITON:
                     k_blk = tl.where(k_fin, k_blk, 0.0)
                     s = tl.dot(q_blk, tl.trans(k_blk), input_precision="ieee") * sm_scale_f32
                     if USE_SOFTCAP:
-                        s = cap_f32 * libdevice.tanh(s * inv_cap_f32)
+                        s = cap_f32 * _ssa_tanh_rn_f32(s * inv_cap_f32)
                     v_blk = tl.load(
                         v_base + offs_n[:, None] * stride_vt + offs_d[None, :] * stride_vd,
                         mask=(k_valid[:, None] & d_in_bounds[None, :])
@@ -704,13 +771,13 @@ if _HAS_TRITON:
                     m_new_safe = tl.where(row_active, m_new, 0.0)
                     alpha = tl.where(
                         prev_active & row_active,
-                        tl.math.exp2((m_i - m_new_safe) * _SSA_LOG2E),
+                        _ssa_exp2_rn_f32((m_i - m_new_safe) * _SSA_LOG2E),
                         0.0,
                     )
                     p_valid = pair_valid & s_fin & row_active[:, None]
                     p = tl.where(
                         p_valid,
-                        tl.math.exp2(
+                        _ssa_exp2_rn_f32(
                             tl.where(p_valid, (s_clean - m_new_safe[:, None]) * _SSA_LOG2E, -1e9)
                         ),
                         0.0,
@@ -748,19 +815,21 @@ if _HAS_TRITON:
             if ASSUME_FINITE:
                 s = tl.dot(q_blk, tl.trans(k_blk), input_precision="ieee") * sm_scale_f32
                 if USE_SOFTCAP:
-                    s = cap_f32 * libdevice.tanh(s * inv_cap_f32)
+                    s = cap_f32 * _ssa_tanh_rn_f32(s * inv_cap_f32)
                 s_masked = tl.where(pair_valid, s, neg_inf_f32)
                 m_new = tl.maximum(m_i, tl.max(s_masked, axis=1))
                 row_active = m_new > neg_inf_f32
                 prev_active = m_i > neg_inf_f32
                 m_new_safe = tl.where(row_active, m_new, 0.0)
                 alpha = tl.where(
-                    prev_active & row_active, tl.math.exp2((m_i - m_new_safe) * _SSA_LOG2E), 0.0
+                    prev_active & row_active, _ssa_exp2_rn_f32((m_i - m_new_safe) * _SSA_LOG2E), 0.0
                 )
                 p_valid = pair_valid & row_active[:, None]
                 p = tl.where(
                     p_valid,
-                    tl.math.exp2(tl.where(p_valid, (s - m_new_safe[:, None]) * _SSA_LOG2E, -1e9)),
+                    _ssa_exp2_rn_f32(
+                        tl.where(p_valid, (s - m_new_safe[:, None]) * _SSA_LOG2E, -1e9)
+                    ),
                     0.0,
                 )
                 v_blk = tl.load(
@@ -784,7 +853,7 @@ if _HAS_TRITON:
                 k_blk = tl.where(k_fin, k_blk, 0.0)
                 s = tl.dot(q_blk, tl.trans(k_blk), input_precision="ieee") * sm_scale_f32
                 if USE_SOFTCAP:
-                    s = cap_f32 * libdevice.tanh(s * inv_cap_f32)
+                    s = cap_f32 * _ssa_tanh_rn_f32(s * inv_cap_f32)
                 v_blk = tl.load(
                     v_base + offs_n[:, None] * stride_vt + offs_d[None, :] * stride_vd,
                     mask=k_valid[:, None] & d_in_bounds[None, :],
@@ -824,13 +893,13 @@ if _HAS_TRITON:
                 m_new_safe = tl.where(row_active, m_new, 0.0)
                 alpha = tl.where(
                     prev_active & row_active,
-                    tl.math.exp2((m_i - m_new_safe) * _SSA_LOG2E),
+                    _ssa_exp2_rn_f32((m_i - m_new_safe) * _SSA_LOG2E),
                     0.0,
                 )
                 p_valid = pair_valid & s_fin & row_active[:, None]
                 p = tl.where(
                     p_valid,
-                    tl.math.exp2(
+                    _ssa_exp2_rn_f32(
                         tl.where(p_valid, (s_clean - m_new_safe[:, None]) * _SSA_LOG2E, -1e9)
                     ),
                     0.0,
@@ -1130,7 +1199,7 @@ if _HAS_TRITON:
                 qk = tl.dot(q_blk, tl.trans(k_blk), input_precision="ieee")
                 s_raw = qk * sm_scale_f32
                 if USE_SOFTCAP:
-                    tanh_u = libdevice.tanh(s_raw * inv_cap_f32)
+                    tanh_u = _ssa_tanh_rn_f32(s_raw * inv_cap_f32)
                     s = cap_f32 * tanh_u
                 else:
                     s = s_raw
@@ -1139,7 +1208,7 @@ if _HAS_TRITON:
                 p_valid = pair_valid & row_has_lse[:, None]
                 p = tl.where(
                     p_valid,
-                    tl.math.exp2(tl.where(p_valid, (s - lse_safe[:, None]) * _SSA_LOG2E, -1e9)),
+                    _ssa_exp2_rn_f32(tl.where(p_valid, (s - lse_safe[:, None]) * _SSA_LOG2E, -1e9)),
                     0.0,
                 )
                 dv_acc = tl.dot(tl.trans(p), do_blk, acc=dv_acc, input_precision="ieee")
@@ -1180,7 +1249,7 @@ if _HAS_TRITON:
                 qk = tl.dot(q_clean, tl.trans(k_blk), input_precision="ieee")
                 s_raw = qk * sm_scale_f32
                 if USE_SOFTCAP:
-                    tanh_u = libdevice.tanh(s_raw * inv_cap_f32)
+                    tanh_u = _ssa_tanh_rn_f32(s_raw * inv_cap_f32)
                     s = cap_f32 * tanh_u
                 else:
                     s = s_raw
@@ -1193,7 +1262,7 @@ if _HAS_TRITON:
                 p_valid = pair_valid & row_has_lse[:, None] & s_fin
                 p = tl.where(
                     p_valid,
-                    tl.math.exp2(
+                    _ssa_exp2_rn_f32(
                         tl.where(p_valid, (s_clean - lse_safe[:, None]) * _SSA_LOG2E, -1e9)
                     ),
                     0.0,
@@ -1519,14 +1588,14 @@ if _HAS_TRITON:
                 qk = tl.dot(q_blk, tl.trans(k_blk), input_precision="ieee")
                 s_raw = qk * sm_scale_f32
                 if USE_SOFTCAP:
-                    tanh_u = libdevice.tanh(s_raw * inv_cap_f32)
+                    tanh_u = _ssa_tanh_rn_f32(s_raw * inv_cap_f32)
                     s = cap_f32 * tanh_u
                 else:
                     s = s_raw
                 p_valid = pair_valid & row_has_lse[:, None]
                 p = tl.where(
                     p_valid,
-                    tl.math.exp2(tl.where(p_valid, (s - lse_safe[:, None]) * _SSA_LOG2E, -1e9)),
+                    _ssa_exp2_rn_f32(tl.where(p_valid, (s - lse_safe[:, None]) * _SSA_LOG2E, -1e9)),
                     0.0,
                 )
                 dp = tl.dot(do_blk, tl.trans(v_blk), input_precision="ieee")
@@ -1554,7 +1623,7 @@ if _HAS_TRITON:
                 qk = tl.dot(q_blk, tl.trans(k_clean), input_precision="ieee")
                 s_raw = qk * sm_scale_f32
                 if USE_SOFTCAP:
-                    tanh_u = libdevice.tanh(s_raw * inv_cap_f32)
+                    tanh_u = _ssa_tanh_rn_f32(s_raw * inv_cap_f32)
                     s = cap_f32 * tanh_u
                 else:
                     s = s_raw
@@ -1564,7 +1633,7 @@ if _HAS_TRITON:
                 p_valid = pair_valid & row_has_lse[:, None] & s_fin
                 p = tl.where(
                     p_valid,
-                    tl.math.exp2(
+                    _ssa_exp2_rn_f32(
                         tl.where(p_valid, (s_clean - lse_safe[:, None]) * _SSA_LOG2E, -1e9)
                     ),
                     0.0,
@@ -1828,7 +1897,7 @@ if _HAS_TRITON:
                 if ASSUME_FINITE:
                     s = tl.dot(q_blk, tl.trans(k_blk), input_precision="ieee") * sm_scale_f32
                     if USE_SOFTCAP:
-                        s = cap_f32 * libdevice.tanh(s * inv_cap_f32)
+                        s = cap_f32 * _ssa_tanh_rn_f32(s * inv_cap_f32)
                     s_masked = tl.where(pair_valid, s, neg_inf_f32)
                     m_new = tl.maximum(m_i, tl.max(s_masked, axis=1))
                     row_active = m_new > -pos_inf_f32
@@ -1836,13 +1905,13 @@ if _HAS_TRITON:
                     m_new_safe = tl.where(row_active, m_new, 0.0)
                     alpha = tl.where(
                         prev_active & row_active,
-                        tl.math.exp2((m_i - m_new_safe) * _SSA_LOG2E),
+                        _ssa_exp2_rn_f32((m_i - m_new_safe) * _SSA_LOG2E),
                         0.0,
                     )
                     p_valid = pair_valid & row_active[:, None]
                     p = tl.where(
                         p_valid,
-                        tl.math.exp2(
+                        _ssa_exp2_rn_f32(
                             tl.where(p_valid, (s - m_new_safe[:, None]) * _SSA_LOG2E, -1e9)
                         ),
                         0.0,
@@ -1866,7 +1935,7 @@ if _HAS_TRITON:
 
                     s = tl.dot(q_blk, tl.trans(k_clean), input_precision="ieee") * sm_scale_f32
                     if USE_SOFTCAP:
-                        s = cap_f32 * libdevice.tanh(s * inv_cap_f32)
+                        s = cap_f32 * _ssa_tanh_rn_f32(s * inv_cap_f32)
 
                     s_fin = (s == s) & (tl.abs(s) < pos_inf_f32)
                     s_clean = tl.where(s_fin, s, 0.0)
@@ -1894,13 +1963,13 @@ if _HAS_TRITON:
                     m_new_safe = tl.where(row_active, m_new, 0.0)
                     alpha = tl.where(
                         prev_active & row_active,
-                        tl.math.exp2((m_i - m_new_safe) * _SSA_LOG2E),
+                        _ssa_exp2_rn_f32((m_i - m_new_safe) * _SSA_LOG2E),
                         0.0,
                     )
                     p_valid = pair_valid & s_fin & row_active[:, None]
                     p = tl.where(
                         p_valid,
-                        tl.math.exp2(
+                        _ssa_exp2_rn_f32(
                             tl.where(p_valid, (s_clean - m_new_safe[:, None]) * _SSA_LOG2E, -1e9)
                         ),
                         0.0,
@@ -2131,7 +2200,7 @@ if _HAS_TRITON:
                 if ASSUME_FINITE:
                     s = tl.dot(q_blk, tl.trans(k_blk), input_precision="ieee") * sm_scale_f32
                     if USE_SOFTCAP:
-                        s = cap_f32 * libdevice.tanh(s * inv_cap_f32)
+                        s = cap_f32 * _ssa_tanh_rn_f32(s * inv_cap_f32)
                     s_masked = tl.where(pair_valid, s, neg_inf_f32)
                     m_new = tl.maximum(m_i, tl.max(s_masked, axis=1))
                     row_active = m_new > -pos_inf_f32
@@ -2139,13 +2208,13 @@ if _HAS_TRITON:
                     m_new_safe = tl.where(row_active, m_new, 0.0)
                     alpha = tl.where(
                         prev_active & row_active,
-                        tl.math.exp2((m_i - m_new_safe) * _SSA_LOG2E),
+                        _ssa_exp2_rn_f32((m_i - m_new_safe) * _SSA_LOG2E),
                         0.0,
                     )
                     p_valid = pair_valid & row_active[:, None]
                     p = tl.where(
                         p_valid,
-                        tl.math.exp2(
+                        _ssa_exp2_rn_f32(
                             tl.where(p_valid, (s - m_new_safe[:, None]) * _SSA_LOG2E, -1e9)
                         ),
                         0.0,
@@ -2169,7 +2238,7 @@ if _HAS_TRITON:
 
                     s = tl.dot(q_blk, tl.trans(k_clean), input_precision="ieee") * sm_scale_f32
                     if USE_SOFTCAP:
-                        s = cap_f32 * libdevice.tanh(s * inv_cap_f32)
+                        s = cap_f32 * _ssa_tanh_rn_f32(s * inv_cap_f32)
                     s_fin = (s == s) & (tl.abs(s) < pos_inf_f32)
                     s_clean = tl.where(s_fin, s, 0.0)
                     row_bits = tl.reduce(
@@ -2196,13 +2265,13 @@ if _HAS_TRITON:
                     m_new_safe = tl.where(row_active, m_new, 0.0)
                     alpha = tl.where(
                         prev_active & row_active,
-                        tl.math.exp2((m_i - m_new_safe) * _SSA_LOG2E),
+                        _ssa_exp2_rn_f32((m_i - m_new_safe) * _SSA_LOG2E),
                         0.0,
                     )
                     p_valid = pair_valid & s_fin & row_active[:, None]
                     p = tl.where(
                         p_valid,
-                        tl.math.exp2(
+                        _ssa_exp2_rn_f32(
                             tl.where(p_valid, (s_clean - m_new_safe[:, None]) * _SSA_LOG2E, -1e9)
                         ),
                         0.0,
@@ -2302,7 +2371,7 @@ if _HAS_TRITON:
             m_s = tl.load(m_part_ptr + s * stride_mps + mp_base, mask=m_ib, other=-float("inf"))
             l_s = tl.load(l_part_ptr + s * stride_mps + mp_base, mask=m_ib, other=0.0)
             s_ok = glob_active & (l_s > 0.0) & (m_s == m_s) & (tl.abs(m_s) < pos_inf_f32)
-            w_s = tl.where(s_ok, tl.math.exp2((m_s - m_glob_safe) * _SSA_LOG2E), 0.0)
+            w_s = tl.where(s_ok, _ssa_exp2_rn_f32((m_s - m_glob_safe) * _SSA_LOG2E), 0.0)
             l_glob += l_s * w_s
 
         valid_row = glob_active & (l_glob > 0.0)
@@ -2324,7 +2393,7 @@ if _HAS_TRITON:
                 )
                 l_s = tl.load(l_part_ptr + sp * stride_mps + mp_base, mask=m_ib, other=0.0)
                 s_ok = glob_active & (l_s > 0.0) & (m_s == m_s) & (tl.abs(m_s) < pos_inf_f32)
-                w_s = tl.where(s_ok, tl.math.exp2((m_s - m_glob_safe) * _SSA_LOG2E), 0.0)
+                w_s = tl.where(s_ok, _ssa_exp2_rn_f32((m_s - m_glob_safe) * _SSA_LOG2E), 0.0)
                 a_s = tl.load(
                     acc_part_ptr + sp * stride_aps + ap_base + offs_d[None, :] * stride_apd,
                     mask=mask_md,
@@ -2588,7 +2657,7 @@ if _HAS_TRITON:
                 if ASSUME_FINITE:
                     s_raw = tl.dot(q_blk, tl.trans(k_blk), input_precision="ieee") * sm_scale_f32
                     if USE_SOFTCAP:
-                        tanh_u = libdevice.tanh(s_raw * inv_cap_f32)
+                        tanh_u = _ssa_tanh_rn_f32(s_raw * inv_cap_f32)
                         s = cap_f32 * tanh_u
                     else:
                         s = s_raw
@@ -2597,7 +2666,9 @@ if _HAS_TRITON:
                     p_valid = pair_valid & row_has_lse[:, None]
                     p = tl.where(
                         p_valid,
-                        tl.math.exp2(tl.where(p_valid, (s - lse_safe[:, None]) * _SSA_LOG2E, -1e9)),
+                        _ssa_exp2_rn_f32(
+                            tl.where(p_valid, (s - lse_safe[:, None]) * _SSA_LOG2E, -1e9)
+                        ),
                         0.0,
                     )
                     dv_acc = tl.dot(tl.trans(p), do_blk, acc=dv_acc, input_precision="ieee")
@@ -2637,7 +2708,7 @@ if _HAS_TRITON:
 
                     s_raw = tl.dot(q_clean, tl.trans(k_blk), input_precision="ieee") * sm_scale_f32
                     if USE_SOFTCAP:
-                        tanh_u = libdevice.tanh(s_raw * inv_cap_f32)
+                        tanh_u = _ssa_tanh_rn_f32(s_raw * inv_cap_f32)
                         s = cap_f32 * tanh_u
                     else:
                         s = s_raw
@@ -2650,7 +2721,7 @@ if _HAS_TRITON:
                     p_valid = pair_valid & row_has_lse[:, None] & s_fin
                     p = tl.where(
                         p_valid,
-                        tl.math.exp2(
+                        _ssa_exp2_rn_f32(
                             tl.where(p_valid, (s_clean - lse_safe[:, None]) * _SSA_LOG2E, -1e9)
                         ),
                         0.0,
@@ -2997,14 +3068,16 @@ if _HAS_TRITON:
                 if ASSUME_FINITE:
                     s_raw = tl.dot(q_blk, tl.trans(k_blk), input_precision="ieee") * sm_scale_f32
                     if USE_SOFTCAP:
-                        tanh_u = libdevice.tanh(s_raw * inv_cap_f32)
+                        tanh_u = _ssa_tanh_rn_f32(s_raw * inv_cap_f32)
                         s = cap_f32 * tanh_u
                     else:
                         s = s_raw
                     p_valid = pair_valid & row_has_lse[:, None]
                     p = tl.where(
                         p_valid,
-                        tl.math.exp2(tl.where(p_valid, (s - lse_safe[:, None]) * _SSA_LOG2E, -1e9)),
+                        _ssa_exp2_rn_f32(
+                            tl.where(p_valid, (s - lse_safe[:, None]) * _SSA_LOG2E, -1e9)
+                        ),
                         0.0,
                     )
                     dp = tl.dot(do_blk, tl.trans(v_blk), input_precision="ieee")
@@ -3031,7 +3104,7 @@ if _HAS_TRITON:
 
                     s_raw = tl.dot(q_blk, tl.trans(k_clean), input_precision="ieee") * sm_scale_f32
                     if USE_SOFTCAP:
-                        tanh_u = libdevice.tanh(s_raw * inv_cap_f32)
+                        tanh_u = _ssa_tanh_rn_f32(s_raw * inv_cap_f32)
                         s = cap_f32 * tanh_u
                     else:
                         s = s_raw
@@ -3041,7 +3114,7 @@ if _HAS_TRITON:
                     p_valid = pair_valid & row_has_lse[:, None] & s_fin
                     p = tl.where(
                         p_valid,
-                        tl.math.exp2(
+                        _ssa_exp2_rn_f32(
                             tl.where(p_valid, (s_clean - lse_safe[:, None]) * _SSA_LOG2E, -1e9)
                         ),
                         0.0,
@@ -3537,6 +3610,7 @@ class _FusedCausalTSSAFn(torch.autograd.Function):
                 USE_WINDOW=use_window,
                 ASSUME_FINITE=bool(assume_finite_fwd),
                 BLOCK_D=block_d,
+                enable_reflect_ftz=False,
             )
 
         if not lse_differentiable:
@@ -3615,6 +3689,7 @@ class _FusedCausalTSSAFn(torch.autograd.Function):
             BLOCK_D=ctx.block_d,
             num_warps=4,
             num_stages=2,
+            enable_reflect_ftz=False,
         )
 
         stride_mb = mask_i8.stride(0) if ctx.has_mask else 0
@@ -3701,6 +3776,7 @@ class _FusedCausalTSSAFn(torch.autograd.Function):
                 HAS_GRAD_LSE=has_glse,
                 ASSUME_FINITE=ctx.assume_finite_bwd,
                 BLOCK_D=ctx.block_d,
+                enable_reflect_ftz=False,
             )
             if ctx.gqa_group > 1:
                 dk = (
@@ -3779,6 +3855,7 @@ class _FusedCausalTSSAFn(torch.autograd.Function):
                 HAS_GRAD_LSE=has_glse,
                 ASSUME_FINITE=ctx.assume_finite_bwd,
                 BLOCK_D=ctx.block_d,
+                enable_reflect_ftz=False,
             )
 
         return dq, dk, dv, None, None, None, None, None, None, None
@@ -3900,6 +3977,7 @@ class _FusedFM8CSSSAFn(torch.autograd.Function):
                     USE_SOFTCAP=use_softcap,
                     ASSUME_FINITE=bool(assume_finite_fwd),
                     BLOCK_D=block_d,
+                    enable_reflect_ftz=False,
                 )
                 block_m_red = 32
                 _csssa_fm8_fwd_splitn_reduce_kernel[(triton.cdiv(n_assets, block_m_red) * num_bh,)](
@@ -3934,6 +4012,7 @@ class _FusedFM8CSSSAFn(torch.autograd.Function):
                     BLOCK_D=block_d,
                     num_warps=4,
                     num_stages=2,
+                    enable_reflect_ftz=False,
                 )
             else:
 
@@ -3982,6 +4061,7 @@ class _FusedFM8CSSSAFn(torch.autograd.Function):
                     USE_SOFTCAP=use_softcap,
                     ASSUME_FINITE=bool(assume_finite_fwd),
                     BLOCK_D=block_d,
+                    enable_reflect_ftz=False,
                 )
 
         if not lse_differentiable:
@@ -4059,6 +4139,7 @@ class _FusedFM8CSSSAFn(torch.autograd.Function):
             BLOCK_D=ctx.block_d,
             num_warps=4,
             num_stages=2,
+            enable_reflect_ftz=False,
         )
 
         stride_mb = mask_i8.stride(0) if ctx.has_mask else 0
@@ -4139,6 +4220,7 @@ class _FusedFM8CSSSAFn(torch.autograd.Function):
                 HAS_GRAD_LSE=has_glse,
                 ASSUME_FINITE=ctx.assume_finite_bwd,
                 BLOCK_D=ctx.block_d,
+                enable_reflect_ftz=False,
             )
 
         if ctx.needs_input_grad[0]:
@@ -4203,6 +4285,7 @@ class _FusedFM8CSSSAFn(torch.autograd.Function):
                 HAS_GRAD_LSE=has_glse,
                 ASSUME_FINITE=ctx.assume_finite_bwd,
                 BLOCK_D=ctx.block_d,
+                enable_reflect_ftz=False,
             )
 
         return dq, dk, dv, None, None, None, None, None, None, None, None, None

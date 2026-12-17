@@ -70,6 +70,17 @@ from torch.nn import functional as F
 
 from mars_titan.data.market_physics_v4_gpu import gaussian_rank_features
 
+try:
+    from .blackwell_fp32_kernels_v2 import (
+        fused_residual_add_rmsnorm_fp32 as _fused_residual_add_rmsnorm_fp32,
+    )
+    from .blackwell_fp32_kernels_v2 import (
+        fused_rmsnorm_fp32 as _fused_rmsnorm_fp32,
+    )
+except Exception:  # pragma: no cover - CPU/minimal environments
+    _fused_rmsnorm_fp32 = None
+    _fused_residual_add_rmsnorm_fp32 = None
+
 NormKind = Literal["layernorm", "rmsnorm", "dyt"]
 
 _MODALITY_KEYS: tuple[str, ...] = (
@@ -184,6 +195,8 @@ def _calc_dtype(dtype: torch.dtype) -> torch.dtype:
 
 def _autocast_disabled(device: torch.device) -> contextlib.AbstractContextManager[Any]:
     dev_type = device.type if device.type in ("cuda", "cpu") else "cpu"
+    if not torch.is_autocast_enabled(dev_type):
+        return contextlib.nullcontext()
     return torch.amp.autocast(device_type=dev_type, enabled=False)
 
 
@@ -300,25 +313,40 @@ class RMSNormSOTA(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_dtype = x.dtype
-        if x.is_cuda and orig_dtype == torch.float32:
-            from .blackwell_fp32_kernels_v2 import fused_rmsnorm_fp32
-
-            w = (
-                self.weight.to(device=x.device, dtype=torch.float32)
-                if self.weight is not None
-                else None
-            )
-            with _autocast_disabled(x.device):
-                return fused_rmsnorm_fp32(x, w, eps=self.eps)
+        w = self.weight
+        if x.is_cuda and orig_dtype == torch.float32 and _fused_rmsnorm_fp32 is not None:
+            if w is not None and (w.device != x.device or w.dtype != torch.float32):
+                w = w.to(device=x.device, dtype=torch.float32)
+            if not torch.is_autocast_enabled("cuda"):
+                return _fused_rmsnorm_fp32(x, w, eps=self.eps)
+            with torch.amp.autocast(device_type="cuda", enabled=False):
+                return _fused_rmsnorm_fp32(x, w, eps=self.eps)
         calc_dt = _calc_dtype(orig_dtype)
-        with _autocast_disabled(x.device):
-            x_c = x.to(dtype=calc_dt)
+        dev_type = x.device.type if x.device.type in ("cuda", "cpu") else "cpu"
+        if not torch.is_autocast_enabled(dev_type):
+            x_c = x if orig_dtype == calc_dt else x.to(dtype=calc_dt)
             mean_sq = x_c.pow(2).mean(dim=-1, keepdim=True)
-            inv_rms = torch.rsqrt(mean_sq + self.eps)
-            y_c = x_c * inv_rms
-            if self.weight is not None:
-                y_c = y_c * self.weight.to(device=x.device, dtype=calc_dt)
-        return y_c.to(dtype=orig_dtype)
+            y_c = x_c * torch.rsqrt(mean_sq + self.eps)
+            if w is not None:
+                w_c = (
+                    w
+                    if (w.device == x.device and w.dtype == calc_dt)
+                    else w.to(device=x.device, dtype=calc_dt)
+                )
+                y_c = y_c * w_c
+            return y_c if orig_dtype == calc_dt else y_c.to(dtype=orig_dtype)
+        with torch.amp.autocast(device_type=dev_type, enabled=False):
+            x_c = x if orig_dtype == calc_dt else x.to(dtype=calc_dt)
+            mean_sq = x_c.pow(2).mean(dim=-1, keepdim=True)
+            y_c = x_c * torch.rsqrt(mean_sq + self.eps)
+            if w is not None:
+                w_c = (
+                    w
+                    if (w.device == x.device and w.dtype == calc_dt)
+                    else w.to(device=x.device, dtype=calc_dt)
+                )
+                y_c = y_c * w_c
+        return y_c if orig_dtype == calc_dt else y_c.to(dtype=orig_dtype)
 
 
 def build_norm_layer(
@@ -477,16 +505,13 @@ class DeepNormResidual(nn.Module):
             and sublayer_out.dtype == torch.float32
             and x.shape == sublayer_out.shape
             and isinstance(self.norm, RMSNormSOTA)
+            and _fused_residual_add_rmsnorm_fp32 is not None
         ):
-            from .blackwell_fp32_kernels_v2 import fused_residual_add_rmsnorm_fp32
-
-            w = (
-                self.norm.weight.to(device=x.device, dtype=torch.float32)
-                if self.norm.weight is not None
-                else None
-            )
+            w = self.norm.weight
+            if w is not None and (w.device != x.device or w.dtype != torch.float32):
+                w = w.to(device=x.device, dtype=torch.float32)
             with _autocast_disabled(x.device):
-                out = fused_residual_add_rmsnorm_fp32(
+                out = _fused_residual_add_rmsnorm_fp32(
                     x,
                     sublayer_out,
                     w,
