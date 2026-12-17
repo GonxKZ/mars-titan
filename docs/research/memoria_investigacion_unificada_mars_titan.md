@@ -1470,3 +1470,76 @@ Durante el endurecimiento previo a la certificación final se localizaron y corr
 
 - **Flota certificada e idéntica bit a bit**: `2× NVIDIA RTX PRO 6000 96 GiB` (`192 GiB` VRAM totales, `DS1` + `DS2` verificados por SHA-256, motor nativo C++20 `6/6` CTest en `2,53 s`, `PyTorch 2.14.1+cu130`, `Triton 3.8.0`, `arch 9.0.0`) más estación local `NVIDIA RTX 5050 8 GiB` (`DS1` + `DS2` sincronizados).
 - **Campaña completa de producción (`DS1 -> DS2`, `ALL-ON` seguido de ablaciones, evaluando cada una de las 4 fases sobre las 54 métricas)** y **`Mode B (2024+)`**: `Mode B` permanece **100 % sellado** (`0` filas leídas).
+
+---
+
+## Capítulo 15 — Integración `JEPA + Tronco` en las 5 Familias, Parada Temprana 3-Fases (`100` Épocas) y Cosecha Real en Flota Dual-Blackwell (`2026-12-17`)
+
+### 15.1 Arquitectura Exacta de Integración `JEPA + Especialista` por Familia (`F1..F5`)
+
+Ninguna de las 5 familias es un bloque aislado ni un "solo JEPA": en [`scripts/run_wave5_full_stack_5family_campaign.py`](../../scripts/run_wave5_full_stack_5family_campaign.py), **el propio tronco especializado de cada familia (`F1` HOPE/Atlas, `F2` Holonic `SO(2)/SO(4)`, `F3` Ouroboros Looped Transformer `L//2`, `F4` Liquid ODE `CfC`, `F5` RSM/PBLD/CAT-TabM) actúa directamente como *Online Encoder* y *Target Encoder* EMA de JEPA**, acoplado de forma continua a través de las 4 fases sin reiniciar pesos ni mezclar familias (`#419`):
+
+```mermaid
+flowchart TD
+    IN["Entrada Multimodal P=114 (Precios + Canales A/B/C)"]
+    ENC["Tronco Especializado F1..F5 (Online Encoder) + FracDiff + Wave3M (LogSig/Engram/Prior-JEPA)"]
+    LAT["Estado Latente Compartido h_cur (d_model) + z_prior"]
+    P1["Fase 1 (ANTES/DENTRO): LeWM-JEPA + 360-JEPA + SIGReg (Triton 5,15 us) + Copia EMA (tau=0,996)"]
+    OP["Puente Anti-Olvido OPLoRA: p.grad = oplora.project_gradient(p.grad) + Compuerta CAL jepa_drift <= 1%"]
+    P2["Fase 2 (DESPUES): Cabezas Predictivas SFT/C-MTL sobre el mismo h_cur + AutonomousConvergenceGovernor5A"]
+    P3["Fase 3: Especializacion EWC + Calibracion Conformal Spec-CRC (alpha=0,10, ESS=100)"]
+    P4["Fase 4 (Solo F5): Tronco Congelado + Politica Residual RL CVaR-Dr.GRPO/IQL sobre Simulador C++20"]
+    IN --> ENC --> LAT
+    LAT --> P1
+    P1 --> OP --> P2 --> P3 --> P4
+```
+
+### 15.2 Parada Temprana Real por Meseta en `CAL` en las 3 Fases (`Techo 100 Épocas`, PR `#899–#901`)
+
+Para garantizar cero *underfitting* y cero *overfitting* sin cortes arbitrarios por época ni fugas hacia `DEV`/`EVAL`, se incorporó parada temprana real evaluada exclusivamente sobre `CAL` (guardada bajo `--auto-stop-plateau`, preservando `0-ULP` cuando está desactivada) con *rollback* exacto al mejor estado de `CAL`:
+1. **Fase 1 (`JEPA`):** evalúa `_compute_jepa_multihorizon_loss(..., "cal", mh_cal)` en `no_grad` al final de cada época; guarda copia CPU del mejor modelo online y EMA; detiene tras `patience = 3` épocas sin mejora real superior a la tolerancia relativa calibrada por encima del arrastre pasivo del EMA (`1 - 0,996 = 0,004` → tolerancia `5e-3 = 0,5 %`) y restaura el mejor estado de `CAL`.
+2. **Fase 2 (`SFT/C-MTL`):** `AutonomousConvergenceGovernor5A` (`patience = 3` cuando `max_epochs >= 10`) monitoriza `cal_loss`, `cal_crps`, `cal_r2`, `grad_snr`, `sRank` y `dormant_pct`, aplicando `WSD_COOLDOWN`, `STOP_CONVERGED` y *rollback* SHA-256 al mejor punto de `CAL`.
+3. **Fase 3 (`Especialización + EWC`):** evalúa `CRPS`, `MSE` y `R²` sobre `CAL` en cada época (`patience = 3`), corta al detectar meseta y restaura el mejor estado de `CAL`.
+4. **Aceleración de arranque sin re-hash redundante (`PR #898–#900`):** propagado `verify_payload_sha256` a `ActiveCSRZeroCopyConfig5D` (por defecto `True`; al usar `--skip-payload-rehash` sobre slabs ya certificados por SHA-256 mantiene verificación criptográfica de cabecera, TOC y arrays críticos de origen/madurez).
+
+### 15.3 Resultados Reales Medidos en Flota Blackwell (`2× NVIDIA RTX PRO 6000 96 GiB` + `RTX 5050 8 GiB`, `2026-12-17`)
+
+Todos los resultados siguientes provienen directamente de los reportes JSON `54/54` finitos y las trazas `JSONL` cosechadas el `2026-12-17` (`reports/production_20261217/HARVEST_MASTER_SUMMARY.json`, cero edición manual, cero falsificación):
+
+#### A. Progresión completa por fase en `F1` (`DS1 1926–2020`, `RTX 5050`, `D=128, L=3, N=64`, techo `100` épocas + meseta 3-fases)
+
+- **Convergencia real verificada (cero corte prematuro, cero *overfitting*):**
+  - **Fase 1 (`JEPA`):** corrió `17` épocas, mejor `CAL` en época `13` (`cal_jepa_loss`: `0,5257 → 0,4038`, **`-23,2 %`**), `stopped_early = true`, `best_cal_restored = true`.
+  - **Fase 2 (`SFT/C-MTL`):** corrió `12` épocas, mejor `CAL` en época `6` (`212` tensores restaurados por SHA-256, `sRank = 29,51`, `0,0 %` neuronas dormidas).
+  - **Fase 3 (`Spec-CRC`):** corrió `8` épocas, mejor `CAL` en época `4` (`cal_crps`: `0,00836 → 0,00776`), `stopped_early = true`, `best_cal_restored = true`.
+  - **Retención JEPA tras Fase 2–3 (`OPLoRA`):** `jepa_drift = 0,00492` (`0,49 % < 1,0 %`, cero olvido catastrófico).
+
+| Etapa Evaluada (`F1`, `DS1 1926–2020`, `54/54` Métricas Finitas) | `OOS R² (zero)` | `MSE` | `CRPS` | `PICP90` (obj. `0,90`) | `RankIC` | `SR / periodo` |
+|---|---:|---:|---:|---:|---:|---:|
+| **`0_ridge_baseline`** (Lineal base) | `-0,40806` | `0,0008373` | `0,015307` | `0,8025` | `-0,01536` | `-0,1287` |
+| **`1_phase1_pretrain_only`** (`JEPA`) | `-0,03243` | `0,0006139` | `0,012420` | `0,8597` | `-0,02144` | `-0,1845` |
+| **`2_phase1_2_sft_cmtl`** (`JEPA + SFT`) | **`+0,000315`** | **`0,0005945`** | `0,011904` | `0,9263` | **`-0,00565`** | **`+0,0239`** |
+| **`3_phase1_2_3_spec_crc`** (`JEPA + SFT + Spec-CRC`) | **`+0,000304`** | `0,0005945` | **`0,011823` (`-22,8 %`)** | **`0,9115`** | `-0,01011` | `-0,0432` |
+| **`4_phase1_2_3_4_deep_rl`** (`SOTA-54`: `CRPSS +2,37 %`, `Macro-F1 0,4936`) | `+0,000304` | `0,0005945` | **`0,011823`** | **`0,9115`** | `-0,01011` | `0,0000` *(abstención)* |
+
+#### B. Corridas de Verificación High-Batch (`B = 64`, `D = 256`, `N = 128`) en `2× NVIDIA RTX PRO 6000 96 GiB` (`54/54` Finitas)
+
+| Nodo / Familia / Era | Duración | `0_ridge` → Final `OOS R²` | `0_ridge` → Final `CRPS` | `CRPSS` vs Climatología | `PICP90` | `RankIC` | `Macro-F1` | `jepa_drift` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`RTX PRO 6000 #1` · `F5` · `DS1` (`1926+`)** | `251,1 s` | `-0,2157` → **`+0,000103`** | `0,01865` → **`0,01462` (`-21,6 %`)** | **`+3,42 %`** | **`0,9109`** | `-0,01536` | `0,4786` | **`-0,000054`** |
+| **`RTX PRO 6000 #2` · `F1` · `DS2` (`2000+`)** | `197,3 s` | `-0,2157` → **`-0,000255`** | `0,01865` → **`0,01460` (`-21,7 %`)** | **`+3,52 %`** | **`0,9049`** | **`+0,00591`** | **`0,5005`** | **`+0,000057`** |
+
+#### C. Telemetría en Vivo de Escala Completa (`D = 512, L = 6, N = 192`, techo `100` épocas) y Perfil Hardware (`7.464` Muestras NVML/SMI)
+
+| GPU Blackwell | Carga Ejecutada (`D, L, N, B`) | Muestras Hardware | SM Medio / Máx. | VRAM Pico | Temp. / Potencia Máx. | Errores ECC / OOM | Hitos de Convergencia Registrados |
+|---|---|---:|---:|---:|---:|---:|---|
+| **`RTX PRO 6000 #1` (`g4-1`)** | `F1 + F2` (`D=512, L=6, N=192, B=16`) | `3.397` | `66,2 %` / **`94,0 %`** | **`63.309 MiB`** (`64,7 %`) | `50,0 °C` / `281,0 W` | **`0` ECC / `0` OOM** | **`F1` completo (`P1–P4`)**: `8` ép P2 `STOP_CONVERGED`, `cal_crps = 0,008832`, **`sRank = 37,97`**, **`0,0 %` dormidas**; `F2` avanzado en P1 al cierre |
+| **`RTX PRO 6000 #2` (`g4-2`)** | `F3` (`D=512, L=6, N=192, B=8`) | `2.290` | `59,5 %` / **`96,0 %`** | **`65.845 MiB`** (`67,3 %`) | `40,0 °C` / `177,0 W` | **`0` ECC / `0` OOM** | **`F3` (`Ouroboros L//2=3`)**: P1 completada + entrada en P2 con **`cal_r2 = +0,0000546` positivo ya en época 1**, `cal_crps = 0,008799`, **`sRank = 36,80`**, **`0,0 %` dormidas** |
+| **`RTX 5050` local** | `F1` (`D=128, L=3, N=64, B=16`) | `1.777` | `12,9 %` / `49,0 %` | `5.312 MiB` (`65,2 %`) | `45,4 °C` / `38,3 W` | **`0` ECC / `0` OOM** | **`F1` `DS1` 100 % cerrado (`54/54` métricas finitas)** en `3.742 s` (`P1=17, P2=12, P3=8` ép, `sRank = 29,51`, `0,0 %` dormidas) |
+
+### 15.4 Cierre Seguro de Infraestructura y Pendientes Honestos (`[PENDIENTE]`)
+
+- **Coste continuo cero (`0,00 EUR`):** ambas instancias Spot `RTX PRO 6000` (`mars-gcp-g4-1` y `mars-gcp-g4-2`) fueron cosechadas y **eliminadas antes del apagado automático de las `23:25 CET`**, verificando `count = 0` instancias activas en ambas cuentas.
+- **Reserva `Mode B (2024+)`:** sigue **100 % sellada (`0` filas leídas)**.
+- **`[PENDIENTE]` para la siguiente ventana multi-hora de producción:** al priorizar convergencia real sin recortes (`techo 100 épocas`, donde una sola familia completa a `D=512, L=6, N=192` requiere `~35–75 min` según arquitectura), quedan pendientes de cerrar en una ventana dedicada más larga (`~6–10 h` continuas) los reportes JSON completos `D=512` de `F2..F5` en `DS1` y `F1..F5` en `DS2`, junto con la matriz pareada de ablaciones (`SIN Ola 6`, `SIN JEPA/Wave3M`, `L//2 = 2 vs 3`, `SIN W4-Family` y `SIN RL 4F`) tanto en escala grande como en `<1B`.
+
