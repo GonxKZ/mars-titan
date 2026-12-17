@@ -557,6 +557,7 @@ CRYPTO_REPAIRED_25_COLS: tuple[str, ...] = (
 INT64_MIN: int = -(1 << 63)
 INT64_MAX: int = (1 << 63) - 1
 DEFAULT_MAX_PREFLIGHT_ELEMENTS: int = 536_870_912  # 512 Mi elements (2.0 GiB FP32)
+DEFAULT_MAX_SLAB_ELEMENTS: int = 4_294_967_296  # 4 Gi elements (16 GiB FP32 for century P=114)
 _STREAM_CHECK_CHUNK_ELEMENTS: int = 8_388_608  # 8 Mi elements (<= 64 MiB peak chunk)
 _MAX_CONTAINER_DEPTH: int = 8
 _FP32_MAX_F64: float = float(np.finfo(np.float32).max)
@@ -5124,7 +5125,9 @@ def build_active_csr_v15b_slab_5e(
         expected_ndim: int | None = None,
         expected_shape: tuple[int, ...] | None = None,
     ) -> np.ndarray:
-        shape_a, _ = _inspect_ndarray_strict(raw_a, nm, mode="float")
+        shape_a, _ = _inspect_ndarray_strict(
+            raw_a, nm, mode="float", max_elements=DEFAULT_MAX_SLAB_ELEMENTS
+        )
         if expected_ndim is not None and len(shape_a) != expected_ndim:
             raise Wave5EContractError(f"{nm} expected ndim={expected_ndim}, got {shape_a}")
         if expected_shape is not None and shape_a != tuple(expected_shape):
@@ -5236,10 +5239,14 @@ def build_active_csr_v15b_slab_5e(
                     f"extra_gpu[{k_s}] rows {v.shape} != nnz={nnz}",
                 )
             if v.dtype == np.dtype(np.bool_):
-                _inspect_ndarray_strict(v, f"extra_gpu[{k_s}]", mode="bool")
+                _inspect_ndarray_strict(
+                    v, f"extra_gpu[{k_s}]", mode="bool", max_elements=DEFAULT_MAX_SLAB_ELEMENTS
+                )
                 gpu_neural[k_s] = np.ascontiguousarray(v, dtype=np.uint8)
             elif v.dtype.kind in ("i", "u"):
-                _inspect_ndarray_strict(v, f"extra_gpu[{k_s}]", mode="int")
+                _inspect_ndarray_strict(
+                    v, f"extra_gpu[{k_s}]", mode="int", max_elements=DEFAULT_MAX_SLAB_ELEMENTS
+                )
                 gpu_neural[k_s] = np.ascontiguousarray(v)
             else:
                 gpu_neural[k_s] = _strict_finite_fp32(v, f"extra_gpu[{k_s}]")
@@ -5258,10 +5265,14 @@ def build_active_csr_v15b_slab_5e(
                     f"extra_cpu[{k_s}] rows {v.shape} not in (nnz={nnz}, n_t={n_t})"
                 )
             if v.dtype == np.dtype(np.bool_):
-                _inspect_ndarray_strict(v, f"extra_cpu[{k_s}]", mode="bool")
+                _inspect_ndarray_strict(
+                    v, f"extra_cpu[{k_s}]", mode="bool", max_elements=DEFAULT_MAX_SLAB_ELEMENTS
+                )
                 cpu_eval[k_s] = np.ascontiguousarray(v, dtype=np.bool_)
             elif v.dtype.kind in ("i", "u"):
-                _inspect_ndarray_strict(v, f"extra_cpu[{k_s}]", mode="int")
+                _inspect_ndarray_strict(
+                    v, f"extra_cpu[{k_s}]", mode="int", max_elements=DEFAULT_MAX_SLAB_ELEMENTS
+                )
                 cpu_eval[k_s] = np.ascontiguousarray(v)
             else:
                 cpu_eval[k_s] = np.ascontiguousarray(
