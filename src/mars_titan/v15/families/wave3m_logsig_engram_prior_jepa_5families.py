@@ -903,6 +903,7 @@ class Wave3MConfig:
     rie_eig_floor: float = 1e-3
     active_fm8_codes: tuple[int, ...] = FM8_LEGAL_CODES
     unknown_fm8_policy: Literal["mask", "auto", "raise"] = "mask"
+    fast_fp32_sm120: bool = False
     seed: int = 42
 
     def __post_init__(self) -> None:
@@ -911,6 +912,7 @@ class Wave3MConfig:
     def validate(self) -> None:
         """Fail-closed validation of every hyperparameter (arbitrary `D >= 4`, zero pow-2 req)."""
         _req_bool(self.enabled, "enabled")
+        _req_bool(self.fast_fp32_sm120, "fast_fp32_sm120")
         _validate_family(self.family_id)
         _req_int(self.hidden_dim, "hidden_dim", min_value=4, max_value=16384)
         _req_float(self.macro_frac, "macro_frac", min_open=0.0, max_open=1.0)
@@ -1952,6 +1954,8 @@ class CausalRegimeBucketEngram3M(nn.Module):
         self._pending_visits = None
         if pv is not None:
             self._bucket_visits.add_(pv.to(device=self._bucket_visits.device, dtype=torch.float64))
+        if self.config.fast_fp32_sm120:
+            return {"active_buckets": -1}
         active_b = int((self._bucket_visits > 0.5).sum().item())
         return {"active_buckets": active_b}
 
@@ -2485,6 +2489,273 @@ def compute_dual_gram_rie_and_spillover_fp64(
             "trace_rel_err": tr_err_max,
         }
 
+def compute_causal_logsig_3ch_last_fast_fp32(
+    path_3ch: Tensor,
+    *,
+    window: int = 8,
+    valid_mask: Tensor | None = None,
+) -> Tensor:
+    """Exact depth-3 Hall/Lyndon Log-Signature at the final bar ``t = T - 1`` in strict IEEE-754 FP32."""
+    win = _req_int(window, "window", min_value=1, max_value=256)
+    dev = path_3ch.device
+    calc_dt = torch.float64 if path_3ch.dtype == torch.float64 else torch.float32
+    prefix = path_3ch.shape[:-2]
+    t_len = int(path_3ch.shape[-2])
+    with torch.amp.autocast(device_type=_autocast_device_type(path_3ch), enabled=False):
+        if t_len == 0 or int(math.prod(prefix)) == 0:
+            return torch.zeros((*prefix, LOGSIG_3CH_DIM), device=dev, dtype=calc_dt)
+        p = path_3ch.to(dtype=calc_dt)
+        vm = (
+            valid_mask.to(device=dev)
+            if valid_mask is not None
+            else torch.ones((*prefix, t_len), device=dev, dtype=torch.bool)
+        )
+        ok = vm & torch.isfinite(p).all(dim=-1)
+        p_safe = torch.where(ok.unsqueeze(-1), p, torch.zeros_like(p))
+        s1 = torch.zeros((*prefix, 3), device=dev, dtype=calc_dt)
+        s2 = torch.zeros((*prefix, 3, 3), device=dev, dtype=calc_dt)
+        s3 = torch.zeros((*prefix, 3, 3, 3), device=dev, dtype=calc_dt)
+        start_idx = max(1, t_len - win)
+        if t_len > 1:
+            both_ok = ok[..., start_idx:] & ok[..., start_idx - 1 : t_len - 1]
+            dx_tail = torch.where(
+                both_ok.unsqueeze(-1),
+                p_safe[..., start_idx:, :] - p_safe[..., start_idx - 1 : t_len - 1, :],
+                torch.zeros_like(p_safe[..., start_idx:, :]),
+            )
+            n_steps = int(dx_tail.shape[-2])
+            for lag in range(n_steps):
+                d1 = dx_tail[..., lag, :]
+                d2 = 0.5 * (d1.unsqueeze(-1) * d1.unsqueeze(-2))
+                d3 = (1.0 / 6.0) * (
+                    d1.unsqueeze(-1).unsqueeze(-1)
+                    * d1.unsqueeze(-2).unsqueeze(-1)
+                    * d1.unsqueeze(-2).unsqueeze(-2)
+                )
+                c1 = s1 + d1
+                c2 = s2 + d2 + s1.unsqueeze(-1) * d1.unsqueeze(-2)
+                c3 = (
+                    s3
+                    + d3
+                    + s2.unsqueeze(-1) * d1.unsqueeze(-2).unsqueeze(-2)
+                    + s1.unsqueeze(-1).unsqueeze(-1) * d2.unsqueeze(-3)
+                )
+                s1, s2, s3 = c1, c2, c3
+        l1 = s1
+        l2 = s2 - 0.5 * (s1.unsqueeze(-1) * s1.unsqueeze(-2))
+        a01 = l2[..., 0, 1] - l2[..., 1, 0]
+        a02 = l2[..., 0, 2] - l2[..., 2, 0]
+        a12 = l2[..., 1, 2] - l2[..., 2, 1]
+        s1_s2 = s1.unsqueeze(-1).unsqueeze(-1) * s2.unsqueeze(-3)
+        s2_s1 = s2.unsqueeze(-1) * s1.unsqueeze(-2).unsqueeze(-2)
+        s1_cube = (
+            s1.unsqueeze(-1).unsqueeze(-1)
+            * s1.unsqueeze(-2).unsqueeze(-1)
+            * s1.unsqueeze(-2).unsqueeze(-2)
+        )
+        l3 = s3 - 0.5 * (s1_s2 + s2_s1) + (1.0 / 3.0) * s1_cube
+
+        def _ad(i: int, j: int, k: int) -> Tensor:
+            return (
+                l3[..., i, j, k]
+                - l3[..., i, k, j]
+                - l3[..., j, k, i]
+                + l3[..., k, j, i]
+            )
+
+        lyndon3 = torch.stack(
+            [
+                _ad(0, 0, 1),
+                _ad(1, 0, 1),
+                _ad(0, 0, 2),
+                _ad(2, 0, 2),
+                _ad(1, 1, 2),
+                _ad(2, 1, 2),
+                _ad(0, 1, 2),
+                _ad(1, 0, 2),
+            ],
+            dim=-1,
+        )
+        logsig = torch.cat([l1, torch.stack([a01, a02, a12], dim=-1), lyndon3], dim=-1)
+        return torch.where(ok[..., -1].unsqueeze(-1), logsig, torch.zeros_like(logsig))
+
+
+def compute_dual_gram_rie_and_spillover_fast_fp32(
+    returns_tw: Tensor,
+    surprise: Tensor,
+    *,
+    fm8_partition_ids: Tensor | None = None,
+    valid_mask: Tensor | None = None,
+    active_fm8_codes: Sequence[int] = FM8_LEGAL_CODES,
+    top_k: int = 8,
+    eig_floor: float = 1e-3,
+    unknown_fm8_policy: Literal["mask", "auto", "raise"] = "mask",
+    _fm8_checked: bool = False,
+) -> dict[str, Tensor]:
+    """Batched-K Dual-Gram BBP-RIE + Opacity Spillover in strict IEEE-754 FP32 (1 batched eigh!)."""
+    t_w, n_rows = int(returns_tw.shape[0]), int(returns_tw.shape[1])
+    k_top = _req_int(top_k, "top_k", min_value=1, max_value=16)
+    e_fl = _req_float(eig_floor, "eig_floor", min_open=0.0, max_closed=0.5)
+    pol = _req_unknown_fm8_policy(unknown_fm8_policy)
+    codes_t = _effective_fm8_codes(active_fm8_codes, pol)
+    dev = surprise.device
+    calc_dt = torch.float64 if surprise.dtype == torch.float64 else torch.float32
+    vm = (
+        valid_mask.to(device=dev)
+        if valid_mask is not None
+        else torch.ones((n_rows,), device=dev, dtype=torch.bool)
+    )
+    pid = (
+        fm8_partition_ids.to(device=dev, dtype=torch.int64)
+        if fm8_partition_ids is not None
+        else torch.full((n_rows,), FM8_DEFAULT_US_CODE, device=dev, dtype=torch.int64)
+    )
+    with torch.amp.autocast(device_type=_autocast_device_type(surprise), enabled=False):
+        if n_rows == 0:
+            z0 = torch.zeros((), device=dev, dtype=torch.float64)
+            return {
+                "rie_denoised": torch.zeros((0,), device=dev, dtype=surprise.dtype),
+                "opacity_spillover": torch.zeros((0,), device=dev, dtype=surprise.dtype),
+                "min_rie_eig": torch.full((), e_fl, device=dev, dtype=torch.float64),
+                "trace_rel_err": z0,
+            }
+        codes_dev = torch.tensor(codes_t, device=dev, dtype=torch.int64)
+        known = (pid.unsqueeze(1) == codes_dev.unsqueeze(0)).any(dim=1)
+        if not _fm8_checked and fm8_partition_ids is not None:
+            _check_unknown_fm8_raise(
+                pid, known, vm, policy=pol, caller="compute_dual_gram_rie_and_spillover_fast_fp32"
+            )
+        r_raw = returns_tw.detach().to(device=dev, dtype=calc_dt)
+        s_raw = surprise.to(dtype=calc_dt)
+        ok = (
+            vm
+            & known
+            & (pid != FM8_PADDING_CODE)
+            & torch.isfinite(r_raw).all(dim=0)
+            & torch.isfinite(s_raw)
+        )
+        s_clean = torch.where(ok, s_raw, torch.zeros_like(s_raw))
+        eta_bw = max(1.0 / math.sqrt(float(t_w)), 1e-3)
+        k_use = min(k_top, t_w)
+
+        m_kn = ok.unsqueeze(0) & (pid.unsqueeze(0) == codes_dev.unsqueeze(1))
+        mf_kn = m_kn.to(dtype=calc_dt)
+        n_p = mf_kn.sum(dim=1)
+        has_p = n_p >= 2.0
+        n_safe = torch.where(has_p, n_p, torch.full_like(n_p, 2.0))
+
+        with torch.no_grad():
+            r_ok = torch.where(ok.unsqueeze(0), r_raw, torch.zeros_like(r_raw))
+            r_c = r_ok - r_ok.mean(dim=0, keepdim=True)
+            rms_a = torch.sqrt((r_c * r_c).mean(dim=0, keepdim=True).clamp_min(0.0))
+            has_vol = ok.unsqueeze(0) & (rms_a > 1e-12)
+            r_std_all = torch.where(
+                has_vol,
+                r_c / torch.where(has_vol, rms_a, torch.ones_like(rms_a)),
+                torch.zeros_like(r_c),
+            )
+            r_std_k = r_std_all.unsqueeze(0) * mf_kn.unsqueeze(1)  # [K, T_w, N]
+            g_all = torch.bmm(r_std_k, r_std_k.transpose(1, 2)) / float(t_w)
+            g_all = 0.5 * (g_all + g_all.transpose(1, 2))
+            mu_asc, u_asc = torch.linalg.eigh(g_all)
+            mu = torch.flip(mu_asc.clamp_min(0.0), dims=[1])
+            u_mat = torch.flip(u_asc, dims=[2])
+
+            q_p = (n_safe / float(t_w)).unsqueeze(1)
+            n_s1 = n_safe.unsqueeze(1)
+            diff_jk = mu.unsqueeze(1) - mu.unsqueeze(2)
+            denom_jk = diff_jk.square() + (eta_bw * eta_bw)
+            re_sum = (diff_jk / denom_jk).sum(dim=2)
+            im_sum = (eta_bw / denom_jk).sum(dim=2)
+            z_mod2 = mu.square() + (eta_bw * eta_bw)
+            zero_wt = n_s1 - float(t_w)
+            m_re = (re_sum + zero_wt * (-mu / z_mod2)) / n_s1
+            m_im = (im_sum + zero_wt * (eta_bw / z_mod2)) / n_s1
+            d_re = 1.0 - q_p - q_p * mu * m_re
+            d_im = -q_p * mu * m_im
+            denom_rie = (d_re.square() + d_im.square()).clamp_min(1e-10)
+            pos_mu = mu > 1e-7
+            lam_raw = torch.where(pos_mu, (mu / denom_rie).clamp_min(e_fl), torch.full_like(mu, e_fl))
+
+            rank_idx = torch.arange(t_w, device=dev, dtype=calc_dt).unsqueeze(0)
+            in_rank = pos_mu & (rank_idx < n_s1)
+            r_cnt = in_rank.to(dtype=calc_dt).sum(dim=1, keepdim=True)
+            n_null = (n_s1 - r_cnt).clamp_min(0.0)
+            lam_in = torch.where(in_rank, lam_raw, torch.zeros_like(lam_raw))
+            sum_lam = lam_in.sum(dim=1, keepdim=True)
+            max_active_tr = n_s1 - n_null * e_fl
+            scale_down = torch.where(
+                sum_lam > max_active_tr,
+                (max_active_tr - r_cnt * e_fl).clamp_min(0.0) / (sum_lam - r_cnt * e_fl).clamp_min(1e-10),
+                torch.ones_like(sum_lam),
+            )
+            lam_cl = torch.where(in_rank, e_fl + (lam_in - e_fl) * scale_down, torch.zeros_like(lam_raw))
+            sum_cl = lam_cl.sum(dim=1, keepdim=True)
+            lam_null = torch.where(
+                n_null > 0.5,
+                ((n_s1 - sum_cl) / n_null.clamp_min(1.0)).clamp_min(e_fl),
+                torch.full_like(n_s1, e_fl),
+            )
+            spread_cl = sum_cl - r_cnt * e_fl
+            flat_active = spread_cl <= 1e-10
+            tr_active_scaled = e_fl + (lam_cl - e_fl) * (
+                (n_s1 - r_cnt * e_fl).clamp_min(0.0) / spread_cl.clamp_min(1e-10)
+            )
+            tr_active_only = torch.where(
+                n_null < 0.5,
+                torch.where(flat_active, torch.ones_like(lam_cl), tr_active_scaled),
+                lam_cl,
+            )
+            lam_final = torch.where(in_rank, tr_active_only.clamp_min(e_fl), torch.zeros_like(lam_cl))
+            actual_tr = lam_final.sum(dim=1) + (n_null.squeeze(1) * lam_null.squeeze(1))
+            tr_err_p = (actual_tr - n_safe).abs() / n_safe.clamp_min(1.0)
+            min_eig_p = torch.where(in_rank, lam_final, torch.full_like(lam_final, 1e9)).amin(dim=1)
+            min_eig_p = torch.where(
+                n_null.squeeze(1) > 0.5, torch.minimum(min_eig_p, lam_null.squeeze(1)), min_eig_p
+            )
+            tr_err_max = torch.where(has_p, tr_err_p, torch.zeros_like(tr_err_p)).amax().to(torch.float64)
+            min_eig_all = torch.where(has_p, min_eig_p, torch.ones_like(min_eig_p)).amin().to(torch.float64)
+
+            inv_sqrt_mu = torch.where(pos_mu, torch.rsqrt(mu.clamp_min(1e-10)), torch.zeros_like(mu))
+            v_mat = (
+                torch.bmm(r_std_k.transpose(1, 2), u_mat) / math.sqrt(float(t_w))
+            ) * inv_sqrt_mu.unsqueeze(1)
+            v_mat = v_mat * mf_kn.unsqueeze(-1)
+            pf_dot = v_mat[:, :, 0].sum(dim=1, keepdim=True)
+            pf_sgn = torch.where(pf_dot < 0.0, -torch.ones_like(pf_dot), torch.ones_like(pf_dot))
+            v_mat = torch.cat([v_mat[:, :, 0:1] * pf_sgn.unsqueeze(-1), v_mat[:, :, 1:]], dim=2)
+
+            v_k = v_mat[:, :, :k_use]
+            lam_k = lam_final[:, :k_use]
+            delta_all = torch.where(in_rank & pos_mu, lam_final - lam_null, torch.zeros_like(lam_final))
+            delta_k = delta_all[:, :k_use]
+            v_scaled = v_k * torch.sqrt(lam_k.clamp_min(0.0)).unsqueeze(1)
+            vs_norm = torch.sqrt((v_scaled * v_scaled).sum(dim=-1, keepdim=True).clamp_min(0.0))
+            v_hat = v_scaled / vs_norm.clamp_min(1.0)
+
+        s_kn = s_clean.unsqueeze(0) * mf_kn
+        vt_s = torch.bmm(v_mat.transpose(1, 2), s_kn.unsqueeze(-1)).squeeze(-1)
+        rie_kn = lam_null * s_kn + torch.bmm(v_mat, (delta_all * vt_s).unsqueeze(-1)).squeeze(-1)
+        act_kn = (m_kn & has_p.unsqueeze(1)).to(dtype=calc_dt)
+        rie_den_out = (rie_kn * act_kn).sum(dim=0)
+
+        vk_s = torch.bmm(v_k.transpose(1, 2), s_kn.unsqueeze(-1)).squeeze(-1)
+        t1 = torch.bmm(v_k, (delta_k * vk_s).unsqueeze(-1)).squeeze(-1)
+        h_abc = torch.einsum("kja,kjb,kjc,kj->kabc", v_k, v_hat, v_hat, s_kn)
+        t2 = torch.einsum("kia,kib,kic,ka,kabc->ki", v_k, v_hat, v_hat, delta_k, h_abc)
+        w_ii = (v_k.square() * delta_k.unsqueeze(1)).sum(dim=-1)
+        c_ii = v_hat.square().sum(dim=-1)
+        spill_kn = ((t1 - t2) - w_ii * (1.0 - c_ii.square()) * s_kn) / n_safe.clamp_min(1.0).unsqueeze(1)
+        spill_out = (spill_kn * act_kn).sum(dim=0)
+
+        return {
+            "rie_denoised": rie_den_out.to(dtype=surprise.dtype),
+            "opacity_spillover": spill_out.to(dtype=surprise.dtype),
+            "min_rie_eig": min_eig_all,
+            "trace_rel_err": tr_err_max,
+        }
+
+
 
 class CausalLogSignatureAndRIE3M(nn.Module):
     """Pillar 3 — Unified Depth-2/3 Causal Log-Signature & Dual-Gram BBP-RIE Noise Collapse Engine.
@@ -2647,24 +2918,43 @@ class CausalLogSignatureAndRIE3M(nn.Module):
                     if path_valid_mask is not None
                     else ok.unsqueeze(-1).expand(n_rows, int(p_dev.shape[1]))
                 )
-                # Normalize per-asset path via detached RMS before cubic Chen powers so
-                # extreme FP64 inputs (1e-300 / 1e200) never underflow/overflow in backward!
-                p64 = p_dev.to(dtype=torch.float64)
-                p_ok = p_vm & torch.isfinite(p64).all(dim=-1)
-                p_safe = torch.where(p_ok.unsqueeze(-1), p64, torch.zeros_like(p64))
-                p_scale = _safe_rms_fp64(p_safe.detach(), dim=-2, keepdim=True)
-                has_sc = p_scale > _subnormal_floor(p_dev.dtype)
-                p_norm = torch.where(
-                    has_sc,
-                    p_safe / torch.where(has_sc, p_scale, torch.ones_like(p_scale)),
-                    torch.zeros_like(p_safe),
-                )
-                ls_seq = compute_causal_logsig_3ch_fp64(
-                    p_norm, window=self.config.logsig_window, valid_mask=p_ok
-                )
-                ls_last = _safe_tanh_scale_fp64(ls_seq[:, -1, :], cap=8.0)  # [N, 14]
+                if self.config.fast_fp32_sm120 and p_dev.dtype == torch.float32:
+                    p_ok = p_vm & torch.isfinite(p_dev).all(dim=-1)
+                    p_safe = torch.where(p_ok.unsqueeze(-1), p_dev, torch.zeros_like(p_dev))
+                    p_scale = torch.sqrt(
+                        (p_safe.detach() * p_safe.detach()).mean(dim=-2, keepdim=True).clamp_min(0.0)
+                    )
+                    has_sc = p_scale > 1e-12
+                    p_norm = torch.where(
+                        has_sc,
+                        p_safe / torch.where(has_sc, p_scale, torch.ones_like(p_scale)),
+                        torch.zeros_like(p_safe),
+                    )
+                    ls_raw = compute_causal_logsig_3ch_last_fast_fp32(
+                        p_norm, window=self.config.logsig_window, valid_mask=p_ok
+                    )
+                    ls_last = 8.0 * torch.tanh(ls_raw / 8.0)  # [N, 14] FP32
+                else:
+                    p64 = p_dev.to(dtype=torch.float64)
+                    p_ok = p_vm & torch.isfinite(p64).all(dim=-1)
+                    p_safe = torch.where(p_ok.unsqueeze(-1), p64, torch.zeros_like(p64))
+                    p_scale = _safe_rms_fp64(p_safe.detach(), dim=-2, keepdim=True)
+                    has_sc = p_scale > _subnormal_floor(p_dev.dtype)
+                    p_norm = torch.where(
+                        has_sc,
+                        p_safe / torch.where(has_sc, p_scale, torch.ones_like(p_scale)),
+                        torch.zeros_like(p_safe),
+                    )
+                    ls_seq = compute_causal_logsig_3ch_fp64(
+                        p_norm, window=self.config.logsig_window, valid_mask=p_ok
+                    )
+                    ls_last = _safe_tanh_scale_fp64(ls_seq[:, -1, :], cap=8.0)  # [N, 14]
             else:
-                ls_last = torch.zeros((n_rows, LOGSIG_3CH_DIM), device=dev, dtype=torch.float64)
+                ls_last = torch.zeros(
+                    (n_rows, LOGSIG_3CH_DIM),
+                    device=dev,
+                    dtype=x.dtype if self.config.fast_fp32_sm120 else torch.float64,
+                )
 
             # 2. Dual-Gram O(N_p * T_w^2) BBP-RIE + Opacity Spillover
             if returns_tw is not None:
@@ -2673,28 +2963,52 @@ class CausalLogSignatureAndRIE3M(nn.Module):
                     if surprise is not None
                     else torch.where(ok, x[:, 0], torch.zeros_like(x[:, 0]))
                 )
-                surp_b = _safe_tanh_scale_fp64(
-                    torch.where(ok & torch.isfinite(surp_in), surp_in, torch.zeros_like(surp_in)),
-                    cap=10.0,
-                ).to(dtype=x.dtype)
-                rie_d = compute_dual_gram_rie_and_spillover_fp64(
-                    returns_tw.to(device=dev),
-                    surp_b,
-                    fm8_partition_ids=pid,
-                    valid_mask=ok,
-                    active_fm8_codes=eff_codes,
-                    top_k=self.config.rie_top_k,
-                    eig_floor=self.config.rie_eig_floor,
-                    unknown_fm8_policy=self.config.unknown_fm8_policy,
-                    _fm8_checked=True,
-                )
-                rie_den = _safe_tanh_scale_fp64(rie_d["rie_denoised"], cap=10.0)
-                rie_sp = _safe_tanh_scale_fp64(rie_d["opacity_spillover"], cap=10.0)
-                min_eig = rie_d["min_rie_eig"]
-                tr_err = rie_d["trace_rel_err"]
+                if self.config.fast_fp32_sm120 and x.dtype == torch.float32:
+                    surp_c = torch.where(
+                        ok & torch.isfinite(surp_in),
+                        surp_in.to(dtype=x.dtype),
+                        torch.zeros_like(x[:, 0]),
+                    )
+                    surp_b = 10.0 * torch.tanh(surp_c / 10.0)
+                    rie_d = compute_dual_gram_rie_and_spillover_fast_fp32(
+                        returns_tw.to(device=dev),
+                        surp_b,
+                        fm8_partition_ids=pid,
+                        valid_mask=ok,
+                        active_fm8_codes=eff_codes,
+                        top_k=self.config.rie_top_k,
+                        eig_floor=self.config.rie_eig_floor,
+                        unknown_fm8_policy=self.config.unknown_fm8_policy,
+                        _fm8_checked=True,
+                    )
+                    rie_den = 10.0 * torch.tanh(rie_d["rie_denoised"] / 10.0)
+                    rie_sp = 10.0 * torch.tanh(rie_d["opacity_spillover"] / 10.0)
+                    min_eig = rie_d["min_rie_eig"]
+                    tr_err = rie_d["trace_rel_err"]
+                else:
+                    surp_b = _safe_tanh_scale_fp64(
+                        torch.where(ok & torch.isfinite(surp_in), surp_in, torch.zeros_like(surp_in)),
+                        cap=10.0,
+                    ).to(dtype=x.dtype)
+                    rie_d = compute_dual_gram_rie_and_spillover_fp64(
+                        returns_tw.to(device=dev),
+                        surp_b,
+                        fm8_partition_ids=pid,
+                        valid_mask=ok,
+                        active_fm8_codes=eff_codes,
+                        top_k=self.config.rie_top_k,
+                        eig_floor=self.config.rie_eig_floor,
+                        unknown_fm8_policy=self.config.unknown_fm8_policy,
+                        _fm8_checked=True,
+                    )
+                    rie_den = _safe_tanh_scale_fp64(rie_d["rie_denoised"], cap=10.0)
+                    rie_sp = _safe_tanh_scale_fp64(rie_d["opacity_spillover"], cap=10.0)
+                    min_eig = rie_d["min_rie_eig"]
+                    tr_err = rie_d["trace_rel_err"]
             else:
-                rie_den = torch.zeros((n_rows,), device=dev, dtype=torch.float64)
-                rie_sp = torch.zeros((n_rows,), device=dev, dtype=torch.float64)
+                dt_fb = x.dtype if self.config.fast_fp32_sm120 else torch.float64
+                rie_den = torch.zeros((n_rows,), device=dev, dtype=dt_fb)
+                rie_sp = torch.zeros((n_rows,), device=dev, dtype=dt_fb)
                 min_eig = torch.full((), self.config.rie_eig_floor, device=dev, dtype=torch.float64)
                 tr_err = z0
 

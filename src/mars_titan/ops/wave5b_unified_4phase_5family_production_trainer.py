@@ -1795,6 +1795,7 @@ class Wave6MasterConfig5B:
     # W1-K3: Blackwell FlashAttention-32x32 strict FP32 & static bucketed CUDA Graphs hookup
     enable_w1_k3_flash32: bool = False
     enable_w1_k3_cuda_graphs: bool = False
+    fast_fp32_sm120: bool = False
     # W2-CORE: Unified Core C1/C2 + CAL-gated C3 optional toggles
     enable_w2_core_c1: bool = True
     enable_w2_core_c2: bool = True
@@ -2414,6 +2415,7 @@ class StandaloneFamilyBackbone5B(nn.Module):
                             n_passes_default=min(2, self.l2_passes),
                             n_passes_max=max(2, self.l2_passes),
                             n_landmarks=min(16, max(4, self.d_model // 2)),
+                            fast_fp32_sm120=bool(getattr(w6, "fast_fp32_sm120", False)),
                             seed=max(0, int(init_seed) + 1503),
                         )
                         self.w6_family_bundle = w6f3.F3Wave6UpgradeBundle(f3_cfg, dtype=dtype)
@@ -2813,6 +2815,7 @@ class StandaloneFamilyBackbone5B(nn.Module):
         dtau_vol: Tensor | None = None,
         col_group_id: Tensor | None = None,
         cur_day: int | None = None,
+        cur_days: Sequence[int] | None = None,
     ) -> Tensor:
         with _autocast_off_ctx(x_in.device):
             dt = x_in.dtype
@@ -2950,6 +2953,7 @@ class StandaloneFamilyBackbone5B(nn.Module):
                     dtau_vol=dtau_vol,
                     col_group_id=col_group_id,
                     cur_day=cur_day,
+                    cur_days=cur_days,
                 )
 
             return nn.functional.layer_norm(
@@ -2971,6 +2975,7 @@ class StandaloneFamilyBackbone5B(nn.Module):
         dtau_vol: Tensor | None = None,
         col_group_id: Tensor | None = None,
         cur_day: int | None = None,
+        cur_days: Sequence[int] | None = None,
     ) -> Tensor:
         """Encode inputs `[..., D_in] -> [..., D_model]` using ONLY trunk weights (zero labels!)."""
         x_in = validate_strict_fp_torch_5b(x, "x")
@@ -2991,6 +2996,7 @@ class StandaloneFamilyBackbone5B(nn.Module):
                     dtau_vol=dtau_vol,
                     col_group_id=col_group_id,
                     cur_day=cur_day,
+                    cur_days=cur_days,
                 )
                 extra_t: list[Tensor] = [h_o]
                 aux_keys.clear()
@@ -3024,6 +3030,7 @@ class StandaloneFamilyBackbone5B(nn.Module):
             dtau_vol=dtau_vol,
             col_group_id=col_group_id,
             cur_day=cur_day,
+            cur_days=cur_days,
         )
 
     def _apply_wave6_family_bundle(
@@ -3038,6 +3045,7 @@ class StandaloneFamilyBackbone5B(nn.Module):
         dtau_vol: Tensor | None,
         col_group_id: Tensor | None,
         cur_day: int | None,
+        cur_days: Sequence[int] | None = None,
     ) -> Tensor:
         """Execute strictly `#419`-isolated standalone Wave 6 family bundle (`F1..F5`)."""
         dt = h.dtype
@@ -3046,31 +3054,93 @@ class StandaloneFamilyBackbone5B(nn.Module):
         is_4d = h.ndim == 4
         if is_4d:
             b0, n0, l0, d0 = h.shape
-            h_work = h.reshape(b0 * n0, l0, d0)
-            x_work = x_safe.reshape(b0 * n0, l0, self.d_in)
-            vm_w = (
-                valid_mask.reshape(b0 * n0)
-                if (valid_mask is not None and valid_mask.ndim == 2)
-                else valid_mask
-            )
-            fm8_w = (
-                fm8_codes.reshape(b0 * n0)
-                if (fm8_codes is not None and fm8_codes.ndim == 2)
-                else fm8_codes
-            )
-            dt_w = dt_cal.reshape(b0 * n0) if (dt_cal is not None and dt_cal.ndim == 2) else dt_cal
-            dv_w = (
-                dtau_vol.reshape(b0 * n0)
-                if (dtau_vol is not None and dtau_vol.ndim == 2)
-                else dtau_vol
-            )
-        else:
-            h_work = h
-            x_work = x_safe
-            vm_w = valid_mask
-            fm8_w = fm8_codes
-            dt_w = dt_cal
-            dv_w = dtau_vol
+            if self.family == "F2":
+                fm8_f2 = (
+                    fm8_codes.reshape(b0, n0)
+                    if (fm8_codes is not None and fm8_codes.numel() == b0 * n0)
+                    else None
+                )
+                vm_f2 = (
+                    valid_mask.reshape(b0, n0, 1).expand(b0, n0, l0)
+                    if (valid_mask is not None and valid_mask.numel() == b0 * n0)
+                    else None
+                )
+                dt_f2 = (
+                    dt_cal.reshape(b0, n0, 1).expand(b0, n0, l0)
+                    if (dt_cal is not None and dt_cal.numel() == b0 * n0)
+                    else None
+                )
+                dv_f2 = (
+                    dtau_vol.reshape(b0, n0, 1).expand(b0, n0, l0)
+                    if (dtau_vol is not None and dtau_vol.numel() == b0 * n0)
+                    else None
+                )
+                h_f2_4d, ep_f2_4d, aux_f2 = self.w6_family_bundle.encode(
+                    h,
+                    dt_cal=dt_f2,
+                    dtau_vol=dv_f2,
+                    fm8_partition_ids=fm8_f2,
+                    valid_mask=vm_f2,
+                )
+                h_fused = sign_preserving_add_5b(h, 0.25 * (h_f2_4d.to(dtype=dt) - h))
+                self._last_w6_epistemic = ep_f2_4d[:, :, -1, 0].detach().to(dtype=dt)
+                self._last_w6_aux_batch = [
+                    {
+                        ak: (
+                            av[bi, :, -1, :].detach()
+                            if (isinstance(av, Tensor) and av.ndim == 4)
+                            else (
+                                av[bi, :, -1].detach()
+                                if (isinstance(av, Tensor) and av.ndim == 3)
+                                else (
+                                    av[bi].detach()
+                                    if (isinstance(av, Tensor) and av.ndim == 2 and av.shape[0] == b0)
+                                    else (av.detach() if isinstance(av, Tensor) else av)
+                                )
+                            )
+                        )
+                        for ak, av in aux_f2.items()
+                    }
+                    for bi in range(b0)
+                ]
+                self._last_w6_aux = self._last_w6_aux_batch[-1] if self._last_w6_aux_batch else {}
+                return h_fused
+            outs_4d: list[Tensor] = []
+            ep_4d: list[Tensor] = []
+            aux_4d: list[dict[str, Any]] = []
+            for bi in range(b0):
+                fm8_bi = fm8_codes[bi] if (fm8_codes is not None and fm8_codes.ndim >= 2) else fm8_codes
+                vm_bi = valid_mask[bi] if (valid_mask is not None and valid_mask.ndim >= 2) else valid_mask
+                dt_bi = dt_cal[bi] if (dt_cal is not None and dt_cal.ndim >= 2) else dt_cal
+                dv_bi = dtau_vol[bi] if (dtau_vol is not None and dtau_vol.ndim >= 2) else dtau_vol
+                cd_bi = int(cur_days[bi]) if (cur_days is not None and bi < len(cur_days)) else cur_day
+                h_bi = self._apply_wave6_family_bundle(
+                    h=h[bi],
+                    x_safe=x_safe[bi],
+                    l2_passes_override=l2_passes_override,
+                    fm8_codes=fm8_bi,
+                    valid_mask=vm_bi,
+                    dt_cal=dt_bi,
+                    dtau_vol=dv_bi,
+                    col_group_id=col_group_id,
+                    cur_day=cd_bi,
+                    cur_days=None,
+                )
+                outs_4d.append(h_bi)
+                if isinstance(self._last_w6_epistemic, Tensor):
+                    ep_4d.append(self._last_w6_epistemic)
+                aux_4d.append(dict(self._last_w6_aux) if isinstance(self._last_w6_aux, dict) else {})
+            if len(ep_4d) == b0:
+                self._last_w6_epistemic = torch.stack(ep_4d, dim=0)
+            self._last_w6_aux_batch = aux_4d
+            self._last_w6_aux = aux_4d[-1] if aux_4d else {}
+            return torch.stack(outs_4d, dim=0)
+        h_work = h
+        x_work = x_safe
+        vm_w = valid_mask
+        fm8_w = fm8_codes
+        dt_w = dt_cal
+        dv_w = dtau_vol
 
         if self.family == "F1":
             if self._f1_mem_state is None or self._f1_mem_state.l2_sys_m.device != dev:
@@ -3367,6 +3437,7 @@ class StandaloneFamilyBackbone5B(nn.Module):
                     dtau_vol=dtau_vol,
                     col_group_id=col_group_id,
                     cur_day=cur_day,
+                    cur_days=cur_days,
                 )
                 m_o, s_o, e_o = self._predict_from_latent_impl(
                     h_o,
