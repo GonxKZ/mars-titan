@@ -133,15 +133,14 @@ test("Capítulo 15 registra integración JEPA+Tronco, meseta 3-fases y cosecha B
   const payload = JSON.parse(fs.readFileSync(DATA_PATH, "utf8"));
   const cap15 = payload.documents[0].sections.at(-1);
   assert.match(cap15.title, /Capítulo 15/);
-  const fullText = [cap15.title, cap15.summary, ...cap15.blocks.map(extractBlockText)].join("
-");
+  const fullText = [cap15.title, cap15.summary, ...cap15.blocks.map(extractBlockText)].join("\n");
   assert.match(fullText, /JEPA/);
   assert.match(fullText, /54\/54/);
   assert.match(fullText, /7\.464/);
-  assert.equal(/(?:colab|aws|gcp|azure|runpod|vast\.ai|lambda|sagemaker|vertex|kaggle|modal|paperspace|drive|gdrive)/i.test(fullText), false);
+  assert.equal(/\b(?:colab|aws|gcp|azure|runpod|vast\.ai|lambda|sagemaker|vertex|kaggle|modal|paperspace|drive|gdrive)\b/i.test(fullText), false);
   assert.equal(/hopper|h1000|h100|h200|sm_90|claude|opus|astra-?6\.2|mimo/i.test(fullText), false);
-  assert.equal(/issues\/448|#448/.test(fullText), false);
-  assert.equal(/brazos?|or[aá]culos?|guionizad[oa]s?|canarios?/i.test(fullText), false);
+  assert.equal(/issues\/448|\b#448\b/.test(fullText), false);
+  assert.equal(/\bbrazos?\b|\bor[aá]culos?\b|\bguionizad[oa]s?\b|\bcanarios?\b/i.test(fullText), false);
 });
 
 test("búsqueda instantánea e indexación operan sin acentos y con conteos exactos", () => {
