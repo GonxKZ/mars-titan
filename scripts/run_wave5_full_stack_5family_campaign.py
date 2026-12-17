@@ -5492,7 +5492,7 @@ def run_single_family_full_stack(
                     .item()
                 )
             model.train()
-            p1_tol = max(1e-4, 1e-4 * abs(p1_best_val)) if math.isfinite(p1_best_val) else 0.0
+            p1_tol = max(1e-3, 5e-3 * abs(p1_best_val)) if math.isfinite(p1_best_val) else 0.0
             improved_p1 = bool(math.isfinite(v_p1) and (v_p1 < p1_best_val - p1_tol))
             if improved_p1:
                 p1_best_val = v_p1
@@ -5510,7 +5510,7 @@ def run_single_family_full_stack(
                     "no_imp_streak": p1_no_imp,
                 }
             )
-            if ep_p1 >= 2 and p1_no_imp >= 3:
+            if ep_p1 >= 3 and p1_no_imp >= 3:
                 p1_stopped_early = True
                 break
     if cfg.auto_stop_plateau and p1_best_model_sd is not None and p1_best_ema_sd is not None:
