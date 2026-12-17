@@ -1539,7 +1539,7 @@ Todos los resultados siguientes provienen directamente de los reportes JSON `54/
 
 ### 15.4 Cierre Seguro de Infraestructura y Pendientes Honestos (`[PENDIENTE]`)
 
-- **Coste continuo cero (`0,00 EUR`):** ambas instancias Spot `RTX PRO 6000` (`mars-gcp-g4-1` y `mars-gcp-g4-2`) fueron cosechadas y **eliminadas antes del apagado automático de las `23:25 CET`**, verificando `count = 0` instancias activas en ambas cuentas.
+- **Coste continuo cero (`0,00 EUR`):** ambas instancias Spot `RTX PRO 6000` (`RTX PRO 6000 #1` y `RTX PRO 6000 #2`) fueron cosechadas y **eliminadas antes del apagado automático de las `23:25 CET`**, verificando `count = 0` instancias activas en ambas cuentas.
 - **Reserva `Mode B (2024+)`:** sigue **100 % sellada (`0` filas leídas)**.
 - **`[PENDIENTE]` para la siguiente ventana multi-hora de producción:** al priorizar convergencia real sin recortes (`techo 100 épocas`, donde una sola familia completa a `D=512, L=6, N=192` requiere `~35–75 min` según arquitectura), quedan pendientes de cerrar en una ventana dedicada más larga (`~6–10 h` continuas) los reportes JSON completos `D=512` de `F2..F5` en `DS1` y `F1..F5` en `DS2`, junto con la matriz pareada de ablaciones (`SIN Ola 6`, `SIN JEPA/Wave3M`, `L//2 = 2 vs 3`, `SIN W4-Family` y `SIN RL 4F`) tanto en escala grande como en `<1B`.
 
