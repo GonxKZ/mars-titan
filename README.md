@@ -6,15 +6,55 @@ Proyecto de investigación y desarrollo de **Gonzalo García Lama** sobre memori
 
 [![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-blue.svg)](LICENSE)
 
-[Observatorio y Atlas Web (GitHub Pages)](https://gonxkz.github.io/mars-titan/) · [**LÉEME de Entrenamiento Completo (RTX 5050 · 1×/2× RTX PRO 6000 · B200)**](LEEME_ENTRENAMIENTO.md) · [**Memoria Unificada e Hiperexhaustiva de Investigación (Capítulos 1–13 · Commit `#5` `23443003`)**](docs/research/memoria_investigacion_unificada_mars_titan.md) · [Lanzador Producción Blackwell (`DS1`/`DS2` Dinámico)](scripts/launch_v15_blackwell_gcp_dgx_autosize.sh) · [Contribuir](CONTRIBUTING.md)
+[Observatorio y Atlas Web (GitHub Pages)](https://gonxkz.github.io/mars-titan/) · [**LÉEME de Entrenamiento Completo (RTX 5050 · 1×/2× RTX PRO 6000 · B200)**](LEEME_ENTRENAMIENTO.md) · [**Memoria Unificada e Hiperexhaustiva de Investigación (Capítulos 1–14 · Ola 6 + Certificación `113/113` `RTX PRO 6000 sm_120`)**](docs/research/memoria_investigacion_unificada_mars_titan.md) · [Lanzador Producción Blackwell (`DS1`/`DS2` Dinámico)](scripts/launch_v15_blackwell_gcp_dgx_autosize.sh) · [Contribuir](CONTRIBUTING.md)
 
 ---
 
 > [!IMPORTANT]
-> **Declaración de Honestidad Científica (Estado Verificado en Commit `#5` `23443003` · `56` Módulos Dual-Certificados · `6.506` Pruebas `0` Fallos · `6/6` C++20 CTest · Cosecha `20/20` `Wave 3J` + `10/10` `Wave 3G/3H`):**
+> **Declaración de Honestidad Científica (Estado Verificado Ola 6 · `19/19` Mejoras · `DS1`/`DS2` `P=114` `0` Defectos · Certificación `113/113` `9/9` Ejes en `RTX PRO 6000 sm_120` · `compute-sanitizer 4/4` `0` Errores):**
 > 1. **El periodo de prueba final (`desde el 1 de enero de 2024 en adelante`, `Mode B`) sigue `100 %` SELLADO** mediante candado unidireccional y lista blanca *fail-closed* `ModeAAllowlist` (`2.040` entradas `Mode A` verificadas `SHA-256`; `2.035` con `exclude_low_coverage=True`; `mode_b_rows_read == 0` certificado en la auditoría de `67,30M` filas diarias).
 > 2. **Consolidación Completa Ola 5 (Commit `#5` `23443003` sobre `#1A..#4`):** promovidos **`56` módulos V15 con certificación doble `2/2 NEON_GO + CARBON_GO`** —incorporando **`Olas 3J, 3K, 3K-Triton, 3L (360°-JEPA), 3M, 3N, 4D, 4E, 4F R3, 5A, 5B, 5C, 5D y 5E`**—, **`6.506` pruebas pasadas con `0` fallos y `0` errores** (`make check`, saneamiento `101 -> 0` sin relajar aserciones, incl. neutralización de la corrupción de huso horario de `pandera` al escribir parquet), **`381/381` módulos importables**, **`18/18` módulos Triton cero-`.ftz`** (`Wave 3K-Triton` validado en vivo `sm_120`: `SIGReg 1,63e-11`, `0 B` derrames), **`6/6` suites CTest C++20**, **`3/3` pruebas formales Z3**, **`17/17` comprobaciones matemáticas externas**, **`0` CVEs abiertos** en `240` paquetes (`make audit-deps`), cargador real multi-mercado **`US / CN / CRYPTO`** + purificador `.v15b` Active-CSR (`0,0081 s` en `N = 15.300`) y arquitectura **`2× RTX PRO 6000` (`192 GiB`) `FSDP2` para `7B` con guarda dura `<= 91 EUR`** (`77,35 EUR` tope, `18,76 h` Spot / `8,21 h` Standard).
 > 3. **Cosecha en silicio `RTX PRO 6000` y pendientes honestos (`Capítulo 13`):** cerradas **`20/20` corridas `Wave 3J` (`D = 128 Top-512`)** (`CN F1 R² +0,00411 / RankIC +0,07542`; `CN F4 +4,0× / RankIC +0,07761 / SR2x +0,028`; `US F3 t = +2,38`) y **ambas campañas `5/5` `Wave 3G + 3H + Wave 3E VolStd`** (`L//2 = 3` supera a `L//2 = 2` en `4/5` familias en `MSE` y `CRPS`, con la advertencia honesta de `PICP90` conservadora `0,985..0,991` y `RankIC` negativo sin preentrenamiento). Siguen **`[PENDIENTE]`** las corridas completas de las `4` fases sobre el universo entero `.v15b` (`N = 3.110..15.300`, `US + CN + CRYPTO`, `DS1 + DS2`), y **`Mode B` sigue `100 %` sellado**. Detalle íntegro en [`docs/research/memoria_investigacion_unificada_mars_titan.md`](docs/research/memoria_investigacion_unificada_mars_titan.md) (`Capítulos 12 y 13`).
+> 4. **Ola 6 (`19/19` Innovaciones) y Certificación Real `113/113` (`9/9` Ejes) en Silicio `NVIDIA RTX PRO 6000 sm_120` (`Capítulo 14`):** unificados y certificados ambos corpus multimodales `P = 114` (`ds1_unified_v2_mode_a.v15b`: `29,47 GB`, `56.677.386` filas activas `1926–2020`; `ds2_unified_v2_mode_a.v15b`: `18,31 GB`, `35.214.894` filas activas `2000–2020`; `43.733` activos únicos; **`ALL_DATA_GATES_PASS: true` con `0` defectos**). En silicio real `NVIDIA RTX PRO 6000 Blackwell 96 GiB` (`PyTorch 2.14.1+cu130`, `Triton 3.8.0`), el gauntlet completo de `3` épocas × `9` ejes cerró **`113/113` compuertas PASS (`9/9` ejes, `0` violaciones, `120/120` celdas fase×época, `10/10` SOTA-54, `0` anomalías TUI)**, **`compute-sanitizer 4/4` = `0` errores / `0` data races**, **`ncu` + `nsys` PASS** (`_flash32_strict_fp32_fwd` `4,49 µs`, `_mhc_sinkhorn_1cta` `38,59 µs`, `_fused_sigreg_l2_proj` `5,15 µs`, `0` `.ftz`, `0` `.approx`, `0` spills, `0` host syncs en `F1..F5`, `0,0 B/paso` fuga RAM/VRAM, `0` OOM, `0` ECC, `D=5128/N=15300` PASS).
+
+---
+
+## Certificación Completa Ola 6 en Silicio `NVIDIA RTX PRO 6000 sm_120` (`113/113` Compuertas · `9/9` Ejes)
+
+```mermaid
+flowchart LR
+    subgraph DATA["Corpus Multimodal P=114 (0 Defectos)"]
+        D1["DS1 1926-2020
+29,47 GB · 56,68M filas"]
+        D2["DS2 2000-2020
+18,31 GB · 35,21M filas"]
+    end
+    subgraph FAM5["5 Familias Independientes Ola 6 (19/19)"]
+        F1["F1: HOPE + Atlas + Bi-MAC + MemRL"]
+        F2["F2: Holo + EFDD + SO4 + SympMuon"]
+        F3["F3: Ouroboros L//2 + MoE"]
+        F4["F4: CfC + Lie-PSGD LRA-Kron O(D)"]
+        F5["F5: RSM + PBLD + TabM K=8 + TEPT"]
+    end
+    subgraph SILICON["RTX PRO 6000 Blackwell sm_120 (FP32 Estricto)"]
+        SAN["compute-sanitizer 4/4
+0 errores · 0 data races"]
+        PROF["ncu + nsys + Proton + memray
+Flash32 4,49 us · 0 .ftz · 0 .approx"]
+        GATES["113/113 Compuertas · 9/9 Ejes
+120/120 celdas · 10/10 SOTA-54
+0,0 B/paso fuga · 0 OOM · 0 ECC"]
+    end
+    DATA --> FAM5 --> SILICON
+```
+
+| Métrica de Certificación Bare-Metal (`RTX PRO 6000 96 GiB`) | Resultado Medido |
+|---|---|
+| Compuertas totales y localización en 9 ejes | **`113/113 PASS`** · **`9/9` ejes** · **`0` violaciones** · **`0` anomalías TUI** |
+| Matriz `DS1 + DS2` × `F1..F5` × `4` fases × `3` épocas | **`120/120` celdas PASS** (`60/60 DS1` + `60/60 DS2`) + **`10/10` SOTA-54 PASS** |
+| Analizadores NVIDIA (`memcheck`, `racecheck`, `initcheck`, `synccheck`) | **`4/4 PASS`** (`0` errores, `0` peligros de concurrencia, `0` warnings) |
+| Kernels Triton `sm_120` + CUDA Graphs (`BucketedCUDAGraphRunner6`) | **`0-ULP` exacto**, **`0` host syncs (`F1..F5 = 0`)**, `0` `.ftz`, `0` `.approx`, `0` spills |
+| Rendimiento por tamaño de lote en `FP32` puro (`RTX PRO 6000`) | `B=1 -> B=64`: **`37,0×`** más sesiones/s en `D=64` (`236,8` ses/s) y **`8,4×`** en `D=512` (`45,1` ses/s, `41,9 GB` VRAM) |
 
 ---
 
@@ -392,7 +432,7 @@ El relato íntegro en español llano —sin jergas oscuras, incluyendo todas las
 - **[`src/mars_titan/profiling/extreme_function_profiler.py`](src/mars_titan/profiling/extreme_function_profiler.py)** y **[`src/mars_titan/ops/`](src/mars_titan/ops/__init__.py)** — Perfilador extremo de `3` modos (`off/lightweight/extreme`, `HiddenSyncGuard` + AST), arnés Blackwell `Proton`/`Memray`, monitor TUI en vivo (`v15_live_tui_monitor.py`), telemetría GPU, verificador Z3 + referencias matemáticas externas y los orquestadores promovidos **`Olas 5A–5D`** (`wave5a_autonomous_scale_trainer_and_monitor.py`, `wave5b_unified_4phase_5family_production_trainer.py`, motor `Wave 5C` de física `FSDP2` y guarda `<= 91 EUR`, y `wave5d_blackwell_baremetal_zerocopy_and_profiler.py`, con carga diferida PEP 562).
 - **[`src/mars_titan/models/mmarrs/fused_opt_triton_fp32.py`](src/mars_titan/models/mmarrs/fused_opt_triton_fp32.py)** y **[`src/mars_titan/ops/blackwell_async_concurrency.py`](src/mars_titan/ops/blackwell_async_concurrency.py)** — Optimizador fusionado Triton pure-IEEE (`18/18` módulos cero-`.ftz`, `+0 B/p` `opt.eval()`) y contratos de memoria unificada vs. discreta (`500M / 1B / 4B / 7B`).
 - **[`native/`](native/README.md)** — Motores C++20/C17 bare-metal (`6/6` CTest: `v15_world_sim_core` con `ow_impact_mode=1` Gatheral 2010, `v15_multiagent_sim`, `v15_rollout_soa`, `v15_baremetal_w3b`, `wave4_v15_sim_upgrade`, `wave4c_native_cpp20_accel` `OW3+Bucci`) con paridad `0-ULP` entre `AMD EPYC` y `ARM64 Grace`.
-- **[`scripts/`](scripts/README.md)** — Entrenador canónico de `5` familias ([`train_and_certify_5families_fp32.py`](scripts/train_and_certify_5families_fp32.py)), `4` lanzadores promovidos de campaña ([`run_wave3c_5family_mastery_campaign.py`](scripts/run_wave3c_5family_mastery_campaign.py), [`run_wave3d_5family_mastery_campaign.py`](scripts/run_wave3d_5family_mastery_campaign.py), [`run_wave3e_wave4_wave4b_real_oos_eval.py`](scripts/run_wave3e_wave4_wave4b_real_oos_eval.py), [`run_wave3f_5family_predictive_breakthrough_campaign.py`](scripts/run_wave3f_5family_predictive_breakthrough_campaign.py)), monitor TUI ([`v15_live_tui_monitor.py`](scripts/v15_live_tui_monitor.py)), perfilador extremo ([`profile_extreme_blackwell.py`](scripts/profile_extreme_blackwell.py)), lanzador Blackwell ([`launch_v15_blackwell_gcp_dgx_autosize.sh`](scripts/launch_v15_blackwell_gcp_dgx_autosize.sh) + [`launch_v15_rank_worker.py`](scripts/launch_v15_rank_worker.py)), autosizer sin tope ([`full_dataset_autosize_hpo_fp32.py`](scripts/full_dataset_autosize_hpo_fp32.py)), constructores `DS1`/`DS2` y servidor local del observatorio.
+- **[`scripts/`](scripts/README.md)** — Orquestador completo Wave 5/6 (`5` familias, `4` fases, `54` métricas: [`run_wave5_full_stack_5family_campaign.py`](scripts/run_wave5_full_stack_5family_campaign.py)), banco hiperexhaustivo de estrés y perfilado `9` ejes ([`run_live_gpu_hyperexhaustive_stress_profiler.py`](scripts/run_live_gpu_hyperexhaustive_stress_profiler.py)), entrenador canónico de `5` familias ([`train_and_certify_5families_fp32.py`](scripts/train_and_certify_5families_fp32.py)), `4` lanzadores promovidos de campaña ([`run_wave3c_5family_mastery_campaign.py`](scripts/run_wave3c_5family_mastery_campaign.py), [`run_wave3d_5family_mastery_campaign.py`](scripts/run_wave3d_5family_mastery_campaign.py), [`run_wave3e_wave4_wave4b_real_oos_eval.py`](scripts/run_wave3e_wave4_wave4b_real_oos_eval.py), [`run_wave3f_5family_predictive_breakthrough_campaign.py`](scripts/run_wave3f_5family_predictive_breakthrough_campaign.py)), monitor TUI ([`v15_live_tui_monitor.py`](scripts/v15_live_tui_monitor.py)), perfilador extremo ([`profile_extreme_blackwell.py`](scripts/profile_extreme_blackwell.py)), lanzador Blackwell ([`launch_v15_blackwell_gcp_dgx_autosize.sh`](scripts/launch_v15_blackwell_gcp_dgx_autosize.sh) + [`launch_v15_rank_worker.py`](scripts/launch_v15_rank_worker.py)), autosizer sin tope ([`full_dataset_autosize_hpo_fp32.py`](scripts/full_dataset_autosize_hpo_fp32.py)), constructores `DS1`/`DS2` y servidor local del observatorio.
 - **[`site/`](site/README.md)**, **[`configs/`](configs/README.md)**, **[`data/`](data/README.md)** y **[`thesis/`](thesis/README.md)** — Observatorio web estático sin CDN externa (CSP `'self'`), perfiles de hardware `FP32` estricto ([`rtx_pro_6000_96gb_fp32_strict.json`](configs/hardware/rtx_pro_6000_96gb_fp32_strict.json), [`dgx_gb10_128gb_fp32_strict.json`](configs/hardware/dgx_gb10_128gb_fp32_strict.json)), catálogos y fuentes académicas.
 
 ---

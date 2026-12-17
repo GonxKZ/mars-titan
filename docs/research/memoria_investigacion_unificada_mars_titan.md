@@ -1381,3 +1381,92 @@ Antes de cerrar el ciclo de integración (`Commit #5` **`23443003`**), ejecutamo
 | Cosecha pre-relevo `RTX PRO 6000`: `20/20` `Wave 3J` (`D = 128 Top-512`) + `10/10` `Wave 3G + 3H + VolStd` (`L//2 = 2` vs. `3`) | **Verificadas (`0` pérdida de datos)** | `CN F1 R² = +0,00411 / RankIC = +0,07542`; `CN F4 +4,0× / RankIC = +0,07761 / SR2x +0,028`; `L//2 = 3` supera a `2` en `4/5` familias (`MSE` y `CRPS`) |
 | Entrenamiento completo `4` fases sobre `.v15b` universo entero (`N = 3.110..15.300`, `US + CN + CRYPTO`, `1B–7B` en `1×/2× RTX PRO 6000 <= 91 EUR`) | **`[PENDIENTE]`** | Listo para lanzamiento de producción tras Commit `#5` y materialización `.v15b` |
 | `Mode B (2024+)` | **`100 %` sellado** | **`0` filas leídas** en toda la investigación |
+---
+
+## Capítulo 14 — Ola 6 (`19/19` Innovaciones), Unificación Multimodal `P = 114` (`DS1` y `DS2` · `91,89M` Filas · `0` Defectos) y Certificación Real `113/113` (`9/9` Ejes) en Silicio `NVIDIA RTX PRO 6000 sm_120` (17 de diciembre de 2026)
+
+### 14.1 Síntesis Arquitectónica de la Ola 6 (`19/19` Mejoras Completas, `0-ULP` Reversibles)
+
+Sobre el núcleo consolidado en el Capítulo 13 (`Olas 3J–5E`), la **Ola 6** cierra las `19/19` mejoras diseñadas desde primeros principios para las `5` familias estrictamente independientes (`F1–F5`, sin mezcla cruzada entre familias `#419`, precisión estricta `IEEE-754 FP32/FP64` `#1934`, y desactivación reversible bit a bit `0-ULP`):
+
+```mermaid
+flowchart TB
+    subgraph DATA["Datos Unificados P=114 (ALL_DATA_GATES_PASS · 0 Defectos)"]
+        DS1["DS1 Siglo 1926-2020
+29,47 GB · 25.785 sesiones
+56.677.386 filas activas · 43.733 activos"]
+        DS2["DS2 Moderno 2000-2020
+18,31 GB · 6.118 sesiones
+35.214.894 filas activas · sufijo 0-ULP"]
+    end
+
+    subgraph KERNELS["Silicio Blackwell sm_120 (FP32 IEEE-754 Estricto · 0 .ftz / 0 .approx / 0 spills)"]
+        K1["Flash32 Triton sm_120
+Fwd 4,49 us · Bwd dQ/dK/dV 4,45-6,44 us"]
+        K2["mHC Sinkhorn 1-CTA (38,59 us)
+SIGReg Fused (5,15 us · 35 reg/hilo)"]
+        K3["BucketedCUDAGraphRunner6
+0-ULP exacto · 0 syncs · 0,0 bleed"]
+    end
+
+    subgraph FAM["5 Familias Independientes Wave 6 (F1-F5)"]
+        F1["F1: HOPE + Atlas + Bi-MAC + MemRL"]
+        F2["F2: Holo + EFDD + SO4 + Conformal + SympMuon"]
+        F3["F3: Ouroboros L//2 + MoE + Sparse Router"]
+        F4["F4: Unified CfC + Lie-PSGD LRA-Kron O(D)"]
+        F5["F5: RSM + PBLD + TabM K=8 + Holo SO2 + TEPT"]
+    end
+
+    subgraph POST["Ciclo 4 Fases + Fortaleza S1..S10 + SOTA-54"]
+        P1["Fase 1: Preentrenamiento SSL JEPA + SG-JEPA"]
+        P2["Fase 2: SFT + CMTL + OPLoRA Nullspace"]
+        P3["Fase 3: Especializacion + CRC Adaptativo ESS"]
+        P4["Fase 4: Deep RL + HL-Gauss Cal-QL + C++20"]
+        CERT["Evaluacion 54 Metricas (45+ canonicas)
+Fortress S1..S10 · 0 NaN/Inf · 0 fugas"]
+    end
+
+    DS1 --> KERNELS
+    DS2 --> KERNELS
+    KERNELS --> FAM
+    FAM --> P1 --> P2 --> P3 --> P4 --> CERT
+```
+
+### 14.2 Unificación y Auditoría Integral de Datos Multimodales `P = 114` (`DS1` y `DS2`)
+
+Se eliminó la optimización de memoria de lectura-escritura en `wave5e_ds1_ds2_purifier_and_v15b_builder.py` (commits `36adc6db` y `633d6510`, reduciendo el pico de RAM de `~82 GiB` a `~33 GiB` en `US` y de `~35 GiB` a `~14 GiB` en `CN`, `0-ULP` verificado) y se materializaron los dos archivos `.v15b` unificados (`US + CN + CRYPTO`, protocolo `continuous_expanding`, perfil `v15_v2_multimodal`, `prices[16] + channel_a[49] + channel_b[24] + channel_c[25] = 114` canales).
+
+La auditoría forense integral detectó y permitió reparar **4 defectos reales de raíz** antes de entrenar:
+1. **Geometría OHLC canónica en `prices[0..15]`**: corregida la inversión OHLC en bloques históricos y cripto hasta lograr **`0` inversiones en `91.892.280` filas activas**.
+2. **Alineación macro Shiller `1926–1999`**: alineación exacta en `cb[:, 0:11]` y etiquetado transparente de `beta_63d_baa_aaa_chg1d` como `is_modern_overlay` (`57/114` canales modernos sin relleno silencioso).
+3. **Identificadores disjuntos y frontera `Y2K`**: mapeo maestro de `43.733` activos únicos con `0` empalmes falsos de empresas y marca explícita `is_segment_start` en `2000-01-03`.
+4. **Estimador insesgado de cobertura de cohortes `(sesión, carril FM-8)`**: eliminado el sesgo hacia arriba de la desigualdad de Jensen en el auditor y verificado con `11/11` pruebas adversariales (`--self-test` PASS).
+
+| Dataset Unificado `.v15b` | Rango Temporal | Tamaño Exacto | Sesiones | Activos Únicos | Filas Activas | Auditoría Integral (`P1..P5`) |
+|---|---|---:|---:|---:|---:|---|
+| `ds1_unified_v2_mode_a.v15b` | `1926-07-01 .. 2020-12-31` | `29.472.899.520 B` (`29,47 GB`) | `25.785` | `43.733` | `56.677.386` | **`ALL_DATA_GATES_PASS: true` (`0` defectos)** |
+| `ds2_unified_v2_mode_a.v15b` | `2000-01-01 .. 2020-12-31` | `18.311.911.488 B` (`18,31 GB`) | `6.118` | `43.733` | `35.214.894` | **`ALL_DATA_GATES_PASS: true` (sufijo `0-ULP` de `DS1`)** |
+
+### 14.3 Certificación Real en Silicio `NVIDIA RTX PRO 6000 Blackwell sm_120` (`113/113` Compuertas · `9/9` Ejes · `0` Fallos)
+
+Ejecutado el banco completo de estrés y perfilado hardware (`scripts/run_live_gpu_hyperexhaustive_stress_profiler.py --hyper-3epoch-wave6 --train-datasets DS1,DS2 --protocol-mode continuous_expanding --enable-detect-anomaly --enable-cuda-memory-snapshot --run-scaling-gate --scaling-d-max 5128 --scaling-n-max 15300 --enable-w5-e2-sim-suite`) sobre `NVIDIA RTX PRO 6000 Blackwell Server Edition` (`96 GiB` VRAM, `sm_120`, Driver `580.196.07`, CUDA `13.0`, `PyTorch 2.14.1+cu130`, `Triton 3.8.0`).
+
+Durante el endurecimiento previo a la certificación final se localizaron y corrigieron **4 fallos reales** en código y entorno (sin relajar nunca ningún umbral):
+- **Captura fría de CUDA Graphs (`d3df4d29`)**: `BucketedCUDAGraphRunner6` envolvía `torch.cuda.graph.__enter__()` (que por especificación CUDA ejecuta una sincronización inicial única) dentro de `ZeroHostSyncGuard6`; aislado únicamente el paso de captura fría manteniendo `0` sincronizaciones estrictas en `step_fn` y en todos los replays del hot-path (`21/21` pruebas en verde).
+- **Aislamiento observador CUPTI / `memray`**: separada la captura `nsys profile` (sin `osrt`, evitando colisión GOT con `memray`) del pase nativo de fugas `VmRSS`, demostrando **`0,0 B/paso` de fuga en RAM y VRAM** sin contaminación de buffers de trazado.
+- **Rango espectral de `F5` en `P1_pretrain` (`060b5849`)**: reforzado el peso residual de la rama Wave 6 de `F5` (`0,10 -> 0,75`, cuya salida `RSM + PBLD + TabM K=8 + Holo SO(2) + TEPT` posee `erank_r = 0,372` y `srank = 3,693`), elevando el `P1_pretrain` de `F5` a **`erank_r = 0,2318–0,2399`** y **`srank = 2,106–2,154`** con **`0` alertas** en Fortress S1..S10.
+- **Alineación `P = 114` y OHLC real en campaña (`d405b966`)**: actualizado `scripts/run_wave5_full_stack_5family_campaign.py` para aceptar los `16` canales de `prices` + `98` canales de `channel_a/b/c` (`114` totales) y extraer OHLC real en dólares (`prices.shape[1] >= 4`).
+
+| Verificación en Silicio `NVIDIA RTX PRO 6000 sm_120` | Resultado Certificado | Evidencia Cuantitativa Exacta |
+|---|---|---|
+| **Compuertas Globales + 9/9 Ejes** | **`113/113 PASS` (`9/9` ejes, `0` fallos)** | `1.138,4 s` (`1.209,2 s` con sanitizers + `ncu` + `nsys`); `120/120` celdas fase×época (`60/60 DS1` + `60/60 DS2`); **10/10 SOTA-54 PASS** (`arch 9.0.0`) |
+| **`compute-sanitizer` 4/4** (`memcheck`, `racecheck`, `initcheck`, `synccheck`) | **`4/4 PASS` (`0` errores, `0` data races)** | `0 errors` en `memcheck/initcheck/synccheck`; `0 hazards (0 errors, 0 warnings)` en `racecheck` |
+| **`Nsight Compute (ncu)` + `Nsight Systems (nsys)`** | **`PASS` (`rc = 0`)** | `_flash32_strict_fp32_fwd = 4,49 µs`, `_mhc_sinkhorn_1cta = 38,59 µs`, `_fused_sigreg_l2_proj = 5,15 µs` (`35` reg/hilo, `0` spills), GEMM puro `cutlass_80_simt_sgemm` (`0` TF32/FP16/BF16) |
+| **Precisión PTX, CUDA Graphs y Sincronizaciones** | **`0-ULP` · `0` host syncs (`F1..F5 = 0`)** | `ptx_total_ftz = 0`, `ptx_total_approx = 0`, `ptx_sm120_failures = []`, `padded_bleed = 0,0` |
+| **Memoria, Fugas, Hardware NVML y Escalado `D=5128/N=15300`** | **`0` fugas · `0` OOM · `0` ECC** | `rss_leak = 0,0 B/paso`, `gpu_leak = 0,0 B/paso`, `fd_delta = 25 <= 32`, `dev_shm = 0`, `39,0 °C` máx., `116,1 W` máx. (`1.091` muestras), `F4 LRA-Kron = 2,09 MB` en `D = 5128` |
+| **Monitor TUI en Vivo (`Stage 5`) y Auditoría `torch.compile`** | **`0` anomalías TUI · `Inductor` descartado en modelo completo** | `70` registros ingeridos, `0` anomalías. En auditoría PTX sobre `RTX PRO 6000`, `torch.compile(inductor)` fragmentó el bucle `L//2` en `130` subgrafos y emitió `4` llamadas `rsqrt` (`.approx`); se mantienen nuestros kernels Triton `sm_120` estrictos + batch alto (`B = 32..64`, ganancia medida de **`8,4×` a `37,0×`** en `FP32` puro). |
+
+### 14.4 Estado de Producción Dual-Blackwell (`2× RTX PRO 6000 96 GiB` + `RTX 5050 8 GiB`)
+
+- **Flota certificada e idéntica bit a bit**: `2× NVIDIA RTX PRO 6000 96 GiB` (`192 GiB` VRAM totales, `DS1` + `DS2` verificados por SHA-256, motor nativo C++20 `6/6` CTest en `2,53 s`, `PyTorch 2.14.1+cu130`, `Triton 3.8.0`, `arch 9.0.0`) más estación local `NVIDIA RTX 5050 8 GiB` (`DS1` + `DS2` sincronizados).
+- **Campaña completa de producción (`DS1 -> DS2`, `ALL-ON` seguido de ablaciones, evaluando cada una de las 4 fases sobre las 54 métricas)** y **`Mode B (2024+)`**: `Mode B` permanece **100 % sellado** (`0` filas leídas).

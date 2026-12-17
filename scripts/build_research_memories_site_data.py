@@ -899,6 +899,17 @@ def build_milestones(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "memoria_unificada",
             r"Capítulo 13",
         ),
+        (
+            "v15-ola-6-113",
+            "Ola 6 · 113/113",
+            "2026-12-17",
+            (
+                "Ola 6 (19/19), DS1/DS2 P=114 (91,89M filas, 0 defectos) "
+                "y 113/113 (9/9 ejes) en RTX PRO 6000 sm_120"
+            ),
+            "memoria_unificada",
+            r"Capítulo 14",
+        ),
     )
     milestones: list[dict[str, Any]] = []
     for idx, (m_id, label, date, note, doc_id, pattern) in enumerate(specs):
