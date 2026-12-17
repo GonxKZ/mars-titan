@@ -3194,7 +3194,7 @@ def _build_family_model(
                             cur_day=int(cur_day),
                             n_loops_override=l2_passes_override or self.l2_passes,
                         )
-                        h_cur = (h_cur + 0.35 * h_f5_o) * act_3d
+                        h_cur = (h_cur + 0.75 * h_f5_o) * act_3d
                         epistemic_std = ep_f5
                         w6_aux = aux_f5
                         if "ratio_l0_loss" in aux_f5 and isinstance(
