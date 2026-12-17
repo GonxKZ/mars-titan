@@ -578,6 +578,7 @@ class FullStackWave5Config:
     enable_w5_e3_optional: bool = False
     auto_stop_plateau: bool = False
     eval_batch_size: int = 32
+    skip_payload_rehash: bool = False
 
     def resolved_wave6_flags(self) -> dict[str, bool]:
         """Resolve effective Wave 6 flags (`0-ULP` all-False when legacy OFF)."""
@@ -2607,7 +2608,7 @@ def load_mode_a_v15b_panel_5(
     p = Path(_validate_source_name_5(str(slab_path), allow_abs_path=True))
     if not p.exists() or not p.is_file():
         raise Wave5BridgeContractError(f"V15B_SLAB_NOT_FOUND: {p}")
-    slab_raw = w5d.V15BMmapSlab(p, verify_payload_sha256=True)
+    slab_raw = w5d.V15BMmapSlab(p, verify_payload_sha256=not bool(cfg.skip_payload_rehash))
     try:
         all_keys = set(slab_raw.keys())
         gpu_keys = set(slab_raw.keys(slab="gpu_neural"))
@@ -3196,7 +3197,7 @@ def _run_wave5e_5d_preflight(
             vram_ceiling_mib=float(rep.vram_ceiling_mib),
         )
         if slab is not None and slab.exists():
-            raw_s = w5d.V15BMmapSlab(slab, verify_payload_sha256=True)
+            raw_s = w5d.V15BMmapSlab(slab, verify_payload_sha256=False)
             try:
                 all_gk = raw_s.keys(slab="gpu_neural")
                 gkeys = [k for k in all_gk if raw_s.array(k).dtype != np.bool_]
@@ -6183,6 +6184,7 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--enable-w5-e2-sim",
         "--enable-w5-e3-optional",
         "--auto-stop-plateau",
+        "--skip-payload-rehash",
     ):
         p.add_argument(flag, action="store_true")
     return p.parse_args(argv)
@@ -6242,6 +6244,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         enable_w5_e2_sim=bool(a.enable_w5_e2_sim),
         enable_w5_e3_optional=bool(a.enable_w5_e3_optional),
         auto_stop_plateau=bool(a.auto_stop_plateau),
+        skip_payload_rehash=bool(a.skip_payload_rehash),
     )
     if a.dry_run:
         hw = HARDWARE_PROFILE_MAP[cfg.hardware_profile]
