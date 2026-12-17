@@ -4486,10 +4486,11 @@ class StaticBucketedCUDAGraphRunner6:
             cur_stream = torch.cuda.current_stream(device=x.device)
             side_stream.wait_stream(cur_stream)
             with torch.cuda.stream(side_stream):
-                for _ in range(self.cfg.warmup_steps):
-                    _ = self._invoke_step_fn(
-                        entry.static_x, entry.static_valid_mask, entry.static_extras
-                    )
+                with ZeroHostSyncGuard6(fail_closed=self.cfg.enforce_zero_host_sync):
+                    for _ in range(self.cfg.warmup_steps):
+                        _ = self._invoke_step_fn(
+                            entry.static_x, entry.static_valid_mask, entry.static_extras
+                        )
             cur_stream.wait_stream(side_stream)
 
             if self.cfg.inplace_weight_step:
@@ -4527,16 +4528,18 @@ class StaticBucketedCUDAGraphRunner6:
 
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=side_stream):
-                static_out = self._invoke_step_fn(
-                    entry.static_x, entry.static_valid_mask, entry.static_extras
-                )
+                with ZeroHostSyncGuard6(fail_closed=self.cfg.enforce_zero_host_sync):
+                    static_out = self._invoke_step_fn(
+                        entry.static_x, entry.static_valid_mask, entry.static_extras
+                    )
             cur_stream.wait_stream(side_stream)
             entry.static_output = static_out
             entry.graph = graph
         else:
-            static_out = self._invoke_step_fn(
-                entry.static_x, entry.static_valid_mask, entry.static_extras
-            )
+            with ZeroHostSyncGuard6(fail_closed=self.cfg.enforce_zero_host_sync):
+                static_out = self._invoke_step_fn(
+                    entry.static_x, entry.static_valid_mask, entry.static_extras
+                )
             entry.static_output = static_out
             entry.graph = None
 
@@ -4583,13 +4586,19 @@ class StaticBucketedCUDAGraphRunner6:
                 self.invalidate()
         self._last_global_sig = cur_sig
 
+        entry = self._cache.get(bucket_n)
+        is_cold_capture = entry is None or entry.signature != cur_sig
+        if is_cold_capture:
+            if entry is not None:
+                self.invalidation_count += 1
+            # Cold CUDA Graph capture legitimately invokes `torch.cuda.synchronize()` inside
+            # `torch.cuda.graph.__enter__()` (CUDA stream-capture precondition); keep the
+            # hot-path zero-host-sync guard strictly on graph replay and buffer copy/slicing.
+            entry = self._capture_bucket(bucket_n, x_t, vm, extras, n_active, cur_sig)
+
         guard = ZeroHostSyncGuard6(fail_closed=self.cfg.enforce_zero_host_sync)
         with guard:
-            entry = self._cache.get(bucket_n)
-            if entry is None or entry.signature != cur_sig:
-                if entry is not None:
-                    self.invalidation_count += 1
-                entry = self._capture_bucket(bucket_n, x_t, vm, extras, n_active, cur_sig)
+            if is_cold_capture:
                 if entry.graph is not None:  # pragma: no cover - GPU replay after capture
                     entry.graph.replay()
                     entry.replays += 1
@@ -4737,6 +4746,13 @@ class StaticBucketedCUDAGraphRunner6:
 
         eager_full = self._invoke_step_fn(x_pad, vm_pad, tuple(extras_pad))
         eager_ref = self._slice_output(eager_full, bucket_n=bucket_n, n_active=n_active).detach()
+
+        # Ensure one-time cold bucket capture runs outside the hot-path replay sync guard,
+        # then verify strictly zero host syncs across all `replay_checks` hot-path replays.
+        cur_sig_v = self._build_global_signature(x_t, extras)
+        cached_v = self._cache.get(bucket_n)
+        if cached_v is None or cached_v.signature != cur_sig_v:
+            _ = self(x_t, vm, *extras)
 
         sync_guard = ZeroHostSyncGuard6(fail_closed=self.cfg.enforce_zero_host_sync)
         graph_out: Tensor | None = None
