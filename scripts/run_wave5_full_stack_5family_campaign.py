@@ -5427,7 +5427,7 @@ def run_single_family_full_stack(
     p1_stopped_early = False
     p1_best_model_sd: dict[str, Any] | None = None
     p1_best_ema_sd: dict[str, Any] | None = None
-    p1_cal_idxs = list(range(0, max(1, min(s_ca - 1, 32))))
+    p1_cal_idxs = list(range(0, max(1, min(int(y_cal.shape[0]) - 1, 32))))
     model.train()
     for ep_p1 in range(n_ep):
         for b0 in range(0, max(1, s_tr - 1), bs):
