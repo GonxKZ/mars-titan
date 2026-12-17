@@ -57,8 +57,11 @@ __all__ = [
     "MODE_B_START_EPOCH_DAY",
     "NS_PER_DAY",
     "NS_PER_HOUR",
+    "PROTOCOL_MODE_CONTINUOUS_EXPANDING",
+    "PROTOCOL_MODE_RESERVE_SEALED",
     "RESERVE_END_EPOCH_DAY",
     "RESERVE_START_EPOCH_DAY",
+    "VALID_PROTOCOL_MODES_3H",
     "ROLE_CONTEXT_ENCODER",
     "ROLE_NORM_OR_BIAS",
     "ROLE_ZERO_INIT_GATE",
@@ -111,6 +114,12 @@ TRAIN_END_EPOCH_DAY: int = 17149  # 2016-12-14 (strict purge boundary)
 CAL_END_EPOCH_DAY: int = 17531  # 2017-12-31
 DEV_END_EPOCH_DAY: int = 18627  # 2020-12-31 (Mode-A Discovery ceiling)
 MODE_B_START_EPOCH_DAY: int = 19723  # 2024-01-01 (FORBIDDEN Mode B)
+PROTOCOL_MODE_RESERVE_SEALED: str = "mode_a_reserve_sealed"
+PROTOCOL_MODE_CONTINUOUS_EXPANDING: str = "continuous_expanding"
+VALID_PROTOCOL_MODES_3H: tuple[str, ...] = (
+    PROTOCOL_MODE_RESERVE_SEALED,
+    PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+)
 
 NS_PER_HOUR: int = 3_600_000_000_000
 NS_PER_DAY: int = 86_400_000_000_000
@@ -423,22 +432,33 @@ def validate_source_name_firewall(source_names: Sequence[str] | str) -> tuple[st
     return tuple(cleaned)
 
 
+def _validate_protocol_mode_ctx(protocol_mode: Any) -> str:
+    if not isinstance(protocol_mode, str) or protocol_mode not in VALID_PROTOCOL_MODES_3H:
+        raise Wave3HContextSealError(
+            f"INVALID_PROTOCOL_MODE: got {protocol_mode!r}; expected {VALID_PROTOCOL_MODES_3H}"
+        )
+    return protocol_mode
+
+
 def validate_mode_a_epochs_ctx(
     epochs: Any,
     *,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
     require_strictly_increasing: bool = False,
     forbid_reserve_span: bool = True,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> np.ndarray:
-    """Enforce strict Mode-A epoch-day seal (`[-16071, 18627]`, 0 Reserve, 0 EVAL, 0 Mode B)."""
+    """Enforce Mode-A epoch seal (`mode_a_reserve_sealed` default or `continuous_expanding`)."""
+    pm = _validate_protocol_mode_ctx(protocol_mode)
+    reserve_sealed = pm == PROTOCOL_MODE_RESERVE_SEALED
     mx = _require_strict_int(max_allowed_day, "max_allowed_day")
     if (
         mx < MODE_A_MIN_EPOCH_DAY
         or mx > DEV_END_EPOCH_DAY
-        or (RESERVE_START_EPOCH_DAY <= mx <= RESERVE_END_EPOCH_DAY)
+        or (reserve_sealed and RESERVE_START_EPOCH_DAY <= mx <= RESERVE_END_EPOCH_DAY)
     ):
         raise Wave3HContextSealError(
-            f"max_allowed_day={mx} violates Mode-A seal (allowed [-16071,13148] U [14610,18627])"
+            f"max_allowed_day={mx} violates Mode-A seal under protocol_mode={pm!r}"
         )
     ep = _assert_strict_int64_numpy(epochs, "epochs", expected_ndim=1)
     if ep.size == 0:
@@ -455,18 +475,21 @@ def validate_mode_a_epochs_ctx(
         raise Wave3HContextSealError(
             f"EVAL_OR_CUTOFF_BREACH: max epoch {int(ep.max())} > max_allowed_day {mx}"
         )
-    in_res = (ep >= RESERVE_START_EPOCH_DAY) & (ep <= RESERVE_END_EPOCH_DAY)
-    if bool(np.any(in_res)):
-        bad_day = int(ep[in_res][0])
-        raise Wave3HContextSealError(
-            f"RESERVE_2006_2009_FORBIDDEN: epoch_day {bad_day} inside [13149, 14609]"
-        )
+    if reserve_sealed:
+        in_res = (ep >= RESERVE_START_EPOCH_DAY) & (ep <= RESERVE_END_EPOCH_DAY)
+        if bool(np.any(in_res)):
+            bad_day = int(ep[in_res][0])
+            raise Wave3HContextSealError(
+                f"RESERVE_2006_2009_FORBIDDEN: epoch_day {bad_day} inside [13149, 14609]"
+            )
     if ep.size > 1:
         diffs = np.diff(ep)
         if require_strictly_increasing and bool(np.any(diffs <= 0)):
             raise Wave3HContextSealError("epochs must be strictly increasing")
-        if forbid_reserve_span and bool(
-            np.any((ep[:-1] < RESERVE_START_EPOCH_DAY) & (ep[1:] > RESERVE_END_EPOCH_DAY))
+        if (
+            reserve_sealed
+            and forbid_reserve_span
+            and bool(np.any((ep[:-1] < RESERVE_START_EPOCH_DAY) & (ep[1:] > RESERVE_END_EPOCH_DAY)))
         ):
             raise Wave3HContextSealError(
                 "RESERVE_SPANNING_SEQUENCE_FORBIDDEN: sequence bridges pre-2006 and post-2009"
@@ -556,6 +579,7 @@ def strict_utc_asof_join_fp64(
     max_staleness_days: int = 30,
     forbid_any_future_source_beyond_dev: bool = True,
     source_names: Sequence[str] = ("sealed_v15_mode_a_utc_overlay",),
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> StrictUTCAsofResult3H:
     """Strict PIT asof join (`source_avail_ns <= target_cutoff_ns`) immune to `#1504` scaler leaks.
 
@@ -567,19 +591,23 @@ def strict_utc_asof_join_fp64(
          `target_epoch <= train_cutoff_day` AND `matched_source_epoch <= train_cutoff_day`
          (closing `#1504` `17149 -> 17150` cross-cutoff DEV-into-TRAIN leakage unconditionally!).
     """
+    pm = _validate_protocol_mode_ctx(protocol_mode)
+    reserve_sealed = pm == PROTOCOL_MODE_RESERVE_SEALED
     validate_source_name_firewall(source_names)
     tr_cut = _require_strict_int(train_cutoff_day, "train_cutoff_day")
     if (
         tr_cut < MODE_A_MIN_EPOCH_DAY
         or tr_cut > DEV_END_EPOCH_DAY
-        or (RESERVE_START_EPOCH_DAY <= tr_cut <= RESERVE_END_EPOCH_DAY)
+        or (reserve_sealed and RESERVE_START_EPOCH_DAY <= tr_cut <= RESERVE_END_EPOCH_DAY)
     ):
         raise Wave3HContextSealError(f"Invalid train_cutoff_day={tr_cut}")
     max_stale = _require_strict_int(max_staleness_days, "max_staleness_days")
     if max_stale < 1:
         raise Wave3HContextContractError(f"max_staleness_days must be >= 1, got {max_stale}")
 
-    t_ep = validate_mode_a_epochs_ctx(target_epochs, require_strictly_increasing=True)
+    t_ep = validate_mode_a_epochs_ctx(
+        target_epochs, require_strictly_increasing=True, protocol_mode=pm
+    )
     t_cut_ns = _assert_strict_int64_numpy(target_cutoff_ns, "target_cutoff_ns", expected_ndim=1)
     if t_cut_ns.shape != t_ep.shape:
         raise Wave3HContextContractError("target_cutoff_ns shape mismatch vs target_epochs")
@@ -589,7 +617,10 @@ def strict_utc_asof_join_fp64(
     t_cut_days = (t_cut_ns // NS_PER_DAY).astype(np.int64)
     if t_cut_days.size > 0:
         validate_mode_a_epochs_ctx(
-            t_cut_days, max_allowed_day=DEV_END_EPOCH_DAY, forbid_reserve_span=True
+            t_cut_days,
+            max_allowed_day=DEV_END_EPOCH_DAY,
+            forbid_reserve_span=True,
+            protocol_mode=pm,
         )
         if bool(np.any(np.abs(t_cut_days - t_ep) > 1)):
             raise Wave3HContextSealError(
@@ -615,10 +646,16 @@ def strict_utc_asof_join_fp64(
 
     if forbid_any_future_source_beyond_dev and s_ep.size > 0:
         validate_mode_a_epochs_ctx(
-            s_ep, max_allowed_day=DEV_END_EPOCH_DAY, forbid_reserve_span=False
+            s_ep,
+            max_allowed_day=DEV_END_EPOCH_DAY,
+            forbid_reserve_span=False,
+            protocol_mode=pm,
         )
         validate_mode_a_epochs_ctx(
-            s_avail_days, max_allowed_day=DEV_END_EPOCH_DAY, forbid_reserve_span=False
+            s_avail_days,
+            max_allowed_day=DEV_END_EPOCH_DAY,
+            forbid_reserve_span=False,
+            protocol_mode=pm,
         )
 
     order = np.argsort(s_avail, kind="mergesort")
@@ -649,10 +686,13 @@ def strict_utc_asof_join_fp64(
                 )
             if int(t_cut_ns[i]) - av_j > max_stale_ns:
                 continue
-            if ep_j < RESERVE_START_EPOCH_DAY and int(t_ep[i]) > RESERVE_END_EPOCH_DAY:
-                continue
-            if RESERVE_START_EPOCH_DAY <= ep_j <= RESERVE_END_EPOCH_DAY:
-                raise Wave3HContextSealError(f"RESERVE_2006_2009_FORBIDDEN in source epoch {ep_j}")
+            if reserve_sealed:
+                if ep_j < RESERVE_START_EPOCH_DAY and int(t_ep[i]) > RESERVE_END_EPOCH_DAY:
+                    continue
+                if RESERVE_START_EPOCH_DAY <= ep_j <= RESERVE_END_EPOCH_DAY:
+                    raise Wave3HContextSealError(
+                        f"RESERVE_2006_2009_FORBIDDEN in source epoch {ep_j}"
+                    )
             row = s_vals_s[j]
             if not bool(np.all(np.isfinite(row))):
                 continue
@@ -744,8 +784,10 @@ class DualGramMPRMTShellBuilder3H:
         n_bellwethers: int = 12,
         gap_reset_days: int = 30,
         active_fm8_codes: Sequence[int] = FM8_LEGAL_CODES,
+        protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
     ) -> None:
         self.enabled = _require_strict_bool(enabled, "enabled")
+        self.protocol_mode = _validate_protocol_mode_ctx(protocol_mode)
         self.t_win = _require_strict_int(t_win, "t_win")
         self.k_top = _require_strict_int(k_top, "k_top")
         self.n_bellwethers = _require_strict_int(n_bellwethers, "n_bellwethers")
@@ -903,7 +945,10 @@ class DualGramMPRMTShellBuilder3H:
         """Compute causal, FM-8-isolated Shell 2 & Shell 3 tensors (0-ULP zeros when OFF)."""
         validate_source_name_firewall(source_names)
         ep = validate_mode_a_epochs_ctx(
-            session_epochs, require_strictly_increasing=True, forbid_reserve_span=False
+            session_epochs,
+            require_strictly_increasing=True,
+            forbid_reserve_span=False,
+            protocol_mode=self.protocol_mode,
         )
         r = _assert_strict_fp32_fp64_numpy(r_cc, "r_cc", expected_ndim=2)
         dv = _assert_strict_fp32_fp64_numpy(dollar_vol, "dollar_vol", expected_ndim=2)
@@ -935,7 +980,9 @@ class DualGramMPRMTShellBuilder3H:
             if t > 0:
                 gap = int(ep[t] - ep[t - 1])
                 res_cross = (
-                    int(ep[t - 1]) < RESERVE_START_EPOCH_DAY and int(ep[t]) > RESERVE_END_EPOCH_DAY
+                    self.protocol_mode == PROTOCOL_MODE_RESERVE_SEALED
+                    and int(ep[t - 1]) < RESERVE_START_EPOCH_DAY
+                    and int(ep[t]) > RESERVE_END_EPOCH_DAY
                 )
                 if gap > self.gap_reset_days or res_cross:
                     seg_start = t
@@ -1107,12 +1154,14 @@ class DecoupledUTCMarketModeConfig3H:
     max_utc_features: int = 12
     train_cutoff_day: int = TRAIN_END_EPOCH_DAY
     cal_end_day: int = CAL_END_EPOCH_DAY
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def __post_init__(self) -> None:
         self.validate()
 
     def validate(self) -> None:
         _require_strict_bool(self.enabled, "enabled")
+        pm = _validate_protocol_mode_ctx(self.protocol_mode)
         ra = _require_strict_float(self.ridge_alpha, "ridge_alpha")
         ia = _require_strict_float(self.intercept_alpha, "intercept_alpha")
         ev = _require_strict_float(self.eb_var_prior, "eb_var_prior")
@@ -1126,6 +1175,13 @@ class DecoupledUTCMarketModeConfig3H:
         if tr >= ce or ce > DEV_END_EPOCH_DAY or tr < MODE_A_MIN_EPOCH_DAY:
             raise Wave3HContextSealError(
                 f"Invalid train/cal split: train_cutoff={tr}, cal_end={ce}"
+            )
+        if pm == PROTOCOL_MODE_RESERVE_SEALED and (
+            (RESERVE_START_EPOCH_DAY <= tr <= RESERVE_END_EPOCH_DAY)
+            or (RESERVE_START_EPOCH_DAY <= ce <= RESERVE_END_EPOCH_DAY)
+        ):
+            raise Wave3HContextSealError(
+                f"RESERVE_2006_2009_FORBIDDEN in train/cal split: train_cutoff={tr}, cal_end={ce}"
             )
 
 
@@ -1165,7 +1221,10 @@ class DecoupledUTCMarketModeHead3H:
     ) -> DecoupledUTCFitResult3H:
         validate_source_name_firewall(source_names)
         ep = validate_mode_a_epochs_ctx(
-            session_epochs, require_strictly_increasing=True, forbid_reserve_span=False
+            session_epochs,
+            require_strictly_increasing=True,
+            forbid_reserve_span=False,
+            protocol_mode=self.config.protocol_mode,
         )
         x = _assert_strict_fp32_fp64_numpy(x_utc, "x_utc", expected_ndim=2)
         y = _assert_strict_fp32_fp64_numpy(y_mkt_mean, "y_mkt_mean", expected_ndim=1)
@@ -1302,6 +1361,7 @@ class Wave3HContextConfig:
     active_fm8_codes: tuple[int, ...] = FM8_LEGAL_CODES
     t_eff_budget: int = 1760
     shell5_active: bool = True
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def __post_init__(self) -> None:
         self.validate()
@@ -1309,6 +1369,7 @@ class Wave3HContextConfig:
     def validate(self) -> None:
         _validate_family_id(self.family_id)
         _require_strict_bool(self.enabled, "enabled")
+        _validate_protocol_mode_ctx(self.protocol_mode)
         if self.mode not in ("g1_xattn", "film_ib", "unified"):
             raise Wave3HContextContractError(
                 f"mode must be one of ('g1_xattn', 'film_ib', 'unified'), got {self.mode!r}"

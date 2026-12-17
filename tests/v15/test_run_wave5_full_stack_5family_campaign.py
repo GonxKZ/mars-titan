@@ -27,6 +27,7 @@ Proves 100% of `#1804` + `#1805` + `#1806` invariants:
 from __future__ import annotations
 
 import ast
+import dataclasses
 import importlib.util
 import json
 import math
@@ -2586,3 +2587,1305 @@ def test_r6_p1_2_true_p_up_epistemic_std_and_p2_cleanups(
     # IPO row and post-delisting forward-fill MUST be $42.0!
     assert float(lp_ipo.prices_dev[2, 0]) == 42.0
     assert float(lp_ipo.prices_dev[-1, 0]) == 42.0
+
+
+def test_wave6_p1_to_p4_ic_flip_closure_p2_beats_p1_positive_ic_and_r2(
+    tmp_path: Path,
+) -> None:
+    """Prove all 4 P2 IC-flip bugs are closed + live SOTACert54 & DSRGlobalTrialLedger6."""
+    b0 = B.build_synthetic_mode_a_bundle_5(
+        market="US",
+        n_train=18,
+        n_cal=10,
+        n_dev=10,
+        n_assets=10,
+        seq_len=4,
+        d_in=8,
+        seed=2103,
+    )
+    rng = np.random.default_rng(2103)
+    upd: dict[str, Any] = {}
+    for xn, yn, sn in (
+        ("x_train", "y_train", "sigma_train"),
+        ("x_cal", "y_cal", "sigma_cal"),
+        ("x_dev", "y_dev", "sigma_dev"),
+    ):
+        x_t = getattr(b0, xn).numpy()
+        sig_t = np.full(x_t.shape[:2], 0.015, dtype=np.float32)
+        y_t = (
+            0.015 * x_t[:, :, -1, 0]
+            + 0.008 * np.tanh(x_t[:, :, -1, 1])
+            + 0.006 * rng.standard_normal(x_t.shape[:2])
+        ).astype(np.float32)
+        upd[yn] = torch.from_numpy(y_t)
+        upd[sn] = torch.from_numpy(sig_t)
+    bundle = dataclasses.replace(b0, **upd)
+
+    cfg = B.FullStackWave5Config(
+        families=("F2",),
+        device="cpu",
+        breadth=10,
+        d_in=8,
+        d_model=16,
+        n_phys_layers=1,
+        seq_len=4,
+        l2_passes=2,
+        batch_sessions=6,
+        epochs="2",
+        max_epochs_per_phase=2,
+        seed=2103,
+        enable_w0_a=True,
+        enable_w5_dfl_sota54=True,
+        switches=B.FullStackSwitches5(
+            enable_wave4f_multiagent_arena=False,
+            enable_wave5d_zerocopy_preflight=False,
+        ),
+    )
+    rep = B.run_single_family_full_stack(
+        cfg,
+        family="F2",
+        bundle=bundle,
+        work_dir=tmp_path / "ic_flip_closure",
+    )
+    ph = rep["phases"]
+    p1_ic = float(ph["1_phase1_pretrain_only"]["block1_signal_quality"]["mean_rank_ic"])
+    p2_ic = float(ph["2_phase1_2_sft_cmtl"]["block1_signal_quality"]["mean_rank_ic"])
+    p3_ic = float(ph["3_phase1_2_3_spec_crc"]["block1_signal_quality"]["mean_rank_ic"])
+    p4_ic = float(ph["4_phase1_2_3_4_deep_rl"]["block1_signal_quality"]["mean_rank_ic"])
+    p2_r2 = float(ph["2_phase1_2_sft_cmtl"]["block2_predictive_precision"]["oos_r2_zero"])
+    p3_r2 = float(ph["3_phase1_2_3_spec_crc"]["block2_predictive_precision"]["oos_r2_zero"])
+    p4_r2 = float(ph["4_phase1_2_3_4_deep_rl"]["block2_predictive_precision"]["oos_r2_zero"])
+    p2_w90 = float(
+        ph["2_phase1_2_sft_cmtl"]["block2_predictive_precision"]["mean_interval_width_90"]
+    )
+    p3_w90 = float(
+        ph["3_phase1_2_3_spec_crc"]["block2_predictive_precision"]["mean_interval_width_90"]
+    )
+    p4_w90 = float(
+        ph["4_phase1_2_3_4_deep_rl"]["block2_predictive_precision"]["mean_interval_width_90"]
+    )
+    # P2 MUST strictly beat P1 and P2..P4 MUST stay positive with zero W90 blowup!
+    assert p1_ic > 0.50
+    assert p2_ic > p1_ic
+    assert p3_ic > 0.50 and p4_ic > 0.50
+    assert p2_r2 > 0.50 and p3_r2 > 0.50 and p4_r2 > 0.50
+    assert 0.0 < p2_w90 < 0.25
+    assert 0.0 < p3_w90 < 0.25
+    assert 0.0 < p4_w90 < 0.25
+    # [P2-BUG-2]: Closed-form FP64 vol-weighted Ridge LP init + zero head_log_sigma
+    lp_rec = rep["lp_ridge_init_receipt"]
+    assert lp_rec["head_log_sigma_zeroed"] is True
+    assert float(lp_rec["head_mu_w_l2"]) > 0.0
+    assert int(lp_rec["n_valid_lp"]) == 180
+    # [P2-BUG-4]: Governor tracks best CAL epoch ALWAYS (even on fixed epochs='2')
+    gov_rb = rep["governor_best_cal_rollback"]
+    assert gov_rb["restored"] is True
+    assert int(gov_rb["best_cal_epoch"]) >= 0
+    # Live Wave 6 SOTACert54DominanceEngine6 + DSRGlobalTrialLedger6 (N <= 12)
+    assert rep["wave6_flags"]["enable_w0_a"] is True
+    assert rep["wave6_flags"]["enable_w5_dfl_sota54"] is True
+    s54 = rep["sota54_cert_report"]
+    assert isinstance(s54, dict) and s54["enabled"] is True
+    assert int(s54["n_blocks"]) == 7
+    assert int(s54["n_metrics"]) == 54
+    led = rep["dsr_trial_ledger_receipt"]
+    assert led["family"] == "F2"
+    assert int(led["n_trials_family"]) == 1
+    assert int(led["max_trials_per_family"]) == 12
+
+
+def test_wave6_batched_eval_split_0ulp_parity_all_5_families() -> None:
+    """Prove batched `_eval_split` (`B=1` vs `3` vs `32`) matches across all 5 families."""
+    rt = B._import_runtime_stack()
+    dev = torch.device("cpu")
+    bundle = B.build_synthetic_mode_a_bundle_5(
+        market="US",
+        n_train=8,
+        n_cal=7,
+        n_dev=7,
+        n_assets=6,
+        seq_len=4,
+        d_in=8,
+        seed=2104,
+    )
+    v_tr = bundle.valid_train.numpy().astype(bool)
+    fm8_tr = bundle.fm8_train.numpy().astype(np.int64)
+    for fam in B.CANONICAL_FAMILIES:
+        model = B.build_full_stack_family_model(
+            family=fam,
+            d_in=8,
+            d_model=16,
+            n_phys_layers=1,
+            l2_passes=2,
+            seq_len=4,
+            seed=2104,
+            rt=rt,
+        ).to(dev)
+        tr_out = B._eval_split(rt, model, bundle, "train", 2, dev, eval_batch_size=4)
+        f5_bank = B._build_causal_f5_bank(
+            rt,
+            tr_out["h"],
+            fm8_tr,
+            v_tr,
+            bundle.origin_days_train,
+            bundle.mat_days_train,
+        )
+        ev1 = B._eval_split(rt, model, bundle, "cal", 2, dev, f5_bank=f5_bank, eval_batch_size=1)
+        ev3 = B._eval_split(rt, model, bundle, "cal", 2, dev, f5_bank=f5_bank, eval_batch_size=3)
+        ev32 = B._eval_split(rt, model, bundle, "cal", 2, dev, f5_bank=f5_bank, eval_batch_size=32)
+        for key in ("mu", "sigma", "h", "z_prior"):
+            d3 = float(np.max(np.abs(ev1[key] - ev3[key])))
+            d32 = float(np.max(np.abs(ev1[key] - ev32[key])))
+            assert d3 < 1e-5, f"{fam} {key} B=3 drift={d3}"
+            assert d32 < 1e-5, f"{fam} {key} B=32 drift={d32}"
+        if fam == "F5":
+            # Verify LP Ridge FP64 init accounts for F5 TabM multiplicative adapter!
+            lp_f5 = B._initialize_head_lp_ridge_fp64(
+                rt,
+                model,
+                tr_out["h"],
+                bundle.y_train.numpy().astype(np.float64),
+                bundle.sigma_train.numpy().astype(np.float64),
+                v_tr,
+                dev,
+            )
+            assert lp_f5["head_log_sigma_zeroed"] is True
+            assert float(lp_f5["head_mu_w_l2"]) > 0.0
+            ev_f5 = B._eval_split(
+                rt, model, bundle, "train", 2, dev, f5_bank=f5_bank, eval_batch_size=4
+            )
+            assert np.all(np.isfinite(ev_f5["mu"]))
+            assert np.allclose(
+                ev_f5["sigma"][v_tr],
+                np.maximum(1e-4, bundle.sigma_train.numpy()[v_tr]),
+                rtol=1e-4,
+                atol=1e-5,
+            )
+
+
+def test_wave6_cached_teacher_jepa_and_0sync_welford_parity(tmp_path: Path) -> None:
+    """Prove JEPA teacher caching deduplicates encodes & Phase-2 Welford is 0-sync."""
+    rt = B._import_runtime_stack()
+    dev = torch.device("cpu")
+    bundle = B.build_synthetic_mode_a_bundle_5(
+        market="US",
+        n_train=10,
+        n_cal=6,
+        n_dev=6,
+        n_assets=6,
+        seq_len=4,
+        d_in=8,
+        seed=2105,
+    )
+    model = B.build_full_stack_family_model(
+        family="F1",
+        d_in=8,
+        d_model=16,
+        n_phys_layers=1,
+        l2_passes=2,
+        seq_len=4,
+        seed=2105,
+        rt=rt,
+    ).to(dev)
+    ema = B.build_full_stack_family_model(
+        family="F1",
+        d_in=8,
+        d_model=16,
+        n_phys_layers=1,
+        l2_passes=2,
+        seq_len=4,
+        seed=2105,
+        rt=rt,
+    ).to(dev)
+    ema.load_state_dict(model.state_dict(), strict=True)
+    mh_tr = B.build_matured_multihorizon_targets_fp64(
+        bundle.y_train.numpy().astype(np.float64),
+        bundle.valid_train.numpy().astype(bool),
+        bundle.origin_days_train,
+        bundle.mat_days_train,
+        cutoff_day=int(bundle.origin_days_train[-1]),
+    )
+    # 1. Lazy on-demand cache encodes each unique target session sj at most ONCE
+    orig_enc = ema.encode_full_sequence
+    seen_days: list[int] = []
+
+    def _spy_enc(x: Any, **kw: Any) -> dict[str, Any]:
+        if kw.get("cur_days") is not None:
+            seen_days.extend(int(d) for d in kw["cur_days"])
+        else:
+            seen_days.append(int(kw.get("cur_day", -1)))
+        return orig_enc(x, **kw)
+
+    ema.encode_full_sequence = _spy_enc
+    s_idx = [0, 1, 2, 3, 4, 5]
+    with torch.no_grad():
+        loss_lazy = float(
+            B._compute_jepa_multihorizon_loss(
+                torch, model, ema, bundle, "train", mh_tr, s_idx, 2, dev, 2105
+            ).item()
+        )
+    assert len(seen_days) > 0
+    assert len(seen_days) == len(set(seen_days))
+    total_valid_pairs = int(np.sum(mh_tr["horizon_mask"][s_idx].any(axis=1)))
+    assert len(seen_days) < total_valid_pairs
+
+    # 2. Precomputed batched teacher cache gives < 1e-6 parity & 0 extra EMA calls
+    ema.encode_full_sequence = orig_enc
+    t_cache = B._precompute_ema_teacher_cache(
+        torch, ema, bundle, "train", 2, dev, eval_batch_size=4
+    )
+    calls_cached: list[int] = []
+
+    def _forbid_enc(x: Any, **kw: Any) -> dict[str, Any]:
+        calls_cached.append(1)
+        return orig_enc(x, **kw)
+
+    ema.encode_full_sequence = _forbid_enc
+    with torch.no_grad():
+        loss_cached = float(
+            B._compute_jepa_multihorizon_loss(
+                torch,
+                model,
+                ema,
+                bundle,
+                "train",
+                mh_tr,
+                s_idx,
+                2,
+                dev,
+                2105,
+                teacher_cache=t_cache,
+            ).item()
+        )
+    assert calls_cached == []
+    assert abs(loss_lazy - loss_cached) < 1e-6
+
+    # 3. Phase-2 0-sync Welford: no per-param `.item()` inside step loop + finite grad_snr
+    cfg = B.FullStackWave5Config(
+        families=("F1",),
+        device="cpu",
+        breadth=6,
+        d_in=8,
+        d_model=16,
+        n_phys_layers=1,
+        seq_len=4,
+        l2_passes=2,
+        batch_sessions=4,
+        epochs="2",
+        max_epochs_per_phase=2,
+        seed=2105,
+        enable_w0_a=True,
+    )
+    opt = B.RoleRoutedCautiousOptimizer5(
+        model.named_parameters(),
+        lr_matrix=1.5e-3,
+        lr_adamw=8e-4,
+        enable_normuon=True,
+        d_model=16,
+        enable_psr_cl=True,
+        use_primal_lead_ema=True,
+        use_polar_express_fp32=True,
+    )
+    gov = rt["w5a"].AutonomousConvergenceGovernor5A(
+        rt["w5a"].AutonomousConvergenceConfig5A(
+            enabled=True,
+            family="F1",
+            cal_end_day=int(bundle.mat_days_cal[-1]),
+            patience=2,
+            min_checks_before_stop=1,
+        )
+    )
+    tel = rt["w5a"].ProductionTelemetryStreamer5A(
+        rt["w5a"].ProductionTelemetryConfig5A(
+            enabled=True,
+            run_id="welford_probe_F1",
+            family="F1",
+            out_dir=str(tmp_path / "welford_tel"),
+        )
+    )
+    import inspect
+
+    sft_item_calls = 0
+    step_item_calls = 0
+    orig_item = torch.Tensor.item
+
+    def _count_item(self_t: torch.Tensor) -> Any:
+        nonlocal sft_item_calls, step_item_calls
+        fr = inspect.currentframe()
+        caller = fr.f_back if fr is not None else None
+        if caller is not None:
+            fn = caller.f_code.co_name
+            if fn == "_train_phase2_sft":
+                sft_item_calls += 1
+            elif fn == "step" and "run_wave5_full_stack" in caller.f_code.co_filename:
+                step_item_calls += 1
+        return orig_item(self_t)
+
+    torch.Tensor.item = _count_item  # type: ignore[method-assign]
+    try:
+        decs = B._train_phase2_sft(
+            rt,
+            cfg,
+            model,
+            opt,
+            bundle,
+            mh_tr,
+            None,
+            gov,
+            tel,
+            {"vram_estimate_mib": 32.0},
+            2,
+            dev,
+            None,
+        )
+    finally:
+        torch.Tensor.item = orig_item  # type: ignore[method-assign]
+    assert len(decs) == 2
+    assert gov.best_cal_epoch >= 0
+    # 0-sync device-resident FP64 Welford: EXACTLY 3 scalar syncs/epoch (6 for 2 epochs,
+    # 0 inside the batch/param loop!) and <= 1 CPU-only finite check per batch step!
+    assert sft_item_calls == 6
+    assert step_item_calls <= 6
+
+
+def test_wave6_real_open_low_halt_cn_board_and_v2_metadata_wiring(
+    tmp_path: Path,
+) -> None:
+    """Prove real Open/Low/halt/cn_board + .v15b v2 schema metadata wire end-to-end."""
+    rt = B._import_runtime_stack()
+    w5e = rt["w5e"]
+    days = np.concatenate(
+        [
+            np.arange(16000, 16008, dtype=np.int64),
+            np.arange(17200, 17205, dtype=np.int64),
+            np.arange(17600, 17605, dtype=np.int64),
+        ]
+    )
+    n_t = int(days.size)
+    n_a = 4
+    fm8_cn = [35, 38, 39, 35]  # Main(0), ChiNext(1), STAR(2), Main(0)
+    rp = [0]
+    ci, ai, fm, px = [], [], [], []
+    ca, cb, cc, adv = [], [], [], []
+    rv, mm, y_l, v_l, lh_l = [], [], [], [], []
+    n_pre_dev = 8 + 5
+    for si in range(n_t):
+        rp.append(rp[-1] + n_a)
+        for c in range(n_a):
+            ci.append(c)
+            ai.append(700 + c)
+            fm.append(fm8_cn[c])
+            # Distinct DEV bar 0 (decision bar) vs DEV bar 1+ (execution bar si+1)
+            if si == n_pre_dev:
+                px.append([90.0, 100.0, 85.0, 100.0])
+            else:
+                px.append([24.0, 26.5, 21.5, 25.0])
+            ca.append([0.1 * (c + 1)] * 6)
+            cb.append([0.05] * 4)
+            cc.append([0.02] * 2)
+            adv.append(8e6)
+            rv.append(0.018)
+            mm.append([1.0, 1.0, 1.0])
+            y_l.append(0.002 * (c - 1.5))
+            v_l.append(True)
+            lh_l.append(si == n_pre_dev + 1 and c == 0)
+    sch_v2 = w5e.build_v15b_v2_feature_schema_metadata_5e(
+        market="CN",
+        era="DS2",
+        enable_market_goldmines=False,
+        prices_names=("open", "high", "low", "close"),
+        channel_a_names=tuple(f"ret_lag_{i}" for i in range(6)),
+        channel_b_names=tuple(f"vol_z_{i}" for i in range(4)),
+        channel_c_names=("adv_log", "spread_proxy"),
+    )
+    slab_p = tmp_path / "cn_ohlc_v2.v15b"
+    w5e.build_active_csr_v15b_slab_5e(
+        out_path=slab_p,
+        market="CN",
+        era="DS2",
+        breadth=n_a,
+        day_int=days,
+        row_ptr=np.asarray(rp, dtype=np.int64),
+        col_idx=np.asarray(ci, dtype=np.int64),
+        asset_ids=np.asarray(ai, dtype=np.int64),
+        fm8_partition_ids=np.asarray(fm, dtype=np.int64),
+        prices=np.asarray(px, dtype=np.float32),
+        channel_a_features=np.asarray(ca, dtype=np.float32),
+        channel_b_features=np.asarray(cb, dtype=np.float32),
+        channel_c_features=np.asarray(cc, dtype=np.float32),
+        adv_usd=np.asarray(adv, dtype=np.float32),
+        realized_vol=np.asarray(rv, dtype=np.float32),
+        modality_mask=np.asarray(mm, dtype=np.float32),
+        target_returns=np.asarray(y_l, dtype=np.float64),
+        target_valid_mask=np.asarray(v_l, dtype=np.bool_),
+        mat_day_h4_0=days + 2,
+        y_o2o_unclipped_fp64=np.asarray(y_l, dtype=np.float64),
+        extra_cpu_eval={"cn_limit_hit": np.asarray(lh_l, dtype=np.bool_)},
+        actual_train_end_day=16007,
+        source_names=("dataset_v15_mode_a/active_csr/CN",),
+        feature_profile="v15_v2_multimodal",
+        enable_market_goldmines=False,
+        feature_schema_v2=sch_v2,
+    )
+    cfg = B.FullStackWave5Config(
+        market="CN",
+        era="DS2",
+        families=("F2",),
+        device="cpu",
+        breadth=n_a,
+        d_in=12,
+        seq_len=4,
+        v15b_slab_path=str(slab_p),
+        feature_profile="v15_v2_multimodal",
+    )
+    panel = B.load_mode_a_v15b_panel_5(slab_p, cfg)
+    # [CAMP-P0-4] / [RUN-W5-P0-04]: bundle.validate() MUST pass on .v15b v2 + CN cn_board!
+    val_rep = panel.bundle.validate()
+    assert int(val_rep["d_in"]) == 12
+    assert isinstance(panel.bundle.col_group_id, torch.Tensor)
+    assert tuple(panel.bundle.col_group_id.shape) == (12,)
+    assert panel.bundle.col_group_id.dtype == torch.int64
+    assert isinstance(panel.bundle.is_modern_overlay, torch.Tensor)
+    assert tuple(panel.bundle.is_modern_overlay.shape) == (12,)
+    assert panel.bundle.is_modern_overlay.dtype == torch.bool
+    assert isinstance(panel.bundle.cn_board_dev, np.ndarray)
+    assert panel.bundle.cn_board_dev[0].tolist() == ["MAIN", "CHINEXT", "STAR", "MAIN"]
+    assert panel.open_px_dev is not None and panel.low_px_dev is not None
+    assert panel.prices_dev is not None and panel.cn_board_dev is not None
+    assert np.allclose(panel.open_px_dev[0], 90.0)
+    assert np.allclose(panel.open_px_dev[1:], 24.0)
+    assert np.allclose(panel.low_px_dev[1:], 21.5)
+    assert np.allclose(panel.prices_dev[1:], 25.0)
+    assert panel.cn_board_dev[0].tolist() == [0, 1, 2, 0]
+    assert bool(panel.halt_mask_dev[0, 0]) is False
+    assert bool(panel.halt_mask_dev[1, 0]) is True
+    assert bool(panel.halt_mask_dev[1, 1]) is False
+    assert panel.feature_profile == "v15_v2_multimodal"
+    assert panel.col_group_id == tuple(int(g) for g in sch_v2["col_group_id"])
+    assert panel.is_modern_overlay == tuple(bool(m) for m in sch_v2["is_modern_overlay"])
+    assert panel.feature_schema_sha256 == str(sch_v2["schema_sha256"])
+
+    # Verify Phase-4 arena.step receives exact real open_px_i64, low_px_i64, halt, cn_board
+    captured_steps: list[dict[str, Any]] = []
+
+    class _SpyStepRec:
+        dual_ledger_residual_femto = 0
+        max_order_flow_residual_micro = 0
+        max_inventory_residual_micro = 0
+        step_fees_femto = 0
+        step_spread_femto = 0
+        step_impact_femto = 0
+        step_wsqrt_femto = 0
+        step_borrow_femto = 0
+        step_funding_paid_femto = 0
+        nav_femto = int(1_000_000.0 * 7.0 * B.FEMTO_SCALE)
+
+    class _SpyPolicy:
+        def __init__(self, pol_cfg: Any) -> None:
+            self.config = pol_cfg
+            self.neural_agent = type(
+                "_DummyAgent",
+                (),
+                {
+                    "config": pol_cfg,
+                    "parameters": lambda _s: [],
+                    "train": lambda _s: None,
+                    "eval": lambda _s: None,
+                },
+            )()
+
+        def propose_target_weights(self, **kw: Any) -> dict[str, Any]:
+            a_t = np.asarray(kw["alpha_t"], dtype=np.float64)
+            return {"w_target": np.clip(a_t * 2.0, 0.0, 0.25)}
+
+        def update_from_cal_rollout(self, **kw: Any) -> dict[str, Any]:
+            return {"updated": True, "loss": 0.0}
+
+    class _SpyArena:
+        fx_cny_per_usd = 7.0
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def current_weights_fp64(self, px_i64: Any) -> np.ndarray:
+            return np.zeros((n_a,), dtype=np.float64)
+
+        def step(
+            self,
+            *,
+            day_int: int,
+            prev_close_px_i64: list[int],
+            open_px_i64: list[int],
+            low_px_i64: list[int],
+            close_px_i64: list[int],
+            adv_micro: list[int],
+            sigma_q32: list[int],
+            desired_delta_qty_micro: list[int],
+            new_session_day: bool,
+            is_halted_open: list[bool],
+            cn_board: list[int] | None = None,
+        ) -> _SpyStepRec:
+            captured_steps.append(
+                {
+                    "day_int": day_int,
+                    "open_px_i64": list(open_px_i64),
+                    "low_px_i64": list(low_px_i64),
+                    "is_halted_open": list(is_halted_open),
+                    "cn_board": list(cn_board) if cn_board is not None else None,
+                }
+            )
+            return _SpyStepRec()
+
+        def close(self) -> None:
+            pass
+
+    w4f_spy = type("_W4FSpy", (), {})()
+    for attr in dir(rt["w4f"]):
+        if not attr.startswith("__"):
+            setattr(w4f_spy, attr, getattr(rt["w4f"], attr))
+    w4f_spy.StandaloneFamilyArenaPolicy4F = _SpyPolicy
+    w4f_spy.Wave4FMultiAgentArena = _SpyArena
+    rt_spy = dict(rt)
+    rt_spy["w4f"] = w4f_spy
+    # Bypass CAL neural update by keeping short CAL (s_cal=5) with _SpyPolicy
+    orig_tr_p4 = B._train_wave4f_policy_on_cal
+    B._train_wave4f_policy_on_cal = lambda *_a, **_kw: {
+        "n_steps": 2,
+        "cal_updates_applied": 2,
+        "final_loss": 0.0,
+        "policy_trained_on_cal": True,
+    }
+    try:
+        rl_out = B.run_phase4_stateful_wave4f_arena(
+            rt=rt_spy,
+            cfg=cfg,
+            family="F2",
+            model=torch.nn.Linear(4, 1, dtype=torch.float32),
+            bundle=panel.bundle,
+            mu_cal=np.full((5, n_a), 0.01, dtype=np.float64),
+            sigma_cal=np.full((5, n_a), 0.015, dtype=np.float64),
+            mu_dev=np.full((5, n_a), 0.01, dtype=np.float64),
+            sigma_dev=np.full((5, n_a), 0.015, dtype=np.float64),
+            panel_meta=panel,
+        )
+    finally:
+        B._train_wave4f_policy_on_cal = orig_tr_p4
+    assert rl_out["real_ohlc_open_low_wired"] is True
+    assert rl_out["cn_board_wired"] is True
+    assert rl_out["resolved_cn_board"] == "MAIN"
+    assert len(captured_steps) == 3 * 5
+    # Step si=0 MUST execute on bar si+1=1 (O=24.0, L=21.5, halt[1]), NEVER bar 0 (O=90.0)!
+    st0 = captured_steps[0]
+    assert st0["open_px_i64"] == [round(24.0 * B.PRICE_TICK_SCALE)] * n_a
+    assert st0["low_px_i64"] == [round(21.5 * B.PRICE_TICK_SCALE)] * n_a
+    assert st0["is_halted_open"] == [True, False, False, False]
+    assert st0["cn_board"] == [0, 1, 2, 0]
+    # Tail step si=4 MUST fall back to prev_close_px_i64 (25.0), NEVER historical O=24.0!
+    st_tail = captured_steps[4]
+    assert st_tail["open_px_i64"] == [round(25.0 * B.PRICE_TICK_SCALE)] * n_a
+
+
+def test_wave6_cli_flags_dry_run_off_vs_on_all_5_families() -> None:
+    """Prove Wave 6 CLI flags, #2115 v15_v2_multimodal default, zero eager torch & guards."""
+
+    def _run_dry(extra: list[str]) -> dict[str, Any]:
+        p = subprocess.run(
+            [sys.executable, str(_BRIDGE_PATH), "--dry-run", *extra],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(p.stdout)
+
+    # 1. Default legacy Commit #7 parity (wave6 OFF, feature_profile='v15_48')
+    d_off = _run_dry([])
+    assert d_off["torch_loaded"] is False
+    assert d_off["wave6_enabled"] is False
+    assert d_off["feature_profile"] == "v15_48"
+    assert d_off["eval_batch_size"] == 32
+    assert d_off["auto_stop_plateau"] is False
+    assert d_off["wave6_flags"]["wave6_active"] is False
+    assert all(v is False for v in d_off["wave6_flags"].values())
+
+    # 2. Wave 6 master flag auto-selects canonical v15_v2_multimodal (#2115) across F1..F5
+    d_on = _run_dry(
+        [
+            "--wave6-enabled",
+            "--auto-stop-plateau",
+            "--eval-batch-size",
+            "16",
+            "--families",
+            "F1,F2,F3,F4,F5",
+        ]
+    )
+    assert d_on["torch_loaded"] is False
+    assert d_on["wave6_enabled"] is True
+    assert d_on["feature_profile"] == "v15_v2_multimodal"
+    assert d_on["eval_batch_size"] == 16
+    assert d_on["auto_stop_plateau"] is True
+    assert d_on["families"] == ["F1", "F2", "F3", "F4", "F5"]
+    for k in (
+        "enable_w0_a",
+        "enable_w0_b",
+        "enable_w1_k3",
+        "enable_w2_core",
+        "enable_w4_family",
+        "enable_w5_dfl_sota54",
+        "enable_w5_e2_sim",
+        "wave6_active",
+    ):
+        assert d_on["wave6_flags"][k] is True
+    assert d_on["wave6_flags"]["enable_w5_e3_optional"] is False
+
+    # 3. Explicit legacy fallback override under --wave6-enabled
+    d_leg = _run_dry(["--wave6-enabled", "--feature-profile", "v15_48"])
+    assert d_leg["torch_loaded"] is False
+    assert d_leg["feature_profile"] == "v15_48"
+
+    # 4. Granular Wave 6 switches
+    d_gr = _run_dry(["--enable-w0-a", "--enable-w5-dfl-sota54"])
+    assert d_gr["torch_loaded"] is False
+    assert d_gr["wave6_flags"]["wave6_active"] is True
+    assert d_gr["wave6_flags"]["enable_w0_a"] is True
+    assert d_gr["wave6_flags"]["enable_w5_dfl_sota54"] is True
+    assert d_gr["wave6_flags"]["enable_w2_core"] is False
+    assert d_gr["wave6_flags"]["enable_w4_family"] is False
+
+    # 5. Fail-closed config validation
+    with pytest.raises(B.Wave5BridgeContractError, match="INVALID_FEATURE_PROFILE"):
+        B.FullStackWave5Config(feature_profile="bogus_profile")  # type: ignore[arg-type]
+    with pytest.raises(B.Wave5BridgeContractError, match="eval_batch_size"):
+        B.FullStackWave5Config(eval_batch_size=0)
+
+
+def test_r2_p0_1_p0_2_wave6_live_wiring_3d_causality_fm8_and_overlay_dropout() -> None:
+    """Kill [CAMP-P0-1], [RUN-W5-P0-02], and [CAMP-P1-2] hot-path tensor alloc."""
+    rt = B._import_runtime_stack()
+    w5b = rt["w5b"]
+
+    # 1. [CAMP-P0-1]: _build_wave6_master_cfg_if_supported maps ALL exact Wave6MasterConfig5B fields
+    cfg_w6 = B.FullStackWave5Config(wave6_enabled=True, d_model=16, d_in=8, seq_len=4)
+    assert cfg_w6.feature_profile == "v15_v2_multimodal"
+    w6_mc = B._build_wave6_master_cfg_if_supported(w5b, cfg_w6)
+    assert w6_mc is not None
+    assert w6_mc.wave6_enabled is True
+    assert w6_mc.enable_w0_a_psr_cl is True
+    assert w6_mc.enable_w0_b_triton_mhc is True
+    assert w6_mc.enable_w1_k3_flash32 is True
+    assert w6_mc.enable_w2_core_c1 is True
+    assert w6_mc.enable_w4_family_bundle is True
+    assert w6_mc.enable_w5_sota54_cert is True
+    assert w6_mc.enable_w5_e3_hlgauss_spo is False
+
+    # Fail closed if d_model < 16 with enable_w4_family=True
+    with pytest.raises(B.Wave5BridgeContractError, match="WAVE6_W4_REQUIRES_D_MODEL_GE_16"):
+        B.FullStackWave5Config(wave6_enabled=True, d_model=8)
+
+    # 2. Live Wave-6 activation, 0-ULP future-session causality, FM-8 isolation & 0 hot tensor alloc
+    col_g = torch.tensor([0, 0, 1, 2, 3, 4, 5, 7], dtype=torch.int64)
+    mod_ov = torch.tensor([False, False, False, False, True, True, True, True], dtype=torch.bool)
+    rng = torch.Generator().manual_seed(2198)
+    x_base = torch.randn((4, 8, 4, 8), generator=rng, dtype=torch.float32)
+    sig_b = torch.full((4, 8), 0.015, dtype=torch.float32)
+    fm8_mix = (
+        torch.tensor([17, 17, 17, 17, 52, 52, 52, 52], dtype=torch.int64).unsqueeze(0).expand(4, 8)
+    )
+    vm_b = torch.ones((4, 8), dtype=torch.bool)
+    days_4 = [16000, 16001, 16002, 16003]
+
+    for fam in B.CANONICAL_FAMILIES:
+        model = B.build_full_stack_family_model(
+            family=fam,
+            d_in=8,
+            d_model=16,
+            n_phys_layers=1,
+            l2_passes=2,
+            seq_len=4,
+            seed=2198,
+            wave6_cfg=w6_mc,
+            col_group_id=col_g,
+            is_modern_overlay=mod_ov,
+            rt=rt,
+        )
+        assert model.backbone.wave6_config.wave6_enabled is True
+        assert model.backbone.w6_mhc_attn_res is not None
+        assert model.backbone.w6_family_bundle is not None
+
+        model.eval()
+        with torch.no_grad():
+            o_b4 = model(
+                x_base,
+                sigma_causal=sig_b,
+                fm8_ids=fm8_mix,
+                valid_mask=vm_b,
+                cur_days=days_4,
+            )
+            # Shock future sessions 1..3 by +500.0 -> session 0 MUST be 0-ULP bit-identical!
+            x_fut = x_base.clone()
+            x_fut[1:] += 500.0
+            o_fut = model(
+                x_fut,
+                sigma_causal=sig_b,
+                fm8_ids=fm8_mix,
+                valid_mask=vm_b,
+                cur_days=days_4,
+            )
+            assert torch.equal(o_b4["h_cur"][0], o_fut["h_cur"][0]), f"{fam} future-session leak!"
+            assert torch.equal(o_b4["mu"][0], o_fut["mu"][0]), f"{fam} future-session mu leak!"
+
+            # B=1 vs B=4 exact parity on session 0
+            o_b1 = model(
+                x_base[:1],
+                sigma_causal=sig_b[:1],
+                fm8_ids=fm8_mix[:1],
+                valid_mask=vm_b[:1],
+                cur_days=days_4[:1],
+            )
+            assert float((o_b4["mu"][0] - o_b1["mu"][0]).abs().max().item()) < 1e-5
+
+            # Cross-market FM-8 isolation: shock CRYPTO(52) assets 4..7 -> US(17) 0..3 unchanged!
+            x_fm8 = x_base.clone()
+            x_fm8[:, 4:, :, :] += 500.0
+            o_fm8 = model(
+                x_fm8,
+                sigma_causal=sig_b,
+                fm8_ids=fm8_mix,
+                valid_mask=vm_b,
+                cur_days=days_4,
+            )
+            assert float((o_b4["mu"][0, :4] - o_fm8["mu"][0, :4]).abs().max().item()) < 1e-5
+
+    # 3. [CAMP-P1-2]: Zero hot-path torch.tensor() allocations inside FullStackFamilyModel5.forward
+    m_f2 = B.build_full_stack_family_model(
+        family="F2", d_in=8, d_model=16, n_phys_layers=1, l2_passes=2, seq_len=4, seed=2198, rt=rt
+    )
+    m_f2.eval()
+    import inspect
+
+    hot_tensor_calls = 0
+    orig_tensor = torch.tensor
+
+    def _spy_tensor(*args: Any, **kwargs: Any) -> Any:
+        nonlocal hot_tensor_calls
+        fr = inspect.currentframe()
+        caller = fr.f_back if fr is not None else None
+        if (
+            caller is not None
+            and caller.f_code.co_name == "forward"
+            and "run_wave5_full_stack" in caller.f_code.co_filename
+        ):
+            hot_tensor_calls += 1
+        return orig_tensor(*args, **kwargs)
+
+    torch.tensor = _spy_tensor  # type: ignore[assignment]
+    try:
+        with torch.no_grad():
+            for _ in range(3):
+                m_f2(x_base[:1], sigma_causal=sig_b[:1], fm8_ids=fm8_mix[:1], valid_mask=vm_b[:1])
+    finally:
+        torch.tensor = orig_tensor  # type: ignore[assignment]
+    assert hot_tensor_calls == 0
+
+    # 4. Train-only W3 is_modern_overlay dropout activates in train() & stays 0-ULP off in eval()
+    m_drop = B.build_full_stack_family_model(
+        family="F1",
+        d_in=8,
+        d_model=16,
+        n_phys_layers=1,
+        l2_passes=2,
+        seq_len=4,
+        seed=2198,
+        wave6_cfg=w6_mc,
+        col_group_id=col_g,
+        is_modern_overlay=mod_ov,
+        modern_overlay_dropout_p=0.50,
+        rt=rt,
+    )
+    m_drop.eval()
+    with torch.no_grad():
+        e1 = m_drop.encode_full_sequence(x_base[:1], fm8_ids=fm8_mix[:1], valid_mask=vm_b[:1])
+        e2 = m_drop.encode_full_sequence(x_base[:1], fm8_ids=fm8_mix[:1], valid_mask=vm_b[:1])
+    assert torch.equal(e1["h_cur"], e2["h_cur"])
+    m_drop.train()
+    with torch.no_grad():
+        torch.manual_seed(101)
+        t1 = m_drop.encode_full_sequence(x_base[:1], fm8_ids=fm8_mix[:1], valid_mask=vm_b[:1])
+        torch.manual_seed(202)
+        t2 = m_drop.encode_full_sequence(x_base[:1], fm8_ids=fm8_mix[:1], valid_mask=vm_b[:1])
+    assert not torch.equal(t1["h_cur"], t2["h_cur"])
+
+
+def test_r2_p0_3_oplora_register_primal_lead_ema_and_feature_profile_unification(
+    tmp_path: Path,
+) -> None:
+    """Kill [CAMP-P0-2] / [RUN-W5-P0-03] OPLoRA + Primal Lead-EMA & [CAMP-P1-3] feature_profile."""
+    rt = B._import_runtime_stack()
+    model = B.build_full_stack_family_model(
+        family="F2", d_in=8, d_model=16, n_phys_layers=1, l2_passes=2, seq_len=4, seed=2199, rt=rt
+    )
+    opt = B.RoleRoutedCautiousOptimizer5(
+        model.named_parameters(),
+        lr_matrix=2e-3,
+        lr_adamw=1e-3,
+        enable_normuon=True,
+        d_model=16,
+        enable_psr_cl=True,
+        use_primal_lead_ema=True,
+        use_polar_express_fp32=True,
+    )
+    vr = torch.linalg.qr(torch.randn(16, 4, dtype=torch.float64)).Q.to(torch.float32)
+    bases = {
+        p: vr
+        for p in model.parameters()
+        if p.requires_grad
+        and getattr(p, "_v15_param_role", "") == "ROLE_MATRIX_TRUNK"
+        and p.ndim == 2
+        and int(p.shape[1]) == 16
+    }
+    assert len(bases) > 0
+    n_bound = opt.set_oplora_bases(bases)
+    assert n_bound == len(bases)
+    assert opt._normuon is not None
+    assert len(opt._normuon._oplora_bases) == len(bases)
+
+    # Verify Primal Lead-EMA eval_context swaps & restores 0-ULP bit-exact training iterate
+    x = torch.randn((1, 4, 4, 8), dtype=torch.float32)
+    sig = torch.full((1, 4), 0.015, dtype=torch.float32)
+    fm8 = torch.full((1, 4), 17, dtype=torch.int64)
+    vm = torch.ones((1, 4), dtype=torch.bool)
+    for _ in range(3):
+        opt.zero_grad()
+        out = model(x, sigma_causal=sig, fm8_ids=fm8, valid_mask=vm)
+        out["mu"].pow(2).mean().backward()
+        opt.step()
+    p0 = opt._normuon_params[0]
+    w_train_before = p0.detach().clone()
+    with opt.eval_context():
+        w_eval = p0.detach().clone()
+        expected_eval = opt._normuon.compute_primal_lead_eval_fp64(p0).to(p0.dtype)
+        assert torch.allclose(w_eval, expected_eval, atol=1e-6, rtol=1e-6)
+    assert torch.equal(p0.detach(), w_train_before)
+
+    # [CAMP-P1-3]: Unified feature_profile auto-default across Python & granular CLI + legacy slab
+    assert B.FullStackWave5Config().feature_profile == "v15_48"
+    assert (
+        B.FullStackWave5Config(wave6_enabled=True, d_model=16).feature_profile
+        == "v15_v2_multimodal"
+    )
+    assert B.FullStackWave5Config(enable_w2_core=True).feature_profile == "v15_v2_multimodal"
+    assert (
+        B.FullStackWave5Config(
+            wave6_enabled=True, d_model=16, feature_profile="v15_48"
+        ).feature_profile
+        == "v15_48"
+    )
+    p_cli = subprocess.run(
+        [sys.executable, str(_BRIDGE_PATH), "--dry-run", "--enable-w2-core"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    d_cli = json.loads(p_cli.stdout)
+    assert d_cli["torch_loaded"] is False
+    assert d_cli["feature_profile"] == "v15_v2_multimodal"
+
+    # Legacy v15_48 slab MUST NOT be mislabeled v15_v2_multimodal when cfg.wave6_enabled=True
+    w5e = rt["w5e"]
+    days = np.concatenate(
+        [
+            np.arange(16000, 16008, dtype=np.int64),
+            np.arange(17200, 17205, dtype=np.int64),
+            np.arange(17600, 17605, dtype=np.int64),
+        ]
+    )
+    rp, ci, ai, fm, px, ca, cb, cc, adv, rv, mm, yl, vl = (
+        [0],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+    )
+    for _si in range(int(days.size)):
+        rp.append(rp[-1] + 4)
+        for c in range(4):
+            ci.append(c)
+            ai.append(900 + c)
+            fm.append(17)
+            px.append([50.0, 51.0, 49.0, 50.0])
+            ca.append([0.1] * 6)
+            cb.append([0.1] * 4)
+            cc.append([0.1] * 2)
+            adv.append(5e6)
+            rv.append(0.015)
+            mm.append([1.0, 1.0, 1.0])
+            yl.append(0.0)
+            vl.append(True)
+    leg_p = tmp_path / "legacy_v15_48.v15b"
+    w5e.build_active_csr_v15b_slab_5e(
+        out_path=leg_p,
+        market="US",
+        era="DS2",
+        breadth=4,
+        day_int=days,
+        row_ptr=np.asarray(rp, dtype=np.int64),
+        col_idx=np.asarray(ci, dtype=np.int64),
+        asset_ids=np.asarray(ai, dtype=np.int64),
+        fm8_partition_ids=np.asarray(fm, dtype=np.int64),
+        prices=np.asarray(px, dtype=np.float32),
+        channel_a_features=np.asarray(ca, dtype=np.float32),
+        channel_b_features=np.asarray(cb, dtype=np.float32),
+        channel_c_features=np.asarray(cc, dtype=np.float32),
+        adv_usd=np.asarray(adv, dtype=np.float32),
+        realized_vol=np.asarray(rv, dtype=np.float32),
+        modality_mask=np.asarray(mm, dtype=np.float32),
+        target_returns=np.asarray(yl, dtype=np.float64),
+        target_valid_mask=np.asarray(vl, dtype=np.bool_),
+        mat_day_h4_0=days + 2,
+        y_o2o_unclipped_fp64=np.asarray(yl, dtype=np.float64),
+        actual_train_end_day=16007,
+        source_names=("dataset_v15_mode_a/active_csr/US",),
+    )
+    cfg_leg = B.FullStackWave5Config(
+        market="US",
+        era="DS2",
+        families=("F1",),
+        device="cpu",
+        breadth=4,
+        d_in=12,
+        d_model=16,
+        wave6_enabled=True,
+        v15b_slab_path=str(leg_p),
+    )
+    lp_leg = B.load_mode_a_v15b_panel_5(leg_p, cfg_leg)
+    assert lp_leg.feature_profile == "v15_48"
+
+
+def test_r2_p0_4_ohlc_time_machine_killer_real_arena_cn_board_and_abstaining_sota54(
+    tmp_path: Path,
+) -> None:
+    """Kill [CAMP-P0-3] OHLC time machine, [CAMP-P0-4] real cn_board, & [CAMP-P0-5/6] SOTA54."""
+    rt = B._import_runtime_stack()
+    w5e = rt["w5e"]
+
+    # 1. [CAMP-P0-3] Live OHLC time-machine killer on REAL Wave4FMultiAgentArena:
+    # Day 0 has past intraday jump O=90->C=100; execution days 1..9 are flat O=H=L=C=100, y_dev=0.0!
+    days = np.concatenate(
+        [
+            np.arange(16000, 16008, dtype=np.int64),
+            np.arange(17200, 17206, dtype=np.int64),
+            np.arange(17600, 17610, dtype=np.int64),
+        ]
+    )
+    n_pre_dev = 8 + 6
+    n_a = 4
+    rp, ci, ai, fm, px, ca, cb, cc, adv, rv, mm, yl, vl = (
+        [0],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+    )
+    for si in range(int(days.size)):
+        rp.append(rp[-1] + n_a)
+        for c in range(n_a):
+            ci.append(c)
+            ai.append(1200 + c)
+            fm.append(17)
+            if si == n_pre_dev:
+                px.append([90.0, 100.0, 90.0, 100.0])
+            else:
+                px.append([100.0, 100.0, 100.0, 100.0])
+            ca.append([0.1 * (c + 1)] * 6)
+            cb.append([0.05] * 4)
+            cc.append([0.02] * 2)
+            adv.append(1e7)
+            rv.append(0.015)
+            mm.append([1.0, 1.0, 1.0])
+            yl.append(0.005 * (c - 1.5) if si < n_pre_dev else 0.0)
+            vl.append(True)
+    tm_p = tmp_path / "us_ohlc_time_machine.v15b"
+    w5e.build_active_csr_v15b_slab_5e(
+        out_path=tm_p,
+        market="US",
+        era="DS2",
+        breadth=n_a,
+        day_int=days,
+        row_ptr=np.asarray(rp, dtype=np.int64),
+        col_idx=np.asarray(ci, dtype=np.int64),
+        asset_ids=np.asarray(ai, dtype=np.int64),
+        fm8_partition_ids=np.asarray(fm, dtype=np.int64),
+        prices=np.asarray(px, dtype=np.float32),
+        channel_a_features=np.asarray(ca, dtype=np.float32),
+        channel_b_features=np.asarray(cb, dtype=np.float32),
+        channel_c_features=np.asarray(cc, dtype=np.float32),
+        adv_usd=np.asarray(adv, dtype=np.float32),
+        realized_vol=np.asarray(rv, dtype=np.float32),
+        modality_mask=np.asarray(mm, dtype=np.float32),
+        target_returns=np.asarray(yl, dtype=np.float64),
+        target_valid_mask=np.asarray(vl, dtype=np.bool_),
+        mat_day_h4_0=days + 2,
+        y_o2o_unclipped_fp64=np.asarray(yl, dtype=np.float64),
+        actual_train_end_day=16007,
+        source_names=("dataset_v15_mode_a/active_csr/US",),
+    )
+    cfg_tm = B.FullStackWave5Config(
+        market="US",
+        era="DS2",
+        families=("F1",),
+        device="cpu",
+        breadth=n_a,
+        d_in=12,
+        seq_len=4,
+        v15b_slab_path=str(tm_p),
+    )
+    p_tm = B.load_mode_a_v15b_panel_5(tm_p, cfg_tm)
+    # Positive CAL alpha -> non-abstaining, trades into flat DEV bars -> MUST have cum_ret <= 0.0!
+    mu_cal_pos = np.broadcast_to(np.array([-0.02, -0.01, 0.01, 0.02]), (6, n_a)).copy()
+    mu_dev_pos = np.full((10, n_a), 0.025, dtype=np.float64)
+    rl_tm = B.run_phase4_stateful_wave4f_arena(
+        rt=rt,
+        cfg=cfg_tm,
+        family="F1",
+        model=torch.nn.Linear(4, 1, dtype=torch.float32),
+        bundle=p_tm.bundle,
+        mu_cal=mu_cal_pos,
+        sigma_cal=np.full((6, n_a), 0.015, dtype=np.float64),
+        mu_dev=mu_dev_pos,
+        sigma_dev=np.full((10, n_a), 0.015, dtype=np.float64),
+        panel_meta=p_tm,
+    )
+    pr_1x = np.asarray(rl_tm["period_returns_1x"], dtype=np.float64)
+    cum_ret_1x = float(np.prod(1.0 + pr_1x) - 1.0)
+    assert cum_ret_1x <= 1e-12, f"Time-machine fake profit survived: cum_ret_1x={cum_ret_1x}"
+    assert float(rl_tm["sr_1x"]) <= 1e-12
+    assert "period_returns_gross" in rl_tm and "daily_turnover_series" in rl_tm
+    assert "ex_ante_port_vol_series" in rl_tm and "is_components_bps" in rl_tm
+    # Pre-cost gross returns must match net_1x + friction/nav (never double-subtracted!)
+    pr_gross = np.asarray(rl_tm["period_returns_gross"], dtype=np.float64)
+    assert np.all(pr_gross >= pr_1x - 1e-12)
+
+    # 2. [CAMP-P0-4]: Real Wave4FConfig.cn_board wiring on CN STAR (fm8=39) slab!
+    fm_star = [39] * (int(days.size) * n_a)
+    cn_p = tmp_path / "cn_star_real_arena.v15b"
+    w5e.build_active_csr_v15b_slab_5e(
+        out_path=cn_p,
+        market="CN",
+        era="DS2",
+        breadth=n_a,
+        day_int=days,
+        row_ptr=np.asarray(rp, dtype=np.int64),
+        col_idx=np.asarray(ci, dtype=np.int64),
+        asset_ids=np.asarray(ai, dtype=np.int64),
+        fm8_partition_ids=np.asarray(fm_star, dtype=np.int64),
+        prices=np.asarray(px, dtype=np.float32),
+        channel_a_features=np.asarray(ca, dtype=np.float32),
+        channel_b_features=np.asarray(cb, dtype=np.float32),
+        channel_c_features=np.asarray(cc, dtype=np.float32),
+        adv_usd=np.asarray(adv, dtype=np.float32),
+        realized_vol=np.asarray(rv, dtype=np.float32),
+        modality_mask=np.asarray(mm, dtype=np.float32),
+        target_returns=np.asarray(yl, dtype=np.float64),
+        target_valid_mask=np.asarray(vl, dtype=np.bool_),
+        mat_day_h4_0=days + 2,
+        y_o2o_unclipped_fp64=np.asarray(yl, dtype=np.float64),
+        actual_train_end_day=16007,
+        source_names=("dataset_v15_mode_a/active_csr/CN",),
+    )
+    cfg_cn = B.FullStackWave5Config(
+        market="CN",
+        era="DS2",
+        families=("F1",),
+        device="cpu",
+        breadth=n_a,
+        d_in=12,
+        seq_len=4,
+        v15b_slab_path=str(cn_p),
+    )
+    p_cn = B.load_mode_a_v15b_panel_5(cn_p, cfg_cn)
+    p_cn.bundle.validate()
+    rl_cn = B.run_phase4_stateful_wave4f_arena(
+        rt=rt,
+        cfg=cfg_cn,
+        family="F1",
+        model=torch.nn.Linear(4, 1, dtype=torch.float32),
+        bundle=p_cn.bundle,
+        mu_cal=np.zeros((6, n_a), dtype=np.float64),
+        sigma_cal=np.full((6, n_a), 0.015, dtype=np.float64),
+        mu_dev=np.zeros((10, n_a), dtype=np.float64),
+        sigma_dev=np.full((10, n_a), 0.015, dtype=np.float64),
+        panel_meta=p_cn,
+    )
+    assert rl_cn["cn_board_wired"] is True
+    assert rl_cn["resolved_cn_board"] == "STAR"
+    # Abstaining / zero-turnover run MUST emit exact 0.0 IS bps across all 5 components!
+    assert sum(float(v) for v in rl_cn["is_components_bps"].values()) == 0.0
+
+    # 3. [CAMP-P0-5/6]: Abstaining Wave-6 SOTA54 E2E -> 54 finite metrics, 0.0 IS, causal VaR/ES!
+    # Train on +x0, flip CAL to -x0 so Wave4D genuinely enters abstain_mode=True on non-zero DEV!
+    b_abs = B.build_synthetic_mode_a_bundle_5(
+        market="US", n_train=14, n_cal=10, n_dev=12, n_assets=8, seq_len=4, d_in=8, seed=2201
+    )
+    b_abs = dataclasses.replace(
+        b_abs,
+        y_train=0.02 * b_abs.x_train[:, :, -1, 0],
+        y_cal=-0.02 * b_abs.x_cal[:, :, -1, 0],
+    )
+    cfg_abs = B.FullStackWave5Config(
+        families=("F1",),
+        device="cpu",
+        breadth=8,
+        d_in=8,
+        d_model=16,
+        n_phys_layers=1,
+        seq_len=4,
+        l2_passes=2,
+        batch_sessions=8,
+        epochs="1",
+        max_epochs_per_phase=1,
+        seed=2201,
+        enable_w0_a=True,
+        enable_w5_dfl_sota54=True,
+        switches=B.FullStackSwitches5(enable_wave5d_zerocopy_preflight=False),
+    )
+    rep_abs = B.run_single_family_full_stack(
+        cfg_abs, family="F1", bundle=b_abs, work_dir=tmp_path / "abs_w6_e2e"
+    )
+    s54 = rep_abs["sota54_cert_report"]
+    assert isinstance(s54, dict) and s54["enabled"] is True
+    assert int(s54["n_metrics"]) == 54
+    assert all(math.isfinite(float(v)) for v in s54["metrics_flat"].values())
+    assert float(s54["metrics_flat"]["is_total_bps"]) == 0.0
+    # Verify causal VaR/ES immunity to final-day r_g[-1] mutation
+    rl_a = dict(rep_abs["phase4_wave4f_arena"])
+    rl_b = dict(rl_a)
+    g_mut = list(rl_a["period_returns_gross"])
+    g_mut[-1] = 0.25
+    rl_b["period_returns_gross"] = g_mut
+    sota_mod = (
+        rt["w6e"]
+        if "w6e" in rt
+        else __import__(
+            "mars_titan.v15.rl_worlds.wave6_e2e_dfl_3ascore_hlgauss_sota54",
+            fromlist=["SOTACert54DominanceEngine6"],
+        )
+    )
+    seen_vars: list[np.ndarray] = []
+    seen_tr_std: list[float | None] = []
+    orig_ev54 = sota_mod.SOTACert54DominanceEngine6.evaluate_54_metrics
+
+    def _spy_ev54(self_e: Any, **kw: Any) -> dict[str, Any]:
+        seen_vars.append(np.asarray(kw["var_pred_series"], dtype=np.float64).copy())
+        seen_tr_std.append(kw.get("train_std_y"))
+        return orig_ev54(self_e, **kw)
+
+    sota_mod.SOTACert54DominanceEngine6.evaluate_54_metrics = _spy_ev54
+    try:
+        B._run_sota54_certification_6(
+            np,
+            cfg_abs,
+            "F1",
+            b_abs,
+            b_abs.y_train.numpy().astype(np.float64),
+            b_abs.valid_train.numpy().astype(bool),
+            b_abs.y_dev.numpy().astype(np.float64),
+            b_abs.valid_dev.numpy().astype(bool),
+            np.zeros((12, 8), dtype=np.float64),
+            np.full((12, 8), 0.015, dtype=np.float64),
+            np.zeros((12, 8), dtype=np.float64),
+            0.0,
+            rl_a,
+            None,
+        )
+        B._run_sota54_certification_6(
+            np,
+            cfg_abs,
+            "F1",
+            b_abs,
+            b_abs.y_train.numpy().astype(np.float64),
+            b_abs.valid_train.numpy().astype(bool),
+            b_abs.y_dev.numpy().astype(np.float64),
+            b_abs.valid_dev.numpy().astype(bool),
+            np.zeros((12, 8), dtype=np.float64),
+            np.full((12, 8), 0.015, dtype=np.float64),
+            np.zeros((12, 8), dtype=np.float64),
+            0.0,
+            rl_b,
+            None,
+        )
+    finally:
+        sota_mod.SOTACert54DominanceEngine6.evaluate_54_metrics = orig_ev54
+    assert len(seen_vars) == 2
+    assert np.array_equal(seen_vars[0][:-1], seen_vars[1][:-1])
+    assert seen_tr_std[0] is not None and seen_tr_std[0] > 0.0
+
+
+def test_r2_p1_1_p2_degraded_ic_sign_flip_restores_safe_lp_before_scoring(
+    tmp_path: Path,
+) -> None:
+    """Kill [CAMP-P1-1] / [RUN-W5-P1-02]: IC sign-flip rolls back BEFORE p2_sc."""
+    b0 = B.build_synthetic_mode_a_bundle_5(
+        market="US", n_train=14, n_cal=10, n_dev=10, n_assets=8, seq_len=4, d_in=8, seed=2202
+    )
+    rng = np.random.default_rng(2202)
+    upd: dict[str, Any] = {}
+    for xn, yn in (("x_train", "y_train"), ("x_cal", "y_cal"), ("x_dev", "y_dev")):
+        xt = getattr(b0, xn).numpy()
+        yt = (0.02 * xt[:, :, -1, 0] + 0.005 * rng.standard_normal(xt.shape[:2])).astype(np.float32)
+        upd[yn] = torch.from_numpy(yt)
+    bundle = dataclasses.replace(b0, **upd)
+    cfg = B.FullStackWave5Config(
+        families=("F1",),
+        device="cpu",
+        breadth=8,
+        d_in=8,
+        d_model=16,
+        n_phys_layers=1,
+        seq_len=4,
+        l2_passes=2,
+        batch_sessions=7,
+        epochs="1",
+        max_epochs_per_phase=1,
+        seed=2202,
+        switches=B.FullStackSwitches5(
+            enable_wave4f_multiagent_arena=False,
+            enable_wave5d_zerocopy_preflight=False,
+        ),
+    )
+    # Sabotage Phase-2 SFT to flip head_mu sign and shrink amplitude (lower MSE, negative IC!)
+    orig_sft = B._train_phase2_sft
+
+    def _sabotage_sft(
+        rt: Any, cfg_s: Any, model: Any, *args: Any, **kwargs: Any
+    ) -> list[dict[str, Any]]:
+        with torch.no_grad():
+            model.backbone.head_mu.weight.mul_(-0.25)
+            model.backbone.head_mu.bias.zero_()
+        return [{"epoch": 0, "action": "CONTINUE", "should_stop": False}]
+
+    B._train_phase2_sft = _sabotage_sft
+    try:
+        rep = B.run_single_family_full_stack(
+            cfg, family="F1", bundle=bundle, work_dir=tmp_path / "p2_ic_flip_rb"
+        )
+    finally:
+        B._train_phase2_sft = orig_sft
+    assert rep["p2_safe_lp_rollback_used"] is True
+    p2_ic = float(rep["phases"]["2_phase1_2_sft_cmtl"]["block1_signal_quality"]["mean_rank_ic"])
+    # Restored BEFORE p2_dev/p2_sc -> Phase 2 DEV IC MUST remain strongly positive!
+    assert p2_ic > 0.40

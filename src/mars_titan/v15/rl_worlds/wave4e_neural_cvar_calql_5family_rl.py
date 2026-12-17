@@ -127,19 +127,19 @@ EPOCH_ORIGIN: date = date(1970, 1, 1)
 PINNED_W4E_UPSTREAM: dict[str, tuple[str, str]] = {
     "wave4c_native_cpp20_accel": (
         "native/src/wave4c_native_cpp20_accel.cpp",
-        "afa320992a1dc0cfbd9eada2722b00b78e98ca5d8a86595d33a9382dc727e44c",
+        "981d7d20067c48225364544de423b05c421993bbe3bd56b9af8320d8c57c4a0e",
     ),
     "wave4c_native_cpp20_bridge": (
         "src/mars_titan/v15/rl_worlds/wave4c_native_cpp20_bridge.py",
-        "e3fee9dd8fc49d5ec3f5511209b79ad6a49eddaa0da1502d66ba110d648a043e",
+        "6bc7bdc19df2fc66c8b47ba3d08308cf7aedf2d3041f5631dd0568ac19945066",
     ),
     "wave4c_microstructure_and_cvar_rl": (
         "src/mars_titan/v15/rl_worlds/wave4c_microstructure_and_cvar_rl.py",
-        "1920a15e5f71325b42995ab63767494ebcf6a68e504df50b3214cfb0416aca6f",
+        "975d591a3846b591fad89d1617420087f650d52f8cf0c3aea366acc43fbe16c2",
     ),
     "wave4d_adaptive_deadzone_and_5family_rl_tuning": (
         "src/mars_titan/v15/rl_worlds/wave4d_adaptive_deadzone_and_5family_rl_tuning.py",
-        "4d323a40391cc8933348dbe2ea4194e24f90f2e8378d71665b7005e617ba9841",
+        "89c12550927c06833a5ce822dfa4df62c7675b746871d102d3c0d3bc0d1a3464",
     ),
 }
 
@@ -530,6 +530,7 @@ class Wave4EConfig:
     verify_pins: bool = True
     use_breadth_invariant_critic: bool = False
     use_world_rollout: bool = False
+    use_decoupled_g_epi: bool = False
     protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def __post_init__(self) -> None:
@@ -543,6 +544,7 @@ class Wave4EConfig:
         _req_bool(self.verify_pins, "verify_pins")
         _req_bool(self.use_breadth_invariant_critic, "use_breadth_invariant_critic")
         _req_bool(self.use_world_rollout, "use_world_rollout")
+        _req_bool(self.use_decoupled_g_epi, "use_decoupled_g_epi")
         _validate_protocol_mode_4e(self.protocol_mode)
         _req_int(self.state_dim, "state_dim", lo=2, hi=32768)
         _req_int(self.action_dim, "action_dim", lo=2, hi=65536)
@@ -1424,7 +1426,10 @@ class BROQuantileCriticEnsemble4E(nn.Module):
         a = _check_fp_tensor(action, "action", ndim=2)
         if s.shape[0] != a.shape[0] or s.shape[1] != self.config.state_dim:
             raise Wave4EContractError(f"CRITIC_STATE_SHAPE: {s.shape}")
-        if a.shape[1] != self.config.action_dim:
+        if self.config.use_breadth_invariant_critic:
+            if a.shape[1] < 2:
+                raise Wave4EContractError(f"CRITIC_ACTION_SHAPE: {a.shape}")
+        elif a.shape[1] != self.config.action_dim:
             raise Wave4EContractError(f"CRITIC_ACTION_SHAPE: {a.shape}")
         vm_b: Tensor | None = None
         if valid_mask is not None:
@@ -1493,9 +1498,11 @@ class ImaginedImpactRollout4E(nn.Module):
         self.config: Wave4EConfig = config
         self.state_dim = config.state_dim
         self.action_dim = config.action_dim
+        self.breadth_invariant = bool(config.use_breadth_invariant_critic)
+        flow_in_dim = 4 if self.breadth_invariant else config.action_dim
         self.transition = nn.Sequential(
-            nn.LayerNorm(config.state_dim + config.action_dim + 2),
-            nn.Linear(config.state_dim + config.action_dim + 2, config.hidden_dim),
+            nn.LayerNorm(config.state_dim + flow_in_dim + 2),
+            nn.Linear(config.state_dim + flow_in_dim + 2, config.hidden_dim),
             nn.SiLU(),
             nn.Linear(config.hidden_dim, config.state_dim, bias=False),
         )
@@ -1525,7 +1532,10 @@ class ImaginedImpactRollout4E(nn.Module):
             raise Wave4EContractError(f"Z_STATE_DIM_MISMATCH: {z_in.shape[1]} != {self.state_dim}")
         if sig_in.shape != phi_in.shape or sig_in.shape[0] != z_in.shape[0]:
             raise Wave4EContractError("ROLLOUT_MICRO_SHAPE_MISMATCH")
-        if sig_in.shape[1] != self.action_dim:
+        if self.breadth_invariant:
+            if sig_in.shape[1] < 2:
+                raise Wave4EContractError("ROLLOUT_ACTION_DIM_MISMATCH")
+        elif sig_in.shape[1] != self.action_dim:
             raise Wave4EContractError("ROLLOUT_ACTION_DIM_MISMATCH")
 
         pm = self.config.protocol_mode
@@ -1547,7 +1557,8 @@ class ImaginedImpactRollout4E(nn.Module):
 
         if action_flow is not None:
             af_in = _check_fp_tensor(action_flow, "action_flow", ndim=2)
-            if af_in.shape != (z_in.shape[0], self.action_dim):
+            expected_n = sig_in.shape[1] if self.breadth_invariant else self.action_dim
+            if af_in.shape != (z_in.shape[0], expected_n):
                 raise Wave4EContractError("ACTION_FLOW_SHAPE_MISMATCH")
         else:
             af_in = None
@@ -1600,11 +1611,25 @@ class ImaginedImpactRollout4E(nn.Module):
                     dim=-1,
                 )
                 z_p = z_cur.to(dtype=p_dtype)
-                inp = torch.cat([z_p, slice_dw.to(dtype=p_dtype), imp_feat], dim=-1)
+                if self.breadth_invariant:
+                    n_f = float(max(1, slice_dw.shape[1]))
+                    abs_dw = torch.abs(slice_dw)
+                    dw_feat = torch.stack(
+                        [
+                            torch.sum(slice_dw, dim=-1),
+                            torch.sum(abs_dw, dim=-1),
+                            torch.sqrt(n_f * torch.sum(slice_dw * slice_dw, dim=-1) + 1e-12),
+                            n_f * abs_dw.amax(dim=-1),
+                        ],
+                        dim=-1,
+                    ).to(dtype=p_dtype)
+                else:
+                    dw_feat = slice_dw.to(dtype=p_dtype)
+                inp = torch.cat([z_p, dw_feat, imp_feat], dim=-1)
                 inp_zero = torch.cat(
                     [
                         z_p,
-                        torch.zeros_like(slice_dw, dtype=p_dtype),
+                        torch.zeros_like(dw_feat, dtype=p_dtype),
                         torch.zeros_like(imp_feat, dtype=p_dtype),
                     ],
                     dim=-1,
@@ -1649,7 +1674,13 @@ class StandaloneNeuralActorCritic4E(nn.Module):
             self.actor_block = _BROPreLNBlock4E(config.hidden_dim)
             self.actor_ln = nn.LayerNorm(config.hidden_dim)
             self.actor_scale_head = nn.Linear(config.hidden_dim, 1)
-            self.actor_tilt_head = nn.Linear(config.hidden_dim, config.action_dim)
+            if config.use_breadth_invariant_critic:
+                # O(1)-param per-asset equivariant tilt head (safe across N = 64..15,300+!)
+                self.actor_asset_proj: nn.Linear | None = nn.Linear(4, config.hidden_dim)
+                self.actor_tilt_head = nn.Linear(config.hidden_dim, 1)
+            else:
+                self.actor_asset_proj = None
+                self.actor_tilt_head = nn.Linear(config.hidden_dim, config.action_dim)
             # Zero-init tilt head so untrained actor preserves clean alpha sign without noise
             nn.init.zeros_(self.actor_tilt_head.weight)
             nn.init.zeros_(self.actor_tilt_head.bias)
@@ -1743,28 +1774,70 @@ class StandaloneNeuralActorCritic4E(nn.Module):
             p_dtype = self.actor_in.weight.dtype
             enc = self._family_encode_state(s.to(dtype=p_dtype), dt_eff=dt_eff)
             h_act = self.actor_ln(self.actor_block(torch.nn.functional.silu(self.actor_in(enc))))
-            # Smooth bounded actor risk multiplier in [0.1, 1.25]
-            raw_scale = (0.1 + 1.15 * torch.sigmoid(self.actor_scale_head(h_act).squeeze(-1))).to(
-                dtype=a_cal.dtype
-            )
-            tilt = (0.15 * torch.tanh(self.actor_tilt_head(h_act))).to(dtype=a_cal.dtype)
-
             # Drawdown governor + zero-alpha noise abstention gate (0 forced trades on noise!)
             g_dd = self.compute_drawdown_envelope(dd).to(dtype=a_cal.dtype)
             a_safe, a_fin = _sanitize_finite_double_where(a_cal)
             has_signal = (torch.sum(torch.abs(a_safe), dim=-1) > 0.0).to(dtype=a_cal.dtype)
 
+            # Smooth bounded actor risk multiplier in [0.1, 1.25]
+            raw_scale = (0.1 + 1.15 * torch.sigmoid(self.actor_scale_head(h_act).squeeze(-1))).to(
+                dtype=a_cal.dtype
+            )
+            if self.actor_asset_proj is not None:
+                m_bool = valid_mask.to(device=a_safe.device, dtype=torch.bool)
+                m_f = m_bool.to(dtype=a_safe.dtype)
+                n_act = m_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
+                a_m = torch.where(m_bool, a_safe, torch.zeros_like(a_safe))
+                a_rms = torch.sqrt((a_m * a_m).sum(dim=-1, keepdim=True) / n_act + 1e-12)
+                f_a = a_m / a_rms
+
+                h_safe, _ = _sanitize_finite_double_where(h_d)
+                h_log = torch.log1p(torch.clamp(h_safe, min=0.0))
+                h_m = torch.where(m_bool, h_log, torch.zeros_like(h_log))
+                h_mean = h_m.sum(dim=-1, keepdim=True) / n_act
+                f_h = torch.where(m_bool, h_log - h_mean, torch.zeros_like(h_log))
+
+                wp_safe, _ = _sanitize_finite_double_where(wp)
+                f_w = torch.where(m_bool, n_act * wp_safe, torch.zeros_like(wp_safe))
+
+                c1_safe, _ = _sanitize_finite_double_where(c1)
+                c1_m = torch.where(m_bool, torch.clamp(c1_safe, min=0.0), torch.zeros_like(c1_safe))
+                c1_mean = c1_m.sum(dim=-1, keepdim=True) / n_act + 1e-12
+                f_c = torch.where(m_bool, c1_m / c1_mean, torch.zeros_like(c1_m))
+
+                u_asset = torch.stack([f_a, f_h, f_w, f_c], dim=-1).to(dtype=p_dtype)
+                h_pair = torch.nn.functional.silu(
+                    h_act.unsqueeze(1) + self.actor_asset_proj(u_asset)
+                )
+                raw_tilt = self.actor_tilt_head(h_pair).squeeze(-1)
+                raw_tilt = torch.where(m_bool, raw_tilt, torch.zeros_like(raw_tilt))
+                tilt = (0.15 * torch.tanh(raw_tilt)).to(dtype=a_cal.dtype)
+            else:
+                tilt = (0.15 * torch.tanh(self.actor_tilt_head(h_act))).to(dtype=a_cal.dtype)
+
             # Epistemic shrinkage from critic ensemble uncertainty evaluated on incumbent book
             crit_vm = valid_mask if self.config.use_breadth_invariant_critic else None
             crit_probe = self.critic_ensemble(s, wp, valid_mask=crit_vm)
             epi_std = crit_probe["epistemic_std"].to(dtype=a_cal.dtype)
-            g_epi = torch.exp(
-                -float(self.config.epistemic_risk_beta) * torch.clamp(epi_std, min=0.0)
-            )
-
-            eff_scale = raw_scale * g_dd * g_epi * has_signal
-            # Modulate ONLY non-zero calibrated signal (never invent signal from noise!)
-            r_eff = a_safe * (eff_scale.unsqueeze(-1) * (1.0 + tilt))
+            if self.config.use_decoupled_g_epi:
+                # Crash-safe decoupled g_epi (#1984): Q-scale normalized, g_min=0.0 (NO forced
+                # live exposure floor!), decoupled out of r_eff to prevent quadratic g_epi^2
+                # deadzone collapse while preserving 0.0 white-noise & 0.0 crash safety!
+                cvar_e = crit_probe["cvar_per_member"].to(dtype=a_cal.dtype)
+                q_pos_mean = torch.clamp(torch.mean(cvar_e, dim=0), min=0.0)
+                q_scale = torch.sqrt(q_pos_mean * q_pos_mean + 1.0)
+                epi_norm = torch.clamp(epi_std, min=0.0) / q_scale
+                g_epi = torch.exp(-float(self.config.epistemic_risk_beta) * epi_norm)
+                r_scale = raw_scale * g_dd * has_signal
+                eff_scale = r_scale * g_epi
+                r_eff = a_safe * (r_scale.unsqueeze(-1) * (1.0 + tilt))
+            else:
+                g_epi = torch.exp(
+                    -float(self.config.epistemic_risk_beta) * torch.clamp(epi_std, min=0.0)
+                )
+                eff_scale = raw_scale * g_dd * g_epi * has_signal
+                # Modulate ONLY non-zero calibrated signal (never invent signal from noise!)
+                r_eff = a_safe * (eff_scale.unsqueeze(-1) * (1.0 + tilt))
             r_eff = torch.where(a_fin, r_eff, torch.zeros_like(r_eff))
             gross_cap_vec = float(self.config.gross_leverage_cap) * torch.clamp(
                 eff_scale, min=0.0, max=1.25
@@ -2071,7 +2144,10 @@ def run_wave4e_0femto_rollout_smoke(
     a_p = _check_np_fp32_fp64(alpha_panel, "alpha_panel", ndim=2).astype(np.float64, copy=False)
     s_p = _check_np_fp32_fp64(sigma_panel, "sigma_panel", ndim=2).astype(np.float64, copy=False)
     t_len, n_a = a_p.shape
-    if n_a != config.action_dim:
+    if config.use_breadth_invariant_critic:
+        if n_a < 2:
+            raise Wave4EContractError(f"ACTION_DIM_MISMATCH: {n_a} < 2")
+    elif n_a != config.action_dim:
         raise Wave4EContractError(f"ACTION_DIM_MISMATCH: {n_a} != {config.action_dim}")
     fm8 = validate_fm8_domain_ids_4e(fm8_partition_ids, domain=config.domain)
     if fm8.shape != (n_a,):

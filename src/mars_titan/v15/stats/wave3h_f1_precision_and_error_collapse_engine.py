@@ -85,6 +85,12 @@ TRAIN_END_EPOCH_DAY: int = 17149  # 2016-12-14 UTC
 VAL_END_EPOCH_DAY: int = 17531  # 2017-12-31 UTC (strict Mode-A causal VAL end)
 DEV_END_EPOCH_DAY: int = 18627  # 2020-12-31 UTC (strict Mode-A upper bound)
 MODE_B_EPOCH_DAY: int = 19723  # 2024-01-01 UTC (SEALED MODE B)
+PROTOCOL_MODE_RESERVE_SEALED: str = "mode_a_reserve_sealed"
+PROTOCOL_MODE_CONTINUOUS_EXPANDING: str = "continuous_expanding"
+VALID_PROTOCOL_MODES_3H: tuple[str, ...] = (
+    PROTOCOL_MODE_RESERVE_SEALED,
+    PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+)
 
 DAY_NS: int = 86_400_000_000_000
 US_MOO_CUTOFF_OFFSET_NS: int = 13 * 3600 * 1_000_000_000  # 13:00 UTC (< 09:28 ET MOO)
@@ -151,8 +157,11 @@ __all__ = [
     "LABEL_VENDOR_QUARANTINE_MASK_U16",
     "MIN_MODE_A_EPOCH_DAY",
     "MODE_B_EPOCH_DAY",
+    "PROTOCOL_MODE_CONTINUOUS_EXPANDING",
+    "PROTOCOL_MODE_RESERVE_SEALED",
     "RESERVE_END_EPOCH_DAY",
     "RESERVE_START_EPOCH_DAY",
+    "VALID_PROTOCOL_MODES_3H",
     "TRAIN_END_EPOCH_DAY",
     "US_CLOSE_UTC_OFFSET_NS",
     "US_MOO_CUTOFF_OFFSET_NS",
@@ -473,17 +482,28 @@ def validate_wave3h_source_names(source_names: Sequence[str] | tuple[str, ...]) 
     return tuple(cleaned)
 
 
+def _validate_protocol_mode_3h(protocol_mode: Any) -> str:
+    if not isinstance(protocol_mode, str) or protocol_mode not in VALID_PROTOCOL_MODES_3H:
+        raise Wave3HPrecisionSealError(
+            f"INVALID_PROTOCOL_MODE: got {protocol_mode!r}; expected {VALID_PROTOCOL_MODES_3H}"
+        )
+    return protocol_mode
+
+
 def _validate_single_mode_a_day(
     day_val: Any,
     label: str,
     max_cap: int = DEV_END_EPOCH_DAY,
+    *,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> int:
+    pm = _validate_protocol_mode_3h(protocol_mode)
     d = _require_strict_int(day_val, label)
     if d < MIN_MODE_A_EPOCH_DAY:
         raise Wave3HPrecisionSealError(f"MIN_EPOCH_FLOOR_BREACH: {label}={d}")
     if d >= MODE_B_EPOCH_DAY:
         raise Wave3HPrecisionSealError(f"MODE_B_SEAL_BREACH: {label}={d} >= {MODE_B_EPOCH_DAY}")
-    if RESERVE_START_EPOCH_DAY <= d <= RESERVE_END_EPOCH_DAY:
+    if pm == PROTOCOL_MODE_RESERVE_SEALED and RESERVE_START_EPOCH_DAY <= d <= RESERVE_END_EPOCH_DAY:
         raise Wave3HPrecisionSealError(f"RESERVE_SEAL_BREACH: {label}={d} in 2006-2009 Reserve")
     if d > max_cap:
         raise Wave3HPrecisionSealError(f"MODE_A_CAP_BREACH: {label}={d} > {max_cap}")
@@ -496,9 +516,13 @@ def validate_mode_a_epochs_strict(
     label: str = "epochs",
     max_allowed_day: int = DEV_END_EPOCH_DAY,
     require_strictly_increasing: bool = False,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> np.ndarray:
-    """Validate 1D epoch-day array against Mode-A, Reserve, EVAL, and Mode-B seals."""
-    cap = _validate_single_mode_a_day(max_allowed_day, "max_allowed_day", DEV_END_EPOCH_DAY)
+    """Validate 1D epoch-day array (`mode_a_reserve_sealed` default or `continuous_expanding`)."""
+    pm = _validate_protocol_mode_3h(protocol_mode)
+    cap = _validate_single_mode_a_day(
+        max_allowed_day, "max_allowed_day", DEV_END_EPOCH_DAY, protocol_mode=pm
+    )
     ep = _as_strict_int64(epochs, label, expected_ndim=1)
     if ep.size == 0:
         raise Wave3HPrecisionContractError(f"{label} must be non-empty")
@@ -506,7 +530,9 @@ def validate_mode_a_epochs_strict(
         raise Wave3HPrecisionSealError(f"MIN_EPOCH_FLOOR_BREACH in {label}")
     if bool(np.any(ep >= MODE_B_EPOCH_DAY)):
         raise Wave3HPrecisionSealError(f"MODE_B_SEAL_BREACH in {label}")
-    if bool(np.any((ep >= RESERVE_START_EPOCH_DAY) & (ep <= RESERVE_END_EPOCH_DAY))):
+    if pm == PROTOCOL_MODE_RESERVE_SEALED and bool(
+        np.any((ep >= RESERVE_START_EPOCH_DAY) & (ep <= RESERVE_END_EPOCH_DAY))
+    ):
         raise Wave3HPrecisionSealError(f"RESERVE_SEAL_BREACH in {label}")
     if bool(np.any(ep > cap)):
         raise Wave3HPrecisionSealError(f"MODE_A_CAP_BREACH in {label} (> {cap})")
@@ -522,16 +548,24 @@ def validate_causal_fit_eval_split(
     *,
     embargo_days: int = 0,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> dict[str, int]:
     """Enforce strict causal separation: fit_mat >= fit_origin & fit_max_mat + emb < eval_min."""
+    pm = _validate_protocol_mode_3h(protocol_mode)
     emb = _require_strict_int(embargo_days, "embargo_days")
     if emb < 0:
         raise Wave3HPrecisionContractError(f"embargo_days must be >= 0, got {emb}")
     f_od = validate_mode_a_epochs_strict(
-        fit_origin_days, label="fit_origin_days", max_allowed_day=max_allowed_day
+        fit_origin_days,
+        label="fit_origin_days",
+        max_allowed_day=max_allowed_day,
+        protocol_mode=pm,
     )
     f_md = validate_mode_a_epochs_strict(
-        fit_mat_days, label="fit_mat_days", max_allowed_day=max_allowed_day
+        fit_mat_days,
+        label="fit_mat_days",
+        max_allowed_day=max_allowed_day,
+        protocol_mode=pm,
     )
     if f_od.shape != f_md.shape:
         raise Wave3HPrecisionContractError(
@@ -539,7 +573,9 @@ def validate_causal_fit_eval_split(
         )
     if bool(np.any(f_md < f_od)):
         raise Wave3HPrecisionSealError("NEGATIVE_MATURITY_BREACH: fit_mat_day < fit_origin_day")
-    if bool(np.any((f_od < RESERVE_START_EPOCH_DAY) & (f_md > RESERVE_END_EPOCH_DAY))):
+    if pm == PROTOCOL_MODE_RESERVE_SEALED and bool(
+        np.any((f_od < RESERVE_START_EPOCH_DAY) & (f_md > RESERVE_END_EPOCH_DAY))
+    ):
         raise Wave3HPrecisionSealError("RESERVE_SPANNING_BREACH in fit window")
     max_fit_mat = int(np.max(f_md))
     out: dict[str, int] = {
@@ -549,7 +585,10 @@ def validate_causal_fit_eval_split(
     }
     if eval_origin_days is not None:
         e_od = validate_mode_a_epochs_strict(
-            eval_origin_days, label="eval_origin_days", max_allowed_day=max_allowed_day
+            eval_origin_days,
+            label="eval_origin_days",
+            max_allowed_day=max_allowed_day,
+            protocol_mode=pm,
         )
         min_eval_od = int(np.min(e_od))
         if max_fit_mat + emb >= min_eval_od:
@@ -1104,9 +1143,11 @@ class BinaryF1ThresholdConfig3H:
     min_precision: float = 0.0
     embargo_days: int = 0
     max_allowed_day: int = DEV_END_EPOCH_DAY
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def validate(self) -> None:
         _require_strict_bool(self.enabled, "config.enabled")
+        pm = _validate_protocol_mode_3h(self.protocol_mode)
         _require_canonical_family(self.family, "config.family")
         if self.method not in (
             "len_fixed_point",
@@ -1128,7 +1169,9 @@ class BinaryF1ThresholdConfig3H:
             raise Wave3HPrecisionContractError("Invalid positive_rate bounds")
         if not (0.0 <= min_rec <= 1.0) or not (0.0 <= min_prec <= 1.0):
             raise Wave3HPrecisionContractError("Invalid recall/precision bounds")
-        _validate_single_mode_a_day(self.max_allowed_day, "config.max_allowed_day")
+        _validate_single_mode_a_day(
+            self.max_allowed_day, "config.max_allowed_day", protocol_mode=pm
+        )
 
 
 @dataclass(frozen=True)
@@ -1184,6 +1227,7 @@ class CausalBinaryF1ThresholdOptimizer3H:
             None,
             embargo_days=self.config.embargo_days,
             max_allowed_day=self.config.max_allowed_day,
+            protocol_mode=self.config.protocol_mode,
         )
         if np.asarray(origin_days).size != p.size:
             raise Wave3HPrecisionContractError("origin_days length != probs_val length")
@@ -1302,6 +1346,7 @@ class CausalBinaryF1ThresholdOptimizer3H:
                 eval_origin_days,
                 label="eval_origin_days",
                 max_allowed_day=self.config.max_allowed_day,
+                protocol_mode=self.config.protocol_mode,
             )
             if e_od.size != p.size:
                 raise Wave3HPrecisionContractError("eval_origin_days length != probs_eval length")
@@ -1361,9 +1406,11 @@ class ThreeClassMacroF1Config3H:
     coord_grid_points: int = 21
     embargo_days: int = 0
     max_allowed_day: int = DEV_END_EPOCH_DAY
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def validate(self) -> None:
         _require_strict_bool(self.enabled, "config.enabled")
+        pm = _validate_protocol_mode_3h(self.protocol_mode)
         _require_canonical_family(self.family, "config.family")
         c = _require_strict_float(self.deadzone_c, "config.deadzone_c")
         mi = _require_strict_int(self.max_fp_iters, "config.max_fp_iters")
@@ -1371,7 +1418,9 @@ class ThreeClassMacroF1Config3H:
         emb = _require_strict_int(self.embargo_days, "config.embargo_days")
         if c <= 0.0 or mi < 1 or cg < 5 or emb < 0:
             raise Wave3HPrecisionContractError("Invalid ThreeClassMacroF1Config3H parameters")
-        _validate_single_mode_a_day(self.max_allowed_day, "config.max_allowed_day")
+        _validate_single_mode_a_day(
+            self.max_allowed_day, "config.max_allowed_day", protocol_mode=pm
+        )
 
 
 @dataclass(frozen=True)
@@ -1424,6 +1473,7 @@ class CausalThreeClassMacroF1Optimizer3H:
             None,
             embargo_days=self.config.embargo_days,
             max_allowed_day=self.config.max_allowed_day,
+            protocol_mode=self.config.protocol_mode,
         )
         if np.asarray(origin_days).size != n_obs:
             raise Wave3HPrecisionContractError("origin_days length != probs_val rows")
@@ -1546,6 +1596,7 @@ class CausalThreeClassMacroF1Optimizer3H:
                 eval_origin_days,
                 label="eval_origin_days",
                 max_allowed_day=self.config.max_allowed_day,
+                protocol_mode=self.config.protocol_mode,
             )
             if e_od.size != p.shape[0]:
                 raise Wave3HPrecisionContractError("eval_origin_days length != probs_eval rows")
@@ -1674,9 +1725,11 @@ class CalibrationConfig3H:
     inner_cal_frac: float = 0.60
     embargo_days: int = 0
     max_allowed_day: int = DEV_END_EPOCH_DAY
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def validate(self) -> None:
         _require_strict_bool(self.enabled, "config.enabled")
+        pm = _validate_protocol_mode_3h(self.protocol_mode)
         _require_canonical_family(self.family, "config.family")
         if self.method not in ("identity", "temperature", "beta", "isotonic", "auto_causal"):
             raise Wave3HPrecisionContractError(f"Unsupported calibration method: {self.method!r}")
@@ -1691,7 +1744,9 @@ class CalibrationConfig3H:
         emb = _require_strict_int(self.embargo_days, "config.embargo_days")
         if reg < 0.0 or la < 0.0 or not (0.0 < pe < 1e-2) or not (0.2 <= icf <= 0.85) or emb < 0:
             raise Wave3HPrecisionContractError("Invalid CalibrationConfig3H numeric bounds")
-        _validate_single_mode_a_day(self.max_allowed_day, "config.max_allowed_day")
+        _validate_single_mode_a_day(
+            self.max_allowed_day, "config.max_allowed_day", protocol_mode=pm
+        )
 
 
 @dataclass(frozen=True)
@@ -1882,6 +1937,7 @@ class CausalProbabilityCalibrator3H:
             None,
             embargo_days=self.config.embargo_days,
             max_allowed_day=self.config.max_allowed_day,
+            protocol_mode=self.config.protocol_mode,
         )
         od = _as_strict_int64(origin_days, "origin_days", expected_shape=p.shape)
         md = _as_strict_int64(mat_days, "mat_days", expected_shape=p.shape)
@@ -2033,6 +2089,7 @@ class CausalProbabilityCalibrator3H:
                 eval_origin_days,
                 label="eval_origin_days",
                 max_allowed_day=self.config.max_allowed_day,
+                protocol_mode=self.config.protocol_mode,
             )
             if e_od.size != p.size:
                 raise Wave3HPrecisionContractError("eval_origin_days length != probs_eval length")
@@ -2071,16 +2128,20 @@ class MulticlassCalibrationConfig3H:
     l2_reg: float = 1e-3
     embargo_days: int = 0
     max_allowed_day: int = DEV_END_EPOCH_DAY
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def validate(self) -> None:
         _require_strict_bool(self.enabled, "config.enabled")
+        pm = _validate_protocol_mode_3h(self.protocol_mode)
         _require_canonical_family(self.family, "config.family")
         _require_strict_bool(self.fit_bias, "config.fit_bias")
         reg = _require_strict_float(self.l2_reg, "config.l2_reg")
         emb = _require_strict_int(self.embargo_days, "config.embargo_days")
         if reg < 0.0 or emb < 0:
             raise Wave3HPrecisionContractError("l2_reg >= 0 and embargo_days >= 0 required")
-        _validate_single_mode_a_day(self.max_allowed_day, "config.max_allowed_day")
+        _validate_single_mode_a_day(
+            self.max_allowed_day, "config.max_allowed_day", protocol_mode=pm
+        )
 
 
 class CausalMulticlassTemperatureCalibrator3H:
@@ -2127,6 +2188,7 @@ class CausalMulticlassTemperatureCalibrator3H:
             None,
             embargo_days=self.config.embargo_days,
             max_allowed_day=self.config.max_allowed_day,
+            protocol_mode=self.config.protocol_mode,
         )
         max_mat = split_meta["fit_max_mat_day"]
         wn = w / float(np.sum(w))
@@ -2220,6 +2282,7 @@ class CausalMulticlassTemperatureCalibrator3H:
                 eval_origin_days,
                 label="eval_origin_days",
                 max_allowed_day=self.config.max_allowed_day,
+                protocol_mode=self.config.protocol_mode,
             )
             if e_od.size != raw.shape[0]:
                 raise Wave3HPrecisionContractError("eval_origin_days length mismatch")
@@ -3125,9 +3188,11 @@ class EpistemicAbstentionConfig3H:
     eps: float = 1e-6
     embargo_days: int = 0
     max_allowed_day: int = DEV_END_EPOCH_DAY
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def validate(self) -> None:
         _require_strict_bool(self.enabled, "config.enabled")
+        pm = _validate_protocol_mode_3h(self.protocol_mode)
         _require_canonical_family(self.family, "config.family")
         if self.score_mode not in (
             "raw_uncertainty",
@@ -3145,7 +3210,9 @@ class EpistemicAbstentionConfig3H:
             cf = _require_strict_float(c, "coverage_grid item")
             if not (0.0 < cf <= 1.0):
                 raise Wave3HPrecisionContractError(f"coverage must be in (0, 1], got {cf}")
-        _validate_single_mode_a_day(self.max_allowed_day, "config.max_allowed_day")
+        _validate_single_mode_a_day(
+            self.max_allowed_day, "config.max_allowed_day", protocol_mode=pm
+        )
 
 
 @dataclass(frozen=True)
@@ -3236,6 +3303,7 @@ class CausalEpistemicAbstentionGate3H:
             None,
             embargo_days=self.config.embargo_days,
             max_allowed_day=self.config.max_allowed_day,
+            protocol_mode=self.config.protocol_mode,
         )
         if np.asarray(origin_days).size != p.size:
             raise Wave3HPrecisionContractError("origin_days length != probs_val length")
@@ -3272,6 +3340,7 @@ class CausalEpistemicAbstentionGate3H:
                 eval_origin_days,
                 label="eval_origin_days",
                 max_allowed_day=self.config.max_allowed_day,
+                protocol_mode=self.config.protocol_mode,
             )
             if e_od.size != p.size:
                 raise Wave3HPrecisionContractError("eval_origin_days length mismatch")
@@ -3736,19 +3805,27 @@ def _load_mode_a_ds2_market_panel(
     market: str,
     *,
     top_k: int = 256,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> dict[str, Any]:
-    """Strictly READ-ONLY Mode-A loader for sealed DS2 panel (`<= 18627`, `0` Reserve/Mode-B)."""
+    """Strictly READ-ONLY Mode-A loader for DS2 panel (`<= 18627`, `0` EVAL/Mode-B)."""
+    pm = _validate_protocol_mode_3h(protocol_mode)
     if market not in ("US", "CN"):
         raise Wave3HPrecisionContractError(f"market must be 'US' or 'CN', got {market!r}")
     pdir = Path(panels_root) / market
     ep_full = np.load(pdir / "session_epochs.npy", mmap_mode="r")
-    ma_idx = np.nonzero(
-        (ep_full >= MIN_MODE_A_EPOCH_DAY)
-        & (ep_full <= DEV_END_EPOCH_DAY)
-        & ~((ep_full >= RESERVE_START_EPOCH_DAY) & (ep_full <= RESERVE_END_EPOCH_DAY))
-    )[0]
+    base_mask = (ep_full >= MIN_MODE_A_EPOCH_DAY) & (ep_full <= DEV_END_EPOCH_DAY)
+    if pm == PROTOCOL_MODE_RESERVE_SEALED:
+        base_mask = base_mask & ~(
+            (ep_full >= RESERVE_START_EPOCH_DAY) & (ep_full <= RESERVE_END_EPOCH_DAY)
+        )
+    ma_idx = np.nonzero(base_mask)[0]
     ep = np.array(ep_full[ma_idx], dtype=np.int64)
-    validate_mode_a_epochs_strict(ep, label=f"{market}_epochs", require_strictly_increasing=True)
+    validate_mode_a_epochs_strict(
+        ep,
+        label=f"{market}_epochs",
+        require_strictly_increasing=True,
+        protocol_mode=pm,
+    )
 
     # Find contiguous row spans inside ma_idx -> zero-copy sequential OS readahead (>30x faster!)
     breaks = np.nonzero(np.diff(ma_idx) != 1)[0]

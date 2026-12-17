@@ -2201,3 +2201,211 @@ def test_window2_continuous_expanding_protocol_mode_and_legacy_compat(tmp_path: 
     with v15b.V15BMmapSlab.open(san_p) as slab_san:
         assert slab_san.provenance.protocol_mode == "continuous_expanding"
         assert np.array_equal(slab_san.array("day_int"), days_w2)
+
+
+# ---------------------------------------------------------------------------
+# 16. `[W0-B]` Direct `pynvml` C-API Hardware Telemetry & Clean-Room Hygiene
+# ---------------------------------------------------------------------------
+
+
+def test_w0b_pynvml_direct_capi_telemetry_and_clean_room_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify direct `pynvml` C-API telemetry, fallback, 0 subprocess, & TORCH_LOADED=False."""
+    import subprocess
+    import sys
+
+    # 1. Static AST audit: ZERO top-level `torch`/`pynvml`/`subprocess` imports & ZERO bare asserts
+    mod_path = (
+        Path(__file__).resolve().parents[2]
+        / "src/mars_titan/ops/wave3c_baremetal_turbo_v15b_and_profiler.py"
+    )
+    tree = ast.parse(mod_path.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith(("torch", "pynvml", "subprocess")), alias.name
+        elif isinstance(node, ast.ImportFrom):
+            mod_name = node.module or ""
+            assert not mod_name.startswith(("torch", "pynvml", "subprocess")), mod_name
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name != "subprocess"
+        elif isinstance(node, ast.ImportFrom):
+            assert (node.module or "") != "subprocess"
+
+    # 2. Clean-room subprocess import proves TORCH_LOADED=False & PYNVML_LOADED=False!
+    probe_code = (
+        "import json, sys; "
+        "import mars_titan.ops.wave3c_baremetal_turbo_v15b_and_profiler as m; "
+        "p_off = m.V15HyperProfiler(enabled=False, enable_nvml=True); "
+        "p_no = m.V15HyperProfiler(enabled=True, enable_nvml=False); "
+        "print(json.dumps({"
+        "'torch_loaded': 'torch' in sys.modules, "
+        "'pynvml_loaded': 'pynvml' in sys.modules, "
+        "'off_sample': p_off.sample_hardware_telemetry(), "
+        "'no_nvml_sample': p_no.sample_hardware_telemetry()"
+        "}))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    clean_info = json.loads(proc.stdout.strip())
+    assert clean_info["torch_loaded"] is False
+    assert clean_info["pynvml_loaded"] is False
+    assert clean_info["off_sample"]["available"] is False
+    assert clean_info["no_nvml_sample"]["available"] is False
+
+    # 3. Direct C-API mock `pynvml` verification (with both normal & thermal-throttle reads!)
+    state = {"inited": 0, "shutdown": 0, "calls": 0, "throttle_mask": 0x0}
+
+    def _nvml_init() -> None:
+        state["inited"] += 1
+
+    def _nvml_shutdown() -> None:
+        state["shutdown"] += 1
+
+    def _nvml_handle(idx: int) -> str:
+        return f"handle_{idx}"
+
+    def _nvml_util(handle: str) -> Any:
+        assert handle == "handle_0"
+        state["calls"] += 1
+        return SimpleNamespace(gpu=91.5, memory=64.0)
+
+    def _nvml_mem(handle: str) -> Any:
+        assert handle == "handle_0"
+        return SimpleNamespace(used=12 * 1024 * 1024 * 1024, total=96 * 1024 * 1024 * 1024)
+
+    def _nvml_power(handle: str) -> int:
+        assert handle == "handle_0"
+        return 285_500  # 285.5 W in milliwatts
+
+    def _nvml_temp(handle: str, sensor: int) -> int:
+        assert handle == "handle_0" and sensor == 0
+        return 67
+
+    def _nvml_throttle(handle: str) -> int:
+        assert handle == "handle_0"
+        return int(state["throttle_mask"])
+
+    mock_nvml = SimpleNamespace(
+        NVML_TEMPERATURE_GPU=0,
+        nvmlInit=_nvml_init,
+        nvmlShutdown=_nvml_shutdown,
+        nvmlDeviceGetHandleByIndex=_nvml_handle,
+        nvmlDeviceGetUtilizationRates=_nvml_util,
+        nvmlDeviceGetMemoryInfo=_nvml_mem,
+        nvmlDeviceGetPowerUsage=_nvml_power,
+        nvmlDeviceGetTemperature=_nvml_temp,
+        nvmlDeviceGetCurrentClocksThrottleReasons=_nvml_throttle,
+    )
+
+    jsonl_p = tmp_path / "nvml_telemetry.jsonl"
+    sum_p = tmp_path / "nvml_summary.json"
+    with v15b.V15HyperProfiler(
+        enabled=True,
+        jsonl_path=jsonl_p,
+        enable_cuda_events=False,
+        enable_nvml=True,
+        nvml_device_index=0,
+        sample_nvml_every=2,
+        nvml_module=mock_nvml,
+    ) as prof:
+        with prof.span("train_step"):
+            pass
+        # Trigger thermal throttle bit (0x40 = HW Thermal Slowdown) on next poll
+        state["throttle_mask"] = 0x40
+        snap = prof.sample_hardware_telemetry(step=42, emit_jsonl=True)
+        assert snap["available"] is True
+        assert snap["backend"] == "pynvml_capi"
+        assert snap["sm_util_pct"] == pytest.approx(91.5)
+        assert snap["mem_bw_util_pct"] == pytest.approx(64.0)
+        assert snap["power_w"] == pytest.approx(285.5)
+        assert snap["temp_c"] == pytest.approx(67.0)
+        assert snap["vram_used_mib"] == pytest.approx(12288.0)
+        assert snap["vram_total_mib"] == pytest.approx(98304.0)
+        assert snap["throttle_reasons_hex"] == "0x0000000000000040"
+        assert snap["poll_latency_us"] >= 0.0
+        prof.export_summary_json(sum_p)
+
+    assert state["inited"] == 1
+    assert state["shutdown"] == 1
+    assert state["calls"] >= 2
+
+    parsed_sum = json.loads(sum_p.read_text(encoding="utf-8"))
+    hw = parsed_sum["hardware_telemetry"]
+    assert hw["available"] is True
+    assert hw["backend"] == "pynvml_capi"
+    assert hw["samples_count"] >= 2
+    assert hw["mean_sm_util_pct"] == pytest.approx(91.5)
+    assert hw["mean_mem_bw_util_pct"] == pytest.approx(64.0)
+    assert hw["mean_power_w"] == pytest.approx(285.5)
+    assert hw["max_temp_c"] == pytest.approx(67.0)
+    assert hw["max_vram_used_mib"] == pytest.approx(12288.0)
+    assert hw["throttle_events_count"] == 1
+    assert hw["last_throttle_reasons_hex"] == "0x0000000000000040"
+    assert parsed_sum["anomalies_by_code"].get("GPU_CLOCK_THROTTLE", 0) == 1
+
+    # Verify JSONL stream exposes top-level `sm_util_pct` compatible with `v15_live_tui_monitor.py`
+    jl_rows = [
+        json.loads(ln) for ln in jsonl_p.read_text(encoding="utf-8").splitlines() if ln.strip()
+    ]
+    nvml_rows = [r for r in jl_rows if r.get("event") == "nvml_telemetry"]
+    assert len(nvml_rows) >= 2
+    assert nvml_rows[-1]["sm_util_pct"] == pytest.approx(91.5)
+    assert nvml_rows[-1]["throttle_reasons_hex"] == "0x0000000000000040"
+
+    # 4. Graceful fallback when NVML driver fails to initialize (never crashes!)
+    bad_nvml = SimpleNamespace(nvmlInit=lambda: (_ for _ in ()).throw(RuntimeError("No NVML")))
+    with v15b.V15HyperProfiler(
+        enabled=True, enable_cuda_events=False, enable_nvml=True, nvml_module=bad_nvml
+    ) as prof_bad:
+        bad_snap = prof_bad.sample_hardware_telemetry(step=1)
+        assert bad_snap["available"] is False
+        assert bad_snap["backend"] == "unavailable"
+        assert "RuntimeError" in str(bad_snap.get("reason", ""))
+        bad_sum = prof_bad.build_summary()
+        assert bad_sum["hardware_telemetry"]["available"] is False
+        json.dumps(bad_sum, allow_nan=False)
+
+    # 5. Lazy `sys.modules["pynvml"]` import path works without explicit `nvml_module` kwarg
+    monkeypatch.setitem(sys.modules, "pynvml", mock_nvml)
+    with v15b.NVMLTelemetrySampler(device_index=0, enabled=True) as sampler_lazy:
+        lazy_snap = sampler_lazy.sample()
+        assert lazy_snap["available"] is True
+        assert lazy_snap["sm_util_pct"] == pytest.approx(91.5)
+
+    # 6. `enable_nvml=False` omits `hardware_telemetry` for 100% legacy summary compatibility
+    with v15b.V15HyperProfiler(enabled=True, enable_cuda_events=False, enable_nvml=False) as p_leg:
+        assert "hardware_telemetry" not in p_leg.build_summary()
+
+    # 7. [W0B-P2-1] Handle failure after nvmlInit() MUST call nvmlShutdown() (0 refcount leak!)
+    leak_state = {"init_calls": 0, "shutdown_calls": 0}
+
+    def _leak_init() -> None:
+        leak_state["init_calls"] += 1
+
+    def _leak_shutdown() -> None:
+        leak_state["shutdown_calls"] += 1
+
+    def _leak_bad_handle(_idx: int) -> Any:
+        raise RuntimeError("NVML_ERROR_INVALID_ARGUMENT")
+
+    handle_fail_nvml = SimpleNamespace(
+        nvmlInit=_leak_init,
+        nvmlShutdown=_leak_shutdown,
+        nvmlDeviceGetHandleByIndex=_leak_bad_handle,
+    )
+    with v15b.NVMLTelemetrySampler(
+        device_index=99, enabled=True, nvml_module=handle_fail_nvml
+    ) as bad_handle_sampler:
+        bad_h_snap = bad_handle_sampler.sample()
+        assert bad_h_snap["available"] is False
+        assert "NVML_ERROR_INVALID_ARGUMENT" in str(bad_h_snap.get("reason", ""))
+    assert leak_state["init_calls"] == 1
+    assert leak_state["shutdown_calls"] == 1

@@ -410,13 +410,20 @@ def sign_preserving_add(base: Tensor, delta: Tensor) -> Tensor:
     return base + (-((-delta) + 0.0))
 
 
-def _safe_norm(x: Tensor, dim: int = -1) -> Tensor:
-    """Exact Euclidean norm with zero (never NaN) gradient at the origin (double-where)."""
-    sq = (x * x).sum(dim=dim)
-    pos = sq > 0
-    return torch.where(
-        pos, torch.sqrt(torch.where(pos, sq, torch.ones_like(sq))), torch.zeros_like(sq)
+def _safe_norm(x: Tensor, dim: int = -1, *, keepdim: bool = False) -> Tensor:
+    """Pre-scaled double-where Euclidean norm: exact & finite grads across `[1e-300..1e200]`."""
+    sc = x.abs().amax(dim=dim, keepdim=True).detach()
+    sc_pos = sc > 0
+    sc_safe = torch.where(sc_pos, sc, torch.ones_like(sc))
+    u = x / sc_safe
+    sq = (u * u).sum(dim=dim, keepdim=True)
+    pos = sc_pos & (sq > 0)
+    out = torch.where(
+        pos,
+        sc_safe * torch.sqrt(torch.where(pos, sq, torch.ones_like(sq))),
+        torch.zeros_like(sq),
     )
+    return out if keepdim else out.squeeze(dim)
 
 
 def _rms(x: Tensor, weight: Tensor, eps: float = 1e-6) -> Tensor:

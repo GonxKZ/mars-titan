@@ -2409,3 +2409,49 @@ def test_15_z3_non_vacuous_formal_invariants() -> None:
         z3.And(z3.Implies(lock_up, hit_up), z3.Implies(lock_dn, hit_dn)),
         "cn_limit_lock_monotone_subset_of_hit",
     )
+
+
+def test_wave3h_stock_r2_window2_continuous_expanding_protocol_mode():
+    """Verify Window-2 continuous_expanding in Wave 3H stock R^2 data pipeline."""
+    gfc_ep = np.arange(13145, 13165, dtype=np.int64)
+    with pytest.raises(w3h.Wave3HSealError):
+        w3h.validate_mode_a_epochs_3h(gfc_ep)
+    # forbid_reserve=False remains strictly rejected!
+    with pytest.raises(w3h.Wave3HSealError, match="RESERVE_SEAL_CANNOT_BE_DISABLED"):
+        w3h.validate_mode_a_epochs_3h(
+            gfc_ep,
+            forbid_reserve=False,
+            protocol_mode=w3h.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+        )
+
+    ep_ok = w3h.validate_mode_a_epochs_3h(
+        gfc_ep, protocol_mode=w3h.PROTOCOL_MODE_CONTINUOUS_EXPANDING
+    )
+    assert np.array_equal(ep_ok, gfc_ep)
+
+    for pm in (w3h.PROTOCOL_MODE_RESERVE_SEALED, w3h.PROTOCOL_MODE_CONTINUOUS_EXPANDING):
+        for bad_pair in ([-16072, -16071], [18627, 18628], [19722, 19723]):
+            with pytest.raises(w3h.Wave3HSealError):
+                w3h.validate_mode_a_epochs_3h(np.array(bad_pair, dtype=np.int64), protocol_mode=pm)
+    with pytest.raises(w3h.Wave3HSealError, match="INVALID_PROTOCOL_MODE"):
+        w3h.validate_mode_a_epochs_3h(gfc_ep, protocol_mode="invalid_mode")
+
+    # End-to-end bundle on GFC 2006-2009 days passes under continuous_expanding
+    rng = np.random.default_rng(77)
+    t_len, n_a = 20, 6
+    px = 100.0 + np.cumsum(rng.normal(0.0, 0.5, size=(t_len, n_a)), axis=0)
+    bundle = w3h.build_wave3h_stock_r2_bundle(
+        session_epochs=gfc_ep,
+        open_adj=px,
+        high_adj=px * 1.01,
+        low_adj=px * 0.99,
+        close_adj=px * 1.002,
+        active_mask=np.ones((t_len, n_a), dtype=np.bool_),
+        fm8_partition_ids=np.full(n_a, 17, dtype=np.int64),
+        config=w3h.Wave3HBundleConfig(
+            rmt_window=10,
+            train_cutoff_day=13500,
+            protocol_mode=w3h.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+        ),
+    )
+    assert bundle.additive_19 is not None and bundle.additive_19.shape == (t_len, n_a, 19)

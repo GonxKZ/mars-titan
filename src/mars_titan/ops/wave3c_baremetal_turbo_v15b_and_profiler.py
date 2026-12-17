@@ -2089,6 +2089,211 @@ class _ActiveSpan:
                 self._prof._span_stack.pop()
 
 
+# Thermal / hardware-slowdown NVML clock throttle bitmask (excludes benign GpuIdle=0x1)
+_NVML_THERMAL_OR_HW_THROTTLE_MASK: int = 0x00000000000001E8
+
+
+def _finite_float_or_none(val: Any, *, digits: int | None = None) -> float | None:
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fv):
+        return None
+    return round(fv, digits) if digits is not None else fv
+
+
+class NVMLTelemetrySampler:
+    """Direct C-API `pynvml` hardware telemetry sampler (~0.35 ms, `0` subprocesses, lazy import).
+
+    Strictly preserves `TORCH_LOADED=False` and `PYNVML_LOADED=False` on module import:
+    `pynvml` is lazily imported ONLY inside `_ensure_init()` when `enabled=True`. Fails
+    gracefully on CPU-only / headless / non-NVML hosts without ever raising or spawning
+    `nvidia-smi` subprocesses.
+    """
+
+    def __init__(
+        self,
+        *,
+        device_index: int = 0,
+        enabled: bool = True,
+        nvml_module: Any | None = None,
+    ) -> None:
+        if isinstance(device_index, bool) or not isinstance(device_index, int) or device_index < 0:
+            raise ValueError(f"device_index must be a non-negative int; got {device_index!r}")
+        self.device_index: int = int(device_index)
+        self.enabled: bool = bool(enabled)
+        self._injected_nvml: Any | None = nvml_module
+        self._nvml: Any | None = None
+        self._handle: Any | None = None
+        self._init_attempted: bool = False
+        self._available: bool = False
+        self._owns_init: bool = False
+        self._unavailable_reason: str | None = None
+
+    @property
+    def available(self) -> bool:
+        return bool(self._available)
+
+    @property
+    def unavailable_reason(self) -> str | None:
+        return self._unavailable_reason
+
+    def _ensure_init(self) -> bool:
+        if not self.enabled:
+            return False
+        if self._init_attempted:
+            return self._available
+        self._init_attempted = True
+        try:
+            nvml = self._injected_nvml
+            if nvml is None:
+                import pynvml as nvml  # noqa: PLC0415 - strict lazy C-API import
+            nvml.nvmlInit()
+            self._nvml = nvml
+            self._owns_init = True
+            handle = nvml.nvmlDeviceGetHandleByIndex(self.device_index)
+            self._handle = handle
+            self._available = True
+            self._unavailable_reason = None
+        except Exception as exc:
+            self._unavailable_reason = f"{type(exc).__name__}: {exc}"
+            if self._owns_init and self._nvml is not None:
+                try:
+                    self._nvml.nvmlShutdown()
+                except Exception:
+                    pass
+            self._owns_init = False
+            self._nvml = None
+            self._handle = None
+            self._available = False
+        return self._available
+
+    def sample(self) -> dict[str, Any]:
+        """Poll GPU SM/MEM utilization, power, temp, throttle mask & VRAM via direct NVML C-API."""
+        if not self.enabled:
+            return {
+                "enabled": False,
+                "available": False,
+                "backend": "disabled",
+                "device_index": self.device_index,
+                "sm_util_pct": None,
+                "mem_bw_util_pct": None,
+                "power_w": None,
+                "temp_c": None,
+                "throttle_reasons_mask": None,
+                "throttle_reasons_hex": None,
+                "vram_used_mib": None,
+                "vram_total_mib": None,
+                "poll_latency_us": 0.0,
+            }
+        if not self._ensure_init() or self._nvml is None or self._handle is None:
+            return {
+                "enabled": True,
+                "available": False,
+                "backend": "unavailable",
+                "device_index": self.device_index,
+                "sm_util_pct": None,
+                "mem_bw_util_pct": None,
+                "power_w": None,
+                "temp_c": None,
+                "throttle_reasons_mask": None,
+                "throttle_reasons_hex": None,
+                "vram_used_mib": None,
+                "vram_total_mib": None,
+                "poll_latency_us": 0.0,
+                "reason": self._unavailable_reason,
+            }
+
+        nvml = self._nvml
+        handle = self._handle
+        t0_ns = time.perf_counter_ns()
+
+        sm_util_pct: float | None = None
+        mem_bw_util_pct: float | None = None
+        try:
+            util = nvml.nvmlDeviceGetUtilizationRates(handle)
+            sm_util_pct = _finite_float_or_none(getattr(util, "gpu", None), digits=2)
+            mem_bw_util_pct = _finite_float_or_none(getattr(util, "memory", None), digits=2)
+        except Exception:
+            pass
+
+        vram_used_mib: float | None = None
+        vram_total_mib: float | None = None
+        try:
+            mem = nvml.nvmlDeviceGetMemoryInfo(handle)
+            mib = float(1024 * 1024)
+            vram_used_mib = _finite_float_or_none(float(mem.used) / mib, digits=2)
+            vram_total_mib = _finite_float_or_none(float(mem.total) / mib, digits=2)
+        except Exception:
+            pass
+
+        power_w: float | None = None
+        try:
+            power_mw = nvml.nvmlDeviceGetPowerUsage(handle)
+            power_w = _finite_float_or_none(float(power_mw) / 1000.0, digits=2)
+        except Exception:
+            pass
+
+        temp_c: float | None = None
+        try:
+            sensor = int(getattr(nvml, "NVML_TEMPERATURE_GPU", 0))
+            temp_c = _finite_float_or_none(nvml.nvmlDeviceGetTemperature(handle, sensor), digits=2)
+        except Exception:
+            pass
+
+        throttle_mask: int | None = None
+        throttle_hex: str | None = None
+        for fn_name in (
+            "nvmlDeviceGetCurrentClocksThrottleReasons",
+            "nvmlDeviceGetCurrentClocksEventReasons",
+        ):
+            fn = getattr(nvml, fn_name, None)
+            if callable(fn):
+                try:
+                    raw_mask = int(fn(handle))
+                    if raw_mask >= 0:
+                        throttle_mask = raw_mask
+                        throttle_hex = f"0x{raw_mask:016x}"
+                        break
+                except Exception:
+                    continue
+
+        poll_us = max(0.0, float(time.perf_counter_ns() - t0_ns) / 1000.0)
+        return {
+            "enabled": True,
+            "available": True,
+            "backend": "pynvml_capi",
+            "device_index": self.device_index,
+            "sm_util_pct": sm_util_pct,
+            "mem_bw_util_pct": mem_bw_util_pct,
+            "power_w": power_w,
+            "temp_c": temp_c,
+            "throttle_reasons_mask": throttle_mask,
+            "throttle_reasons_hex": throttle_hex,
+            "vram_used_mib": vram_used_mib,
+            "vram_total_mib": vram_total_mib,
+            "poll_latency_us": round(poll_us, 2),
+        }
+
+    def close(self) -> None:
+        if self._owns_init and self._nvml is not None:
+            try:
+                self._nvml.nvmlShutdown()
+            except Exception:
+                pass
+        self._owns_init = False
+        self._available = False
+        self._handle = None
+        self._nvml = None
+
+    def __enter__(self) -> NVMLTelemetrySampler:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+
 class V15HyperProfiler:
     """Hierarchical bare-metal + mathematical watchdog profiler (`0-ULP` when OFF)."""
 
@@ -2101,6 +2306,10 @@ class V15HyperProfiler:
         fail_fast_anomalies: bool = False,
         thresholds: ProfilerThresholds | None = None,
         sample_rss_every: int = 16,
+        enable_nvml: bool = False,
+        nvml_device_index: int = 0,
+        sample_nvml_every: int = 16,
+        nvml_module: Any | None = None,
     ) -> None:
         self.enabled = bool(enabled)
         self.jsonl_path = Path(jsonl_path) if jsonl_path is not None else None
@@ -2108,6 +2317,9 @@ class V15HyperProfiler:
         self.fail_fast_anomalies = bool(fail_fast_anomalies)
         self.thresholds = thresholds or ProfilerThresholds()
         self.sample_rss_every = max(1, int(sample_rss_every))
+        self.enable_nvml = bool(enable_nvml)
+        self.nvml_device_index = int(nvml_device_index)
+        self.sample_nvml_every = max(1, int(sample_nvml_every))
 
         self._span_stack: list[str] = []
         self._spans: dict[str, _SpanAccumulator] = {}
@@ -2121,6 +2333,24 @@ class V15HyperProfiler:
         self._torch: Any = None
         self._cuda_ready: bool = False
 
+        self._nvml_sampler: NVMLTelemetrySampler | None = None
+        self._nvml_samples_count: int = 0
+        self._nvml_sm_count: int = 0
+        self._nvml_sm_sum: float = 0.0
+        self._nvml_sm_max: float = 0.0
+        self._nvml_mem_bw_count: int = 0
+        self._nvml_mem_bw_sum: float = 0.0
+        self._nvml_mem_bw_max: float = 0.0
+        self._nvml_power_count: int = 0
+        self._nvml_power_sum: float = 0.0
+        self._nvml_power_max: float = 0.0
+        self._nvml_temp_max: float | None = None
+        self._nvml_vram_used_max: float | None = None
+        self._nvml_poll_us_sum: float = 0.0
+        self._nvml_poll_us_max: float = 0.0
+        self._nvml_throttle_events: int = 0
+        self._nvml_last_sample: dict[str, Any] | None = None
+
         if self.enabled:
             if self.jsonl_path is not None:
                 self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2131,6 +2361,12 @@ class V15HyperProfiler:
                 self._torch = torch_mod
                 self._cuda_ready = bool(
                     hasattr(torch_mod, "cuda") and torch_mod.cuda.is_available()
+                )
+            if self.enable_nvml:
+                self._nvml_sampler = NVMLTelemetrySampler(
+                    device_index=self.nvml_device_index,
+                    enabled=True,
+                    nvml_module=nvml_module,
                 )
 
     def bind_torch(self, torch_mod: Any | None = None) -> None:
@@ -2219,6 +2455,100 @@ class V15HyperProfiler:
                         ),
                         metrics={"vram_reserved_mib": round(v_res, 2)},
                     )
+        if (
+            self.enable_nvml
+            and self._nvml_sampler is not None
+            and (acc.count == 1 or acc.count % self.sample_nvml_every == 0)
+        ):
+            is_capturing = bool(
+                self._cuda_ready
+                and self._torch is not None
+                and callable(getattr(self._torch.cuda, "is_current_stream_capturing", None))
+                and self._torch.cuda.is_current_stream_capturing()
+            )
+            if not is_capturing:
+                self.sample_hardware_telemetry(emit_jsonl=True)
+
+    def sample_hardware_telemetry(
+        self, *, step: int | None = None, emit_jsonl: bool = True
+    ) -> dict[str, Any]:
+        """Sample GPU telemetry directly via `pynvml` C-API (~0.35 ms, `0` subprocesses)."""
+        if not self.enabled or not self.enable_nvml or self._nvml_sampler is None:
+            return {"enabled": False, "available": False}
+        snap = self._nvml_sampler.sample()
+        self._nvml_last_sample = dict(snap)
+        if snap.get("available"):
+            self._nvml_samples_count += 1
+            sm_u = snap.get("sm_util_pct")
+            if isinstance(sm_u, (int, float)) and math.isfinite(sm_u):
+                self._nvml_sm_count += 1
+                self._nvml_sm_sum += float(sm_u)
+                self._nvml_sm_max = max(self._nvml_sm_max, float(sm_u))
+            mem_u = snap.get("mem_bw_util_pct")
+            if isinstance(mem_u, (int, float)) and math.isfinite(mem_u):
+                self._nvml_mem_bw_count += 1
+                self._nvml_mem_bw_sum += float(mem_u)
+                self._nvml_mem_bw_max = max(self._nvml_mem_bw_max, float(mem_u))
+            pw = snap.get("power_w")
+            if isinstance(pw, (int, float)) and math.isfinite(pw):
+                self._nvml_power_count += 1
+                self._nvml_power_sum += float(pw)
+                self._nvml_power_max = max(self._nvml_power_max, float(pw))
+            tc = snap.get("temp_c")
+            if isinstance(tc, (int, float)) and math.isfinite(tc):
+                self._nvml_temp_max = (
+                    float(tc)
+                    if self._nvml_temp_max is None
+                    else max(self._nvml_temp_max, float(tc))
+                )
+            vu = snap.get("vram_used_mib")
+            if isinstance(vu, (int, float)) and math.isfinite(vu):
+                self._nvml_vram_used_max = (
+                    float(vu)
+                    if self._nvml_vram_used_max is None
+                    else max(self._nvml_vram_used_max, float(vu))
+                )
+            pu = snap.get("poll_latency_us")
+            if isinstance(pu, (int, float)) and math.isfinite(pu):
+                self._nvml_poll_us_sum += float(pu)
+                self._nvml_poll_us_max = max(self._nvml_poll_us_max, float(pu))
+            tmask = snap.get("throttle_reasons_mask")
+            if isinstance(tmask, int) and (tmask & _NVML_THERMAL_OR_HW_THROTTLE_MASK) != 0:
+                self._nvml_throttle_events += 1
+                self._record_anomaly(
+                    "GPU_CLOCK_THROTTLE",
+                    severity="WARNING",
+                    step=step,
+                    detail=(
+                        f"NVML reported thermal/power/HW clock throttle: "
+                        f"{snap.get('throttle_reasons_hex')}"
+                    ),
+                    metrics={
+                        "throttle_reasons_hex": snap.get("throttle_reasons_hex"),
+                        "temp_c": snap.get("temp_c"),
+                        "power_w": snap.get("power_w"),
+                    },
+                )
+        if emit_jsonl:
+            rec: dict[str, Any] = {
+                "event": "nvml_telemetry",
+                "ts_ns": time.time_ns(),
+                "step": step,
+                "span": self._span_stack[-1] if self._span_stack else None,
+                "available": bool(snap.get("available")),
+                "backend": snap.get("backend"),
+                "device_index": snap.get("device_index"),
+                "sm_util_pct": snap.get("sm_util_pct"),
+                "mem_bw_util_pct": snap.get("mem_bw_util_pct"),
+                "power_w": snap.get("power_w"),
+                "temp_c": snap.get("temp_c"),
+                "throttle_reasons_hex": snap.get("throttle_reasons_hex"),
+                "vram_used_mib": snap.get("vram_used_mib"),
+                "vram_total_mib": snap.get("vram_total_mib"),
+                "poll_latency_us": snap.get("poll_latency_us"),
+            }
+            self._emit_jsonl(rec)
+        return snap
 
     def flush_cuda_events(self, *, blocking: bool = True) -> int:
         """Resolve deferred CUDA events (`blocking=False` drains completed events with 0 syncs)."""
@@ -2775,7 +3105,7 @@ class V15HyperProfiler:
             c = str(a["code"])
             anom_by_code[c] = anom_by_code.get(c, 0) + 1
 
-        return {
+        summary_out: dict[str, Any] = {
             "schema": "mars_titan_v15_hyper_profiler_summary_v1",
             "enabled": True,
             "spans": spans_out,
@@ -2786,6 +3116,65 @@ class V15HyperProfiler:
             "anomalies_by_code": anom_by_code,
             "anomalies": list(self._anomalies),
         }
+        if self.enable_nvml:
+            last = self._nvml_last_sample
+            avail = bool(
+                (self._nvml_sampler is not None and self._nvml_sampler.available)
+                or (last is not None and last.get("available"))
+            )
+            summary_out["hardware_telemetry"] = {
+                "enabled": True,
+                "available": avail,
+                "backend": (last.get("backend") if last is not None else "pynvml_capi"),
+                "device_index": self.nvml_device_index,
+                "samples_count": self._nvml_samples_count,
+                "mean_sm_util_pct": (
+                    round(self._nvml_sm_sum / float(self._nvml_sm_count), 2)
+                    if self._nvml_sm_count > 0
+                    else None
+                ),
+                "max_sm_util_pct": (
+                    round(self._nvml_sm_max, 2) if self._nvml_sm_count > 0 else None
+                ),
+                "mean_mem_bw_util_pct": (
+                    round(self._nvml_mem_bw_sum / float(self._nvml_mem_bw_count), 2)
+                    if self._nvml_mem_bw_count > 0
+                    else None
+                ),
+                "max_mem_bw_util_pct": (
+                    round(self._nvml_mem_bw_max, 2) if self._nvml_mem_bw_count > 0 else None
+                ),
+                "mean_power_w": (
+                    round(self._nvml_power_sum / float(self._nvml_power_count), 2)
+                    if self._nvml_power_count > 0
+                    else None
+                ),
+                "max_power_w": (
+                    round(self._nvml_power_max, 2) if self._nvml_power_count > 0 else None
+                ),
+                "max_temp_c": (
+                    round(self._nvml_temp_max, 2) if self._nvml_temp_max is not None else None
+                ),
+                "max_vram_used_mib": (
+                    round(self._nvml_vram_used_max, 2)
+                    if self._nvml_vram_used_max is not None
+                    else None
+                ),
+                "mean_poll_latency_us": (
+                    round(self._nvml_poll_us_sum / float(self._nvml_samples_count), 2)
+                    if self._nvml_samples_count > 0
+                    else None
+                ),
+                "max_poll_latency_us": (
+                    round(self._nvml_poll_us_max, 2) if self._nvml_samples_count > 0 else None
+                ),
+                "throttle_events_count": self._nvml_throttle_events,
+                "last_throttle_reasons_hex": (
+                    last.get("throttle_reasons_hex") if last is not None else None
+                ),
+                "last_sample": dict(last) if last is not None else None,
+            }
+        return summary_out
 
     def export_summary_json(self, out_path: str | Path) -> Path:
         p = Path(out_path)
@@ -2814,6 +3203,8 @@ class V15HyperProfiler:
         return "\n".join(lines)
 
     def close(self) -> None:
+        if self._nvml_sampler is not None:
+            self._nvml_sampler.close()
         if self._event_fh is not None:
             self._event_fh.flush()
             self._event_fh.close()

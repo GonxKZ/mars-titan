@@ -3588,3 +3588,922 @@ def test_21_w2_continuous_expanding_gfc_shumway_utc_fx_6x_stub_and_brka() -> Non
                     max_allowed_day=bad_cap,
                     protocol_mode=pm_cont,
                 )
+
+
+# ---------------------------------------------------------------------------
+# T22: [W3-D1-D2] `.v15b` v2 Multimodal Stack, Two-Clock PIT, GFC20 & Schema
+# ---------------------------------------------------------------------------
+
+
+def test_22_w3_v15b_v2_multimodal_d1_d2_two_clock_gfc_and_schema() -> None:
+    """Hyper-exhaustive First-Principles verification of Wave W3 (`[D1]` + `[D2]`):
+
+    1. Fail-closed feature_profile, Zero-GFC, ZERO_TRAIN_TRAPS, quarantined crypto blocks,
+       `em_cn_buybacks_outcome`, `scaler_train.json`, missing schema, & `10/10` Z3 proofs.
+    2. Pure-NumPy FP64 `0-ULP` prefix causality, FM-8 isolation, exact FM-8 zero-mean
+       bilinear centering, causal 63d factor beta recovery, & synthetic adversarial
+       EastMoney Two-Clock PIT trap killer (`.SS`->6-digit, future `END_DATE`, post-close ts).
+    3. `0-ULP` backward compatibility for default `v15_48` + LIVE on-disk `.v15b` v2
+       (`P=114` unified) across `US`, `CN`, `CRYPTO`, `DS1_US`, `DS1_CN`, both
+       `mode_a_reserve_sealed` and `continuous_expanding` Window-2 GFC, with TOC JSON
+       `feature_schema_v2` verification & Wave 5D zero-copy streaming!
+    """
+    pm_seal = w5e.PROTOCOL_MODE_RESERVE_SEALED_5E
+    pm_cont = w5e.PROTOCOL_MODE_CONTINUOUS_EXPANDING_5E
+    fp_48 = w5e.FEATURE_PROFILE_V15_48
+    fp_v2 = w5e.FEATURE_PROFILE_V15_V2_MULTIMODAL
+
+    # ------------------------------------------------------------------
+    # 1. Fail-Closed Guards, Banned Cols/Sources, & 10/10 Z3 Proofs
+    # ------------------------------------------------------------------
+    assert w5e.validate_feature_profile_5e(fp_48) == fp_48
+    assert w5e.validate_feature_profile_5e(fp_v2) == fp_v2
+    for bad_prof in ("v15_v3", "v2", "", None, 48, True):
+        with pytest.raises(w5e.Wave5ESealError):
+            w5e.validate_feature_profile_5e(bad_prof)
+
+    # All 3 Zero-GFC cols, all 3 quarantined crypto blocks, ZERO_TRAIN_TRAPS, & 0xC1A1 banned
+    for bad_col in (
+        *w5e.V15B_V2_ZERO_GFC_BANNED_COLS_3,
+        "ta_stat_factor_v14_c0",
+        "crypto_context_v2_beta",
+        "crypto_asset_derivs_v14_oi",
+        "w2_us_1m_pa_open_imb",
+        "w2_cboe_vix1d_close",
+        "w2_nyfed_sofr_rate",
+        "w2_cn_star50_ret21d",
+        "w2_cn_1m_smart_money",
+        "w2_cry_dvol_btc",
+        "w2_cry_dvol_eth",
+        "w2_cry_fng_val",
+        "w2_gdelt_tone_mean",
+        "w2_cry_btc_vrp_30d",
+        "w2_cry_1m_rough_h",
+        "quality_flags_u16",
+        "provenance_0xc1a1",
+        # [W3-CARBON-P1-04] Explicit survivorship / delist column names MUST fail closed!
+        "is_delisted",
+        "delisted_flag",
+        "delisting_date",
+        "survivor_bias",
+        "survivorship_score",
+    ):
+        with pytest.raises(w5e.Wave5ESealError):
+            w5e.validate_v15b_v2_feature_columns_5e(["px_r_c2c_1d", bad_col])
+
+    with pytest.raises(w5e.Wave5EContractError):
+        w5e.validate_v15b_v2_feature_columns_5e(["px_r_c2c_1d", "px_r_c2c_1d"])
+
+    # [W3-P1-03] Missing/None/tampered schema_sha256 & forged metadata MUST fail closed!
+    valid_sch = w5e.build_v15b_v2_feature_schema_metadata_5e(
+        market="US",
+        era="DS2_TEST",
+        enable_market_goldmines=True,
+        prices_names=w5e.V15B_V2_PRICES_16_NAMES[:2],
+        channel_a_names=w5e.V15B_V2_CHANNEL_A_BASE_15_NAMES[:2],
+        channel_b_names=w5e.MACRO_SHILLER_GOLD_COLS_11[:2],
+        channel_c_names=w5e.US_W2_PHYSICS_COLS_5[:2],
+    )
+    for forged_sch in (
+        dict(valid_sch, schema_sha256="0" * 64),
+        {k: v for k, v in valid_sch.items() if k != "schema_sha256"},
+        dict(valid_sch, schema_sha256=None),
+        dict(valid_sch, col_group_id=[0, 8, 1, 1, 6, 6, 5, 5]),
+        dict(valid_sch, total_feature_dim=999),
+        dict(valid_sch, tensor_slices={"prices": [0, 999]}),
+        dict(valid_sch, feature_profile=fp_48),
+        dict(valid_sch, market="FAKE_MKT"),
+        dict(valid_sch, semantic_group_names=["ONLY_ONE"]),
+        dict(valid_sch, schema_version="v0_forged"),
+    ):
+        with pytest.raises(w5e.Wave5EContractError):
+            w5e._validate_feature_schema_v2_payload_5e(
+                forged_sch, px_dim=2, ca_dim=2, cb_dim=2, cc_dim=2, expected_market="US"
+            )
+    with pytest.raises(w5e.Wave5EContractError):
+        w5e._validate_feature_schema_v2_payload_5e(
+            valid_sch, px_dim=2, ca_dim=2, cb_dim=2, cc_dim=2, expected_market="CN"
+        )
+
+    for bad_src in (
+        "blocks/CRYPTO/ta_stat_factor_v14",
+        "blocks/CRYPTO/crypto_context_v2",
+        "blocks/CRYPTO/crypto_asset_derivs_v14",
+        "em_cn_buybacks_outcome.parquet",
+        "blocks/CRYPTO/quant34_v2/scaler_train.json",
+    ):
+        with pytest.raises(w5e.Wave5ESealError):
+            w5e.validate_wave5e_source_names((bad_src,))
+
+    # build_active_csr_v15b_slab_5e MUST fail closed when v2 lacks feature_schema_v2
+    with tempfile.TemporaryDirectory(prefix="w5e_v2_fc_") as td_fc:
+        z_ep = np.array([17000, 17001], dtype=np.int64)
+        z_rp = np.array([0, 2, 4], dtype=np.int64)
+        z_ci = np.array([0, 1, 0, 1], dtype=np.int64)
+        z_fm = np.array([17, 17, 17, 17], dtype=np.int64)
+        with pytest.raises(w5e.Wave5EContractError):
+            w5e.build_active_csr_v15b_slab_5e(
+                out_path=pathlib.Path(td_fc) / "no_schema.v15b",
+                market="US",
+                era="DS2_TEST",
+                breadth=16,
+                day_int=z_ep,
+                row_ptr=z_rp,
+                col_idx=z_ci,
+                asset_ids=z_ci,
+                fm8_partition_ids=z_fm,
+                prices=np.zeros((4, 16), dtype=np.float64),
+                channel_a_features=np.zeros((4, 49), dtype=np.float64),
+                channel_b_features=np.zeros((4, 24), dtype=np.float64),
+                channel_c_features=np.zeros((4, 25), dtype=np.float64),
+                adv_usd=np.full(4, 1e6, dtype=np.float64),
+                realized_vol=np.full(4, 0.02, dtype=np.float64),
+                modality_mask=np.ones((4, 5), dtype=np.float64),
+                target_returns=np.zeros(4, dtype=np.float64),
+                target_valid_mask=np.ones(4, dtype=np.bool_),
+                mat_day_h4_0=np.array([17002, 17003], dtype=np.int64),
+                actual_train_end_day=17001,
+                feature_profile=fp_v2,
+                feature_schema_v2=None,
+            )
+
+    z3_rep = w5e.run_z3_wave5e_formal_proofs()
+    assert len(z3_rep) == 10
+    assert all(bool(v["passed"]) and bool(v["premises_sat"]) for v in z3_rep.values())
+    assert z3_rep["Z3_W5E_T9_cn_eastmoney_two_clock_pit_separation"]["passed"] is True
+    assert z3_rep["Z3_W5E_T10_fm8_bilinear_exact_zero_mean"]["passed"] is True
+
+    # ------------------------------------------------------------------
+    # 2. Pure-NumPy Causality, FM-8 Isolation, Zero-Mean, & Two-Clock PIT
+    # ------------------------------------------------------------------
+    # 2a. CHANNEL_A_43 extra28: 0-ULP prefix causality + FM-8 isolation + GFC Window-2!
+    n_t_s, n_a_s = 45, 24
+    pan_a = _make_panel(n_t_s, n_a_s, start_day=14060, seed=707)
+    fm8_s = np.array([17 if i < 12 else 18 for i in range(n_a_s)], dtype=np.int64)
+    rng_s = np.random.default_rng(709)
+    m1_rs = rng_s.uniform(0.0005, 0.005, size=n_t_s)
+    m1_jv = rng_s.uniform(0.05, 0.35, size=n_t_s)
+    ex_full, aux_full = w5e.compute_wave5e_channel_a_43_extra28_fp64(
+        session_epochs=pan_a["ep"],
+        open_adj=pan_a["op"],
+        high_adj=pan_a["hi"],
+        low_adj=pan_a["lo"],
+        close_adj=pan_a["cl"],
+        dollar_vol_raw=pan_a["dv"],
+        active_mask=pan_a["act"],
+        fm8_partition_ids=fm8_s,
+        m1_roll_spread=m1_rs,
+        m1_jv_share=m1_jv,
+        pca_window=20,
+        pca_k=4,
+        pca_stride=5,
+        protocol_mode=pm_cont,
+    )
+    assert ex_full.shape == (n_t_s, n_a_s, 28) and aux_full.shape == (n_t_s, n_a_s, 6)
+    assert bool(np.all(np.isfinite(ex_full))) and bool(np.all(np.isfinite(aux_full)))
+    assert float(np.std(ex_full[-1])) > 0.05
+
+    # Prefix causality: mutating ALL rows > t_cut changes <= t_cut by 0 ULP!
+    t_cut = 30
+    op_mut = pan_a["op"].copy()
+    hi_mut = pan_a["hi"].copy()
+    lo_mut = pan_a["lo"].copy()
+    cl_mut = pan_a["cl"].copy()
+    dv_mut = pan_a["dv"].copy()
+    rs_mut = m1_rs.copy()
+    jv_mut = m1_jv.copy()
+    op_mut[t_cut + 1 :] *= 3.7
+    hi_mut[t_cut + 1 :] *= 4.1
+    lo_mut[t_cut + 1 :] *= 0.2
+    cl_mut[t_cut + 1 :] *= 5.3
+    dv_mut[t_cut + 1 :] *= 19.0
+    rs_mut[t_cut + 1 :] = 0.25
+    jv_mut[t_cut + 1 :] = 0.99
+    ex_mut, aux_mut = w5e.compute_wave5e_channel_a_43_extra28_fp64(
+        session_epochs=pan_a["ep"],
+        open_adj=op_mut,
+        high_adj=hi_mut,
+        low_adj=lo_mut,
+        close_adj=cl_mut,
+        dollar_vol_raw=dv_mut,
+        active_mask=pan_a["act"],
+        fm8_partition_ids=fm8_s,
+        m1_roll_spread=rs_mut,
+        m1_jv_share=jv_mut,
+        pca_window=20,
+        pca_k=4,
+        pca_stride=5,
+        protocol_mode=pm_cont,
+    )
+    assert np.array_equal(ex_full[: t_cut + 1].view(np.uint64), ex_mut[: t_cut + 1].view(np.uint64))
+    assert np.array_equal(
+        aux_full[: t_cut + 1].view(np.uint64), aux_mut[: t_cut + 1].view(np.uint64)
+    )
+
+    # FM-8 isolation: corrupting partition 18 changes partition 17 by literal 0 ULP!
+    cl_iso = pan_a["cl"].copy()
+    op_iso = pan_a["op"].copy()
+    hi_iso = pan_a["hi"].copy()
+    lo_iso = pan_a["lo"].copy()
+    dv_iso = pan_a["dv"].copy()
+    cl_iso[:, 12:] *= 1e4
+    op_iso[:, 12:] *= 1e4
+    hi_iso[:, 12:] *= 1e4
+    lo_iso[:, 12:] *= 1e4
+    dv_iso[:, 12:] *= 1e6
+    ex_iso, aux_iso = w5e.compute_wave5e_channel_a_43_extra28_fp64(
+        session_epochs=pan_a["ep"],
+        open_adj=op_iso,
+        high_adj=hi_iso,
+        low_adj=lo_iso,
+        close_adj=cl_iso,
+        dollar_vol_raw=dv_iso,
+        active_mask=pan_a["act"],
+        fm8_partition_ids=fm8_s,
+        m1_roll_spread=m1_rs,
+        m1_jv_share=m1_jv,
+        pca_window=20,
+        pca_k=4,
+        pca_stride=5,
+        protocol_mode=pm_cont,
+    )
+    assert np.array_equal(ex_full[:, :12, :].view(np.uint64), ex_iso[:, :12, :].view(np.uint64))
+    assert np.array_equal(aux_full[:, :12, :].view(np.uint64), aux_iso[:, :12, :].view(np.uint64))
+
+    # emit_mask matches full computation 0-ULP on emitted rows!
+    em_mask = np.zeros(n_t_s, dtype=np.bool_)
+    em_mask[35:] = True
+    ex_em, aux_em = w5e.compute_wave5e_channel_a_43_extra28_fp64(
+        session_epochs=pan_a["ep"],
+        open_adj=pan_a["op"],
+        high_adj=pan_a["hi"],
+        low_adj=pan_a["lo"],
+        close_adj=pan_a["cl"],
+        dollar_vol_raw=pan_a["dv"],
+        active_mask=pan_a["act"],
+        fm8_partition_ids=fm8_s,
+        m1_roll_spread=m1_rs,
+        m1_jv_share=m1_jv,
+        emit_mask=em_mask,
+        pca_window=20,
+        pca_k=4,
+        pca_stride=5,
+        protocol_mode=pm_cont,
+    )
+    assert np.array_equal(ex_em.view(np.uint64), ex_full[35:].view(np.uint64))
+    assert np.array_equal(aux_em.view(np.uint64), aux_full[35:].view(np.uint64))
+
+    # 2b. FM-8 centered bilinear interactions: exact zero-mean per partition + 0-ULP isolation!
+    reg_s = rng_s.normal(0.0, 1.5, size=(n_t_s, 6))
+    bil_s = w5e.compute_fm8_centered_bilinear_interactions_fp64(
+        asset_signals=aux_full,
+        regime_scalars=reg_s,
+        active_mask=pan_a["act"],
+        fm8_partition_ids=fm8_s,
+    )
+    assert bil_s.shape == (n_t_s, n_a_s, 6) and bool(np.all(np.isfinite(bil_s)))
+    for t_i in range(n_t_s):
+        for pid in (17, 18):
+            m_p = fm8_s == pid
+            means_p = np.abs(np.mean(bil_s[t_i, m_p, :], axis=0))
+            assert float(np.max(means_p)) < 1e-12
+    aux_iso2 = aux_full.copy()
+    aux_iso2[:, 12:, :] += 999.0
+    bil_iso2 = w5e.compute_fm8_centered_bilinear_interactions_fp64(
+        asset_signals=aux_iso2,
+        regime_scalars=reg_s,
+        active_mask=pan_a["act"],
+        fm8_partition_ids=fm8_s,
+    )
+    assert np.array_equal(bil_s[:, :12, :].view(np.uint64), bil_iso2[:, :12, :].view(np.uint64))
+
+    # 2c. Causal 63d factor betas (dense + CSR): 0-ULP prefix causality + true beta recovery!
+    n_tb = 140
+    ep_b = np.arange(16000, 16000 + n_tb, dtype=np.int64)
+    f_b = rng_s.normal(0.0, 0.015, size=(n_tb, 2))
+    r_b = np.zeros((n_tb, 3), dtype=np.float64)
+    r_b[:, 0] = 1.5 * f_b[:, 0] - 0.8 * f_b[:, 1] + rng_s.normal(0.0, 0.002, size=n_tb)
+    r_b[:, 1] = -0.7 * f_b[:, 0] + 1.2 * f_b[:, 1] + rng_s.normal(0.0, 0.002, size=n_tb)
+    r_b[:, 2] = rng_s.normal(0.0, 0.01, size=n_tb)
+    act_b = np.ones((n_tb, 3), dtype=np.bool_)
+    betas_d = w5e.compute_causal_63d_factor_betas_fp64(
+        session_epochs=ep_b, asset_returns=r_b, active_mask=act_b, factor_returns=f_b
+    )
+    assert betas_d.shape == (n_tb, 3, 2) and bool(np.all(np.isfinite(betas_d)))
+    assert abs(float(betas_d[-1, 0, 0]) - 1.5) < 0.25
+    assert abs(float(betas_d[-1, 0, 1]) - (-0.8)) < 0.25
+    assert abs(float(betas_d[-1, 1, 0]) - (-0.7)) < 0.25
+    assert abs(float(betas_d[-1, 1, 1]) - 1.2) < 0.25
+    r_b_mut = r_b.copy()
+    f_b_mut = f_b.copy()
+    r_b_mut[90:] = 9.0
+    f_b_mut[90:] = -5.0
+    betas_mut = w5e.compute_causal_63d_factor_betas_fp64(
+        session_epochs=ep_b, asset_returns=r_b_mut, active_mask=act_b, factor_returns=f_b_mut
+    )
+    assert np.array_equal(betas_d[:90].view(np.uint64), betas_mut[:90].view(np.uint64))
+    rp_csr = np.arange(0, (n_tb + 1) * 3, 3, dtype=np.int64)
+    aids_csr = np.tile(np.array([10, 20, 30], dtype=np.int64), n_tb)
+    rets_csr = r_b.reshape(-1)
+    tv_csr = np.ones(n_tb * 3, dtype=np.bool_)
+    betas_csr = w5e.compute_causal_63d_factor_betas_csr_fp64(
+        session_epochs=ep_b,
+        session_row_ptr=rp_csr,
+        asset_ids=aids_csr,
+        target_returns=rets_csr,
+        target_valid_mask=tv_csr,
+        factor_returns=f_b,
+    )
+    assert betas_csr.shape == (n_tb * 3, 2) and bool(np.all(np.isfinite(betas_csr)))
+    # Ingests matured t-2 => last session matches dense beta at t = n_tb - 3!
+    assert np.allclose(betas_csr[-3:], betas_d[-3], rtol=0.0, atol=1e-12)
+
+    # [W3-P2-01] Verify exact sym_on_id_spread_21d = mean(r_co) - mean(r_oc) = mean(r_c2c - 2*r_oc)!
+    # Construct 15d panel with r_co = +0.02 (asset 0), +0.00 (asset 1), r_oc = +0.015 (asset 0),
+    # -0.015 (asset 1): asset 0 has r_co - r_oc = +0.005 (positive), asset 1 has +0.015 (larger)!
+    ep_on = np.arange(16500, 16515, dtype=np.int64)
+    cl_on = np.ones((15, 4), dtype=np.float64) * 50.0
+    op_on = np.ones((15, 4), dtype=np.float64) * 50.0
+    r_co_vec = np.array([0.02, 0.00, 0.01, -0.01], dtype=np.float64)
+    r_oc_vec = np.array([0.015, -0.015, 0.00, 0.00], dtype=np.float64)
+    for t_o in range(1, 15):
+        op_on[t_o] = cl_on[t_o - 1] * np.exp(r_co_vec)
+        cl_on[t_o] = op_on[t_o] * np.exp(r_oc_vec)
+    ex_on, _ = w5e.compute_wave5e_channel_a_43_extra28_fp64(
+        session_epochs=ep_on,
+        open_adj=op_on,
+        high_adj=np.maximum(op_on, cl_on) * 1.005,
+        low_adj=np.minimum(op_on, cl_on) * 0.995,
+        close_adj=cl_on,
+        dollar_vol_raw=np.full((15, 4), 1e6, dtype=np.float64),
+        active_mask=np.ones((15, 4), dtype=np.bool_),
+        fm8_partition_ids=np.full(4, 17, dtype=np.int64),
+        pca_window=10,
+        pca_k=2,
+        pca_stride=5,
+        protocol_mode=pm_seal,
+    )
+    # True r_co - r_oc = [+0.005, +0.015, +0.010, -0.010] => asset 1 > asset 2 > asset 0 > asset 3!
+    # (Buggy sum(r_c2c)-sum(r_oc) = r_co gave asset 0 > asset 2 > asset 1 > asset 3!)
+    on_id_last = ex_on[-1, :, 10]
+    assert float(on_id_last[1]) > float(on_id_last[2]) > float(on_id_last[0]) > float(on_id_last[3])
+
+    # [W3-P2-02] CSR factor betas reject invalid halflife <= 0 (Wave5EContractError, NOT ZeroDiv!)
+    with pytest.raises(w5e.Wave5EContractError):
+        w5e.compute_causal_63d_factor_betas_csr_fp64(
+            session_epochs=ep_b,
+            session_row_ptr=rp_csr,
+            asset_ids=aids_csr,
+            target_returns=rets_csr,
+            target_valid_mask=tv_csr,
+            factor_returns=f_b,
+            halflife=0.0,
+        )
+    # [W3-P0-01] Event-driven (obs_day, avail_day = obs_day + 1) recovers exact +1.5 / -0.8 betas
+    # with ZERO off-by-1 shift & fail-closed lookahead seal (obs_day > avail_day -> SealError)!
+    with pytest.raises(w5e.Wave5ESealError):
+        w5e.compute_causal_63d_factor_betas_fp64(
+            session_epochs=ep_b,
+            asset_returns=r_b,
+            active_mask=act_b,
+            factor_events=[(ep_b[:5] + 1, ep_b[:5], f_b[:5, 0])],
+        )
+    # [W3-CARBON-R2-P0-02] Reserve obs_day=14609 (2009-12-31) with post-Reserve avail_day=14613
+    # MUST fail closed under mode_a_reserve_sealed!
+    ep_post_res = np.arange(14613, 14620, dtype=np.int64)
+    with pytest.raises(w5e.Wave5ESealError):
+        w5e.compute_causal_63d_factor_betas_fp64(
+            session_epochs=ep_post_res,
+            asset_returns=np.zeros((ep_post_res.size, 2), dtype=np.float64),
+            active_mask=np.ones((ep_post_res.size, 2), dtype=np.bool_),
+            factor_events=[
+                (
+                    np.array([14609], dtype=np.int64),
+                    np.array([14613], dtype=np.int64),
+                    np.array([0.01], dtype=np.float64),
+                )
+            ],
+            protocol_mode=pm_seal,
+        )
+    ev_lag1 = [
+        (ep_b[:-1], ep_b[1:], f_b[:-1, 0]),
+        (ep_b[:-1], ep_b[1:], f_b[:-1, 1]),
+    ]
+    betas_ev_d = w5e.compute_causal_63d_factor_betas_fp64(
+        session_epochs=ep_b, asset_returns=r_b, active_mask=act_b, factor_events=ev_lag1
+    )
+    assert abs(float(betas_ev_d[-1, 0, 0]) - 1.5) < 0.25
+    assert abs(float(betas_ev_d[-1, 0, 1]) - (-0.8)) < 0.25
+    betas_ev_csr = w5e.compute_causal_63d_factor_betas_csr_fp64(
+        session_epochs=ep_b,
+        session_row_ptr=rp_csr,
+        asset_ids=aids_csr,
+        target_returns=rets_csr,
+        target_valid_mask=tv_csr,
+        factor_events=ev_lag1,
+        returns_are_contemporaneous=True,
+    )
+    assert np.allclose(betas_ev_csr[-3:], betas_ev_d[-1], rtol=0.0, atol=1e-12)
+
+    # 2d. Synthetic Adversarial CN EastMoney Two-Clock PIT Trap Killer (`#1971`)!
+    import datetime as _dt
+
+    def _d2iso(day_int: int) -> str:
+        return (_dt.date(1970, 1, 1) + _dt.timedelta(days=int(day_int))).isoformat()
+
+    d0 = 17100
+    ep_em = np.arange(d0, d0 + 12, dtype=np.int64)
+    day_ns = int(w5e.DAY_NS)
+    ts_pre = int(1.5 * 3600 * 1_000_000_000)  # 01:30 UTC (< 07:00 UTC CN close)
+    ts_post = int(14.0 * 3600 * 1_000_000_000)  # 14:00 UTC (> 07:00 UTC CN close -> next day!)
+    sc_rows = [
+        # Row A: Realized on d0 -> Clock 1 = 0.40
+        {
+            "SECURITY_CODE": "600000",
+            "END_DATE": _d2iso(d0),
+            "avail_date": _d2iso(d0),
+            "avail_ts_ns": d0 * day_ns + ts_pre,
+            "TOTAL_SHARES": 1_000_000.0,
+            "UNLIMITED_SHARES": 400_000.0,
+            "LIMITED_SHARES": 600_000.0,
+            "UNLIMITED_RATIO": 0.40,
+            "LIMITED_RATIO": 0.60,
+            "STATE_SHARE_RATIO": 0.25,
+        },
+        # Row B: Future IPO lockup unlock (END_DATE = d0+10 > d0) -> MUST NOT enter Clock 1 on d0!
+        # MUST populate Clock 2 upcoming 21d unlock overhang (+0.45) on d0..d0+9, clear on d0+10!
+        {
+            "SECURITY_CODE": "600000",
+            "END_DATE": _d2iso(d0 + 10),
+            "avail_date": _d2iso(d0),
+            "avail_ts_ns": d0 * day_ns + ts_pre,
+            "TOTAL_SHARES": 1_000_000.0,
+            "UNLIMITED_SHARES": 850_000.0,
+            "LIMITED_SHARES": 150_000.0,
+            "UNLIMITED_RATIO": 0.85,
+            "LIMITED_RATIO": 0.15,
+            "STATE_SHARE_RATIO": 0.25,
+        },
+        # Row C: Post-close announcement on d0+2 (14:00 UTC > 07:00 UTC) -> delayed to d0+3!
+        {
+            "SECURITY_CODE": "600000",
+            "END_DATE": _d2iso(d0 + 2),
+            "avail_date": _d2iso(d0 + 2),
+            "avail_ts_ns": (d0 + 2) * day_ns + ts_post,
+            "TOTAL_SHARES": 1_000_000.0,
+            "UNLIMITED_SHARES": 500_000.0,
+            "LIMITED_SHARES": 500_000.0,
+            "UNLIMITED_RATIO": 0.50,
+            "LIMITED_RATIO": 0.50,
+            "STATE_SHARE_RATIO": 0.25,
+        },
+        # Row D: Far-future unlock (d0+40 > d0+21) -> NEVER enters Clock 1 or Clock 2 on d0..d0+11!
+        {
+            "SECURITY_CODE": "600000",
+            "END_DATE": _d2iso(d0 + 40),
+            "avail_date": _d2iso(d0),
+            "avail_ts_ns": d0 * day_ns + ts_pre,
+            "TOTAL_SHARES": 1_000_000.0,
+            "UNLIMITED_SHARES": 990_000.0,
+            "LIMITED_SHARES": 10_000.0,
+            "UNLIMITED_RATIO": 0.99,
+            "LIMITED_RATIO": 0.01,
+            "STATE_SHARE_RATIO": 0.10,
+        },
+        # Row E: Corrupt TOTAL_SHARES=NaN row on d0+5 MUST NOT wipe valid Clock-1 state!
+        {
+            "SECURITY_CODE": "600000",
+            "END_DATE": _d2iso(d0 + 5),
+            "avail_date": _d2iso(d0 + 5),
+            "avail_ts_ns": (d0 + 5) * day_ns + ts_pre,
+            "TOTAL_SHARES": float("nan"),
+            "UNLIMITED_SHARES": float("nan"),
+            "LIMITED_SHARES": float("nan"),
+            "LIMITED_STATE_SHARES": float("nan"),
+        },
+    ]
+    div_rows = [
+        {
+            "SECURITY_CODE": "600000",
+            "avail_date": _d2iso(d0 + 1),
+            "avail_ts_ns": (d0 + 1) * day_ns + ts_pre,
+            "DIVIDENT_RATIO": 0.04,
+            "PRETAX_BONUS_RMB": 2.0,
+        }
+    ]
+    em_out, em_rec = w5e.compute_cn_eastmoney_two_clock_pit_fp64(
+        session_epochs=ep_em,
+        tickers=("600000.SS", "000001.SZ"),
+        share_capital_rows=sc_rows,
+        dividend_rows=div_rows,
+    )
+    assert em_out.shape == (12, 2, 8)
+    assert em_rec["matched_tickers"] == 1
+    assert em_rec["future_end_date_rows_separated"] == 2
+    assert em_rec["late_ts_delayed_next_day"] == 1
+    # Day 0: Clock 1 = 0.40 (NOT 0.85!), Clock 2 = +0.45 overhang, has_unlock = 1.0, div = 0.0
+    assert math.isclose(float(em_out[0, 0, 0]), 0.40, abs_tol=1e-12)
+    assert math.isclose(float(em_out[0, 0, 1]), 0.60, abs_tol=1e-12)
+    assert math.isclose(float(em_out[0, 0, 5]), 0.45, abs_tol=1e-12)
+    assert math.isclose(float(em_out[0, 0, 6]), 1.0, abs_tol=1e-12)
+    assert float(em_out[0, 0, 7]) == 0.0
+    # Day 1: PIT dividend arrives (`0.04`)!
+    assert math.isclose(float(em_out[1, 0, 7]), 0.04, abs_tol=1e-12)
+    # Day 2: Row C announced at 14:00 UTC > 07:00 UTC -> Clock 1 MUST STILL BE 0.40!
+    assert math.isclose(float(em_out[2, 0, 0]), 0.40, abs_tol=1e-12)
+    # Day 3: Row C takes effect -> Clock 1 = 0.50, Clock 2 overhang adjusts to 0.85 - 0.50 = 0.35!
+    assert math.isclose(float(em_out[3, 0, 0]), 0.50, abs_tol=1e-12)
+    assert math.isclose(float(em_out[3, 0, 5]), 0.35, abs_tol=1e-12)
+    # Day 5: Corrupt TOTAL_SHARES=NaN row MUST NOT wipe valid Clock-1 state (stays 0.50)!
+    assert math.isclose(float(em_out[5, 0, 0]), 0.50, abs_tol=1e-12)
+    # Day 10 (`END_DATE == d0+10`): Row B becomes realized Clock 1 = 0.85, Clock 2 clears to 0.0!
+    assert math.isclose(float(em_out[10, 0, 0]), 0.85, abs_tol=1e-12)
+    assert float(em_out[10, 0, 5]) == 0.0 and float(em_out[10, 0, 6]) == 0.0
+    # Unmatched ticker stays exact 0.0!
+    assert float(np.max(np.abs(em_out[:, 1, :]))) == 0.0
+
+    # ------------------------------------------------------------------
+    # 3. LIVE On-Disk `.v15b` v2 Verification Across ALL 5 Domains
+    # ------------------------------------------------------------------
+    p_us = _SEALED_ROOT / "dataset_v14_complete/panels/US"
+    if not (p_us / "session_epochs.npy").exists():
+        return
+
+    v15b_mod = w5e._import_v15b_module()
+    w5d_mod = importlib.import_module(
+        "mars_titan.ops.wave5d_blackwell_baremetal_zerocopy_and_profiler"
+    )
+
+    def _verify_v2_schema_in_slab(
+        slab: Any,
+        *,
+        expected_p: int,
+        expected_dims: tuple[int, int, int, int],
+        expected_market: str,
+        expected_gold: bool,
+    ) -> dict[str, Any]:
+        meta = slab.toc["metadata"]
+        assert meta["feature_profile"] == fp_v2
+        assert meta["enable_market_goldmines"] is expected_gold
+        sch = meta["feature_schema_v2"]
+        assert sch["feature_profile"] == fp_v2
+        assert sch["market"] == expected_market
+        assert int(sch["total_feature_dim"]) == expected_p
+        assert len(sch["col_names"]) == expected_p
+        assert len(sch["col_group_id"]) == expected_p
+        assert len(sch["is_modern_overlay"]) == expected_p
+        assert all(isinstance(g, int) and 0 <= g <= 7 for g in sch["col_group_id"])
+        assert all(isinstance(b, bool) for b in sch["is_modern_overlay"])
+        w5e.validate_v15b_v2_feature_columns_5e(sch["col_names"])
+        px_d, ca_d, cb_d, cc_d = expected_dims
+        assert slab.array("prices").shape[1] == px_d
+        assert slab.array("channel_a_features").shape[1] == ca_d
+        assert slab.array("channel_b_features").shape[1] == cb_d
+        assert slab.array("channel_c_features").shape[1] == cc_d
+        for arr_k in ("prices", "channel_a_features", "channel_b_features", "channel_c_features"):
+            assert bool(np.all(np.isfinite(slab.array(arr_k))))
+        return sch
+
+    with tempfile.TemporaryDirectory(prefix="w5e_w3_v2_live_") as td:
+        td_p = pathlib.Path(td)
+
+        # 3a. 0-ULP Backward Compatibility (`v15_48` default == explicit `v15_48`)
+        rec_48_def, _ = w5e.materialize_sealed_slice_to_v15b_5e(
+            sealed_root=_SEALED_ROOT,
+            market="US",
+            out_path=td_p / "us_48_def.v15b",
+            ds2_day_range=(17200, 17210),
+            protocol_mode=pm_seal,
+        )
+        rec_48_exp, _ = w5e.materialize_sealed_slice_to_v15b_5e(
+            sealed_root=_SEALED_ROOT,
+            market="US",
+            out_path=td_p / "us_48_exp.v15b",
+            ds2_day_range=(17200, 17210),
+            protocol_mode=pm_seal,
+            feature_profile=fp_48,
+        )
+        assert rec_48_def.feature_profile == fp_48 and rec_48_def.total_feature_dim == 48
+        assert rec_48_def.payload_sha256 == rec_48_exp.payload_sha256
+        assert rec_48_def.cache_key_sha256 == rec_48_exp.cache_key_sha256
+        with v15b_mod.V15BMmapSlab.open(
+            rec_48_def.path, verify_payload_sha256=True, protocol_mode=pm_seal
+        ) as s48:
+            assert "feature_schema_v2" not in s48.toc["metadata"]
+
+        # 3b. Live US DS2 v2 in Window-2 GFC (`continuous_expanding`, 2008-07-20..2008-07-30)!
+        rec_us_gfc, meta_us_gfc = w5e.materialize_sealed_slice_to_v15b_5e(
+            sealed_root=_SEALED_ROOT,
+            market="US",
+            out_path=td_p / "us_v2_gfc.v15b",
+            ds2_day_range=(14080, 14090),
+            protocol_mode=pm_cont,
+            feature_profile=fp_v2,
+            enable_market_goldmines=True,
+        )
+        assert rec_us_gfc.aligned_64b and rec_us_gfc.zero_ulp_roundtrip
+        assert rec_us_gfc.feature_profile == fp_v2 and rec_us_gfc.total_feature_dim == 114
+        assert rec_us_gfc.feature_schema_sha256 == meta_us_gfc["feature_schema_v2"]["schema_sha256"]
+        assert meta_us_gfc["n_gfc_2006_2009_sessions"] >= 7
+        with v15b_mod.V15BMmapSlab.open(
+            rec_us_gfc.path, verify_payload_sha256=True, protocol_mode=pm_cont
+        ) as s_ug:
+            _verify_v2_schema_in_slab(
+                s_ug,
+                expected_p=114,
+                expected_dims=(16, 49, 24, 25),
+                expected_market="US",
+                expected_gold=True,
+            )
+            ca_ug = np.asarray(s_ug.array("channel_a_features"), dtype=np.float64)
+            cb_ug = np.asarray(s_ug.array("channel_b_features"), dtype=np.float64)
+            cc_ug = np.asarray(s_ug.array("channel_c_features"), dtype=np.float64)
+            rp_ug = np.asarray(s_ug.array("row_ptr"), dtype=np.int64)
+            fm_ug = np.asarray(s_ug.array("fm8_partition_ids"), dtype=np.int64)
+            # ALL 20/20 GFC context cols live non-zero in 2008 GFC!
+            assert int(np.sum(np.any(cc_ug[:, 5:25] != 0.0, axis=0))) == 20
+            # Live US 63d factor/rate/credit betas (clean obs_date-aligned KF + DGS10 + BAA-AAA!)
+            assert int(np.sum(np.any(cb_ug[:, 12:18] != 0.0, axis=0))) == 6
+            assert float(np.mean(cb_ug[:, 12])) > 0.70  # True ~+0.94 market beta (NOT -0.006!)
+            assert float(np.mean(cb_ug[:, 16])) > 0.40  # True positive DGS10 rate beta!
+            assert float(np.mean(cb_ug[:, 17])) < -0.05  # True negative BAA-AAA credit beta!
+            # Live CHANNEL_A_43 extra28!
+            assert int(np.sum(np.any(ca_ug[:, 15:43] != 0.0, axis=0))) >= 26
+            # Exact FM-8 near-zero mean on bilinear cols (FP32 precision < 5e-4)!
+            for s_i in range(int(rp_ug.size - 1)):
+                r0, r1 = int(rp_ug[s_i]), int(rp_ug[s_i + 1])
+                fm_r = fm_ug[r0:r1]
+                for pid in np.unique(fm_r).tolist():
+                    m_p = fm_r == int(pid)
+                    if int(m_p.sum()) >= 4:
+                        assert (
+                            float(np.max(np.abs(np.mean(ca_ug[r0:r1][m_p, 43:49], axis=0)))) < 5e-4
+                        )
+                        assert (
+                            float(np.max(np.abs(np.mean(cb_ug[r0:r1][m_p, 18:24], axis=0)))) < 5e-4
+                        )
+
+        # Wave 5D Zero-Copy Streamer reads `.v15b` v2 (`P=114`) cleanly!
+        with w5d_mod.ActiveCSRZeroCopyStreamer5D(
+            rec_us_gfc.path,
+            cfg=w5d_mod.ActiveCSRZeroCopyConfig5D(requested_breadth=1024),
+        ) as st_ug:
+            assert st_ug.protocol_mode == pm_cont
+            sl0 = st_ug.slice_session(0)
+            assert sl0.arrays["channel_a_features"].shape[1] == 49
+            assert sl0.arrays["channel_b_features"].shape[1] == 24
+            assert sl0.arrays["channel_c_features"].shape[1] == 25
+
+        # US v2 with enable_market_goldmines=False -> P=102 & distinct cache_key!
+        rec_us_ng, _ = w5e.materialize_sealed_slice_to_v15b_5e(
+            sealed_root=_SEALED_ROOT,
+            market="US",
+            out_path=td_p / "us_v2_nogold.v15b",
+            ds2_day_range=(17200, 17208),
+            protocol_mode=pm_seal,
+            feature_profile=fp_v2,
+            enable_market_goldmines=False,
+        )
+        assert rec_us_ng.total_feature_dim == 102
+        assert rec_us_ng.cache_key_sha256 != rec_48_def.cache_key_sha256
+        with v15b_mod.V15BMmapSlab.open(
+            rec_us_ng.path, verify_payload_sha256=True, protocol_mode=pm_seal
+        ) as s_ung:
+            _verify_v2_schema_in_slab(
+                s_ung,
+                expected_p=102,
+                expected_dims=(16, 49, 12, 25),
+                expected_market="US",
+                expected_gold=False,
+            )
+
+        # 3c. Live CN DS2 v2 (`continuous_expanding` GFC crossing 2009->2010 + EastMoney Two-Clock!)
+        p_cn = _SEALED_ROOT / "dataset_v14_complete/panels/CN"
+        if (p_cn / "session_epochs.npy").exists():
+            rec_cn_v2, meta_cn_v2 = w5e.materialize_sealed_slice_to_v15b_5e(
+                sealed_root=_SEALED_ROOT,
+                market="CN",
+                out_path=td_p / "cn_v2_gfc.v15b",
+                ds2_day_range=(14605, 14618),
+                protocol_mode=pm_cont,
+                feature_profile=fp_v2,
+                enable_market_goldmines=True,
+            )
+            assert rec_cn_v2.aligned_64b and rec_cn_v2.zero_ulp_roundtrip
+            assert rec_cn_v2.total_feature_dim == 114
+            assert 5.5 < meta_cn_v2["adv_cny_to_usd_ratio"] < 8.5
+            em_recs = meta_cn_v2["cn_eastmoney_two_clock_receipts"]
+            assert len(em_recs) >= 1
+            em_r0 = em_recs[0]
+            assert em_r0["matched_tickers"] > 1000
+            assert em_r0["future_end_date_rows_separated"] > 10000
+            assert em_r0["clock1_tickers_active"] > 500
+            assert em_r0["clock2_tickers_with_upcoming_21d_unlock"] > 0
+            assert em_r0["dividend_tickers_active"] > 500
+            with v15b_mod.V15BMmapSlab.open(
+                rec_cn_v2.path, verify_payload_sha256=True, protocol_mode=pm_cont
+            ) as s_cn2:
+                _verify_v2_schema_in_slab(
+                    s_cn2,
+                    expected_p=114,
+                    expected_dims=(16, 49, 24, 25),
+                    expected_market="CN",
+                    expected_gold=True,
+                )
+                cb_cn = np.asarray(s_cn2.array("channel_b_features"), dtype=np.float64)
+                cc_cn = np.asarray(s_cn2.array("channel_c_features"), dtype=np.float64)
+                # Live EastMoney Two-Clock cols (cb[:, 12:20]) & CN 63d betas (cb[:, 20:24])!
+                assert int(np.sum(np.any(cb_cn[:, 12:20] != 0.0, axis=0))) >= 7
+                assert int(np.sum(np.any(cb_cn[:, 20:24] != 0.0, axis=0))) == 4
+                assert float(np.mean(cb_cn[:, 20])) > 0.80  # True ~+0.98 CN market beta!
+                assert float(np.mean(cb_cn[:, 23])) > 0.02  # Clean US->CN lag1 transmission!
+                # ALL 20/20 CN GFC context cols live non-zero!
+                assert int(np.sum(np.any(cc_cn[:, 5:25] != 0.0, axis=0))) == 20
+
+        # 3d. Live CRYPTO DS2 v2 (`quant34_v2` 32/32 raw + `rep25` 25/25 + `btc_oc` 20/20 = P=114!)
+        p_cry = _SEALED_ROOT / "dataset_v14_complete/store/CRYPTO/modern/manifest.json"
+        if p_cry.exists():
+            rec_cry_v2, meta_cry_v2 = w5e.materialize_sealed_slice_to_v15b_5e(
+                sealed_root=_SEALED_ROOT,
+                market="CRYPTO",
+                out_path=td_p / "crypto_v2.v15b",
+                n_train_sessions=140,
+                n_cal_sessions=4,
+                n_dev_sessions=4,
+                protocol_mode=pm_seal,
+                feature_profile=fp_v2,
+                enable_market_goldmines=True,
+            )
+            assert rec_cry_v2.aligned_64b and rec_cry_v2.zero_ulp_roundtrip
+            assert rec_cry_v2.total_feature_dim == 114
+            q34_r = meta_cry_v2["crypto_quant34_v2_receipt"]
+            assert q34_r["raw_nonfinite_count"] == 0
+            assert q34_r["scaler_train_touched"] is False
+            assert q34_r["n_cols"] == 32
+            assert q34_r["matched_rows"] > 0
+            assert q34_r["banned_blocks_excluded"] == list(w5e.V15B_V2_QUARANTINED_CRYPTO_BLOCKS_3)
+            with v15b_mod.V15BMmapSlab.open(
+                rec_cry_v2.path, verify_payload_sha256=True, protocol_mode=pm_seal
+            ) as s_cr2:
+                _verify_v2_schema_in_slab(
+                    s_cr2,
+                    expected_p=114,
+                    expected_dims=(16, 53, 25, 20),
+                    expected_market="CRYPTO",
+                    expected_gold=True,
+                )
+                assert any(a["name"] == "quant34_v2_mask" for a in s_cr2.toc["arrays"])
+                assert s_cr2.array("quant34_v2_mask").shape == (rec_cry_v2.nnz_total, 32)
+                ca_cr = np.asarray(s_cr2.array("channel_a_features"), dtype=np.float64)
+                cb_cr = np.asarray(s_cr2.array("channel_b_features"), dtype=np.float64)
+                cc_cr = np.asarray(s_cr2.array("channel_c_features"), dtype=np.float64)
+                assert int(np.sum(np.any(ca_cr[:, 15:47] != 0.0, axis=0))) >= 24
+                # All 25 rep25 (23+ live on early-2014 slice) & 20/20 live TRAIN derivs/onchain!
+                assert int(np.sum(np.any(cb_cr != 0.0, axis=0))) >= 23
+                assert int(np.sum(np.any(cc_cr != 0.0, axis=0))) == 20
+
+        # 3e. Live Century DS1_US (`1988` post-1986) & DS1_CN (`1994`) v2 (`P=114` exact parity!)
+        p_ds1_us = _SEALED_ROOT / "century_purified/US/manifest.json"
+        if p_ds1_us.exists():
+            rec_d1u, meta_d1u = w5e.materialize_sealed_slice_to_v15b_5e(
+                sealed_root=_SEALED_ROOT,
+                market="DS1_US",
+                out_path=td_p / "ds1_us_v2.v15b",
+                n_train_sessions=40,
+                n_dev_sessions=40,
+                ds1_session_start_idx=16700,
+                protocol_mode=pm_seal,
+                feature_profile=fp_v2,
+                enable_market_goldmines=True,
+            )
+            assert rec_d1u.aligned_64b and rec_d1u.zero_ulp_roundtrip
+            assert rec_d1u.total_feature_dim == 114
+            with v15b_mod.V15BMmapSlab.open(
+                rec_d1u.path, verify_payload_sha256=True, protocol_mode=pm_seal
+            ) as s_d1u:
+                sch_d1u = _verify_v2_schema_in_slab(
+                    s_d1u,
+                    expected_p=114,
+                    expected_dims=(16, 49, 24, 25),
+                    expected_market="US",
+                    expected_gold=True,
+                )
+                mat_d1u = np.concatenate(
+                    [
+                        np.asarray(s_d1u.array("prices"), dtype=np.float64),
+                        np.asarray(s_d1u.array("channel_a_features"), dtype=np.float64),
+                        np.asarray(s_d1u.array("channel_b_features"), dtype=np.float64),
+                        np.asarray(s_d1u.array("channel_c_features"), dtype=np.float64),
+                    ],
+                    axis=1,
+                )
+                # [W3-P1-02] ZERO false-False & ZERO false-True across ALL 114 columns of DS1_US!
+                for j_c, (c_nm, is_m) in enumerate(
+                    zip(sch_d1u["col_names"], sch_d1u["is_modern_overlay"], strict=True)
+                ):
+                    is_nz = bool(np.any(mat_d1u[:, j_c] != 0.0))
+                    assert is_nz != is_m, f"DS1_US is_modern_overlay lie on {c_nm}: nz={is_nz}"
+                cb_d1u = np.asarray(s_d1u.array("channel_b_features"), dtype=np.float64)
+                cc_d1u = np.asarray(s_d1u.array("channel_c_features"), dtype=np.float64)
+                # [W3-CARBON-P0-02] Unhedged backward-return beta_63d_mktrf > 0.35 (NOT ~0.0006!)
+                b_mkt_d1u = cb_d1u[:, 12]
+                assert float(np.mean(b_mkt_d1u[b_mkt_d1u != 0.0])) > 0.35
+                assert int(np.sum(np.any(cb_d1u[:, 12:18] != 0.0, axis=0))) == 6
+                assert int(np.sum(np.any(cc_d1u[:, 17:25] != 0.0, axis=0))) >= 6
+
+        p_ds1_cn = _SEALED_ROOT / "century_purified/CN/manifest.json"
+        if p_ds1_cn.exists():
+            rec_d1c, _ = w5e.materialize_sealed_slice_to_v15b_5e(
+                sealed_root=_SEALED_ROOT,
+                market="DS1_CN",
+                out_path=td_p / "ds1_cn_v2.v15b",
+                n_train_sessions=40,
+                n_dev_sessions=40,
+                ds1_session_start_idx=400,
+                protocol_mode=pm_seal,
+                feature_profile=fp_v2,
+                enable_market_goldmines=True,
+            )
+            assert rec_d1c.aligned_64b and rec_d1c.zero_ulp_roundtrip
+            assert rec_d1c.total_feature_dim == 114
+            with v15b_mod.V15BMmapSlab.open(
+                rec_d1c.path, verify_payload_sha256=True, protocol_mode=pm_seal
+            ) as s_d1c:
+                sch_d1c = _verify_v2_schema_in_slab(
+                    s_d1c,
+                    expected_p=114,
+                    expected_dims=(16, 49, 24, 25),
+                    expected_market="CN",
+                    expected_gold=True,
+                )
+                # [W3-P1-01] Honest CN DS2 slot-parity schema names (ZERO US beta/ALFRED mislabel!)
+                assert sch_d1c["col_names"][16 + 49 + 12 : 16 + 49 + 24] == list(
+                    (*w5e.V15B_V2_CN_EASTMONEY_8_NAMES, *w5e.V15B_V2_CN_BETAS_4_NAMES)
+                )
+                mat_d1c = np.concatenate(
+                    [
+                        np.asarray(s_d1c.array("prices"), dtype=np.float64),
+                        np.asarray(s_d1c.array("channel_a_features"), dtype=np.float64),
+                        np.asarray(s_d1c.array("channel_b_features"), dtype=np.float64),
+                        np.asarray(s_d1c.array("channel_c_features"), dtype=np.float64),
+                    ],
+                    axis=1,
+                )
+                # [W3-P1-02] ZERO false-False & ZERO false-True across ALL 114 columns of DS1_CN!
+                for j_c, (c_nm, is_m) in enumerate(
+                    zip(sch_d1c["col_names"], sch_d1c["is_modern_overlay"], strict=True)
+                ):
+                    is_nz = bool(np.any(mat_d1c[:, j_c] != 0.0))
+                    assert is_nz != is_m, f"DS1_CN is_modern_overlay lie on {c_nm}: nz={is_nz}"
+                cb_d1c = np.asarray(s_d1c.array("channel_b_features"), dtype=np.float64)
+                b_cn_mkt = cb_d1c[:, 20]
+                assert float(np.mean(b_cn_mkt[b_cn_mkt != 0.0])) > 0.80
+
+        # 3f. [W3-R2-P0-01] & [W3-CARBON-R2-P0-02] Sealed 2010 Post-Reserve Boundary Regression!
+        # Must NOT crash with RESERVE_2006_2009_SEAL_BREACH[min_allowed_day] AND must emit ZERO
+        # obs_day in [13149..14609] and ZERO DGS10/BAA-AAA diffs on obs_day == 14613!
+        ep_span_res = np.array(
+            [13145, 13146, 13147, 14613, 14614, 14615, 14616, 14617, 14620], dtype=np.int64
+        )
+        ev_span, _ = w5e._load_us_century_factor_events_and_alfred_5e(
+            sealed_root=_SEALED_ROOT,
+            ep_target=ep_span_res,
+            max_allowed_day=14620,
+            load_alfred=False,
+            protocol_mode=pm_seal,
+        )
+        for j_e, (od_e, ad_e, _) in enumerate(ev_span):
+            assert not bool(
+                np.any((od_e >= w5e.RESERVE_START_EPOCH_DAY) & (od_e <= w5e.RESERVE_END_EPOCH_DAY))
+            ), f"Reserve obs_day leaked in factor {j_e}"
+            assert not bool(
+                np.any((ad_e >= w5e.RESERVE_START_EPOCH_DAY) & (ad_e <= w5e.RESERVE_END_EPOCH_DAY))
+            ), f"Reserve avail_day leaked in factor {j_e}"
+        # DGS10 (4) & BAA-AAA (5) MUST emit ZERO diffs on 2010-01-04 (14613) under sealed mode!
+        assert 14613 not in set(ev_span[4][0].tolist())
+        assert 14613 not in set(ev_span[5][0].tolist())
+
+        # Live sealed post-Reserve 2010 US (14613..14635) & CN (14614..14640) v2 materializations!
+        rec_us_2010s, _ = w5e.materialize_sealed_slice_to_v15b_5e(
+            sealed_root=_SEALED_ROOT,
+            market="US",
+            out_path=td_p / "us_v2_2010_sealed.v15b",
+            ds2_day_range=(14613, 14635),
+            protocol_mode=pm_seal,
+            feature_profile=fp_v2,
+            enable_market_goldmines=True,
+        )
+        assert rec_us_2010s.aligned_64b and rec_us_2010s.zero_ulp_roundtrip
+        assert rec_us_2010s.total_feature_dim == 114
+        if (p_cn / "session_epochs.npy").exists():
+            rec_cn_2010s, _ = w5e.materialize_sealed_slice_to_v15b_5e(
+                sealed_root=_SEALED_ROOT,
+                market="CN",
+                out_path=td_p / "cn_v2_2010_sealed.v15b",
+                ds2_day_range=(14614, 14640),
+                protocol_mode=pm_seal,
+                feature_profile=fp_v2,
+                enable_market_goldmines=True,
+            )
+            assert rec_cn_2010s.aligned_64b and rec_cn_2010s.zero_ulp_roundtrip
+            assert rec_cn_2010s.total_feature_dim == 114

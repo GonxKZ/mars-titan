@@ -55,6 +55,12 @@ RESERVE_END_EPOCH_DAY: int = 14609  # 2009-12-31 UTC (SEALED RESERVE)
 TRAIN_END_EPOCH_DAY: int = 17149  # 2016-12-14 UTC (TRAIN CUTOFF)
 DEV_END_EPOCH_DAY: int = 18627  # 2020-12-31 UTC (MAX MODE-A DAY)
 MODE_B_EPOCH_DAY: int = 19723  # 2024-01-01 UTC (SEALED MODE B)
+PROTOCOL_MODE_RESERVE_SEALED: str = "mode_a_reserve_sealed"
+PROTOCOL_MODE_CONTINUOUS_EXPANDING: str = "continuous_expanding"
+VALID_PROTOCOL_MODES_3H: tuple[str, ...] = (
+    PROTOCOL_MODE_RESERVE_SEALED,
+    PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+)
 CHINEXT_20PCT_REFORM_EPOCH_DAY: int = 18498  # 2020-08-24 UTC
 
 DAY_NS: int = 86_400_000_000_000
@@ -199,8 +205,11 @@ __all__ = [
     "MIN_MODE_A_EPOCH_DAY",
     "MODE_B_EPOCH_DAY",
     "MULTIVIEW_DENOISE_3_NAMES",
+    "PROTOCOL_MODE_CONTINUOUS_EXPANDING",
+    "PROTOCOL_MODE_RESERVE_SEALED",
     "RESERVE_END_EPOCH_DAY",
     "RESERVE_START_EPOCH_DAY",
+    "VALID_PROTOCOL_MODES_3H",
     "TRAIN_END_EPOCH_DAY",
     "US_CLOSE_UTC_OFFSET_NS",
     "US_MOO_CUTOFF_OFFSET_NS",
@@ -537,11 +546,26 @@ def validate_wave3h_source_names(source_names: Sequence[str] | tuple[str, ...]) 
     return tuple(cleaned)
 
 
-def _validate_single_mode_a_day(day_val: int, label: str, max_cap: int = DEV_END_EPOCH_DAY) -> int:
+def _validate_protocol_mode_3h(protocol_mode: Any) -> str:
+    if not isinstance(protocol_mode, str) or protocol_mode not in VALID_PROTOCOL_MODES_3H:
+        raise Wave3HSealError(
+            f"INVALID_PROTOCOL_MODE: got {protocol_mode!r}; expected {VALID_PROTOCOL_MODES_3H}"
+        )
+    return protocol_mode
+
+
+def _validate_single_mode_a_day(
+    day_val: int,
+    label: str,
+    max_cap: int = DEV_END_EPOCH_DAY,
+    *,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
+) -> int:
+    pm = _validate_protocol_mode_3h(protocol_mode)
     d = _require_strict_int(day_val, label)
     if d < MIN_MODE_A_EPOCH_DAY:
         raise Wave3HSealError(f"MIN_EPOCH_FLOOR_BREACH[{label}]: {d} < {MIN_MODE_A_EPOCH_DAY}")
-    if RESERVE_START_EPOCH_DAY <= d <= RESERVE_END_EPOCH_DAY:
+    if pm == PROTOCOL_MODE_RESERVE_SEALED and RESERVE_START_EPOCH_DAY <= d <= RESERVE_END_EPOCH_DAY:
         raise Wave3HSealError(
             f"RESERVE_2006_2009_SEAL_BREACH[{label}]: {d} in [{RESERVE_START_EPOCH_DAY}.."
             f"{RESERVE_END_EPOCH_DAY}]"
@@ -558,12 +582,16 @@ def validate_mode_a_epochs_3h(
     *,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
     forbid_reserve: bool = True,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> np.ndarray:
-    """Validate strictly increasing Mode-A epoch days (`[-16071..18627]`, 0 Reserve/EVAL/Mode B)."""
+    """Validate Mode-A epoch days (`mode_a_reserve_sealed` default or `continuous_expanding`)."""
     forbid_res = _require_strict_bool(forbid_reserve, "forbid_reserve")
     if not forbid_res:
         raise Wave3HSealError("RESERVE_SEAL_CANNOT_BE_DISABLED: forbid_reserve must be True")
-    max_d = _validate_single_mode_a_day(max_allowed_day, "max_allowed_day", DEV_END_EPOCH_DAY)
+    pm = _validate_protocol_mode_3h(protocol_mode)
+    max_d = _validate_single_mode_a_day(
+        max_allowed_day, "max_allowed_day", DEV_END_EPOCH_DAY, protocol_mode=pm
+    )
     ep = _as_strict_int64(session_epochs, "session_epochs", expected_ndim=1)
     if ep.size < 2:
         raise Wave3HContractError(f"session_epochs requires >= 2 sessions, got {ep.size}")
@@ -577,7 +605,9 @@ def validate_mode_a_epochs_3h(
         raise Wave3HSealError(f"MODE_B_EPOCH_BREACH: max day {int(ep[-1])} >= {MODE_B_EPOCH_DAY}")
     if int(ep[-1]) > max_d:
         raise Wave3HSealError(f"MODE_A_CAP_BREACH: max day {int(ep[-1])} > {max_d}")
-    if bool(np.any((ep >= RESERVE_START_EPOCH_DAY) & (ep <= RESERVE_END_EPOCH_DAY))):
+    if pm == PROTOCOL_MODE_RESERVE_SEALED and bool(
+        np.any((ep >= RESERVE_START_EPOCH_DAY) & (ep <= RESERVE_END_EPOCH_DAY))
+    ):
         raise Wave3HSealError("RESERVE_2006_2009_SEAL_BREACH: forbidden Reserve epoch")
     return ep
 
@@ -643,18 +673,32 @@ def _exact_simple_return_fp64(num: np.ndarray, den: np.ndarray) -> np.ndarray:
     return np.where(ok, ratio - 1.0, np.nan)
 
 
-def _is_gap_or_reserve_bridge(prev_ep: int, cur_ep: int, gap_reset_days: int) -> bool:
-    """True if `(prev_ep -> cur_ep)` exceeds `gap_reset_days` OR spans Reserve `2006-2009`."""
+def _is_gap_or_reserve_bridge(
+    prev_ep: int,
+    cur_ep: int,
+    gap_reset_days: int,
+    *,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
+) -> bool:
+    """True if `(prev_ep -> cur_ep)` exceeds `gap_reset_days` OR spans sealed Reserve."""
     return (cur_ep - prev_ep > gap_reset_days) or (
-        prev_ep < RESERVE_START_EPOCH_DAY and cur_ep > RESERVE_END_EPOCH_DAY
+        protocol_mode == PROTOCOL_MODE_RESERVE_SEALED
+        and prev_ep < RESERVE_START_EPOCH_DAY
+        and cur_ep > RESERVE_END_EPOCH_DAY
     )
 
 
-def _gap_or_reserve_bridge_mask(ep: np.ndarray, gap_reset_days: int) -> np.ndarray:
-    """Vectorized adjacent-session gap OR Reserve-spanning mask (`[T-1]` bool)."""
-    return (np.diff(ep) > gap_reset_days) | (
-        (ep[:-1] < RESERVE_START_EPOCH_DAY) & (ep[1:] > RESERVE_END_EPOCH_DAY)
-    )
+def _gap_or_reserve_bridge_mask(
+    ep: np.ndarray,
+    gap_reset_days: int,
+    *,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
+) -> np.ndarray:
+    """Vectorized adjacent-session gap OR sealed-Reserve-spanning mask (`[T-1]` bool)."""
+    gap = np.diff(ep) > gap_reset_days
+    if protocol_mode == PROTOCOL_MODE_RESERVE_SEALED:
+        return gap | ((ep[:-1] < RESERVE_START_EPOCH_DAY) & (ep[1:] > RESERVE_END_EPOCH_DAY))
+    return gap
 
 
 def _ewm_causal_gap_safe(
@@ -663,8 +707,9 @@ def _ewm_causal_gap_safe(
     *,
     alpha: float,
     gap_reset_days: int = _GAP_RESET_DEFAULT_DAYS,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> np.ndarray:
-    """Strictly causal subnormal-safe EWM resetting across `> gap_reset_days` or Reserve."""
+    """Strictly causal subnormal-safe EWM resetting across `> gap_reset_days` or sealed Reserve."""
     n_t, n_a = arr.shape
     decay = 1.0 - float(alpha)
     out = np.full((n_t, n_a), np.nan, dtype=np.float64)
@@ -672,7 +717,10 @@ def _ewm_causal_gap_safe(
     den = np.zeros(n_a, dtype=np.float64)
     for t in range(n_t):
         if t > 0 and _is_gap_or_reserve_bridge(
-            int(session_epochs[t - 1]), int(session_epochs[t]), gap_reset_days
+            int(session_epochs[t - 1]),
+            int(session_epochs[t]),
+            gap_reset_days,
+            protocol_mode=protocol_mode,
         ):
             num.fill(0.0)
             den.fill(0.0)
@@ -695,14 +743,18 @@ def _rolling_sum_gap_safe_2d(
     window: int,
     min_obs: int,
     gap_reset_days: int = _GAP_RESET_DEFAULT_DAYS,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> np.ndarray:
-    """Strictly causal trailing sum resetting across `> gap_reset_days` or Reserve."""
+    """Strictly causal trailing sum resetting across `> gap_reset_days` or sealed Reserve."""
     n_t, n_a = arr.shape
     out = np.full((n_t, n_a), np.nan, dtype=np.float64)
     seg_start = 0
     for t in range(n_t):
         if t > 0 and _is_gap_or_reserve_bridge(
-            int(session_epochs[t - 1]), int(session_epochs[t]), gap_reset_days
+            int(session_epochs[t - 1]),
+            int(session_epochs[t]),
+            gap_reset_days,
+            protocol_mode=protocol_mode,
         ):
             seg_start = t
         lo = max(seg_start, t - window + 1)
@@ -721,14 +773,18 @@ def _rolling_mean_gap_safe_1d(
     window: int,
     min_obs: int,
     gap_reset_days: int = _GAP_RESET_DEFAULT_DAYS,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> np.ndarray:
-    """Strictly causal 1D trailing mean resetting across `> gap_reset_days` or Reserve."""
+    """Strictly causal 1D trailing mean resetting across `> gap_reset_days` or sealed Reserve."""
     n_t = vec.size
     out = np.full(n_t, np.nan, dtype=np.float64)
     seg_start = 0
     for t in range(n_t):
         if t > 0 and _is_gap_or_reserve_bridge(
-            int(session_epochs[t - 1]), int(session_epochs[t]), gap_reset_days
+            int(session_epochs[t - 1]),
+            int(session_epochs[t]),
+            gap_reset_days,
+            protocol_mode=protocol_mode,
         ):
             seg_start = t
         lo = max(seg_start, t - window + 1)
@@ -754,6 +810,7 @@ def decompose_o2o_and_c2c_legs_fp64(
     return_space: str = "log",
     gap_reset_days: int = _GAP_RESET_DEFAULT_DAYS,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> dict[str, np.ndarray]:
     """Exact algebraic Overnight (`ON0`/`ON1`) + Intraday (`ID1`) leg decomposition (`#1468`).
 
@@ -766,7 +823,10 @@ def decompose_o2o_and_c2c_legs_fp64(
     - `r_c2c[t]`: `C_t -> C_{t+1}` (`r_on0 + r_id1 == r_c2c` in log space)
     Zeroes cross-gap (`> gap_reset_days`, e.g., Reserve `2006-2009`) targets to `NaN`!
     """
-    ep = validate_mode_a_epochs_3h(session_epochs, max_allowed_day=max_allowed_day)
+    pm = _validate_protocol_mode_3h(protocol_mode)
+    ep = validate_mode_a_epochs_3h(
+        session_epochs, max_allowed_day=max_allowed_day, protocol_mode=pm
+    )
     gr = _require_strict_int(gap_reset_days, "gap_reset_days")
     if gr < 1:
         raise Wave3HContractError(f"gap_reset_days must be >= 1, got {gr}")
@@ -788,7 +848,7 @@ def decompose_o2o_and_c2c_legs_fp64(
     r_o2o = np.full((n_t, n_a), np.nan, dtype=np.float64)
     r_c2c = np.full((n_t, n_a), np.nan, dtype=np.float64)
 
-    gap_next = _gap_or_reserve_bridge_mask(ep, gr)
+    gap_next = _gap_or_reserve_bridge_mask(ep, gr, protocol_mode=pm)
     if n_t >= 2:
         ok01 = ok[:-1] & ok[1:] & (~gap_next[:, None])
         r_on0[:-1] = np.where(ok01, fn(op[1:], cl[:-1]), np.nan)
@@ -822,10 +882,12 @@ class DecoupledOvernightIntradayConfig3H:
     train_cutoff_day: int = TRAIN_END_EPOCH_DAY
     max_allowed_day: int = DEV_END_EPOCH_DAY
     enforce_train_cutoff: bool = True
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def validate(self) -> None:
         _require_strict_bool(self.enabled, "config.enabled")
         _require_strict_bool(self.enforce_train_cutoff, "config.enforce_train_cutoff")
+        pm = _validate_protocol_mode_3h(self.protocol_mode)
         _require_canonical_family(self.family, "config.family")
         li = _require_strict_float(self.lam_id, "config.lam_id")
         lo = _require_strict_float(self.lam_on, "config.lam_on")
@@ -841,10 +903,16 @@ class DecoupledOvernightIntradayConfig3H:
         if pn < 0.0 or wmin < 0.0 or wmax <= wmin:
             raise Wave3HContractError("Invalid weight bounds or prior_n_sessions")
         tr_d = _validate_single_mode_a_day(
-            self.train_cutoff_day, "config.train_cutoff_day", TRAIN_END_EPOCH_DAY
+            self.train_cutoff_day,
+            "config.train_cutoff_day",
+            TRAIN_END_EPOCH_DAY,
+            protocol_mode=pm,
         )
         mx_d = _validate_single_mode_a_day(
-            self.max_allowed_day, "config.max_allowed_day", DEV_END_EPOCH_DAY
+            self.max_allowed_day,
+            "config.max_allowed_day",
+            DEV_END_EPOCH_DAY,
+            protocol_mode=pm,
         )
         if tr_d > mx_d:
             raise Wave3HContractError(f"train_cutoff_day {tr_d} > max_allowed_day {mx_d}")
@@ -901,7 +969,10 @@ class DecoupledOvernightIntradayEngine3H:
         sample_weights: Any = None,
     ) -> DecoupledOvernightIntradayFitResult3H:
         """Fit decoupled ID1 & ON1 heads strictly on matured Mode-A observations."""
-        cd = _validate_single_mode_a_day(cur_day, "cur_day", self.config.max_allowed_day)
+        pm = self.config.protocol_mode
+        cd = _validate_single_mode_a_day(
+            cur_day, "cur_day", self.config.max_allowed_day, protocol_mode=pm
+        )
         od = _as_strict_int64(origin_days, "origin_days", expected_ndim=1)
         md = _as_strict_int64(mat_days, "mat_days", expected_shape=od.shape)
         x = _as_strict_fp64(x_train, "x_train", expected_ndim=2)
@@ -918,12 +989,11 @@ class DecoupledOvernightIntradayEngine3H:
         if bool(np.any((~np.isfinite(sw)) | (sw < 0.0))):
             raise Wave3HContractError("sample_weights must be finite and >= 0")
 
-        # Strict Mode-A & causality seal: ZERO Reserve, ZERO Reserve-spanning, mat_day < cur_day!
         if bool(np.any(od < MIN_MODE_A_EPOCH_DAY)) or bool(np.any(md < MIN_MODE_A_EPOCH_DAY)):
             raise Wave3HSealError("MIN_EPOCH_FLOOR_BREACH in DecoupledOvernightIntradayEngine3H")
         if bool(np.any(md > self.config.max_allowed_day)) or bool(np.any(od >= MODE_B_EPOCH_DAY)):
             raise Wave3HSealError("MODE_A_CAP_BREACH in DecoupledOvernightIntradayEngine3H")
-        if bool(
+        if pm == PROTOCOL_MODE_RESERVE_SEALED and bool(
             np.any((od >= RESERVE_START_EPOCH_DAY) & (od <= RESERVE_END_EPOCH_DAY))
             | np.any((md >= RESERVE_START_EPOCH_DAY) & (md <= RESERVE_END_EPOCH_DAY))
             | np.any((od < RESERVE_START_EPOCH_DAY) & (md > RESERVE_END_EPOCH_DAY))
@@ -1033,7 +1103,10 @@ class DecoupledOvernightIntradayEngine3H:
         cur_day: int,
     ) -> tuple[float, float]:
         """EB-shrunk non-negative recombination `(w_id, w_on)` strictly `mat_day < cur_day`."""
-        cd = _validate_single_mode_a_day(cur_day, "cur_day", self.config.max_allowed_day)
+        pm = self.config.protocol_mode
+        cd = _validate_single_mode_a_day(
+            cur_day, "cur_day", self.config.max_allowed_day, protocol_mode=pm
+        )
         od = _as_strict_int64(origin_days, "origin_days", expected_ndim=1)
         md = _as_strict_int64(mat_days, "mat_days", expected_shape=od.shape)
         x = _as_strict_fp64(x_cal, "x_cal", expected_ndim=2)
@@ -1046,7 +1119,7 @@ class DecoupledOvernightIntradayEngine3H:
             raise Wave3HSealError("MODE_A_CAP_BREACH in calibrate_recombination_weights")
         if bool(np.any(md >= cd)) or bool(np.any(md < od)):
             raise Wave3HSealError("CAUSALITY_BREACH in calibrate_recombination_weights")
-        if bool(
+        if pm == PROTOCOL_MODE_RESERVE_SEALED and bool(
             np.any((od >= RESERVE_START_EPOCH_DAY) & (od <= RESERVE_END_EPOCH_DAY))
             | np.any((md >= RESERVE_START_EPOCH_DAY) & (md <= RESERVE_END_EPOCH_DAY))
             | np.any((od < RESERVE_START_EPOCH_DAY) & (md > RESERVE_END_EPOCH_DAY))
@@ -1356,18 +1429,26 @@ class CrossMarketLeadLagConfig3H:
     max_allowed_day: int = DEV_END_EPOCH_DAY
     max_stale_days: int = 7
     clip_z: float = 4.0
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def validate(self) -> None:
         _require_strict_bool(self.enabled, "config.enabled")
+        pm = _validate_protocol_mode_3h(self.protocol_mode)
         if self.target_market not in ("US", "CN"):
             raise Wave3HContractError(
                 f"target_market must be 'US' or 'CN', got {self.target_market!r}"
             )
         tr_d = _validate_single_mode_a_day(
-            self.train_cutoff_day, "config.train_cutoff_day", TRAIN_END_EPOCH_DAY
+            self.train_cutoff_day,
+            "config.train_cutoff_day",
+            TRAIN_END_EPOCH_DAY,
+            protocol_mode=pm,
         )
         mx_d = _validate_single_mode_a_day(
-            self.max_allowed_day, "config.max_allowed_day", DEV_END_EPOCH_DAY
+            self.max_allowed_day,
+            "config.max_allowed_day",
+            DEV_END_EPOCH_DAY,
+            protocol_mode=pm,
         )
         if tr_d > mx_d:
             raise Wave3HContractError(f"train_cutoff_day {tr_d} > max_allowed_day {mx_d}")
@@ -1391,12 +1472,19 @@ class CrossMarketLeadLagResult3H:
     receipt: Mapping[str, Any]
 
 
-def _validate_stream_strict(stream: CrossMarketStream3H, max_allowed_day: int) -> dict[str, Any]:
+def _validate_stream_strict(
+    stream: CrossMarketStream3H,
+    max_allowed_day: int,
+    *,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
+) -> dict[str, Any]:
     if not isinstance(stream, CrossMarketStream3H):
         raise Wave3HContractError(f"Expected CrossMarketStream3H, got {type(stream).__qualname__}")
     if stream.market not in ("US", "CN", "CRYPTO"):
         raise Wave3HContractError(f"Invalid stream.market={stream.market!r}")
-    ep = validate_mode_a_epochs_3h(stream.session_epochs, max_allowed_day=max_allowed_day)
+    ep = validate_mode_a_epochs_3h(
+        stream.session_epochs, max_allowed_day=max_allowed_day, protocol_mode=protocol_mode
+    )
     n_s = ep.size
     av = _as_strict_int64(stream.avail_ts_ns, f"{stream.market}.avail_ts_ns", expected_shape=(n_s,))
     if bool(np.any(np.diff(av) < 0)):
@@ -1449,19 +1537,23 @@ def build_cross_market_lead_lag_features_utc(
     """
     cfg = CrossMarketLeadLagConfig3H() if config is None else config
     cfg.validate()
+    pm = cfg.protocol_mode
+    reserve_sealed = pm == PROTOCOL_MODE_RESERVE_SEALED
     clean_sources = validate_wave3h_source_names(source_names)
-    ep_t = validate_mode_a_epochs_3h(target_session_epochs, max_allowed_day=cfg.max_allowed_day)
+    ep_t = validate_mode_a_epochs_3h(
+        target_session_epochs, max_allowed_day=cfg.max_allowed_day, protocol_mode=pm
+    )
     n_t = ep_t.size
 
     # Expected peer equity market (CN -> US or US -> CN)
     expected_peer = "CN" if cfg.target_market == "US" else "US"
-    peer = _validate_stream_strict(peer_equity_stream, cfg.max_allowed_day)
+    peer = _validate_stream_strict(peer_equity_stream, cfg.max_allowed_day, protocol_mode=pm)
     if peer["market"] != expected_peer:
         raise Wave3HContractError(
             f"target_market={cfg.target_market} requires peer={expected_peer}, got {peer['market']}"
         )
     cry = (
-        _validate_stream_strict(crypto_stream, cfg.max_allowed_day)
+        _validate_stream_strict(crypto_stream, cfg.max_allowed_day, protocol_mode=pm)
         if crypto_stream is not None
         else None
     )
@@ -1475,12 +1567,13 @@ def build_cross_market_lead_lag_features_utc(
     if n_t > 1:
         ep_next_raw[:-1] = ep_t[1:]
     ep_next_raw[-1] = ep_t[-1] + 1
-    big_or_reserve_gap = (
-        ((ep_next_raw - ep_t) > 14)
-        | ((ep_t < RESERVE_START_EPOCH_DAY) & (ep_next_raw > RESERVE_END_EPOCH_DAY))
-        | ((ep_next_raw >= RESERVE_START_EPOCH_DAY) & (ep_next_raw <= RESERVE_END_EPOCH_DAY))
-        | (ep_next_raw > int(cfg.max_allowed_day))
-    )
+    big_or_reserve_gap = ((ep_next_raw - ep_t) > 14) | (ep_next_raw > int(cfg.max_allowed_day))
+    if reserve_sealed:
+        big_or_reserve_gap = (
+            big_or_reserve_gap
+            | ((ep_t < RESERVE_START_EPOCH_DAY) & (ep_next_raw > RESERVE_END_EPOCH_DAY))
+            | ((ep_next_raw >= RESERVE_START_EPOCH_DAY) & (ep_next_raw <= RESERVE_END_EPOCH_DAY))
+        )
     ep_next = np.where(big_or_reserve_gap, ep_t, ep_next_raw)
     cutoff_off = US_MOO_CUTOFF_OFFSET_NS if cfg.target_market == "US" else CN_MOO_CUTOFF_OFFSET_NS
     cutoffs_ns = np.where(
@@ -1519,9 +1612,10 @@ def build_cross_market_lead_lag_features_utc(
     verify_utc_aligned_timestamps(p_matched_av, cutoffs_ns, valid_mask=p_valid, label="peer_equity")
     # Also ensure peer never bridges across Reserve gap into post-Reserve target!
     p_ep_matched = np.where(p_pos >= 0, peer["ep"][np.maximum(p_pos, 0)], MIN_MODE_A_EPOCH_DAY)
-    p_valid = p_valid & (
-        ~((p_ep_matched < RESERVE_START_EPOCH_DAY) & (ep_t > RESERVE_END_EPOCH_DAY))
-    )
+    if reserve_sealed:
+        p_valid = p_valid & (
+            ~((p_ep_matched < RESERVE_START_EPOCH_DAY) & (ep_t > RESERVE_END_EPOCH_DAY))
+        )
     idx_p = np.maximum(p_pos, 0)
     raw_8[:, 0] = np.where(p_valid, peer["r_cc"][idx_p], np.nan)
     raw_8[:, 1] = np.where(p_valid, peer["r_oc"][idx_p], np.nan)
@@ -1540,9 +1634,10 @@ def build_cross_market_lead_lag_features_utc(
         c_valid = (c_pos >= 0) & ((cutoffs_ns - c_matched_av) <= max_stale_ns)
         verify_utc_aligned_timestamps(c_matched_av, cutoffs_ns, valid_mask=c_valid, label="crypto")
         c_ep_matched = np.where(c_pos >= 0, cry["ep"][np.maximum(c_pos, 0)], MIN_MODE_A_EPOCH_DAY)
-        c_valid = c_valid & (
-            ~((c_ep_matched < RESERVE_START_EPOCH_DAY) & (ep_t > RESERVE_END_EPOCH_DAY))
-        )
+        if reserve_sealed:
+            c_valid = c_valid & (
+                ~((c_ep_matched < RESERVE_START_EPOCH_DAY) & (ep_t > RESERVE_END_EPOCH_DAY))
+            )
         idx_c = np.maximum(c_pos, 0)
         c_r1 = cry["r_cc"]
         # 2-day weekend cumulative return (Sat + Sun ending Sun 23:59 UTC before Mon open!)
@@ -1671,34 +1766,50 @@ def build_har_cj_features_fp64(
     open_30m_log_rv: Any = None,
     gap_reset_days: int = _GAP_RESET_DEFAULT_DAYS,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Build strictly causal `(X_har_3, X_extra)` for Linear-Skip HAR-CJ structural heads.
 
     - `X_har_3`: `[T, 3]` exact `(1d, 5d, 21d)` HAR lags of `log_rv_1m` (reset across `> 30d` gaps!)
     - `X_extra`: `[T, K]` causal BV/JV/RS_neg/leverage/`open_30m` nonlinear residual context.
     """
-    ep = validate_mode_a_epochs_3h(session_epochs, max_allowed_day=max_allowed_day)
+    pm = _validate_protocol_mode_3h(protocol_mode)
+    ep = validate_mode_a_epochs_3h(
+        session_epochs, max_allowed_day=max_allowed_day, protocol_mode=pm
+    )
     gr = _require_strict_int(gap_reset_days, "gap_reset_days")
     if gr < 1:
         raise Wave3HContractError(f"gap_reset_days must be >= 1, got {gr}")
     n_t = ep.size
     rv = _as_strict_fp64(log_rv_1m, "log_rv_1m", expected_shape=(n_t,))
     har_1 = rv.copy()
-    har_5 = _rolling_mean_gap_safe_1d(rv, ep, window=5, min_obs=1, gap_reset_days=gr)
-    har_21 = _rolling_mean_gap_safe_1d(rv, ep, window=21, min_obs=1, gap_reset_days=gr)
+    har_5 = _rolling_mean_gap_safe_1d(
+        rv, ep, window=5, min_obs=1, gap_reset_days=gr, protocol_mode=pm
+    )
+    har_21 = _rolling_mean_gap_safe_1d(
+        rv, ep, window=21, min_obs=1, gap_reset_days=gr, protocol_mode=pm
+    )
     x_har = np.column_stack([har_1, har_5, har_21])
 
     extras: list[np.ndarray] = [har_1 - har_5, har_5 - har_21]
     if log_bv_1m is not None:
         bv = _as_strict_fp64(log_bv_1m, "log_bv_1m", expected_shape=(n_t,))
         extras.append(bv)
-        extras.append(_rolling_mean_gap_safe_1d(bv, ep, window=5, min_obs=1, gap_reset_days=gr))
+        extras.append(
+            _rolling_mean_gap_safe_1d(
+                bv, ep, window=5, min_obs=1, gap_reset_days=gr, protocol_mode=pm
+            )
+        )
     if log_jv_1m is not None:
         extras.append(_as_strict_fp64(log_jv_1m, "log_jv_1m", expected_shape=(n_t,)))
     if log_rs_neg is not None:
         rn = _as_strict_fp64(log_rs_neg, "log_rs_neg", expected_shape=(n_t,))
         extras.append(rn)
-        extras.append(_rolling_mean_gap_safe_1d(rn, ep, window=5, min_obs=1, gap_reset_days=gr))
+        extras.append(
+            _rolling_mean_gap_safe_1d(
+                rn, ep, window=5, min_obs=1, gap_reset_days=gr, protocol_mode=pm
+            )
+        )
     if ret_cc is not None:
         rc = _as_strict_fp64(ret_cc, "ret_cc", expected_shape=(n_t,))
         extras.append(rc)
@@ -1722,10 +1833,12 @@ class LinearSkipHARConfig3H:
     train_cutoff_day: int = TRAIN_END_EPOCH_DAY
     max_allowed_day: int = DEV_END_EPOCH_DAY
     enforce_train_cutoff: bool = True
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def validate(self) -> None:
         _require_strict_bool(self.enabled, "config.enabled")
         _require_strict_bool(self.enforce_train_cutoff, "config.enforce_train_cutoff")
+        pm = _validate_protocol_mode_3h(self.protocol_mode)
         _require_canonical_family(self.family, "config.family")
         lh = _require_strict_float(self.lam_har, "config.lam_har")
         lr = _require_strict_float(self.lam_res, "config.lam_res")
@@ -1734,10 +1847,16 @@ class LinearSkipHARConfig3H:
         if lh <= 0.0 or lr <= 0.0 or rm <= 0.0:
             raise Wave3HContractError("lam_har, lam_res, residual_bound_rmax must be > 0")
         tr_d = _validate_single_mode_a_day(
-            self.train_cutoff_day, "config.train_cutoff_day", TRAIN_END_EPOCH_DAY
+            self.train_cutoff_day,
+            "config.train_cutoff_day",
+            TRAIN_END_EPOCH_DAY,
+            protocol_mode=pm,
         )
         mx_d = _validate_single_mode_a_day(
-            self.max_allowed_day, "config.max_allowed_day", DEV_END_EPOCH_DAY
+            self.max_allowed_day,
+            "config.max_allowed_day",
+            DEV_END_EPOCH_DAY,
+            protocol_mode=pm,
         )
         if tr_d > mx_d:
             raise Wave3HContractError(f"train_cutoff_day {tr_d} > max_allowed_day {mx_d}")
@@ -1791,7 +1910,10 @@ class LinearSkipHARStructuralEngine3H:
         mat_days: Any,
         cur_day: int,
     ) -> LinearSkipHARFitResult3H:
-        cd = _validate_single_mode_a_day(cur_day, "cur_day", self.config.max_allowed_day)
+        pm = self.config.protocol_mode
+        cd = _validate_single_mode_a_day(
+            cur_day, "cur_day", self.config.max_allowed_day, protocol_mode=pm
+        )
         od = _as_strict_int64(origin_days, "origin_days", expected_ndim=1)
         md = _as_strict_int64(mat_days, "mat_days", expected_shape=od.shape)
         xh = _as_strict_fp64(x_har, "x_har", expected_ndim=2)
@@ -1803,12 +1925,16 @@ class LinearSkipHARStructuralEngine3H:
 
         if bool(np.any(md >= cd)) or bool(np.any(md < od)):
             raise Wave3HSealError("CAUSALITY_BREACH in LinearSkipHARStructuralEngine3H.fit")
-        if bool(
+        if (
+            bool(np.any(od < MIN_MODE_A_EPOCH_DAY))
+            or bool(np.any(md > self.config.max_allowed_day))
+            or bool(np.any(od >= MODE_B_EPOCH_DAY))
+        ):
+            raise Wave3HSealError("MODE_A_BREACH in LinearSkipHARStructuralEngine3H.fit")
+        if pm == PROTOCOL_MODE_RESERVE_SEALED and bool(
             np.any((od >= RESERVE_START_EPOCH_DAY) & (od <= RESERVE_END_EPOCH_DAY))
             | np.any((md >= RESERVE_START_EPOCH_DAY) & (md <= RESERVE_END_EPOCH_DAY))
             | np.any((od < RESERVE_START_EPOCH_DAY) & (md > RESERVE_END_EPOCH_DAY))
-            | np.any(od < MIN_MODE_A_EPOCH_DAY)
-            | np.any(md > self.config.max_allowed_day)
         ):
             raise Wave3HSealError("MODE_A_OR_RESERVE_BREACH in LinearSkipHARStructuralEngine3H.fit")
         if self.config.enforce_train_cutoff and bool(np.any(md > self.config.train_cutoff_day)):
@@ -2074,10 +2200,14 @@ def build_causal_ipo_age_features_fp64(
     first_year_cutoff: int = 252,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
     enabled: bool = True,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> IPOAgeResult3H:
     """Causal listing-age features curing US V15.5 IPO 1d sign-inversion (`#1471`/`#1474`)."""
     _require_strict_bool(enabled, "enabled")
-    ep = validate_mode_a_epochs_3h(session_epochs, max_allowed_day=max_allowed_day)
+    pm = _validate_protocol_mode_3h(protocol_mode)
+    ep = validate_mode_a_epochs_3h(
+        session_epochs, max_allowed_day=max_allowed_day, protocol_mode=pm
+    )
     fyc = _require_strict_int(first_year_cutoff, "first_year_cutoff")
     if fyc < 2:
         raise Wave3HContractError(f"first_year_cutoff must be >= 2, got {fyc}")
@@ -2168,6 +2298,7 @@ def build_cn_limit_hit_physics_12_fp64(
     gap_reset_days: int = _GAP_RESET_DEFAULT_DAYS,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
     enabled: bool = True,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> CNLimitPhysicsResult3H:
     """Build `12` strictly causal, `INV-85-R2`-exact CN limit-hit features (`5.37x` CN R^2!).
 
@@ -2178,7 +2309,10 @@ def build_cn_limit_hit_physics_12_fp64(
     100% `09:30 CST`-causal (`|O_t / C_{t-1} - 1| >= 0.95 * lim_p`, ZERO `H_t/L_t/C_t` lookahead!).
     """
     _require_strict_bool(enabled, "enabled")
-    ep = validate_mode_a_epochs_3h(session_epochs, max_allowed_day=max_allowed_day)
+    pm = _validate_protocol_mode_3h(protocol_mode)
+    ep = validate_mode_a_epochs_3h(
+        session_epochs, max_allowed_day=max_allowed_day, protocol_mode=pm
+    )
     gr = _require_strict_int(gap_reset_days, "gap_reset_days")
     if gr < 1:
         raise Wave3HContractError(f"gap_reset_days must be >= 1, got {gr}")
@@ -2232,7 +2366,7 @@ def build_cn_limit_hit_physics_12_fp64(
         & (hi >= lo)
     )
 
-    gap_rows = _gap_or_reserve_bridge_mask(ep, gr)
+    gap_rows = _gap_or_reserve_bridge_mask(ep, gr, protocol_mode=pm)
     r_cc = np.full((n_t, n_a), np.nan, dtype=np.float64)
     hi_ret = np.full((n_t, n_a), np.nan, dtype=np.float64)
     lo_ret = np.full((n_t, n_a), np.nan, dtype=np.float64)
@@ -2454,6 +2588,7 @@ def build_additive_multiview_denoising_fp64(
     gap_reset_days: int = _GAP_RESET_DEFAULT_DAYS,
     max_allowed_day: int = DEV_END_EPOCH_DAY,
     enabled: bool = True,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> AdditiveDenoiseResult3H:
     """Strictly additive FM-8 & Core-isolated 3-View Denoising (`MP-RMT` + `Kalman` + `Vol-Clock`).
 
@@ -2466,7 +2601,10 @@ def build_additive_multiview_denoising_fp64(
       (`#1` 2020 COVID stabilizer!).
     """
     _require_strict_bool(enabled, "enabled")
-    ep = validate_mode_a_epochs_3h(session_epochs, max_allowed_day=max_allowed_day)
+    pm = _validate_protocol_mode_3h(protocol_mode)
+    ep = validate_mode_a_epochs_3h(
+        session_epochs, max_allowed_day=max_allowed_day, protocol_mode=pm
+    )
     pw = _require_strict_int(rmt_window, "rmt_window")
     pk = _require_strict_int(rmt_max_k, "rmt_max_k")
     ps = _require_strict_int(rmt_stride, "rmt_stride")
@@ -2519,7 +2657,7 @@ def build_additive_multiview_denoising_fp64(
 
     r_oc = np.clip(_exact_log_ratio_fp64(cl_c, op_c), -1.0, 1.0)
     hl = np.maximum(_exact_log_ratio_fp64(hi_c, lo_c), 0.0)
-    gap_rows = _gap_or_reserve_bridge_mask(ep, gr)
+    gap_rows = _gap_or_reserve_bridge_mask(ep, gr, protocol_mode=pm)
     r_cc = np.full((n_t, n_a), np.nan, dtype=np.float64)
     r_co = np.full((n_t, n_a), np.nan, dtype=np.float64)
     if n_t > 1:
@@ -2537,8 +2675,10 @@ def build_additive_multiview_denoising_fp64(
     # Strictly lagged overnight-inclusive Garman-Klass / Yang-Zhang vol sigma_{i, t-1}
     alpha_yz = 1.0 - math.exp(-math.log(2.0) / 14.0)
     gk_v = np.maximum(0.5 * (hl * hl) - (2.0 * math.log(2.0) - 1.0) * (r_oc * r_oc), 0.0)
-    on_v = _ewm_causal_gap_safe(r_co * r_co, ep, alpha=alpha_yz, gap_reset_days=gr)
-    id_v = _ewm_causal_gap_safe(gk_v, ep, alpha=alpha_yz, gap_reset_days=gr)
+    on_v = _ewm_causal_gap_safe(
+        r_co * r_co, ep, alpha=alpha_yz, gap_reset_days=gr, protocol_mode=pm
+    )
+    id_v = _ewm_causal_gap_safe(gk_v, ep, alpha=alpha_yz, gap_reset_days=gr, protocol_mode=pm)
     yz_raw = np.sqrt(
         np.maximum(
             np.where(np.isfinite(on_v), on_v, 0.0) + np.where(np.isfinite(id_v), id_v, 0.0), 1e-8
@@ -2553,7 +2693,7 @@ def build_additive_multiview_denoising_fp64(
     v_clock = np.where(ok & np.isfinite(r_cc), np.clip(r_cc / sigma_lag, -6.0, 6.0), np.nan)
 
     # View 1: Causal Kalman-EMA (`K = 0.32` per #1474) on Vol-Clocked return (gap-reset!)
-    v_kalman = _ewm_causal_gap_safe(v_clock, ep, alpha=kg, gap_reset_days=gr)
+    v_kalman = _ewm_causal_gap_safe(v_clock, ep, alpha=kg, gap_reset_days=gr, protocol_mode=pm)
 
     # View 0: Marchenko-Pastur RMT Eigen-Cleaned Idiosyncratic Return (FM-8 & Core-isolated!)
     v_rmt = np.full((n_t, n_a), np.nan, dtype=np.float64)
@@ -2583,7 +2723,9 @@ def build_additive_multiview_denoising_fp64(
         seg_start = 0
 
         for t in range(n_t):
-            if t > 0 and _is_gap_or_reserve_bridge(int(ep[t - 1]), int(ep[t]), gr):
+            if t > 0 and _is_gap_or_reserve_bridge(
+                int(ep[t - 1]), int(ep[t]), gr, protocol_mode=pm
+            ):
                 seg_start = t
                 has_basis = False
                 u_act_idx = np.empty(0, dtype=np.int64)
@@ -2731,9 +2873,11 @@ class Wave3HBundleConfig:
     gap_reset_days: int = _GAP_RESET_DEFAULT_DAYS
     train_cutoff_day: int = TRAIN_END_EPOCH_DAY
     max_allowed_day: int = DEV_END_EPOCH_DAY
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def validate(self) -> None:
         _require_strict_bool(self.enabled, "config.enabled")
+        pm = _validate_protocol_mode_3h(self.protocol_mode)
         pw = _require_strict_int(self.rmt_window, "config.rmt_window")
         pk = _require_strict_int(self.rmt_max_k, "config.rmt_max_k")
         ps = _require_strict_int(self.rmt_stride, "config.rmt_stride")
@@ -2754,10 +2898,16 @@ class Wave3HBundleConfig:
         ):
             raise Wave3HContractError("Invalid Wave3HBundleConfig hyperparameters")
         tr_d = _validate_single_mode_a_day(
-            self.train_cutoff_day, "config.train_cutoff_day", TRAIN_END_EPOCH_DAY
+            self.train_cutoff_day,
+            "config.train_cutoff_day",
+            TRAIN_END_EPOCH_DAY,
+            protocol_mode=pm,
         )
         mx_d = _validate_single_mode_a_day(
-            self.max_allowed_day, "config.max_allowed_day", DEV_END_EPOCH_DAY
+            self.max_allowed_day,
+            "config.max_allowed_day",
+            DEV_END_EPOCH_DAY,
+            protocol_mode=pm,
         )
         if tr_d > mx_d:
             raise Wave3HContractError(f"train_cutoff_day {tr_d} > max_allowed_day {mx_d}")
@@ -2801,7 +2951,10 @@ def build_wave3h_stock_r2_bundle(
     cfg = Wave3HBundleConfig() if config is None else config
     cfg.validate()
     clean_sources = validate_wave3h_source_names(source_names)
-    ep = validate_mode_a_epochs_3h(session_epochs, max_allowed_day=cfg.max_allowed_day)
+    pm = cfg.protocol_mode
+    ep = validate_mode_a_epochs_3h(
+        session_epochs, max_allowed_day=cfg.max_allowed_day, protocol_mode=pm
+    )
     op = _as_strict_fp64(open_adj, "open_adj", expected_ndim=2)
     n_t, n_a = op.shape
     if n_t != ep.size:
@@ -2877,6 +3030,7 @@ def build_wave3h_stock_r2_bundle(
         gap_reset_days=cfg.gap_reset_days,
         max_allowed_day=cfg.max_allowed_day,
         enabled=True,
+        protocol_mode=pm,
     )
     ipo = build_causal_ipo_age_features_fp64(
         session_epochs=ep,
@@ -2888,6 +3042,7 @@ def build_wave3h_stock_r2_bundle(
         first_year_cutoff=cfg.first_year_cutoff,
         max_allowed_day=cfg.max_allowed_day,
         enabled=True,
+        protocol_mode=pm,
     )
     cnl = build_cn_limit_hit_physics_12_fp64(
         session_epochs=ep,
@@ -2901,6 +3056,7 @@ def build_wave3h_stock_r2_bundle(
         gap_reset_days=cfg.gap_reset_days,
         max_allowed_day=cfg.max_allowed_day,
         enabled=True,
+        protocol_mode=pm,
     )
     stab = stabilize_wave3f_anomalous_channels_fp64(
         amihud_21d_size_resid=amihud_21d_size_resid,
@@ -2921,6 +3077,7 @@ def build_wave3h_stock_r2_bundle(
         return_space="log",
         gap_reset_days=cfg.gap_reset_days,
         max_allowed_day=cfg.max_allowed_day,
+        protocol_mode=pm,
     )
 
     add_19 = np.ascontiguousarray(

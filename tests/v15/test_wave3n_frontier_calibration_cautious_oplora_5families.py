@@ -1301,3 +1301,625 @@ def test_w2c_wave3n_window2_continuous_expanding_and_p2_2_adam_lr_wd() -> None:
     opt_only_alr.step()
     opt_explicit_both.step()
     assert torch.equal(_bits(p_a.detach()), _bits(p_b.detach()))
+
+
+# ---------------------------------------------------------------------------
+# 14. W0-A (`#1995`) Permanent Tests: PSR-CL, Primal Lead-EMA, Polar Express,
+#     F4 D=256..8192 (<20 MiB) + Fixed ETD4RK, F2 ExpFOH, Log-Domain CRC ESS
+# ---------------------------------------------------------------------------
+
+
+def test_w0a_1_psr_cl_500step_fp32_polar_express_drift_and_no_redo_bias_rebirth() -> None:
+    """Prove PSR-CL holds V_r drift < 1e-6 over 500 strict-FP32 Polar Express steps + NO-ReDo."""
+    from mars_titan.v15.families import wave3f_f4_f5_baremetal_speedups as w3f
+
+    # Exact bit-for-bit coefficient parity with wave3f_f4_f5_baremetal_speedups:64-72
+    assert w3n.POLAR_EXPRESS_COEFFS_5 == w3f.POLAR_EXPRESS_COEFFS_5
+
+    gen = torch.Generator(device="cpu").manual_seed(202611)
+    d_out, d_in, r = 32, 64, 8
+    q_in, _ = torch.linalg.qr(torch.randn(d_in, d_in, generator=gen, dtype=torch.float64))
+    vr = q_in[:, :r].contiguous()
+
+    # 1. OPLoRA 0-ULP legacy OFF parity vs enable_psr_cl=True exact eps_pre=0.0
+    opl_off = w3n.OPLoRANullSpaceConsolidator3N(vr, eps_null=0.02, enable_psr_cl=False)
+    opl_on = w3n.OPLoRANullSpaceConsolidator3N(vr, eps_null=0.02, enable_psr_cl=True)
+    g_test = torch.randn(d_out, d_in, generator=gen, dtype=torch.float32)
+    g_off = opl_off.project_gradient(g_test)
+    g_on = opl_on.project_gradient(g_test)
+    g_on_helper = w3n.project_grad_exact_nullspace_fp64(g_test, vr)
+    assert torch.equal(_bits(g_on), _bits(g_on_helper))
+    # Legacy retains 0.02 along V_r; PSR-CL annihilates to machine zero
+    assert float(torch.linalg.norm(g_off.to(torch.float64) @ vr)) > 1e-3
+    assert float(torch.linalg.norm(g_on.to(torch.float64) @ vr)) < 1e-6
+
+    # 2. NP-CWD exact 0.0 drift along span(V_r)
+    w_cwd = torch.randn(d_out, d_in, generator=gen, dtype=torch.float64)
+    u_cwd = torch.randn(d_out, d_in, generator=gen, dtype=torch.float64)
+    w_after = w3n.apply_null_protected_cwd_fp64(w_cwd, u_cwd, vr, lr_wd=0.05)
+    assert float(torch.linalg.norm((w_after - w_cwd) @ vr)) < 1e-14
+
+    # 3. 500 strict-FP32 steps: PSR-CL x Polar Express holds V_r rel drift < 1e-6!
+    w_init = torch.randn(d_out, d_in, generator=gen, dtype=torch.float32) * 0.2
+    p_psr = nn.Parameter(w_init.clone())
+    p_leg = nn.Parameter(w_init.clone())
+    opt_psr = w3n.DampedCautiousNorMuonSF3N(
+        [p_psr],
+        lr=1e-2,
+        weight_decay=5e-2,
+        cautious_wd=True,
+        enable_psr_cl=True,
+        use_polar_express_fp32=True,
+        oplora_bases={p_psr: vr},
+    )
+    opt_leg = w3n.DampedCautiousNorMuonSF3N(
+        [p_leg],
+        lr=1e-2,
+        weight_decay=5e-2,
+        cautious_wd=True,
+        enable_psr_cl=False,
+        use_polar_express_fp32=True,
+    )
+    vr_norm0 = float(torch.linalg.norm(w_init.to(torch.float64) @ vr))
+    for _ in range(500):
+        g_raw = torch.randn(d_out, d_in, generator=gen, dtype=torch.float32)
+        p_psr.grad = g_raw.clone()
+        p_leg.grad = opl_off.project_gradient(g_raw)
+        opt_psr.step()
+        opt_leg.step()
+    drift_psr = (
+        float(torch.linalg.norm((p_psr.detach().to(torch.float64) - w_init.to(torch.float64)) @ vr))
+        / vr_norm0
+    )
+    drift_leg = (
+        float(torch.linalg.norm((p_leg.detach().to(torch.float64) - w_init.to(torch.float64)) @ vr))
+        / vr_norm0
+    )
+    assert drift_psr < 1e-6, f"PSR-CL 500-step FP32 drift={drift_psr:.3e} >= 1e-6"
+    assert drift_leg > 0.10, f"expected legacy pre-polar Polar Express breach, got {drift_leg:.4f}"
+
+    # 4. Bias-Cleared Zero-Shock SwiGLU NO-ReDo ([CARBON-T8-04]): 0 shock, 0 V_r drift, rebirth!
+    h_dim = 16
+    fc_up = nn.Linear(d_in, 2 * h_dim, bias=True, dtype=torch.float64)
+    fc_dn = nn.Linear(h_dim, d_out, bias=False, dtype=torch.float64)
+    with torch.no_grad():
+        # Kill unit j=0 via extreme negative gate bias (-45.0 -> silu(-45) ~ -1e-18)
+        fc_up.bias[h_dim + 0] = -45.0
+        fc_up.bias[0] = -45.0
+    x_probe = torch.randn(8, d_in, generator=gen, dtype=torch.float64)
+
+    def _swiglu(x_t: Tensor) -> Tensor:
+        uv = fc_up(x_t)
+        u_v, g_v = uv[:, :h_dim], uv[:, h_dim:]
+        return fc_dn(u_v * torch.nn.functional.silu(g_v))
+
+    y_before = _swiglu(x_probe).detach().clone()
+    wu_vr_before = (fc_up.weight.detach() @ vr).clone()
+    dorm = torch.zeros(h_dim, dtype=torch.bool)
+    dorm[0] = True
+    w3n.no_redo_orthogonal_swiglu_reset_(
+        fc_up.weight, fc_dn.weight, dorm, fc_up_bias=fc_up.bias, basis_vr=vr, seed=77
+    )
+    # Zero forward shock & exact 0 V_r drift
+    y_after = _swiglu(x_probe)
+    assert float((y_after.detach() - y_before).abs().max().item()) < 1e-13
+    assert float(torch.linalg.norm(fc_up.weight.detach() @ vr - wu_vr_before).item()) < 1e-14
+    assert float(fc_up.bias.detach()[0].item()) == 0.0
+    assert float(fc_up.bias.detach()[h_dim].item()) == 0.0
+    assert float(fc_dn.weight.detach()[:, 0].abs().max().item()) == 0.0
+    # Next-step gradient on fc_down[:, 0] wakes strongly (> 1e-2, vs < 1e-12 when bias stays -35!)
+    loss_rebirth = (y_after**2).mean()
+    loss_rebirth.backward()
+    assert fc_dn.weight.grad is not None
+    assert float(fc_dn.weight.grad[:, 0].norm().item()) > 1e-2
+
+
+def test_w0a_2_primal_lead_ema_stationary_unbiased_and_fp32_drift_cure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prove Primal Lead-EMA cures ck->0.10, FP32 quantization drift, and raw BEMA overshoot."""
+    torch.manual_seed(202612)
+    # 1. Exact 0-ULP OFF parity when use_primal_lead_ema=False
+    p0 = nn.Parameter(torch.randn(16, 16, dtype=torch.float32))
+    p1 = nn.Parameter(p0.detach().clone())
+    o0 = w3n.DampedCautiousNorMuonSF3N([p0], lr=1e-2, schedule_free_beta=0.9)
+    o1 = w3n.DampedCautiousNorMuonSF3N(
+        [p1], lr=1e-2, schedule_free_beta=0.9, use_primal_lead_ema=False
+    )
+    g0 = torch.randn_like(p0)
+    p0.grad, p1.grad = g0.clone(), g0.clone()
+    o0.step()
+    o1.step()
+    assert torch.equal(_bits(p0.detach()), _bits(p1.detach()))
+
+    # 2. Stationary-unbiased Primal Lead-EMA vs raw BEMA overshoot & legacy SF FP32 drift
+    # Converged target w* = 2.0, starting from w0 = 0.0, 200 noisy stationary steps around w*
+    w_star = torch.full((32,), 2.0, dtype=torch.float32)
+    p_ple = nn.Parameter(torch.zeros(32, dtype=torch.float32))
+    p_sf = nn.Parameter(torch.zeros(32, dtype=torch.float32))
+    opt_ple = w3n.DampedCautiousNorMuonSF3N(
+        [p_ple],
+        lr=0.1,
+        adam_lr=0.1,
+        weight_decay=0.0,
+        use_primal_lead_ema=True,
+        lead_ema_kappa=0.6,
+        lead_ema_alpha0=0.25,
+        lead_ema_rho=0.4,
+    )
+    opt_sf = w3n.DampedCautiousNorMuonSF3N(
+        [p_sf], lr=0.1, adam_lr=0.1, weight_decay=0.0, schedule_free_beta=0.90
+    )
+    gen = torch.Generator(device="cpu").manual_seed(99)
+    spy = _SyncSpy(monkeypatch, methods=("item", "tolist", "__bool__", "cpu"))
+    for _ in range(200):
+        noise = 0.05 * torch.randn(32, generator=gen, dtype=torch.float32)
+        p_ple.grad = (p_ple.detach() - w_star) + noise
+        p_sf.grad = (p_sf.detach() - w_star) + noise
+        opt_ple.step()
+        opt_sf.step()
+    assert spy.calls == []
+    monkeypatch.undo()
+    assert "z_primal" in opt_ple.state[p_ple]
+    assert opt_ple.state[p_ple]["z_primal"].dtype == torch.float32
+    # Compare stationary MSE: Primal Lead-EMA (m + a*(z - m)) vs raw BEMA (m + a*(z - z0))
+    theta_ple = opt_ple.compute_primal_lead_eval_fp64(p_ple)
+    m64 = opt_ple.state[p_ple]["x_polyak"].to(torch.float64)
+    z64 = opt_ple.state[p_ple]["z_primal"].to(torch.float64)
+    a_t = 0.25 * (201.0**-0.4)
+    theta_raw_bema = m64 + a_t * (z64 - 0.0)
+    mse_ple = float(((theta_ple - w_star.to(torch.float64)) ** 2).mean())
+    mse_raw_bema = float(((theta_raw_bema - w_star.to(torch.float64)) ** 2).mean())
+    assert mse_ple < 0.25 * mse_raw_bema
+    # eval_params_() / train_params_() bit-exact roundtrip
+    train_snap = p_ple.detach().clone()
+    opt_ple.eval_params_()
+    assert torch.allclose(p_ple.detach().to(torch.float64), theta_ple, atol=1e-6)
+    opt_ple.train_params_()
+    assert torch.equal(_bits(p_ple.detach()), _bits(train_snap))
+
+
+def test_w0a_3_polar_express_batched_fp32_cushioned_and_d256_to_d8192(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify cushioned Polar Express FP32 stability, D=5128 conv, batching, & D=256..8192."""
+    # 1. Uncushioned quintic trap (1 + 1e-5)*I stays finite & accurate in strict FP32
+    eye_ov = torch.eye(32, dtype=torch.float32) * (1.0 + 1e-5)
+    orth_ov = w3n.polar_express_fp32(eye_ov, steps=5, cushion=1.01)
+    assert bool(torch.isfinite(orth_ov).all())
+    assert float((orth_ov - torch.eye(32, dtype=torch.float32)).abs().max()) < 1e-3
+
+    # 2. Cures 3.18x D=5128 singular-value under-convergence (1/sqrt(5128) -> ~1.0 vs 0.315)
+    s_5128 = 1.0 / math.sqrt(5128.0)
+    # Construct 2x2 diagonal with singular values [1.0, s_5128] (normalized frob ~ 1.0)
+    m_cond = torch.diag(torch.tensor([1.0, s_5128], dtype=torch.float32))
+    pe_out = w3n.polar_express_fp32(m_cond, steps=5, cushion=1.01)
+    ns_out = w3n.newton_schulz_monotone_damped_fp64(m_cond, steps=5, damping=0.0)
+    assert float(pe_out[1, 1]) > 0.99
+    assert float(ns_out[1, 1]) < 0.35
+
+    # 3. Shape-bucketed batched Polar Express matches single calls with 0 host syncs
+    gen = torch.Generator(device="cpu").manual_seed(202613)
+    m1 = torch.randn(32, 32, generator=gen, dtype=torch.float32)
+    m2 = torch.randn(32, 32, generator=gen, dtype=torch.float32)
+    m3 = torch.randn(16, 48, generator=gen, dtype=torch.float32)
+    spy = _SyncSpy(monkeypatch)
+    b_res = w3n.polar_express_batched_fp32([m1, m2, m3], steps=5)
+    assert spy.calls == []
+    monkeypatch.undo()
+    for orig, b_o in zip((m1, m2, m3), b_res, strict=True):
+        s_o = w3n.polar_express_fp32(orig, steps=5)
+        assert torch.allclose(b_o, s_o, atol=1e-5, rtol=1e-5)
+
+    # 4. Explicit D = 256, 1024, 5128, 8192 rectangular strict-FP32 scaling (zero O(D^2) blowup!)
+    for d_wide in (256, 1024, 5128, 8192):
+        g_wide = torch.randn(16, d_wide, generator=gen, dtype=torch.float32)
+        u_wide = w3n.polar_express_fp32(g_wide, steps=5)
+        assert u_wide.shape == (16, d_wide) and u_wide.dtype == torch.float32
+        assert bool(torch.isfinite(u_wide).all())
+        gram_u = u_wide @ u_wide.T
+        assert float((gram_u - torch.eye(16, dtype=torch.float32)).abs().max()) < 2e-2
+
+
+def test_w0a_4_f4_d256_to_d8192_ram_under_20mib_and_fixed_etd4rk_accuracy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify F4 D=256..8192 (<20 MiB at D=8192, 0 O(D^2) bombs) + fixed ETD4RK stiff accuracy."""
+    # 1. Explicit D = 256, 1024, 5128, 8192 RAM & forward/precondition verification
+    torch.manual_seed(202614)
+    gen = torch.Generator(device="cpu").manual_seed(202614)
+    for d_dim in (256, 1024, 5128, 8192):
+        f4_d = w3n.F4UnifiedCfCETD4RKPSGD3N(
+            d_dim, dtype=torch.float32, enable_fixed_etd4rk_dispatch=True
+        )
+        total_bytes = sum(p.numel() * p.element_size() for p in f4_d.parameters()) + sum(
+            b.numel() * b.element_size() for b in f4_d.buffers()
+        )
+        ram_mib = total_bytes / (1024.0 * 1024.0)
+        if d_dim > 512:
+            assert f4_d.kron_ql.ndim == 1 and f4_d.kron_qr.ndim == 1
+            assert ram_mib < 20.0, f"F4 D={d_dim} RAM={ram_mib:.2f} MiB >= 20 MiB!"
+        h_t = torch.randn(1, 2, d_dim, generator=gen, dtype=torch.float32)
+        h_t[0, 0, 0] = -0.0
+        x_t = torch.randn(1, 2, d_dim, generator=gen, dtype=torch.float32)
+        z0 = torch.zeros(1, 2, dtype=torch.float32)
+        out0 = f4_d(h_t, x_t, z0, z0)
+        assert torch.equal(_bits(out0), _bits(h_t))
+        out1 = f4_d(h_t, x_t, torch.full_like(z0, 1.5), torch.full_like(z0, 2.0))
+        assert bool(torch.isfinite(out1).all())
+        if d_dim > 512:
+            assert f4_d.nlin_in is not None and f4_d.nlin_out is not None
+            pg_in = f4_d.precondition_nlin_grad(torch.randn_like(f4_d.nlin_in.weight))
+            pg_out = f4_d.precondition_nlin_grad(torch.randn_like(f4_d.nlin_out.weight))
+            assert bool(torch.isfinite(pg_in).all()) and bool(torch.isfinite(pg_out).all())
+
+    # 2. Exact stiff crash ODE accuracy: fixed ETD4RK (flipped sign + 2 substeps + c_F<=0.75)
+    #    crushes legacy inverted-sign CfC fallback on stiff expo=2.0 & expo=15.0!
+    f4_fix = w3n.F4UnifiedCfCETD4RKPSGD3N(
+        16,
+        tau_min=1.0,
+        tau_max=2.0,
+        stiff_thresh=0.5,
+        dtype=torch.float64,
+        enable_fixed_etd4rk_dispatch=True,
+        etd_substeps=2,
+        max_forcing_spectral_norm=0.75,
+    )
+    f4_leg = w3n.F4UnifiedCfCETD4RKPSGD3N(
+        16,
+        tau_min=1.0,
+        tau_max=2.0,
+        stiff_thresh=0.5,
+        dtype=torch.float64,
+        enable_fixed_etd4rk_dispatch=False,
+    )
+    with torch.no_grad():
+        # Set moderate contractive h-block (||W_h||_2 ~ 0.65 <= 0.75) shared identically
+        assert f4_fix.nlin_fc is not None and f4_leg.nlin_fc is not None
+        w_init = torch.randn(16, 32, generator=gen, dtype=torch.float64) * 0.15
+        # Scale h-block strictly to 0.65 so BOTH branches solve the exact same ODE
+        wh = w_init[:, :16]
+        wh = wh * (0.65 / float(torch.linalg.matrix_norm(wh, ord=2)))
+        w_init[:, :16] = wh
+        f4_fix.nlin_fc.weight.copy_(w_init)
+        f4_fix.nlin_fc.bias.zero_()
+        f4_leg.load_state_dict(f4_fix.state_dict())
+
+    h0 = torch.randn(4, 16, generator=gen, dtype=torch.float64)
+    x0 = torch.randn(4, 16, generator=gen, dtype=torch.float64)
+    # Reference exact 128-substep ETD4RK solution of dh/ds = -rate * (h - u(h, x))
+    f4_ref = w3n.F4UnifiedCfCETD4RKPSGD3N(
+        16,
+        tau_min=1.0,
+        tau_max=2.0,
+        stiff_thresh=0.5,
+        dtype=torch.float64,
+        enable_fixed_etd4rk_dispatch=True,
+        etd_substeps=128,
+        max_forcing_spectral_norm=0.75,
+    )
+    f4_ref.load_state_dict(f4_fix.state_dict())
+    for dt_val in (3.0, 18.0):  # expo ~ 2.0 and ~ 12.0+ (stiff crash regime!)
+        dt_t = torch.full((4,), dt_val, dtype=torch.float64)
+        dv_t = torch.zeros((4,), dtype=torch.float64)
+        spy = _SyncSpy(monkeypatch)
+        y_fix = f4_fix(h0, x0, dt_t, dv_t)
+        assert spy.calls == []
+        monkeypatch.undo()
+        y_leg = f4_leg(h0, x0, dt_t, dv_t)
+        y_ref = f4_ref(h0, x0, dt_t, dv_t)
+        err_fix = float((y_fix - y_ref).abs().max().item())
+        err_leg = float((y_leg - y_ref).abs().max().item())
+        assert err_fix < 2e-3, f"stiff dt={dt_val}: err_fix={err_fix:.3e}"
+        assert err_leg / max(err_fix, 1e-15) > 200.0, (
+            f"stiff dt={dt_val}: ratio={err_leg / max(err_fix, 1e-15):.1f}x"
+        )
+
+
+def test_w0a_5_f2_exact_expfoh_so2_and_crc_log_domain_ess_floor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify F2 ExpFOH exact complex phi1/phi2 vs >100x crash blowup & CRC log-domain ESS floor."""
+    # 1. Exact complex phi1/phi2 accuracy across Taylor (<0.25) and closed-form (>=0.25)
+    for lam_v, om_v in (
+        (0.0, 0.0),
+        (1e-6, 1e-5),
+        (0.05, 0.15),
+        (0.05, 0.6),
+        (0.45, 5.4),
+        (1.25, 15.0),
+    ):
+        lt = torch.tensor([lam_v], dtype=torch.float64)
+        ot = torch.tensor([om_v], dtype=torch.float64)
+        p1r, p1i, p2r, p2i = w3n.F2VolClockMamba3MIMO3N._expfoh_phi12_fp64(lt, ot)
+        if lam_v == 0.0 and om_v == 0.0:
+            assert abs(float(p1r) - 1.0) < 1e-15 and abs(float(p2r) - 0.5) < 1e-15
+        else:
+            zc = complex(-lam_v, om_v)
+            if abs(zc) < 0.25:
+                # Cancellation-free 20-term reference series (avoids cmath.exp(z)-1 cancellation!)
+                p1_ex = sum((zc**k) / math.factorial(k + 1) for k in range(20))
+                p2_ex = sum((zc**k) / math.factorial(k + 2) for k in range(20))
+            else:
+                import cmath
+
+                p1_ex = (cmath.exp(zc) - 1.0) / zc
+                p2_ex = (p1_ex - 1.0) / zc
+            assert abs(complex(float(p1r), float(p1i)) - p1_ex) < 1e-13
+            assert abs(complex(float(p2r), float(p2i)) - p2_ex) < 1e-13
+
+    # 2. Exact First-Order-Hold (FOH) proof + [BUG-T6-03] unbounded trapezoidal crash/gap blowup
+    torch.manual_seed(202615)
+    gen = torch.Generator(device="cpu").manual_seed(202615)
+    f2_off = w3n.F2VolClockMamba3MIMO3N(16, dtype=torch.float64, use_exact_expfoh_so2=False)
+    f2_on = w3n.F2VolClockMamba3MIMO3N(
+        16, dtype=torch.float64, use_exact_expfoh_so2=True, secular_decay_floor=1.0 / 25200.0
+    )
+    f2_on.load_state_dict(f2_off.state_dict())
+    # Verify dt=25 & dt=100 crash shocks stay O(1)-bounded under ExpFOH vs O(dt) trapezoidal spike
+    x_seq = torch.randn(2, 4, 16, generator=gen, dtype=torch.float64)
+    dt_crash = torch.tensor([[1.0, 9.0, 25.0, 100.0], [1.0, 1.0, 25.0, 100.0]], dtype=torch.float64)
+    spy = _SyncSpy(monkeypatch)
+    y_exp = f2_on(x_seq, dtau_vol=dt_crash)
+    assert spy.calls == []
+    monkeypatch.undo()
+    y_trap = f2_off(x_seq, dtau_vol=dt_crash)
+    assert bool(torch.isfinite(y_exp).all())
+    assert float((y_exp.detach()[:, 2] - x_seq[:, 2]).norm().item()) < 0.50 * float(
+        (y_trap.detach()[:, 2] - x_seq[:, 2]).norm().item()
+    )
+    assert float((y_exp.detach()[:, 3] - x_seq[:, 3]).norm().item()) < 0.15 * float(
+        (y_trap.detach()[:, 3] - x_seq[:, 3]).norm().item()
+    )
+    # Exact analytical single-oscillator proofs:
+    # (a) Universal O(1) anti-aliasing bound |dt * phi1(z)| <= 2 / hypot(lam, om) for ALL dt > 0,
+    #     whereas legacy trapezoidal grows unboundedly as O(dt):
+    #     - Holiday gap (dt=9, lam=0.05, om=0.6): trap/ExpFOH > 5x
+    #     - Resonant 5-sigma vol-clock crash (dt=25, lam=0.01, om=8*pi/25): trap/ExpFOH > 100x!
+    for lam_b, om_b, dt_b, min_blowup in (
+        (0.05, 0.6, 9.0, 5.0),
+        (0.01, 8.0 * math.pi / 25.0, 25.0, 100.0),
+        (0.05, 0.6, 250.0, 40.0),
+    ):
+        p1r_b, p1i_b, _, _ = w3n.F2VolClockMamba3MIMO3N._expfoh_phi12_fp64(
+            torch.tensor([lam_b * dt_b], dtype=torch.float64),
+            torch.tensor([om_b * dt_b], dtype=torch.float64),
+        )
+        expfoh_mag = dt_b * math.hypot(float(p1r_b.item()), float(p1i_b.item()))
+        assert expfoh_mag <= (2.0 / math.hypot(lam_b, om_b)) + 1e-12
+        a_b = math.exp(-lam_b * dt_b)
+        trap_re = 0.5 * dt_b * (a_b * math.cos(om_b * dt_b) + 1.0)
+        trap_im = 0.5 * dt_b * (a_b * math.sin(om_b * dt_b))
+        trap_mag = math.hypot(trap_re, trap_im)
+        assert trap_mag / expfoh_mag > min_blowup
+    # (b) Exact FOH linear-ramp ODE check: dz/ds = (-lam + i*om)*z + u0 + (s/dt)*(u1 - u0)
+    lam_r, om_r, dt_r = 0.08, 0.45, 7.0
+    u0_c, u1_c = complex(1.2, -0.7), complex(-0.4, 1.5)
+    p1r_r, p1i_r, p2r_r, p2i_r = w3n.F2VolClockMamba3MIMO3N._expfoh_phi12_fp64(
+        torch.tensor([lam_r * dt_r], dtype=torch.float64),
+        torch.tensor([om_r * dt_r], dtype=torch.float64),
+    )
+    p1_c = complex(float(p1r_r.item()), float(p1i_r.item()))
+    p2_c = complex(float(p2r_r.item()), float(p2i_r.item()))
+    z_foh = dt_r * ((p1_c - p2_c) * u0_c + p2_c * u1_c)
+    # Fine 4000-step RK4 reference of exact continuous linear-ramp ODE
+    mu_c = complex(-lam_r, om_r)
+    n_rk = 4000
+    h_rk = dt_r / n_rk
+    z_rk = 0.0 + 0.0j
+    for ki in range(n_rk):
+        t0 = ki * h_rk
+        t1 = (ki + 0.5) * h_rk
+        t2 = (ki + 1.0) * h_rk
+        u_a = u0_c + (t0 / dt_r) * (u1_c - u0_c)
+        u_m = u0_c + (t1 / dt_r) * (u1_c - u0_c)
+        u_b = u0_c + (t2 / dt_r) * (u1_c - u0_c)
+        k1 = mu_c * z_rk + u_a
+        k2 = mu_c * (z_rk + 0.5 * h_rk * k1) + u_m
+        k3 = mu_c * (z_rk + 0.5 * h_rk * k2) + u_m
+        k4 = mu_c * (z_rk + h_rk * k3) + u_b
+        z_rk = z_rk + (h_rk / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+    assert abs(z_foh - z_rk) < 1e-11
+
+    # 3. RegimeWeightedCRC3N log-domain kNN ESS floor: cures ESS=0 underflow at dist=50 & 1e4!
+    m_pts = 100
+    h_res = torch.linspace(0.05, 0.50, m_pts, dtype=torch.float64)
+    h_reg = torch.zeros(m_pts, 4, dtype=torch.float64)
+    h_days = torch.arange(16800, 16800 + m_pts, dtype=torch.int64)
+    crc_off = w3n.RegimeWeightedCRC3N(alpha=0.10, bandwidth=0.5, use_log_domain_ess_floor=False)
+    crc_on = w3n.RegimeWeightedCRC3N(
+        alpha=0.10, bandwidth=0.5, use_log_domain_ess_floor=True, knn_min_neighbors=16
+    )
+    for ood_dist in (50.0, 1e4):
+        c_ood = torch.tensor([[ood_dist, 0.0, 0.0, 0.0]], dtype=torch.float64)
+        d_off = crc_off(h_res, h_reg, h_days, c_ood, 17050, return_diagnostics=True)
+        spy = _SyncSpy(monkeypatch, methods=("item", "tolist", "__bool__", "cpu"))
+        d_on = crc_on(h_res, h_reg, h_days, c_ood, 17050, return_diagnostics=True)
+        assert spy.calls == []
+        monkeypatch.undo()
+        assert float(d_off["effective_sample_size"]) == 0.0
+        assert float(d_on["effective_sample_size"]) >= 4.0
+        assert float(d_on["w_sum"]) >= 8.0
+        assert bool(torch.isfinite(d_on["q_hat"]).all())
+        assert float(d_on["q_hat"]) > float(h_res.quantile(0.90))
+
+
+def test_w0a_6_r2_adamw_psrcl_fullrank_redo_3probe_f4_and_sf_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 regressions (#2009/#2010): AdamW PSR-CL, full-rank NO-ReDo, 3-probe F4, SF fail-closed."""
+    torch.manual_seed(202616)
+    gen = torch.Generator(device="cpu").manual_seed(202616)
+
+    # 1. [W0A-P1-1] 500-step FP32 PSR-CL on 2D AdamW (use_muon=False, ROLE_READOUT_HEAD, & [1, D])
+    d_in, d_out, rank = 32, 16, 4
+    acts = torch.randn(96, d_in, generator=gen, dtype=torch.float64)
+    vr = w3n.fit_pretrain_subspace_fp64(acts, rank_frac=0.125, min_rank=rank)
+    for use_cwd_flag in (True, False):
+        p_nomuon = nn.Parameter(torch.randn(d_out, d_in, generator=gen, dtype=torch.float32))
+        p_head = nn.Parameter(torch.randn(d_out, d_in, generator=gen, dtype=torch.float32))
+        p_head._v15_param_role = "ROLE_READOUT_HEAD"  # type: ignore[attr-defined]
+        p_1row = nn.Parameter(torch.randn(1, d_in, generator=gen, dtype=torch.float32))
+        w0_map = {
+            p_nomuon: (p_nomuon.detach().to(torch.float64) @ vr).clone(),
+            p_head: (p_head.detach().to(torch.float64) @ vr).clone(),
+            p_1row: (p_1row.detach().to(torch.float64) @ vr).clone(),
+        }
+        opt = w3n.DampedCautiousNorMuonSF3N(
+            [
+                {"params": [p_nomuon], "use_muon": False, "lr": 1e-2, "adam_lr": 1e-2},
+                {"params": [p_head, p_1row], "lr": 1e-2, "adam_lr": 1e-2},
+            ],
+            weight_decay=5e-2,
+            cautious_wd=use_cwd_flag,
+            enable_psr_cl=True,
+            use_primal_lead_ema=True,
+            oplora_bases={p_nomuon: vr, p_head: vr, p_1row: vr},
+        )
+        for _ in range(500):
+            p_nomuon.grad = torch.randn(d_out, d_in, generator=gen, dtype=torch.float32)
+            p_head.grad = torch.randn(d_out, d_in, generator=gen, dtype=torch.float32)
+            p_1row.grad = torch.randn(1, d_in, generator=gen, dtype=torch.float32)
+            opt.step()
+        for prm, w0_vr in w0_map.items():
+            d_tr = float(((prm.detach().to(torch.float64) @ vr) - w0_vr).norm() / w0_vr.norm())
+            assert d_tr < 1e-6, f"AdamW PSR-CL train drift={d_tr:.3e} >= 1e-6 (cwd={use_cwd_flag})"
+        opt.eval_params_()
+        for prm, w0_vr in w0_map.items():
+            d_ev = float(((prm.detach().to(torch.float64) @ vr) - w0_vr).norm() / w0_vr.norm())
+            assert d_ev < 1e-6, f"AdamW PSR-CL eval drift={d_ev:.3e} >= 1e-6 (cwd={use_cwd_flag})"
+        opt.train_params_()
+
+    # 2. [W0A-P1-2] Full-rank r == D_in & fresh in span(V_r) across ALL 3 NO-ReDo helpers (<1e-14!)
+    for d_r, r_r, force_in_span in ((64, 64, False), (512, 512, False), (64, 8, True)):
+        q_full, _ = torch.linalg.qr(torch.randn(d_r, d_r, generator=gen, dtype=torch.float64))
+        vr_r = q_full[:, :r_r].contiguous()
+        h_r = 8
+        fc_u = nn.Parameter(torch.randn(2 * h_r, d_r, generator=gen, dtype=torch.float64))
+        fc_d = nn.Parameter(torch.randn(4, h_r, generator=gen, dtype=torch.float64))
+        wu_vr0 = (fc_u.detach() @ vr_r).clone()
+        dorm_r = torch.ones(h_r, dtype=torch.bool)
+        w3n.no_redo_orthogonal_swiglu_reset_(fc_u, fc_d, dorm_r, basis_vr=vr_r, seed=11)
+        assert (
+            float(torch.linalg.norm(fc_u.detach() @ vr_r - wu_vr0) / torch.linalg.norm(wu_vr0))
+            < 1e-14
+        )
+
+        p_opt = nn.Parameter(torch.randn(h_r, d_r, generator=gen, dtype=torch.float64))
+        po_vr0 = (p_opt.detach() @ vr_r).clone()
+        opt_r = w3n.DampedCautiousNorMuonSF3N(
+            [p_opt], enable_psr_cl=True, oplora_bases={p_opt: vr_r}
+        )
+        opt_r.state[p_opt]["step"] = 3
+        scores = torch.zeros(h_r, dtype=torch.float64)
+        scores[-1] = 10.0
+        opt_r.surgical_redo_reset_(p_opt, scores, basis_vr=vr_r, seed=13)
+        assert (
+            float(torch.linalg.norm(p_opt.detach() @ vr_r - po_vr0) / torch.linalg.norm(po_vr0))
+            < 1e-14
+        )
+
+        cons = w3n.OPLoRANullSpaceConsolidator3N(vr_r, enable_psr_cl=True)
+        w_src = torch.randn(h_r, d_r, generator=gen, dtype=torch.float64)
+        f_raw = torch.randn(h_r, d_r, generator=gen, dtype=torch.float64)
+        if force_in_span:
+            f_raw = (f_raw @ vr_r) @ vr_r.T
+        w_out = cons.project_redo_rows_orthogonal(w_src, f_raw, torch.ones(h_r, dtype=torch.bool))
+        assert (
+            float(torch.linalg.norm((w_out - w_src) @ vr_r) / torch.linalg.norm(w_src @ vr_r))
+            < 1e-14
+        )
+
+    # 3. [W0A-P1-3] F4 3-probe spectral norm catches adversarial W_h orthogonal to v_cos & v_sin!
+    def _make_orth_vec(dim: int) -> Tensor:
+        idx = torch.arange(1, dim + 1, dtype=torch.float64)
+        v1 = torch.cos(idx * 1.618033988749895)
+        v1 = v1 / v1.norm()
+        v2 = torch.sin(idx * 2.718281828459045)
+        v2 = v2 - (v2 @ v1) * v1
+        v2 = v2 / v2.norm()
+        vo = torch.randn(dim, generator=gen, dtype=torch.float64)
+        vo = vo - (vo @ v1) * v1 - (vo @ v2) * v2
+        return vo / vo.norm()
+
+    # 3a. Dense D=16 adversarial rank-1 W_h = 50 * u @ v_orth^T
+    f4_dense = w3n.F4UnifiedCfCETD4RKPSGD3N(
+        16, dtype=torch.float64, enable_fixed_etd4rk_dispatch=True, max_forcing_spectral_norm=0.75
+    )
+    vo16 = _make_orth_vec(16)
+    u16 = torch.randn(16, generator=gen, dtype=torch.float64)
+    u16 = u16 / u16.norm()
+    with torch.no_grad():
+        assert f4_dense.nlin_fc is not None
+        f4_dense.nlin_fc.weight.zero_()
+        f4_dense.nlin_fc.weight[:, :16].copy_(50.0 * torch.outer(u16, vo16))
+        f4_dense.nlin_fc.bias.zero_()
+    spy = _SyncSpy(monkeypatch)
+    hs_dense = f4_dense._h_block_spectral_scale_fp64(torch.device("cpu"))
+    assert spy.calls == []
+    monkeypatch.undo()
+    assert abs(float(hs_dense.item()) - (0.75 / 50.0)) < 1e-6
+
+    # 3b. LRA D=520 adversarial rank-1 AND cancelling-column W_o W_{i,h}
+    f4_lra = w3n.F4UnifiedCfCETD4RKPSGD3N(
+        520, dtype=torch.float64, enable_fixed_etd4rk_dispatch=True, max_forcing_spectral_norm=0.75
+    )
+    vo520 = _make_orth_vec(520)
+    u520 = torch.randn(520, generator=gen, dtype=torch.float64)
+    u520 = u520 / u520.norm()
+    u_cancel = torch.randn(520, generator=gen, dtype=torch.float64)
+    u_cancel = u_cancel / u_cancel.norm()
+    v_cancel = torch.randn(520, generator=gen, dtype=torch.float64)
+    v_cancel = v_cancel / v_cancel.norm()
+    with torch.no_grad():
+        assert f4_lra.nlin_in is not None and f4_lra.nlin_out is not None
+        f4_lra.nlin_in.weight.zero_()
+        f4_lra.nlin_out.weight.zero_()
+        # Slots 0 & 1 cancel identically (100*u*v^T - 100*u*v^T = 0); slot 2 has 50*u520*vo520^T!
+        f4_lra.nlin_out.weight[:, 0].copy_(100.0 * u_cancel)
+        f4_lra.nlin_in.weight[0, :520].copy_(v_cancel)
+        f4_lra.nlin_out.weight[:, 1].copy_(-100.0 * u_cancel)
+        f4_lra.nlin_in.weight[1, :520].copy_(v_cancel)
+        f4_lra.nlin_out.weight[:, 2].copy_(50.0 * u520)
+        f4_lra.nlin_in.weight[2, :520].copy_(vo520)
+    spy = _SyncSpy(monkeypatch)
+    hs_lra = f4_lra._h_block_spectral_scale_fp64(torch.device("cpu"))
+    assert spy.calls == []
+    monkeypatch.undo()
+    assert abs(float(hs_lra.item()) - (0.75 / 50.0)) < 1e-6
+    # Zero W_h returns exact 1.0 finite
+    with torch.no_grad():
+        f4_lra.nlin_in.weight.zero_()
+        f4_lra.nlin_out.weight.zero_()
+    assert float(f4_lra._h_block_spectral_scale_fp64(torch.device("cpu")).item()) == 1.0
+
+    # 4. [W0A-P2-1] Fail-closed enable_psr_cl=True + schedule_free_beta > 0 without Primal Lead-EMA
+    p_sf = nn.Parameter(torch.randn(8, 8, generator=gen, dtype=torch.float32))
+    with pytest.raises(w3n.Wave3NContractError, match="use_primal_lead_ema"):
+        w3n.DampedCautiousNorMuonSF3N(
+            [p_sf], enable_psr_cl=True, schedule_free_beta=0.9, use_primal_lead_ema=False
+        )
+    with pytest.raises(w3n.Wave3NContractError, match="use_primal_lead_ema"):
+        w3n.DampedCautiousNorMuonSF3N(
+            [{"params": [p_sf], "schedule_free_beta": 0.9}],
+            enable_psr_cl=True,
+            use_primal_lead_ema=False,
+        )
+    # Dynamic param_group mutation fails closed atomically without mutating weight or state
+    opt_dyn = w3n.DampedCautiousNorMuonSF3N(
+        [p_sf], enable_psr_cl=True, schedule_free_beta=0.0, use_primal_lead_ema=False
+    )
+    snap_sf = p_sf.detach().clone()
+    opt_dyn.param_groups[0]["schedule_free_beta"] = 0.9
+    p_sf.grad = torch.randn_like(p_sf)
+    with pytest.raises(w3n.Wave3NContractError, match="use_primal_lead_ema"):
+        opt_dyn.step()
+    assert torch.equal(_bits(p_sf.detach()), _bits(snap_sf))
+    assert len(opt_dyn.state) == 0
+    # Valid combination: enable_psr_cl=True + schedule_free_beta=0.9 + use_primal_lead_ema=True!
+    opt_ok = w3n.DampedCautiousNorMuonSF3N(
+        [p_sf], enable_psr_cl=True, schedule_free_beta=0.9, use_primal_lead_ema=True
+    )
+    p_sf.grad = torch.randn_like(p_sf)
+    opt_ok.step()
+    assert "z_primal" in opt_ok.state[p_sf]

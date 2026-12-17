@@ -1029,3 +1029,435 @@ def test_08_arbitrary_non_pow2_d5128_and_large_n_zero_truncation() -> None:
     for t32 in hd_in32:
         assert t32.grad is not None and tuple(t32.grad.shape) == (1, 1, 6, 641)
         assert torch.isfinite(t32.grad).all()
+
+
+# ---------------------------------------------------------------------------
+# Test 9: `[W0-B K2]` Offline Blackwell `sm_120` & `sm_100` PTX Audit (ALL 9 Kernels)
+# ---------------------------------------------------------------------------
+
+
+def test_09_w0b_k2_offline_sm120_sm100_ptx_audit_all_9_kernels() -> None:
+    """Prove ALL 9 Triton kernels (3 legacy + 6 K2) compile cleanly to sm_120 & sm_100."""
+    rep = w3k.CUDAGraphCaptureSafetyAudit3K.run_full_self_audit(
+        arches=(w3k.BLACKWELL_TARGET_ARCH, w3k.BLACKWELL_CONTINGENCY_ARCH),
+        include_k2_kernels=True,
+    )
+    assert rep["all_passed"] is True
+    assert rep["module_ast"]["ast_clean"] is True
+    assert len(rep["hot_kernel_ast"]) == 9
+    for k_name, k_ast in rep["hot_kernel_ast"].items():
+        assert k_ast["ast_clean"] is True, f"Hot AST dirty for {k_name}: {k_ast}"
+
+    k2_names = (
+        "mhc_sinkhorn_1cta_fp32",
+        "mhc_4lane_mix_fwd_fp32",
+        "mhc_4lane_mix_bwd_fp32",
+        "mhc_birkhoff_implicit_vjp_1cta_fp32",
+        "fused_sigreg_l2_proj_fwd_fp32",
+        "fused_sigreg_l2_proj_bwd_fp32",
+    )
+    ptx_reps = rep["ptx_reports"]
+    assert len(ptx_reps) == 18  # 9 kernels x 2 Blackwell arches
+    for k_name in k2_names:
+        for arch in (120, 100):
+            full_key = f"{k_name}@sm_{arch}"
+            assert full_key in ptx_reps
+            pr = ptx_reps[full_key]
+            assert pr["strict_ieee_pass"] is True, full_key
+            assert pr["ftz_count"] == 0, full_key
+            assert pr["approx_count"] == 0, full_key
+            assert pr["atom_f32_count"] == 0, full_key
+            assert pr["low_prec_count"] == 0, full_key
+            assert pr["local_spill_bytes"] == 0, full_key
+            assert pr["f64_ops_count"] == 0, full_key
+            assert pr["shared_mem_bytes"] <= w3k.SM120_MAX_DYNAMIC_SMEM_BYTES, full_key
+            assert pr["exec_insn_count"] >= 50, full_key
+
+    # Legacy default MUST preserve exact 3*2=6 keys for wave5d compatibility
+    legacy_ptx = w3k.compile_and_audit_wave3k_kernels_ptx()
+    assert len(legacy_ptx) == 6
+
+
+# ---------------------------------------------------------------------------
+# Test 10: `[W0-B K2]` Hoisted mHC Carbon-High 3x3 VJP, Interior Birkhoff, D=256..16384
+# ---------------------------------------------------------------------------
+
+
+def test_10_w0b_k2_mhc_carbon_high_3x3_vjp_interior_birkhoff_and_scale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify <1e-6 FP32 VJP vs FP64 FD on [-15,+15], Interior Birkhoff, 0 cuSOLVER, D=256..16k."""
+    gen = torch.Generator().manual_seed(1971)
+
+    # 1. Carbon-High grounded 3x3 Cholesky strict-FP32 VJP vs FP64 central FD across [-15, +15]
+    #    Test BOTH pure Sinkhorn (softcap=None) AND Interior Birkhoff (4*tanh(U/4), eps=0.35)!
+    u_cases = [
+        torch.zeros((4, 4), dtype=torch.float64),
+        torch.randn((4, 4), generator=gen, dtype=torch.float64) * 3.0,
+        torch.tensor(
+            [
+                [14.5, -14.0, 2.0, -5.0],
+                [-12.0, 13.5, -8.0, 1.5],
+                [3.0, -9.0, 15.0, -11.0],
+                [-15.0, 4.0, -6.0, 12.5],
+            ],
+            dtype=torch.float64,
+        ),
+        torch.eye(4, dtype=torch.float64) * 15.0 - 7.5,
+    ]
+    g_up64 = torch.randn((4, 4), generator=gen, dtype=torch.float64)
+    eps_fd = 1.0e-6
+
+    for use_ib, sc in ((False, None), (True, 4.0)):
+        for u64 in u_cases:
+            # FP64 central finite-difference ground truth
+            fd_grad = torch.zeros_like(u64)
+            x_eye = torch.eye(4, dtype=torch.float64).unsqueeze(0)  # [1, 4, 4]
+            for i in range(4):
+                for j in range(4):
+                    up = u64.clone()
+                    um = u64.clone()
+                    up[i, j] += eps_fd
+                    um[i, j] -= eps_fd
+                    _, hp = w3k.fused_mhc_birkhoff_mix_fp32(
+                        x_eye,
+                        up,
+                        sinkhorn_iters=48,
+                        use_interior_birkhoff=use_ib,
+                        eps_birkhoff=0.35,
+                        logit_softcap=sc,
+                        return_matrix=True,
+                    )
+                    _, hm = w3k.fused_mhc_birkhoff_mix_fp32(
+                        x_eye,
+                        um,
+                        sinkhorn_iters=48,
+                        use_interior_birkhoff=use_ib,
+                        eps_birkhoff=0.35,
+                        logit_softcap=sc,
+                        return_matrix=True,
+                    )
+                    fd_grad[i, j] = ((hp - hm) * g_up64).sum() / (2.0 * eps_fd)
+
+            # Strict-FP32 analytical VJP through hoisted mHC + grounded 3x3 Cholesky
+            u32 = u64.to(torch.float32).detach().requires_grad_(True)
+            x32 = torch.eye(4, dtype=torch.float32).unsqueeze(0)
+            _, h32 = w3k.fused_mhc_birkhoff_mix_fp32(
+                x32,
+                u32,
+                sinkhorn_iters=48,
+                use_interior_birkhoff=use_ib,
+                eps_birkhoff=0.35,
+                logit_softcap=sc,
+                return_matrix=True,
+            )
+            (h32 * g_up64.to(torch.float32)).sum().backward()
+            assert u32.grad is not None and torch.isfinite(u32.grad).all()
+            vjp_err = float((u32.grad.to(torch.float64) - fd_grad).abs().max().item())
+            assert vjp_err < 1.0e-6, f"VJP err={vjp_err:.3e} (use_ib={use_ib}, sc={sc})"
+
+    # 2. Interior Birkhoff spectral gap: barycenter sigma_2 == 0.65, Schur kappa == 4.00,
+    #    and 4*tanh(U/4) prevents vertex gradient freeze even at U = ±15!
+    x_probe = torch.randn((4, 4, 16), generator=gen, dtype=torch.float32)
+    u_zero = torch.zeros((4, 4), dtype=torch.float32)
+    _, h_bary = w3k.fused_mhc_birkhoff_mix_fp32(
+        x_probe,
+        u_zero,
+        use_interior_birkhoff=True,
+        eps_birkhoff=0.35,
+        logit_softcap=4.0,
+        return_matrix=True,
+    )
+    sv_bary = torch.linalg.svdvals(h_bary.to(torch.float64))
+    assert float(sv_bary[0].item()) == pytest.approx(1.0, abs=1.0e-6)
+    assert float(sv_bary[1].item()) >= 0.65 - 1.0e-6
+    assert float(sv_bary[-1].item()) >= 0.65 - 1.0e-6
+
+    # Grounded 3x3 Schur condition number at barycenter P = 0.25 * 1 1^T is exact 4.000000
+    p_bary = torch.full((4, 4), 0.25, dtype=torch.float64)
+    gram_b = p_bary.T @ p_bary
+    s_b = (
+        torch.diag(gram_b.sum(dim=-1) - torch.diagonal(gram_b))
+        - (gram_b - torch.diag(torch.diagonal(gram_b)))
+    )[:3, :3]
+    kappa_b = float(torch.linalg.cond(s_b).item())
+    assert kappa_b == pytest.approx(4.0, abs=1.0e-12)
+
+    # Worst-case extreme logits ±15 still keep sigma_min >= 0.30 and non-vanishing grads!
+    u_ext = (torch.eye(4, dtype=torch.float32) * 15.0).requires_grad_(True)
+    y_ext, h_ext = w3k.fused_mhc_birkhoff_mix_fp32(
+        x_probe,
+        u_ext,
+        use_interior_birkhoff=True,
+        eps_birkhoff=0.35,
+        logit_softcap=4.0,
+        return_matrix=True,
+    )
+    assert float(torch.linalg.svdvals(h_ext.to(torch.float64))[-1].item()) >= 0.30 - 1.0e-6
+    y_ext.pow(2).sum().backward()
+    assert u_ext.grad is not None and float(u_ext.grad.abs().max().item()) > 1.0e-5
+
+    # 3. ZERO cuSOLVER trap (`torch.linalg.solve` & `torch.linalg.cholesky` forbidden!) + 0 syncs
+    def _ban_cusolver(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("CUSOLVER_FORBIDDEN_IN_W0B")
+
+    monkeypatch.setattr(torch.linalg, "solve", _ban_cusolver)
+    monkeypatch.setattr(torch.linalg, "cholesky", _ban_cusolver)
+
+    x_s = torch.randn((8, 4, 32), generator=gen, dtype=torch.float32, requires_grad=True)
+    dl_s = torch.randn((8, 4, 32), generator=gen, dtype=torch.float32, requires_grad=True)
+    gm_s = torch.randn((4, 32), generator=gen, dtype=torch.float32, requires_grad=True)
+    u_s = torch.randn((4, 4), generator=gen, dtype=torch.float32, requires_grad=True)
+
+    def _run_mix_fwd_bwd() -> torch.Tensor:
+        out = w3k.fused_mhc_birkhoff_mix_fp32(
+            x_s,
+            u_s,
+            delta_lanes=dl_s,
+            gamma=gm_s,
+            use_interior_birkhoff=True,
+            eps_birkhoff=0.35,
+            logit_softcap=4.0,
+        )
+        out.pow(2).sum().backward()
+        return out
+
+    out_s, syncs = w3k.CUDAGraphCaptureSafetyAudit3K.audit_runtime_zero_sync(_run_mix_fwd_bwd)
+    assert sum(syncs.values()) == 0
+    assert torch.isfinite(out_s).all()
+    assert torch.isfinite(x_s.grad).all() and torch.isfinite(u_s.grad).all()
+    assert torch.isfinite(dl_s.grad).all() and torch.isfinite(gm_s.grad).all()
+
+    # 4. Exact 0-ULP `-0.0` OFF toggle + ambient autocast(bfloat16) 0-ULP immunity
+    x_nz = torch.tensor([[[-0.0, 0.0, -3.0, 4.0]] * 4], dtype=torch.float32)
+    y_off = w3k.fused_mhc_birkhoff_mix_fp32(x_nz, u_s.detach(), enabled=False)
+    assert torch.equal(torch.signbit(y_off), torch.signbit(x_nz)) and torch.equal(y_off, x_nz)
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=True):
+        out_ac = w3k.fused_mhc_birkhoff_mix_fp32(
+            x_s.detach(), u_s.detach(), delta_lanes=dl_s.detach(), gamma=gm_s.detach()
+        )
+    assert out_ac.dtype == torch.float32 and torch.equal(out_ac, out_s.detach())
+
+    # 5. Explicit multi-scale safety sweep across D = 256, 1024, 5128, 8192, 16384!
+    for d_scale in (256, 1024, 5128, 8192, 16384):
+        x_d = torch.randn((2, 4, d_scale), generator=gen, dtype=torch.float32, requires_grad=True)
+        dl_d = torch.randn((2, 4, d_scale), generator=gen, dtype=torch.float32, requires_grad=True)
+        gm_d = torch.full((4, d_scale), 0.1, dtype=torch.float32, requires_grad=True)
+        u_d = (torch.eye(4, dtype=torch.float32) * 2.0).requires_grad_(True)
+        y_d = w3k.fused_mhc_birkhoff_mix_fp32(
+            x_d,
+            u_d,
+            delta_lanes=dl_d,
+            gamma=gm_d,
+            use_interior_birkhoff=True,
+            eps_birkhoff=0.35,
+            logit_softcap=4.0,
+        )
+        assert tuple(y_d.shape) == (2, 4, d_scale) and torch.isfinite(y_d).all()
+        y_d.mean().backward()
+        assert torch.isfinite(x_d.grad).all() and torch.isfinite(u_d.grad).all()
+        assert torch.isfinite(dl_d.grad).all() and torch.isfinite(gm_d.grad).all()
+
+
+# ---------------------------------------------------------------------------
+# Test 11: `[W0-B K2]` 2-Stage L2 SIGReg + 0-QR CyclicBlockStiefelRingFP32 (D=256..16384)
+# ---------------------------------------------------------------------------
+
+
+def test_11_w0b_k2_sigreg_l2_and_cyclic_block_stiefel_ring_d256_to_16384(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify <=4 MiB @ D=16384, <1e-6 orthonormality, 100% coverage, 0 runtime QR, 0 syncs."""
+    gen = torch.Generator().manual_seed(16384)
+    t16, w16 = w3k.build_epps_pulley_quadrature_3k(16, t_max=3.5, dtype=torch.float32)
+    t16_64, w16_64 = w3k.build_epps_pulley_quadrature_3k(16, t_max=3.5, dtype=torch.float64)
+
+    # 1. Pre-build rings across ALL 5 required widths D = 256, 1024, 5128, 8192, 16384
+    rings: dict[int, w3k.CyclicBlockStiefelRingFP32] = {}
+    for d_scale in (256, 1024, 5128, 8192, 16384):
+        ring = w3k.CyclicBlockStiefelRingFP32(
+            d_scale, block_size=64, num_slices=32, seed=1337, dtype=torch.float32
+        )
+        rings[d_scale] = ring
+
+    # Strict memory ceilings: <= 2.0 MiB @ D=8192, <= 4.0 MiB @ D=16384 (< 5 MiB total!)
+    assert rings[8192].q_blocks_nbytes <= 2 * 1024 * 1024
+    assert rings[16384].q_blocks_nbytes <= 4 * 1024 * 1024
+    assert rings[16384].total_buffer_nbytes < 5 * 1024 * 1024
+
+    # 2. Ban runtime QR (`torch.linalg.qr` & `np.linalg.qr`) AFTER `__init__` -> prove 0 runtime QR!
+    def _ban_qr(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("RUNTIME_QR_FORBIDDEN_IN_W0B")
+
+    monkeypatch.setattr(torch.linalg, "qr", _ban_qr)
+    monkeypatch.setattr(np.linalg, "qr", _ban_qr)
+
+    # 3. Verify <1e-6 orthonormality, 1.000000 uniform coverage, 0 syncs, & fwd/bwd across ALL 5 D!
+    for d_scale, ring in rings.items():
+        # Check orthonormality across normal step AND wrap-around step across tail block (D=5128!)
+        for step_probe in (0, max(0, (d_scale // 32) - 1), d_scale // 32):
+            ring.step_buf.fill_(step_probe)
+            u_step = ring.current_slices(advance=False)
+            assert tuple(u_step.shape) == (d_scale, 32)
+            gram = u_step.T @ u_step
+            ortho_err = float((gram - torch.eye(32, dtype=torch.float32)).abs().max().item())
+            assert ortho_err < 1.0e-6, f"D={d_scale} step={step_probe} ortho_err={ortho_err:.3e}"
+
+        # Exact 1.000000 uniform coverage of ALL D dimensions over 1 exact ring period
+        ring.reset_step()
+        t_cycle = d_scale // math.gcd(d_scale, 32)
+        hit_counts = np.zeros(d_scale, dtype=np.int64)
+        for _ in range(t_cycle):
+            idx = ring.current_column_indices(advance=True).numpy()
+            hit_counts[idx] += 1
+        assert int(hit_counts.min()) == int(hit_counts.max())
+        assert int(hit_counts.min()) == 32 // math.gcd(d_scale, 32)
+        assert float(np.mean(hit_counts > 0)) == 1.0
+
+        # Fwd + bwd smoke + 0 host syncs at every D in (256, 1024, 5128, 8192, 16384)
+        ring.reset_step()
+        z_d = torch.randn((8, d_scale), generator=gen, dtype=torch.float32, requires_grad=True)
+
+        def _run_l2_sigreg(
+            z_in: torch.Tensor = z_d, r_in: w3k.CyclicBlockStiefelRingFP32 = ring
+        ) -> torch.Tensor:
+            loss_v = w3k.fused_sigreg_l2_stiefel_fp32(z_in, r_in, t16, w16)
+            loss_v.backward()
+            return loss_v
+
+        l_val, sc = w3k.CUDAGraphCaptureSafetyAudit3K.audit_runtime_zero_sync(_run_l2_sigreg)
+        assert sum(sc.values()) == 0
+        assert torch.isfinite(l_val) and float(l_val.item()) >= 0.0
+        assert z_d.grad is not None and torch.isfinite(z_d.grad).all()
+        assert int(ring.step_buf.item()) == 1
+
+    # 4. FP64 parity < 1e-5 (forward & backward) against reference_sigreg_epps_pulley_fp64
+    ring_256 = rings[256]
+    ring_256.reset_step()
+    u_fixed64 = ring_256.current_slices(advance=False, dtype=torch.float64)
+    z_p64 = torch.randn((32, 256), generator=gen, dtype=torch.float64, requires_grad=True)
+    ref_l = w3k.reference_sigreg_epps_pulley_fp64(z_p64, u_fixed64, t16_64, w16_64)
+    ref_l.backward()
+    z_p32 = z_p64.detach().to(torch.float32).requires_grad_(True)
+    l_f32 = w3k.fused_sigreg_l2_stiefel_fp32(z_p32, ring_256, t16, w16, advance_ring=False)
+    l_f32.backward()
+    assert abs(float(l_f32.item()) - float(ref_l.item())) < 1.0e-5
+    assert float((z_p32.grad.to(torch.float64) - z_p64.grad).abs().max().item()) < 1.0e-5
+
+    # 5. Per-FM-8 standardization (`standardize_per_fm8=True`): macro shift invariant & 0 syncs
+    z_bn = torch.randn((2, 64, 256), generator=gen, dtype=torch.float32)
+    z_bn[:, :32] *= 0.5
+    z_bn[:, 32:] *= 3.0
+    pid_bn = torch.tensor([[17] * 32 + [52] * 32] * 2, dtype=torch.int64)
+    z_shift = z_bn.clone()
+    z_shift[:, :32] += 40.0  # pure macro shift in US partition 17
+    l_fm8_a = w3k.fused_sigreg_l2_stiefel_fp32(
+        z_bn,
+        ring_256,
+        t16,
+        w16,
+        fm8_partition_ids=pid_bn,
+        standardize_per_fm8=True,
+        advance_ring=False,
+    )
+    l_fm8_b = w3k.fused_sigreg_l2_stiefel_fp32(
+        z_shift,
+        ring_256,
+        t16,
+        w16,
+        fm8_partition_ids=pid_bn,
+        standardize_per_fm8=True,
+        advance_ring=False,
+    )
+    assert abs(float(l_fm8_a.item()) - float(l_fm8_b.item())) < 1.0e-5
+
+    # 6. Exact 0-ULP OFF parity: enabled=False returns 0.0 and does NOT mutate step_buf!
+    step_before = int(ring_256.step_buf.item())
+    l_off = w3k.fused_sigreg_l2_stiefel_fp32(z_p32.detach(), ring_256, t16, w16, enabled=False)
+    assert float(l_off.item()) == 0.0
+    assert int(ring_256.step_buf.item()) == step_before
+
+
+# ---------------------------------------------------------------------------
+# Test 12: `[W0B-R2]` Surgical Audit Regressions (`P0-1`, `P0-2`, `P1-1`)
+# ---------------------------------------------------------------------------
+
+
+def test_12_w0b_r2_regression_1d_gamma_nan_logits_and_zero_h2d_fm8() -> None:
+    """Regressions for #2005/#2007: 1D gamma (D=32 & D=4), NaN/Inf logits grad=0, 0-H2D FM-8."""
+    import ast
+    import inspect
+
+    gen = torch.Generator().manual_seed(2005)
+
+    # 1. [W0B-P0-1] 1D per-lane gamma.shape == (4,) on BOTH D=32 and D=4 (no crash, no axis swap!)
+    gamma_1d = torch.tensor([10.0, 20.0, 30.0, 40.0], dtype=torch.float64)
+    u_eye = torch.eye(4, dtype=torch.float64) * 2.0
+    for d_feat in (32, 4):
+        x_z = torch.zeros((3, 4, d_feat), dtype=torch.float64, requires_grad=True)
+        dl_o = torch.ones((3, 4, d_feat), dtype=torch.float64, requires_grad=True)
+        g_p = gamma_1d.clone().requires_grad_(True)
+        u_p = u_eye.clone().requires_grad_(True)
+        y = w3k.fused_mhc_birkhoff_mix_fp32(
+            x_z, u_p, delta_lanes=dl_o, gamma=g_p, use_interior_birkhoff=True
+        )
+        # Every feature in lane c MUST equal gamma[c] (NOT gamma[d]!)
+        expected = gamma_1d.view(1, 4, 1).expand(3, 4, d_feat)
+        assert float((y - expected).abs().max().item()) < 1.0e-12
+        # Verify exact gradcheck on 1D gamma & delta_lanes!
+        x_gc = torch.randn((2, 4, d_feat), generator=gen, dtype=torch.float64, requires_grad=True)
+        dl_gc = torch.randn((2, 4, d_feat), generator=gen, dtype=torch.float64, requires_grad=True)
+        g_gc = gamma_1d.clone().requires_grad_(True)
+        u_gc = torch.randn((4, 4), generator=gen, dtype=torch.float64, requires_grad=True)
+        assert torch.autograd.gradcheck(
+            lambda a, b, c, d: w3k.fused_mhc_birkhoff_mix_fp32(
+                a, b, delta_lanes=c, gamma=d, use_interior_birkhoff=True
+            ),
+            (x_gc, u_gc, dl_gc, g_gc),
+            eps=1.0e-6,
+            atol=1.0e-6,
+            rtol=1.0e-4,
+        )
+
+    # 2. [W0B-P1-1] Non-finite 2D logits[0,1]=NaN & logits[2,3]=Inf receive EXACT 0.0 gradient!
+    x_nf = torch.randn((4, 4, 16), generator=gen, dtype=torch.float32)
+    for use_ib, sc in ((True, 4.0), (False, None)):
+        u_nf = torch.randn((4, 4), generator=gen, dtype=torch.float32)
+        u_nf[0, 1] = float("nan")
+        u_nf[2, 3] = float("inf")
+        u_nf.requires_grad_(True)
+        y_nf = w3k.fused_mhc_birkhoff_mix_fp32(
+            x_nf, u_nf, use_interior_birkhoff=use_ib, logit_softcap=sc
+        )
+        assert torch.isfinite(y_nf).all()
+        y_nf.pow(2).sum().backward()
+        assert u_nf.grad is not None and torch.isfinite(u_nf.grad).all()
+        assert float(u_nf.grad[0, 1].item()) == 0.0
+        assert float(u_nf.grad[2, 3].item()) == 0.0
+
+    # 3. [W0B-P0-2] Zero `torch.tensor(...)` H2D allocation inside `fused_sigreg_l2_stiefel_fp32`
+    fn_src = inspect.getsource(w3k.fused_sigreg_l2_stiefel_fp32)
+    fn_tree = ast.parse(fn_src)
+    tensor_calls = [
+        node.lineno
+        for node in ast.walk(fn_tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "tensor"
+    ]
+    assert tensor_calls == [], f"Found hot-path H2D torch.tensor calls: {tensor_calls}"
+
+    ring_16 = w3k.CyclicBlockStiefelRingFP32(16, block_size=16, num_slices=8, seed=1)
+    t8, w8 = w3k.build_epps_pulley_quadrature_3k(8, dtype=torch.float32)
+    z_fm = torch.randn((2, 16, 16), generator=gen, dtype=torch.float32, requires_grad=True)
+    pid_fm = torch.tensor([[17] * 8 + [52] * 8] * 2, dtype=torch.int64)
+
+    def _run_fm8_l2() -> torch.Tensor:
+        out = w3k.fused_sigreg_l2_stiefel_fp32(
+            z_fm, ring_16, t8, w8, fm8_partition_ids=pid_fm, standardize_per_fm8=True
+        )
+        out.backward()
+        return out
+
+    l_fm, sc_fm = w3k.CUDAGraphCaptureSafetyAudit3K.audit_runtime_zero_sync(_run_fm8_l2)
+    assert sum(sc_fm.values()) == 0 and torch.isfinite(l_fm) and torch.isfinite(z_fm.grad).all()

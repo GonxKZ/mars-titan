@@ -952,3 +952,155 @@ def test_14_spectral_mup_param_groups_exact_aspect_and_high_hd_qknorm_softcap() 
     x_fut[:, 5:] += 1e4
     y_fut = nsa_hi(x_fut)
     assert torch.equal(_bits(y_hi.detach()[:, :5]), _bits(y_fut[:, :5]))
+
+
+def test_15_w0b_k2_zero_cusolver_sinkhorn_fp64_parity_and_mhc_sigreg_d256_to_16384(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify #1999/#2000 0-cuSOLVER <1e-13 parity, K2 mHC VJP, & K2 SIGReg (D=256..16384)."""
+    torch.manual_seed(2000)
+    orig_solve = torch.linalg.solve
+
+    def _ref_sinkhorn_with_linalg_solve(logits: Tensor, *, n_iters: int = 24) -> Tensor:
+        u = torch.where(
+            torch.isfinite(logits),
+            logits.to(torch.float64),
+            torch.zeros_like(logits, dtype=torch.float64),
+        ).clamp(-20.0, 20.0)
+        c = u.shape[-1]
+        for _ in range(min(n_iters, 12)):
+            u = u - torch.logsumexp(u, dim=-1, keepdim=True)
+            u = u - torch.logsumexp(u, dim=-2, keepdim=True)
+        eye = torch.eye(c, dtype=torch.float64)
+        reg = torch.full((c, c), 1.0 / float(c), dtype=torch.float64) + 1e-15 * eye
+        for _ in range(min(n_iters, 24)):
+            h = torch.exp(u)
+            rs = h.sum(dim=-1).clamp_min(1e-30)
+            cs = h.sum(dim=-2).clamp_min(1e-30)
+            ht_inv_r = h.transpose(-1, -2) / rs.unsqueeze(-2)
+            gram = torch.matmul(ht_inv_r, h)
+            s_off = -gram + torch.diag_embed(torch.diagonal(gram, dim1=-2, dim2=-1))
+            schur = s_off + torch.diag_embed(-s_off.sum(dim=-1)) + reg
+            rhs = -(cs - 1.0) + torch.matmul(ht_inv_r, (rs - 1.0).unsqueeze(-1)).squeeze(-1)
+            dg = orig_solve(schur, rhs.unsqueeze(-1)).squeeze(-1).clamp(-4.0, 4.0)
+            df = ((-(rs - 1.0) - torch.matmul(h, dg.unsqueeze(-1)).squeeze(-1)) / rs).clamp(
+                -4.0, 4.0
+            )
+            u = u + df.unsqueeze(-1) + dg.unsqueeze(-2)
+        for _ in range(6):
+            u = u - torch.logsumexp(u, dim=-1, keepdim=True)
+            u = u - torch.logsumexp(u, dim=-2, keepdim=True)
+        return torch.exp(u)
+
+    # 1. Compute reference outputs with torch.linalg.solve BEFORE banning cuSOLVER
+    test_logits = [
+        torch.randn(2, 2, dtype=torch.float64) * 8.0,
+        torch.randn(4, 4, dtype=torch.float64) * 10.0,
+        torch.eye(4, dtype=torch.float64) * 15.0 - 7.5,
+        torch.randn(3, 4, 4, dtype=torch.float64) * 6.0,
+        torch.randn(8, 8, dtype=torch.float64) * 4.0,
+    ]
+    ref_outs = [_ref_sinkhorn_with_linalg_solve(lg) for lg in test_logits]
+
+    # 2. Ban torch.linalg.solve & torch.linalg.cholesky -> prove 0 cuSOLVER in default AND K2!
+    def _ban_cusolver(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("CUSOLVER_FORBIDDEN_SM120_CUDAGRAPH")
+
+    monkeypatch.setattr(torch.linalg, "solve", _ban_cusolver)
+    monkeypatch.setattr(torch.linalg, "cholesky", _ban_cusolver)
+
+    for lg, ref_h in zip(test_logits, ref_outs, strict=True):
+        got_h = w3k.sinkhorn_birkhoff_fp64(lg)
+        max_diff = float((got_h - ref_h).abs().max().item())
+        assert max_diff < 1.0e-13, f"FP64 Cholesky vs linalg.solve diff={max_diff:.3e}"
+        assert float((got_h.sum(dim=-1) - 1.0).abs().max().item()) < 1.0e-12
+        assert float((got_h.sum(dim=-2) - 1.0).abs().max().item()) < 1.0e-12
+
+    # 3. ManifoldHyperConnection3K K2 mode: Interior Birkhoff + grounded 3x3 VJP + D=256..16384
+    mhc_k2 = w3k.ManifoldHyperConnection3K(
+        256, use_interior_birkhoff=True, eps_birkhoff=0.35, logit_softcap=4.0, dtype=torch.float32
+    )
+    with torch.no_grad():
+        mhc_k2.h_logits.zero_()
+    h_bary = mhc_k2.mixing_matrix_fp64()
+    sv_bary = torch.linalg.svdvals(h_bary)
+    assert float(sv_bary[1].item()) >= 0.65 - 1.0e-6
+
+    # 0-ULP OFF toggle preserves -0.0
+    mhc_off = w3k.ManifoldHyperConnection3K(256, enabled=False, use_interior_birkhoff=True)
+    x_nz = torch.randn(2, 4, 256, dtype=torch.float32)
+    x_nz[0, 0, 0] = -0.0
+    assert torch.equal(_bits(mhc_off(x_nz)), _bits(x_nz))
+
+    # Multi-scale D = 256, 1024, 5128, 8192, 16384 with 0 host syncs & 0 cuSOLVER
+    for d_scale in (256, 1024, 5128, 8192, 16384):
+        mhc_d = w3k.ManifoldHyperConnection3K(
+            d_scale,
+            use_interior_birkhoff=True,
+            eps_birkhoff=0.35,
+            logit_softcap=4.0,
+            use_fused_fp32_implicit_bwd=True,
+            dtype=torch.float32,
+        )
+        x_d = torch.randn(2, 4, d_scale, dtype=torch.float32, requires_grad=True)
+        dl_d = torch.randn(2, 4, d_scale, dtype=torch.float32, requires_grad=True)
+        spy = _SyncSpy(monkeypatch)
+        y_d = mhc_d(x_d, dl_d)
+        y_d.mean().backward()
+        assert spy.calls == []
+        monkeypatch.undo()
+        monkeypatch.setattr(torch.linalg, "solve", _ban_cusolver)
+        monkeypatch.setattr(torch.linalg, "cholesky", _ban_cusolver)
+        assert tuple(y_d.shape) == (2, 4, d_scale) and bool(torch.isfinite(y_d).all())
+        assert x_d.grad is not None and bool(torch.isfinite(x_d.grad).all())
+        assert mhc_d.h_logits.grad is not None and bool(torch.isfinite(mhc_d.h_logits.grad).all())
+
+    # 4. SIGRegEppsPulleyFP64 K2 mode: CyclicBlockStiefelRing3K, <=4 MiB @ D=16384, 0 runtime QR
+    sr_16k = w3k.SIGRegEppsPulleyFP64(
+        16384,
+        n_slices=32,
+        seed=7,
+        use_cyclic_block_stiefel=True,
+        stiefel_block_size=64,
+        use_fused_l2_fp32=True,
+    )
+    sr_256 = w3k.SIGRegEppsPulleyFP64(
+        256, n_slices=32, seed=9, use_cyclic_block_stiefel=True, use_fused_l2_fp32=True
+    )
+    assert sr_16k.stiefel_ring is not None
+    assert sr_16k.stiefel_ring.q_blocks_nbytes <= 4 * 1024 * 1024
+
+    def _ban_qr(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("RUNTIME_QR_FORBIDDEN_SM120")
+
+    monkeypatch.setattr(torch.linalg, "qr", _ban_qr)
+    monkeypatch.setattr(np.linalg, "qr", _ban_qr)
+
+    # .training advances step_buf; .eval() freezes step_buf for 0-ULP eval determinism!
+    z_16k = torch.randn(6, 16384, dtype=torch.float32, requires_grad=True)
+    l_tr = sr_16k(z_16k)
+    l_tr.backward()
+    assert bool(torch.isfinite(l_tr)) and bool(torch.isfinite(z_16k.grad).all())
+    assert int(sr_16k.stiefel_ring.step_buf.item()) == 1
+
+    sr_16k.eval()
+    l_ev1 = sr_16k(z_16k.detach())
+    l_ev2 = sr_16k(z_16k.detach())
+    assert int(sr_16k.stiefel_ring.step_buf.item()) == 1
+    assert torch.equal(_bits(l_ev1), _bits(l_ev2))
+
+    # Macro-crash invariance in per-FM-8 partition K2 mode (0 runtime QR!)
+    sr_256.eval()
+    z_bn = torch.randn(2, 64, 256, dtype=torch.float32)
+    z_bn[:, :32] *= 0.5
+    z_bn[:, 32:] *= 3.0
+    pid_bn = torch.tensor([[17] * 32 + [52] * 32] * 2, dtype=torch.int64)
+    z_crash = z_bn.clone()
+    z_crash[:, :32] += 50.0
+    assert (
+        abs(
+            float(sr_256(z_bn, fm8_partition_ids=pid_bn))
+            - float(sr_256(z_crash, fm8_partition_ids=pid_bn))
+        )
+        < 1e-5
+    )

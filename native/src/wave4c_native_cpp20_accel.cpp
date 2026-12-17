@@ -2068,4 +2068,457 @@ int32_t w4c_ow2_pretrade_overhang_rel_fp64(
     return w4c_native::kOk;
 }
 
+// ---------------------------------------------------------------------------
+// 6. Wave 5 [E2]: Zero-Allocation Symmetrized 0-Femto OW3-Cross Kernels
+//    G = B_hat * Lambda * B_hat^T = G^T >= 0, trunc_0 decay, adverse rounding,
+//    and unconditional Gatheral E1 multivariate Lyapunov passivity!
+// ---------------------------------------------------------------------------
+
+int32_t w4c_ow3_cross_energy_femto(
+    int64_t n_factors,
+    const int64_t* j_factor_k4,
+    uint64_t* out_trans_lo,
+    int64_t* out_trans_hi,
+    uint64_t* out_total_lo,
+    int64_t* out_total_hi
+) noexcept {
+    if (n_factors < 0 || n_factors > 32) return w4c_native::kErrInvalidArg;
+    if (out_trans_lo == nullptr || out_trans_hi == nullptr ||
+        out_total_lo == nullptr || out_total_hi == nullptr) {
+        return w4c_native::kErrNullPtr;
+    }
+    if (n_factors > 0 && j_factor_k4 == nullptr) return w4c_native::kErrNullPtr;
+
+    w4c_native::UInt512 sum_sq_trans = w4c_native::u512_zero();
+    w4c_native::UInt512 sum_sq_perm = w4c_native::u512_zero();
+    for (int64_t k = 0; k < n_factors; ++k) {
+        for (int m = 0; m < 4; ++m) {
+            const int64_t v = j_factor_k4[k * 4 + m];
+            if (v == w4c_native::kI64Min) return w4c_native::kErrInvalidArg;
+            const uint64_t a = (v < 0) ? static_cast<uint64_t>(-v) : static_cast<uint64_t>(v);
+            const w4c_native::UInt512 sq = w4c_native::u512_from_u128(
+                static_cast<w4c_native::u128>(a) * static_cast<w4c_native::u128>(a)
+            );
+            if (m == 0) {
+                if (!w4c_native::u512_add_checked(sum_sq_perm, sq, sum_sq_perm)) {
+                    return w4c_native::kErrArithmetic;
+                }
+            } else {
+                if (!w4c_native::u512_add_checked(sum_sq_trans, sq, sum_sq_trans)) {
+                    return w4c_native::kErrArithmetic;
+                }
+            }
+        }
+    }
+    w4c_native::UInt512 sum_sq_tot{};
+    if (!w4c_native::u512_add_checked(sum_sq_perm, sum_sq_trans, sum_sq_tot)) {
+        return w4c_native::kErrArithmetic;
+    }
+    w4c_native::UInt512 num_tr{};
+    w4c_native::UInt512 num_tot{};
+    if (!w4c_native::u512_mul_u64_checked(sum_sq_trans, w4c_native::kFemtoScale, num_tr) ||
+        !w4c_native::u512_mul_u64_checked(sum_sq_tot, w4c_native::kFemtoScale, num_tot)) {
+        return w4c_native::kErrArithmetic;
+    }
+    const w4c_native::UInt512 e_tr = w4c_native::u512_shr(num_tr, 65);
+    const w4c_native::UInt512 e_tot = w4c_native::u512_shr(num_tot, 65);
+    if (!w4c_native::u512_fits_u128(e_tr) || !w4c_native::u512_fits_u128(e_tot)) {
+        return w4c_native::kErrArithmetic;
+    }
+    const w4c_native::u128 tr_u = w4c_native::u512_to_u128(e_tr);
+    const w4c_native::u128 tot_u = w4c_native::u512_to_u128(e_tot);
+    if (tr_u > w4c_native::kI128MaxU || tot_u > w4c_native::kI128MaxU) {
+        return w4c_native::kErrArithmetic;
+    }
+    *out_trans_lo = static_cast<uint64_t>(tr_u);
+    *out_trans_hi = static_cast<int64_t>(static_cast<uint64_t>(tr_u >> 64));
+    *out_total_lo = static_cast<uint64_t>(tot_u);
+    *out_total_hi = static_cast<int64_t>(static_cast<uint64_t>(tot_u >> 64));
+    return w4c_native::kOk;
+}
+
+int32_t w4c_ow3_cross_step_batch(
+    int64_t n_assets,
+    int64_t n_factors,
+    const int64_t* j_in_k4,
+    const int64_t* gamma_3,
+    const int64_t* eta_sqrt_k4,
+    const int64_t* open_px_i64,
+    const int64_t* adv_micro,
+    const int64_t* sigma_q32,
+    const int64_t* b_tilde_q32_nk,
+    const int64_t* q_filled_micro,
+    int32_t apply_decay,
+    int64_t* out_j_k4,
+    int64_t* out_delta_px_i64,
+    uint64_t* out_asset_work_lo,
+    int64_t* out_asset_work_hi,
+    uint64_t* out_total_work_lo,
+    int64_t* out_total_work_hi,
+    uint8_t* out_pullback_applied
+) noexcept {
+    using namespace w4c_native;
+    if (n_assets < 0 || n_factors < 1 || n_factors > 32 || (apply_decay != 0 && apply_decay != 1)) {
+        return kErrInvalidArg;
+    }
+    if (j_in_k4 == nullptr || gamma_3 == nullptr || eta_sqrt_k4 == nullptr ||
+        out_j_k4 == nullptr || out_total_work_lo == nullptr || out_total_work_hi == nullptr ||
+        out_pullback_applied == nullptr) {
+        return kErrNullPtr;
+    }
+    if (n_assets > 0 &&
+        (open_px_i64 == nullptr || adv_micro == nullptr || sigma_q32 == nullptr ||
+         b_tilde_q32_nk == nullptr || q_filled_micro == nullptr || out_delta_px_i64 == nullptr ||
+         out_asset_work_lo == nullptr || out_asset_work_hi == nullptr)) {
+        return kErrNullPtr;
+    }
+
+    uint64_t g_all[4] = {kQ32One, 0, 0, 0};
+    for (int m = 0; m < 3; ++m) {
+        if (gamma_3[m] < 0 || static_cast<uint64_t>(gamma_3[m]) > kQ32One) {
+            return kErrInvalidArg;
+        }
+        g_all[m + 1] = static_cast<uint64_t>(gamma_3[m]);
+    }
+
+    int64_t h[32][4]{};
+    uint64_t eta_u[32][4]{};
+    for (int64_t k = 0; k < n_factors; ++k) {
+        for (int m = 0; m < 4; ++m) {
+            const int64_t jv = j_in_k4[k * 4 + m];
+            const int64_t ev = eta_sqrt_k4[k * 4 + m];
+            if (jv == kI64Min || ev < 0) return kErrInvalidArg;
+            h[k][m] = (apply_decay != 0) ? trunc0_mul_shr_pow2_i64(jv, g_all[m], 32) : jv;
+            eta_u[k][m] = static_cast<uint64_t>(ev);
+        }
+    }
+
+    // Validate per-asset inputs & check if any trade is nonzero
+    bool any_trade = false;
+    for (int64_t i = 0; i < n_assets; ++i) {
+        if (open_px_i64[i] <= 0 || adv_micro[i] <= 0 || sigma_q32[i] < 0 ||
+            q_filled_micro[i] == kI64Min) {
+            return kErrInvalidArg;
+        }
+        for (int64_t k = 0; k < n_factors; ++k) {
+            if (b_tilde_q32_nk[i * n_factors + k] == kI64Min) return kErrInvalidArg;
+        }
+        if (q_filled_micro[i] != 0) any_trade = true;
+    }
+
+    if (!any_trade) {
+        for (int64_t k = 0; k < n_factors; ++k) {
+            for (int m = 0; m < 4; ++m) out_j_k4[k * 4 + m] = h[k][m];
+        }
+        for (int64_t i = 0; i < n_assets; ++i) {
+            out_delta_px_i64[i] = 0;
+            out_asset_work_lo[i] = 0;
+            out_asset_work_hi[i] = 0;
+        }
+        *out_total_work_lo = 0;
+        *out_total_work_hi = 0;
+        *out_pullback_applied = 0;
+        return kOk;
+    }
+
+    // Helper: compute exact float-free symmetric liquidity scale s_i_q32 = floor(sqrt(p*sig*2^32/(adv*1000)))
+    auto compute_s_q32 = [](int64_t op, int64_t adv, int64_t sig, uint64_t& out_s) noexcept -> bool {
+        const u128 ps = static_cast<u128>(static_cast<uint64_t>(op)) *
+                        static_cast<u128>(static_cast<uint64_t>(sig));
+        UInt512 num = u512_from_u128(ps);
+        UInt512 num_sh{};
+        if (!u512_shl_checked(num, 32, num_sh)) return false;
+        const u128 den_u = static_cast<u128>(static_cast<uint64_t>(adv)) * static_cast<u128>(1000ULL);
+        UInt512 q{};
+        UInt512 r{};
+        if (!u512_divmod(num_sh, u512_from_u128(den_u), q, r)) return false;
+        const UInt512 s = u512_isqrt_floor(q);
+        if (!u512_fits_u128(s)) return false;
+        const u128 su = u512_to_u128(s);
+        if (su > static_cast<u128>(kI64Max)) return false;
+        out_s = static_cast<uint64_t>(su);
+        return true;
+    };
+
+    auto compute_b_hat = [](int64_t bt, uint64_t s_q32, int64_t& out_bh) noexcept -> bool {
+        const bool neg = bt < 0;
+        const uint64_t amag = neg ? static_cast<uint64_t>(-bt) : static_cast<uint64_t>(bt);
+        const u128 q = (static_cast<u128>(amag) * static_cast<u128>(s_q32)) >> 32;
+        if (q > static_cast<u128>(kI64Max)) return false;
+        const int64_t q64 = static_cast<int64_t>(q);
+        out_bh = neg ? -q64 : q64;
+        return true;
+    };
+
+    // Pass 1: Exact factor flow projection F_k = sum_i B_hat_{i,k} * q_i (0-heap stack SInt512!)
+    SInt512 flow_k[32]{};
+    for (int64_t k = 0; k < n_factors; ++k) flow_k[k] = s512_zero();
+
+    for (int64_t i = 0; i < n_assets; ++i) {
+        const int64_t qi = q_filled_micro[i];
+        if (qi == 0) continue;
+        uint64_t s_q32 = 0;
+        if (!compute_s_q32(open_px_i64[i], adv_micro[i], sigma_q32[i], s_q32)) {
+            return kErrArithmetic;
+        }
+        const bool q_neg = qi < 0;
+        const uint64_t q_mag = q_neg ? static_cast<uint64_t>(-qi) : static_cast<uint64_t>(qi);
+        for (int64_t k = 0; k < n_factors; ++k) {
+            int64_t bh = 0;
+            if (!compute_b_hat(b_tilde_q32_nk[i * n_factors + k], s_q32, bh)) {
+                return kErrArithmetic;
+            }
+            if (bh == 0) continue;
+            const bool b_neg = bh < 0;
+            const uint64_t b_mag = b_neg ? static_cast<uint64_t>(-bh) : static_cast<uint64_t>(bh);
+            const u128 prod = static_cast<u128>(b_mag) * static_cast<u128>(q_mag);
+            const SInt512 term{b_neg != q_neg, u512_from_u128(prod)};
+            if (!s512_add_checked(flow_k[k], term, flow_k[k])) return kErrArithmetic;
+        }
+    }
+
+    // Step 2: Implicit-Euler factor state z[k][m] (trunc_0) & adverse endpoint e[k][m]
+    constexpr uint64_t kDenCross = kQ32One * 1'000'000ULL;
+    const UInt512 den_cross_u = u512_from_u64(kDenCross);
+    const UInt512 m_bound_u =
+        u512_from_u128(static_cast<u128>(kI64Max) * static_cast<u128>(kDenCross));
+
+    int64_t z[32][4]{};
+    SInt512 u_quote[32]{};
+    for (int64_t k = 0; k < n_factors; ++k) {
+        u_quote[k] = s512_zero();
+        const bool f_zero = u512_is_zero(flow_k[k].mag);
+        const bool f_pos = !f_zero && !flow_k[k].neg;
+        for (int m = 0; m < 4; ++m) {
+            const int64_t hkm = h[k][m];
+            const bool h_neg = hkm < 0;
+            const uint64_t h_mag = h_neg ? static_cast<uint64_t>(-hkm) : static_cast<uint64_t>(hkm);
+            SInt512 h_scaled{
+                h_neg && h_mag != 0,
+                u512_from_u128(static_cast<u128>(h_mag) * static_cast<u128>(kDenCross))
+            };
+            SInt512 delta_s = s512_zero();
+            if (!f_zero && eta_u[k][m] != 0) {
+                UInt512 d_mag{};
+                if (!u512_mul_u64_checked(flow_k[k].mag, eta_u[k][m], d_mag)) {
+                    return kErrArithmetic;
+                }
+                delta_s = SInt512{flow_k[k].neg, d_mag};
+            }
+            SInt512 v_raw{};
+            if (!s512_add_checked(h_scaled, delta_s, v_raw)) return kErrArithmetic;
+            SInt512 v_clip = v_raw;
+            if (u512_cmp(v_clip.mag, m_bound_u) > 0) {
+                v_clip.mag = m_bound_u;
+            }
+            UInt512 qm_u{};
+            UInt512 rem_u{};
+            if (!u512_divmod(v_clip.mag, den_cross_u, qm_u, rem_u)) return kErrArithmetic;
+            if (!u512_fits_u128(qm_u)) return kErrArithmetic;
+            const u128 qm128 = u512_to_u128(qm_u);
+            if (qm128 > static_cast<u128>(kI64Max)) return kErrArithmetic;
+            const uint64_t qm = static_cast<uint64_t>(qm128);
+            const int64_t zkm = v_clip.neg ? -static_cast<int64_t>(qm) : static_cast<int64_t>(qm);
+            z[k][m] = zkm;
+
+            // Adverse endpoint e_{k,m}: guarantees F_k * e_{k,m} >= F_k * (v_clip / DEN_CROSS)
+            int64_t ekm = zkm;
+            if (!f_zero && !u512_is_zero(rem_u)) {
+                if (f_pos && !v_clip.neg) {
+                    if (qm == static_cast<uint64_t>(kI64Max)) return kErrArithmetic;
+                    ekm = static_cast<int64_t>(qm + 1ULL);
+                } else if (!f_pos && v_clip.neg) {
+                    if (qm == static_cast<uint64_t>(kI64Max)) return kErrArithmetic;
+                    ekm = -static_cast<int64_t>(qm + 1ULL);
+                }
+            }
+            if (ekm != 0 && eta_u[k][m] != 0) {
+                const bool e_neg = ekm < 0;
+                const uint64_t e_mag =
+                    e_neg ? static_cast<uint64_t>(-ekm) : static_cast<uint64_t>(ekm);
+                const u128 prod = static_cast<u128>(eta_u[k][m]) * static_cast<u128>(e_mag);
+                const SInt512 u_term{e_neg, u512_from_u128(prod)};
+                if (!s512_add_checked(u_quote[k], u_term, u_quote[k])) return kErrArithmetic;
+            }
+        }
+    }
+
+    // Pass 2: Per-asset symmetric cross-impact price shift & exact 0-femto work (O(N * K_f))
+    i128 total_work = 0;
+    for (int64_t i = 0; i < n_assets; ++i) {
+        const int64_t qi = q_filled_micro[i];
+        if (qi == 0) {
+            out_delta_px_i64[i] = 0;
+            out_asset_work_lo[i] = 0;
+            out_asset_work_hi[i] = 0;
+            continue;
+        }
+        uint64_t s_q32 = 0;
+        if (!compute_s_q32(open_px_i64[i], adv_micro[i], sigma_q32[i], s_q32)) {
+            return kErrArithmetic;
+        }
+        SInt512 acc_p = s512_zero();
+        for (int64_t k = 0; k < n_factors; ++k) {
+            if (u512_is_zero(u_quote[k].mag)) continue;
+            int64_t bh = 0;
+            if (!compute_b_hat(b_tilde_q32_nk[i * n_factors + k], s_q32, bh)) {
+                return kErrArithmetic;
+            }
+            if (bh == 0) continue;
+            const bool b_neg = bh < 0;
+            const uint64_t b_mag = b_neg ? static_cast<uint64_t>(-bh) : static_cast<uint64_t>(bh);
+            UInt512 term_mag{};
+            if (!u512_mul_u64_checked(u_quote[k].mag, b_mag, term_mag)) return kErrArithmetic;
+            const SInt512 term{b_neg != u_quote[k].neg, term_mag};
+            if (!s512_add_checked(acc_p, term, acc_p)) return kErrArithmetic;
+        }
+        // Scale by PRICE_TICK_SCALE (10^9) and shift right 96 bits adversely wrt sign(q_i)
+        UInt512 p_num_mag{};
+        if (!u512_mul_u64_checked(acc_p.mag, kRatePpbScale, p_num_mag)) return kErrArithmetic;
+        const bool q_pos = qi > 0;
+        const bool rem_nz = (p_num_mag.w[0] != 0ULL) || ((p_num_mag.w[1] & 0xFFFFFFFFULL) != 0ULL);
+        UInt512 q_px = u512_shr(p_num_mag, 96);
+        const bool neg_p = acc_p.neg && !u512_is_zero(p_num_mag);
+        const bool round_away = rem_nz && (neg_p != q_pos);
+        if (round_away) {
+            if (!u512_add_checked(q_px, u512_from_u64(1ULL), q_px)) return kErrArithmetic;
+        }
+        if (!u512_fits_u128(q_px)) return kErrArithmetic;
+        const u128 dp_u = u512_to_u128(q_px);
+        if (dp_u > static_cast<u128>(kI64Max)) return kErrArithmetic;
+        const int64_t dp = neg_p ? -static_cast<int64_t>(dp_u) : static_cast<int64_t>(dp_u);
+        out_delta_px_i64[i] = dp;
+
+        const i128 w_i = static_cast<i128>(qi) * static_cast<i128>(dp);
+        const u128 w_bits = static_cast<u128>(w_i);
+        out_asset_work_lo[i] = static_cast<uint64_t>(w_bits);
+        out_asset_work_hi[i] = static_cast<int64_t>(static_cast<uint64_t>(w_bits >> 64));
+
+        // Checked i128 addition for total_work
+        if ((w_i > 0 && total_work > static_cast<i128>(kI128MaxU) - w_i) ||
+            (w_i < 0 && total_work < (-static_cast<i128>(kI128MaxU) - 1) - w_i)) {
+            return kErrArithmetic;
+        }
+        total_work += w_i;
+    }
+
+    // Step 3: Unconditional Multivariate Gatheral E1 Passivity Check + 30-step pullback!
+    auto sum_sq_matrix = [n_factors](const int64_t mat[32][4], UInt512& out_e) noexcept -> bool {
+        out_e = u512_zero();
+        for (int64_t k = 0; k < n_factors; ++k) {
+            for (int m = 0; m < 4; ++m) {
+                const int64_t v = mat[k][m];
+                const uint64_t a = (v < 0) ? static_cast<uint64_t>(-v) : static_cast<uint64_t>(v);
+                const UInt512 sq = u512_from_u128(static_cast<u128>(a) * static_cast<u128>(a));
+                if (!u512_add_checked(out_e, sq, out_e)) return false;
+            }
+        }
+        return true;
+    };
+
+    auto check_e1_holds = [&](const UInt512& cur_e, const UInt512& base_e) noexcept -> int32_t {
+        // Returns: 1 = holds, 0 = violated, -1 = arithmetic overflow
+        SInt512 diff_e{};
+        if (u512_cmp(cur_e, base_e) >= 0) {
+            diff_e = SInt512{false, u512_sub_unchecked(cur_e, base_e)};
+        } else {
+            diff_e = SInt512{true, u512_sub_unchecked(base_e, cur_e)};
+        }
+        UInt512 lhs_mag{};
+        if (!u512_mul_u64_checked(diff_e.mag, kFemtoScale, lhs_mag)) return -1;
+        const SInt512 lhs{diff_e.neg && !u512_is_zero(lhs_mag), lhs_mag};
+
+        const SInt512 w_s = s512_from_i128(total_work);
+        UInt512 rhs_mag{};
+        if (!u512_shl_checked(w_s.mag, 65, rhs_mag)) return -1;
+        const SInt512 rhs{w_s.neg && !u512_is_zero(rhs_mag), rhs_mag};
+        return (s512_cmp(lhs, rhs) <= 0) ? 1 : 0;
+    };
+
+    UInt512 old_e{};
+    UInt512 new_e{};
+    if (!sum_sq_matrix(h, old_e) || !sum_sq_matrix(z, new_e)) return kErrArithmetic;
+
+    uint8_t pullback = 0;
+    const int32_t e1_init = check_e1_holds(new_e, old_e);
+    if (e1_init < 0) return kErrArithmetic;
+    if (e1_init == 0) {
+        if (total_work < 0) return kErrArithmetic;
+        pullback = 1;
+        int64_t d_mat[32][4]{};
+        UInt512 a_quad = u512_zero();
+        SInt512 dot_hd = s512_zero();
+        for (int64_t k = 0; k < n_factors; ++k) {
+            for (int m = 0; m < 4; ++m) {
+                const i128 dm = static_cast<i128>(z[k][m]) - static_cast<i128>(h[k][m]);
+                const bool d_neg = dm < 0;
+                const u128 d_mag = d_neg ? static_cast<u128>(-dm) : static_cast<u128>(dm);
+                if (d_mag > static_cast<u128>(kI64Max)) return kErrArithmetic;
+                d_mat[k][m] = d_neg ? -static_cast<int64_t>(d_mag) : static_cast<int64_t>(d_mag);
+                const UInt512 dsq = u512_from_u128(d_mag * d_mag);
+                if (!u512_add_checked(a_quad, dsq, a_quad)) return kErrArithmetic;
+
+                const bool h_neg = h[k][m] < 0;
+                const uint64_t h_mag =
+                    h_neg ? static_cast<uint64_t>(-h[k][m]) : static_cast<uint64_t>(h[k][m]);
+                const UInt512 hd_mag = u512_from_u128(static_cast<u128>(h_mag) * d_mag);
+                const SInt512 hd_term{(h_neg != d_neg) && !u512_is_zero(hd_mag), hd_mag};
+                if (!s512_add_checked(dot_hd, hd_term, dot_hd)) return kErrArithmetic;
+            }
+        }
+        UInt512 rhs_pb{};
+        if (!u512_shl_checked(u512_from_u128(static_cast<u128>(total_work)), 125, rhs_pb)) {
+            return kErrArithmetic;
+        }
+        const SInt512 rhs_pb_s{false, rhs_pb};
+        uint64_t lo_k = 0;
+        uint64_t hi_k = kOwPullbackDen;
+        for (int it = 0; it < 30; ++it) {
+            const uint64_t mid = lo_k + ((hi_k - lo_k) >> 1);
+            UInt512 t1_mag{};
+            UInt512 t2_mag{};
+            if (!u512_mul_u64_checked(dot_hd.mag, mid << 31, t1_mag) ||
+                !u512_mul_u64_checked(a_quad, mid * mid, t2_mag)) {
+                return kErrArithmetic;
+            }
+            const SInt512 t1{dot_hd.neg && !u512_is_zero(t1_mag), t1_mag};
+            const SInt512 t2{false, t2_mag};
+            SInt512 inner{};
+            if (!s512_add_checked(t1, t2, inner)) return kErrArithmetic;
+            UInt512 lhs_pb_mag{};
+            if (!u512_mul_u64_checked(inner.mag, kFemtoScale, lhs_pb_mag)) return kErrArithmetic;
+            const SInt512 lhs_pb{inner.neg && !u512_is_zero(lhs_pb_mag), lhs_pb_mag};
+            if (s512_cmp(lhs_pb, rhs_pb_s) <= 0) {
+                lo_k = mid;
+            } else {
+                hi_k = mid;
+            }
+        }
+        for (int64_t k = 0; k < n_factors; ++k) {
+            for (int m = 0; m < 4; ++m) {
+                const i128 num_pb = static_cast<i128>(kOwPullbackDen) * static_cast<i128>(h[k][m]) +
+                                    static_cast<i128>(lo_k) * static_cast<i128>(d_mat[k][m]);
+                const bool neg_pb = num_pb < 0;
+                const u128 mag_pb =
+                    neg_pb ? static_cast<u128>(-num_pb) : static_cast<u128>(num_pb);
+                const u128 q_pb = mag_pb >> 30;
+                if (q_pb > static_cast<u128>(kI64Max)) return kErrArithmetic;
+                z[k][m] = neg_pb ? -static_cast<int64_t>(q_pb) : static_cast<int64_t>(q_pb);
+            }
+        }
+        UInt512 fin_e{};
+        if (!sum_sq_matrix(z, fin_e)) return kErrArithmetic;
+        if (check_e1_holds(fin_e, old_e) != 1) return kErrArithmetic;
+    }
+
+    for (int64_t k = 0; k < n_factors; ++k) {
+        for (int m = 0; m < 4; ++m) out_j_k4[k * 4 + m] = z[k][m];
+    }
+    const u128 tot_bits = static_cast<u128>(total_work);
+    *out_total_work_lo = static_cast<uint64_t>(tot_bits);
+    *out_total_work_hi = static_cast<int64_t>(static_cast<uint64_t>(tot_bits >> 64));
+    *out_pullback_applied = pullback;
+    return kOk;
+}
+
 }  // extern "C"

@@ -3885,3 +3885,1260 @@ int32_t v15_rollout_v3_wave4_soa(uint32_t n_steps, uint32_t n_assets,
 }
 
 }  // extern "C"
+
+namespace mars_titan::v15::wave4::cross_detail {
+
+constexpr uint64_t kCrossFemtoScale = 1'000'000'000'000'000ULL;
+constexpr uint64_t kCrossRatePpbScale = 1'000'000'000ULL;
+constexpr uint64_t kCrossQtyMicroScale = 1'000'000ULL;
+constexpr uint64_t kCrossPullbackDen = 1ULL << 30U;
+
+struct SInt512 {
+    bool neg{false};
+    UInt512 mag{UInt512::zero()};
+};
+
+inline UInt512 u512_from_u64(uint64_t v) noexcept {
+    UInt512 r = UInt512::zero();
+    r.w[0] = v;
+    return r;
+}
+
+inline UInt512 u512_from_u128(u128 v) noexcept {
+    UInt512 r = UInt512::zero();
+    r.w[0] = static_cast<uint64_t>(v);
+    r.w[1] = static_cast<uint64_t>(v >> 64U);
+    return r;
+}
+
+inline bool u512_fits_u128(const UInt512 &a) noexcept {
+    return (a.w[2] == 0ULL && a.w[3] == 0ULL && a.w[4] == 0ULL && a.w[5] == 0ULL && a.w[6] == 0ULL &&
+            a.w[7] == 0ULL);
+}
+
+inline u128 u512_to_u128(const UInt512 &a) noexcept {
+    return static_cast<u128>(a.w[0]) | (static_cast<u128>(a.w[1]) << 64U);
+}
+
+inline int u512_cmp(const UInt512 &a, const UInt512 &b) noexcept {
+    for (int i = 7; i >= 0; --i) {
+        if (a.w[static_cast<std::size_t>(i)] < b.w[static_cast<std::size_t>(i)]) {
+            return -1;
+        }
+        if (a.w[static_cast<std::size_t>(i)] > b.w[static_cast<std::size_t>(i)]) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+inline bool u512_add_checked(const UInt512 &a, const UInt512 &b, UInt512 &out) noexcept {
+    UInt512 res = UInt512::zero();
+    u128 carry = 0;
+    for (std::size_t i = 0; i < 8; ++i) {
+        const u128 s = static_cast<u128>(a.w[i]) + static_cast<u128>(b.w[i]) + carry;
+        res.w[i] = static_cast<uint64_t>(s);
+        carry = s >> 64U;
+    }
+    if (carry != 0) {
+        return false;
+    }
+    out = res;
+    return true;
+}
+
+inline UInt512 u512_sub_unchecked(const UInt512 &a, const UInt512 &b) noexcept {
+    UInt512 res = UInt512::zero();
+    uint64_t borrow = 0ULL;
+    for (std::size_t i = 0; i < 8; ++i) {
+        const u128 ai = static_cast<u128>(a.w[i]);
+        const u128 sub = static_cast<u128>(b.w[i]) + static_cast<u128>(borrow);
+        if (ai >= sub) {
+            res.w[i] = static_cast<uint64_t>(ai - sub);
+            borrow = 0ULL;
+        } else {
+            res.w[i] = static_cast<uint64_t>(((u128{1} << 64U) + ai) - sub);
+            borrow = 1ULL;
+        }
+    }
+    return res;
+}
+
+inline bool u512_mul_u64_checked(const UInt512 &a, uint64_t b, UInt512 &out) noexcept {
+    UInt512 res = UInt512::zero();
+    u128 carry = 0;
+    for (std::size_t i = 0; i < 8; ++i) {
+        const u128 prod = static_cast<u128>(a.w[i]) * static_cast<u128>(b) + carry;
+        res.w[i] = static_cast<uint64_t>(prod);
+        carry = prod >> 64U;
+    }
+    if (carry != 0) {
+        return false;
+    }
+    out = res;
+    return true;
+}
+
+inline bool u512_shl_checked(const UInt512 &a, unsigned shift, UInt512 &out) noexcept {
+    if (shift == 0U) {
+        out = a;
+        return true;
+    }
+    if (shift >= 512U) {
+        out = UInt512::zero();
+        return a.is_zero();
+    }
+    const std::size_t ws = shift >> 6U;
+    const unsigned bs = shift & 63U;
+    for (std::size_t i = 8U - ws; i < 8U; ++i) {
+        if (a.w[i] != 0ULL) {
+            return false;
+        }
+    }
+    if (bs != 0U && (a.w[7U - ws] >> (64U - bs)) != 0ULL) {
+        return false;
+    }
+    UInt512 res = UInt512::zero();
+    for (int i = 7; i >= static_cast<int>(ws); --i) {
+        const std::size_t ui = static_cast<std::size_t>(i);
+        uint64_t v = a.w[ui - ws] << bs;
+        if (bs != 0U && ui > ws) {
+            v |= (a.w[ui - ws - 1U] >> (64U - bs));
+        }
+        res.w[ui] = v;
+    }
+    out = res;
+    return true;
+}
+
+inline UInt512 u512_shr(const UInt512 &a, unsigned shift) noexcept {
+    if (shift == 0U) {
+        return a;
+    }
+    if (shift >= 512U) {
+        return UInt512::zero();
+    }
+    const std::size_t ws = shift >> 6U;
+    const unsigned bs = shift & 63U;
+    UInt512 res = UInt512::zero();
+    for (std::size_t i = 0; i + ws < 8U; ++i) {
+        uint64_t v = a.w[i + ws] >> bs;
+        if (bs != 0U && i + ws + 1U < 8U) {
+            v |= (a.w[i + ws + 1U] << (64U - bs));
+        }
+        res.w[i] = v;
+    }
+    return res;
+}
+
+inline int u512_bit_length(const UInt512 &a) noexcept {
+    for (int i = 7; i >= 0; --i) {
+        const uint64_t v = a.w[static_cast<std::size_t>(i)];
+        if (v != 0ULL) {
+            return i * 64 + (64 - __builtin_clzll(v));
+        }
+    }
+    return 0;
+}
+
+inline void u512_divmod_u64(const UInt512 &num, uint64_t den, UInt512 &q_out,
+                            uint64_t &rem_out) noexcept {
+    UInt512 q = UInt512::zero();
+    u128 rem = 0;
+    for (int i = 7; i >= 0; --i) {
+        const std::size_t ui = static_cast<std::size_t>(i);
+        const u128 cur = (rem << 64U) | static_cast<u128>(num.w[ui]);
+        q.w[ui] = static_cast<uint64_t>(cur / den);
+        rem = cur % den;
+    }
+    q_out = q;
+    rem_out = static_cast<uint64_t>(rem);
+}
+
+inline UInt512 u512_isqrt_floor(const UInt512 &n) noexcept {
+    if (n.is_zero()) {
+        return UInt512::zero();
+    }
+    if (u512_fits_u128(n)) {
+        return u512_from_u128(fast_isqrt_u128(u512_to_u128(n)));
+    }
+    const int bl = u512_bit_length(n);
+    int bit_pos = ((bl - 1) & ~1);
+    UInt512 rem = n;
+    UInt512 res = UInt512::zero();
+    for (; bit_pos >= 0; bit_pos -= 2) {
+        UInt512 bit = UInt512::zero();
+        bit.w[static_cast<std::size_t>(bit_pos >> 6)] =
+            1ULL << static_cast<unsigned>(bit_pos & 63);
+        UInt512 trial = UInt512::zero();
+        (void)u512_add_checked(res, bit, trial);
+        res = u512_shr(res, 1U);
+        if (u512_cmp(rem, trial) >= 0) {
+            rem = u512_sub_unchecked(rem, trial);
+            (void)u512_add_checked(res, bit, res);
+        }
+    }
+    return res;
+}
+
+inline SInt512 s512_zero() noexcept { return SInt512{false, UInt512::zero()}; }
+
+inline SInt512 s512_from_i128(i128 v) noexcept {
+    if (v < 0) {
+        return SInt512{true, u512_from_u128(abs_i128_to_u128(v))};
+    }
+    return SInt512{false, u512_from_u128(static_cast<u128>(v))};
+}
+
+inline int s512_cmp(const SInt512 &a, const SInt512 &b) noexcept {
+    const bool az = a.mag.is_zero();
+    const bool bz = b.mag.is_zero();
+    if (az && bz) {
+        return 0;
+    }
+    const bool an = a.neg && !az;
+    const bool bn = b.neg && !bz;
+    if (an != bn) {
+        return an ? -1 : 1;
+    }
+    const int c = u512_cmp(a.mag, b.mag);
+    return an ? -c : c;
+}
+
+inline bool s512_add_checked(const SInt512 &a, const SInt512 &b, SInt512 &out) noexcept {
+    if (a.mag.is_zero()) {
+        out = b;
+        if (out.mag.is_zero()) {
+            out.neg = false;
+        }
+        return true;
+    }
+    if (b.mag.is_zero()) {
+        out = a;
+        return true;
+    }
+    if (a.neg == b.neg) {
+        UInt512 sum = UInt512::zero();
+        if (!u512_add_checked(a.mag, b.mag, sum)) {
+            return false;
+        }
+        out = SInt512{a.neg, sum};
+        return true;
+    }
+    const int c = u512_cmp(a.mag, b.mag);
+    if (c == 0) {
+        out = s512_zero();
+        return true;
+    }
+    if (c > 0) {
+        out = SInt512{a.neg, u512_sub_unchecked(a.mag, b.mag)};
+        return true;
+    }
+    out = SInt512{b.neg, u512_sub_unchecked(b.mag, a.mag)};
+    return true;
+}
+
+inline int64_t trunc0_mul_shr32_i64(int64_t v, uint64_t g) noexcept {
+    if (v == 0LL || g == 0ULL) {
+        return 0LL;
+    }
+    const bool neg = v < 0LL;
+    const uint64_t mag = neg ? static_cast<uint64_t>(-v) : static_cast<uint64_t>(v);
+    const uint64_t q =
+        static_cast<uint64_t>((static_cast<u128>(mag) * static_cast<u128>(g)) >> 32U);
+    return neg ? -static_cast<int64_t>(q) : static_cast<int64_t>(q);
+}
+
+inline bool compute_cross_energy_checked(uint32_t n_factors,
+                                         const int64_t j_mat[W4_CROSS_MAX_FACTORS][W4_CROSS_MODES],
+                                         i128 &trans_femto_out, i128 &total_femto_out) noexcept {
+    UInt512 sum_sq_perm = UInt512::zero();
+    UInt512 sum_sq_trans = UInt512::zero();
+    for (uint32_t k = 0U; k < n_factors; ++k) {
+        for (uint32_t m = 0U; m < W4_CROSS_MODES; ++m) {
+            const int64_t v = j_mat[k][m];
+            if (v == std::numeric_limits<int64_t>::min()) {
+                return false;
+            }
+            const uint64_t a = (v < 0LL) ? static_cast<uint64_t>(-v) : static_cast<uint64_t>(v);
+            const UInt512 sq = u512_from_u128(static_cast<u128>(a) * static_cast<u128>(a));
+            if (m == 0U) {
+                if (!u512_add_checked(sum_sq_perm, sq, sum_sq_perm)) {
+                    return false;
+                }
+            } else {
+                if (!u512_add_checked(sum_sq_trans, sq, sum_sq_trans)) {
+                    return false;
+                }
+            }
+        }
+    }
+    UInt512 sum_sq_tot = UInt512::zero();
+    UInt512 num_tr = UInt512::zero();
+    UInt512 num_tot = UInt512::zero();
+    if (!u512_add_checked(sum_sq_perm, sum_sq_trans, sum_sq_tot) ||
+        !u512_mul_u64_checked(sum_sq_trans, kCrossFemtoScale, num_tr) ||
+        !u512_mul_u64_checked(sum_sq_tot, kCrossFemtoScale, num_tot)) {
+        return false;
+    }
+    const UInt512 e_tr = u512_shr(num_tr, 65U);
+    const UInt512 e_tot = u512_shr(num_tot, 65U);
+    if (!u512_fits_u128(e_tr) || !u512_fits_u128(e_tot)) {
+        return false;
+    }
+    const u128 tr_u = u512_to_u128(e_tr);
+    const u128 tot_u = u512_to_u128(e_tot);
+    if (tr_u > static_cast<u128>(I128_MAX) || tot_u > static_cast<u128>(I128_MAX)) {
+        return false;
+    }
+    trans_femto_out = static_cast<i128>(tr_u);
+    total_femto_out = static_cast<i128>(tot_u);
+    return true;
+}
+
+}  // namespace mars_titan::v15::wave4::cross_detail
+
+extern "C" {
+
+int32_t v15_wave4_ow3_cross_step_checked(
+    uint32_t n_assets,
+    const mars_titan::v15::wave4::V15MarketCrossImpactState *prev_cross,
+    const int64_t *open_px_i64,
+    const int64_t *adv_micro,
+    const int64_t *sigma_q32,
+    const int64_t *b_tilde_q32_nk,
+    const int64_t *q_filled_micro,
+    uint8_t apply_decay,
+    mars_titan::v15::wave4::V15MarketCrossImpactState *next_cross,
+    int64_t *out_delta_px_i64,
+    mars_titan::v15::V15I128Wire *out_asset_work_femto,
+    mars_titan::v15::V15I128Wire *out_total_work_femto,
+    uint8_t *out_pullback_applied) {
+    using namespace mars_titan::v15;
+    using namespace mars_titan::v15::wave4;
+    using namespace mars_titan::v15::wave4::cross_detail;
+
+    if (prev_cross == nullptr || next_cross == nullptr || apply_decay > 1U) {
+        return V15_SIM_INVALID_ARGUMENT;
+    }
+    if (prev_cross->enable_cross_impact > 1U ||
+        prev_cross->domain_id > V15_MARKET_CRYPTO_24X7) {
+        return V15_SIM_INVALID_ARGUMENT;
+    }
+
+    // 0-bit OFF passthrough when cross-impact is disabled
+    if (prev_cross->enable_cross_impact == 0U) {
+        const V15MarketCrossImpactState copy_state = *prev_cross;
+        *next_cross = copy_state;
+        if (out_delta_px_i64 != nullptr) {
+            for (uint32_t i = 0U; i < n_assets; ++i) {
+                out_delta_px_i64[i] = 0LL;
+            }
+        }
+        if (out_asset_work_femto != nullptr) {
+            for (uint32_t i = 0U; i < n_assets; ++i) {
+                out_asset_work_femto[i] = V15I128Wire::from_i128(0);
+            }
+        }
+        if (out_total_work_femto != nullptr) {
+            *out_total_work_femto = V15I128Wire::from_i128(0);
+        }
+        if (out_pullback_applied != nullptr) {
+            *out_pullback_applied = 0U;
+        }
+        return V15_SIM_OK;
+    }
+
+    // [W5E2-P0-1]: Strict FM-8 market domain lock — domain_id MUST be in {US=1, CN=2, CRYPTO=3}!
+    if (prev_cross->domain_id < V15_MARKET_US_EQ ||
+        prev_cross->domain_id > V15_MARKET_CRYPTO_24X7) {
+        return V15_SIM_INVALID_ARGUMENT;
+    }
+
+    const uint32_t n_factors = prev_cross->n_factors;
+    if (n_factors < 1U || n_factors > W4_CROSS_MAX_FACTORS) {
+        return V15_SIM_INVALID_ARGUMENT;
+    }
+    if (n_assets > 0U &&
+        (open_px_i64 == nullptr || adv_micro == nullptr || sigma_q32 == nullptr ||
+         b_tilde_q32_nk == nullptr || q_filled_micro == nullptr)) {
+        return V15_SIM_INVALID_ARGUMENT;
+    }
+
+    constexpr int64_t kI64Min = std::numeric_limits<int64_t>::min();
+    constexpr int64_t kI64Max = std::numeric_limits<int64_t>::max();
+
+    uint64_t g_all[W4_CROSS_MODES] = {Q32_ONE, 0ULL, 0ULL, 0ULL};
+    for (uint32_t m = 0U; m < 3U; ++m) {
+        if (prev_cross->gamma_q32[m] < 0LL ||
+            static_cast<uint64_t>(prev_cross->gamma_q32[m]) > Q32_ONE) {
+            return V15_SIM_INVALID_ARGUMENT;
+        }
+        g_all[m + 1U] = static_cast<uint64_t>(prev_cross->gamma_q32[m]);
+    }
+
+    int64_t h[W4_CROSS_MAX_FACTORS][W4_CROSS_MODES]{};
+    uint64_t eta_u[W4_CROSS_MAX_FACTORS][W4_CROSS_MODES]{};
+    for (uint32_t k = 0U; k < n_factors; ++k) {
+        for (uint32_t m = 0U; m < W4_CROSS_MODES; ++m) {
+            const int64_t jv = prev_cross->j_factor_q32[k][m];
+            const int64_t ev = prev_cross->eta_sqrt_q32[k][m];
+            if (jv == kI64Min || ev < 0LL) {
+                return V15_SIM_INVALID_ARGUMENT;
+            }
+            h[k][m] = (apply_decay != 0U) ? trunc0_mul_shr32_i64(jv, g_all[m]) : jv;
+            eta_u[k][m] = static_cast<uint64_t>(ev);
+        }
+    }
+
+    bool any_trade = false;
+    for (uint32_t i = 0U; i < n_assets; ++i) {
+        if (open_px_i64[i] <= 0LL || adv_micro[i] <= 0LL || sigma_q32[i] < 0LL ||
+            q_filled_micro[i] == kI64Min) {
+            return V15_SIM_INVALID_ARGUMENT;
+        }
+        for (uint32_t k = 0U; k < n_factors; ++k) {
+            const std::size_t idx =
+                static_cast<std::size_t>(i) * static_cast<std::size_t>(n_factors) +
+                static_cast<std::size_t>(k);
+            if (b_tilde_q32_nk[idx] == kI64Min) {
+                return V15_SIM_INVALID_ARGUMENT;
+            }
+        }
+        if (q_filled_micro[i] != 0LL) {
+            any_trade = true;
+        }
+    }
+
+    V15MarketCrossImpactState staged = *prev_cross;
+
+    if (!any_trade) {
+        for (uint32_t k = 0U; k < n_factors; ++k) {
+            for (uint32_t m = 0U; m < W4_CROSS_MODES; ++m) {
+                staged.j_factor_q32[k][m] = h[k][m];
+            }
+        }
+        i128 e_tr = 0;
+        i128 e_tot = 0;
+        if (!compute_cross_energy_checked(n_factors, staged.j_factor_q32, e_tr, e_tot)) {
+            return V15_SIM_ARITH_OVERFLOW;
+        }
+        staged.cross_energy_trans_femto = V15I128Wire::from_i128(e_tr);
+        staged.cross_energy_total_femto = V15I128Wire::from_i128(e_tot);
+        *next_cross = staged;
+        if (out_delta_px_i64 != nullptr) {
+            for (uint32_t i = 0U; i < n_assets; ++i) {
+                out_delta_px_i64[i] = 0LL;
+            }
+        }
+        if (out_asset_work_femto != nullptr) {
+            for (uint32_t i = 0U; i < n_assets; ++i) {
+                out_asset_work_femto[i] = V15I128Wire::from_i128(0);
+            }
+        }
+        if (out_total_work_femto != nullptr) {
+            *out_total_work_femto = V15I128Wire::from_i128(0);
+        }
+        if (out_pullback_applied != nullptr) {
+            *out_pullback_applied = 0U;
+        }
+        return V15_SIM_OK;
+    }
+
+    auto compute_s_q32 = [](int64_t op, int64_t adv, int64_t sig, uint64_t &out_s) noexcept -> bool {
+        const u128 ps =
+            static_cast<u128>(static_cast<uint64_t>(op)) *
+            static_cast<u128>(static_cast<uint64_t>(sig));
+        UInt512 num_sh = UInt512::zero();
+        if (!u512_shl_checked(u512_from_u128(ps), 32U, num_sh)) {
+            return false;
+        }
+        const u128 den_u = static_cast<u128>(static_cast<uint64_t>(adv)) * u128{1000};
+        UInt512 q = UInt512::zero();
+        u128 rem = 0;
+        if (!divmod_u512_u128(num_sh, den_u, q, rem)) {
+            return false;
+        }
+        const UInt512 s = u512_isqrt_floor(q);
+        if (!u512_fits_u128(s)) {
+            return false;
+        }
+        const u128 su = u512_to_u128(s);
+        if (su > static_cast<u128>(kI64Max)) {
+            return false;
+        }
+        out_s = static_cast<uint64_t>(su);
+        return true;
+    };
+
+    auto compute_b_hat = [](int64_t bt, uint64_t s_q32, int64_t &out_bh) noexcept -> bool {
+        const bool neg = bt < 0LL;
+        const uint64_t amag = neg ? static_cast<uint64_t>(-bt) : static_cast<uint64_t>(bt);
+        const u128 q = (static_cast<u128>(amag) * static_cast<u128>(s_q32)) >> 32U;
+        if (q > static_cast<u128>(kI64Max)) {
+            return false;
+        }
+        const int64_t q64 = static_cast<int64_t>(q);
+        out_bh = neg ? -q64 : q64;
+        return true;
+    };
+
+    // Pass 1: Exact factor flow projection F_k = sum_i B_hat_{i,k} * q_i (stack-only SInt512!)
+    SInt512 flow_k[W4_CROSS_MAX_FACTORS]{};
+    for (uint32_t k = 0U; k < n_factors; ++k) {
+        flow_k[k] = s512_zero();
+    }
+    for (uint32_t i = 0U; i < n_assets; ++i) {
+        const int64_t qi = q_filled_micro[i];
+        if (qi == 0LL) {
+            continue;
+        }
+        uint64_t s_q32 = 0ULL;
+        if (!compute_s_q32(open_px_i64[i], adv_micro[i], sigma_q32[i], s_q32)) {
+            return V15_SIM_ARITH_OVERFLOW;
+        }
+        const bool q_neg = qi < 0LL;
+        const uint64_t q_mag = q_neg ? static_cast<uint64_t>(-qi) : static_cast<uint64_t>(qi);
+        for (uint32_t k = 0U; k < n_factors; ++k) {
+            const std::size_t idx =
+                static_cast<std::size_t>(i) * static_cast<std::size_t>(n_factors) +
+                static_cast<std::size_t>(k);
+            int64_t bh = 0LL;
+            if (!compute_b_hat(b_tilde_q32_nk[idx], s_q32, bh)) {
+                return V15_SIM_ARITH_OVERFLOW;
+            }
+            if (bh == 0LL) {
+                continue;
+            }
+            const bool b_neg = bh < 0LL;
+            const uint64_t b_mag = b_neg ? static_cast<uint64_t>(-bh) : static_cast<uint64_t>(bh);
+            const u128 prod = static_cast<u128>(b_mag) * static_cast<u128>(q_mag);
+            const SInt512 term{b_neg != q_neg, u512_from_u128(prod)};
+            if (!s512_add_checked(flow_k[k], term, flow_k[k])) {
+                return V15_SIM_ARITH_OVERFLOW;
+            }
+        }
+    }
+
+    // Step 2: Implicit-Euler factor state z[k][m] (trunc_0) & adverse endpoint e[k][m]
+    constexpr uint64_t kDenCross = Q32_ONE * kCrossQtyMicroScale;
+    const UInt512 m_bound_u =
+        u512_from_u128(static_cast<u128>(kI64Max) * static_cast<u128>(kDenCross));
+
+    int64_t z[W4_CROSS_MAX_FACTORS][W4_CROSS_MODES]{};
+    SInt512 u_quote[W4_CROSS_MAX_FACTORS]{};
+    for (uint32_t k = 0U; k < n_factors; ++k) {
+        u_quote[k] = s512_zero();
+        const bool f_zero = flow_k[k].mag.is_zero();
+        const bool f_pos = !f_zero && !flow_k[k].neg;
+        for (uint32_t m = 0U; m < W4_CROSS_MODES; ++m) {
+            const int64_t hkm = h[k][m];
+            const bool h_neg = hkm < 0LL;
+            const uint64_t h_mag = h_neg ? static_cast<uint64_t>(-hkm) : static_cast<uint64_t>(hkm);
+            const SInt512 h_scaled{
+                h_neg && h_mag != 0ULL,
+                u512_from_u128(static_cast<u128>(h_mag) * static_cast<u128>(kDenCross))};
+            SInt512 delta_s = s512_zero();
+            if (!f_zero && eta_u[k][m] != 0ULL) {
+                UInt512 d_mag = UInt512::zero();
+                if (!u512_mul_u64_checked(flow_k[k].mag, eta_u[k][m], d_mag)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+                delta_s = SInt512{flow_k[k].neg, d_mag};
+            }
+            SInt512 v_raw{};
+            if (!s512_add_checked(h_scaled, delta_s, v_raw)) {
+                return V15_SIM_ARITH_OVERFLOW;
+            }
+            SInt512 v_clip = v_raw;
+            if (u512_cmp(v_clip.mag, m_bound_u) > 0) {
+                v_clip.mag = m_bound_u;
+            }
+            UInt512 qm_u = UInt512::zero();
+            uint64_t rem64 = 0ULL;
+            u512_divmod_u64(v_clip.mag, kDenCross, qm_u, rem64);
+            if (!u512_fits_u128(qm_u)) {
+                return V15_SIM_ARITH_OVERFLOW;
+            }
+            const u128 qm128 = u512_to_u128(qm_u);
+            if (qm128 > static_cast<u128>(kI64Max)) {
+                return V15_SIM_ARITH_OVERFLOW;
+            }
+            const uint64_t qm = static_cast<uint64_t>(qm128);
+            const int64_t zkm = v_clip.neg ? -static_cast<int64_t>(qm) : static_cast<int64_t>(qm);
+            z[k][m] = zkm;
+
+            int64_t ekm = zkm;
+            if (!f_zero && rem64 != 0ULL) {
+                if (f_pos && !v_clip.neg) {
+                    if (qm == static_cast<uint64_t>(kI64Max)) {
+                        return V15_SIM_ARITH_OVERFLOW;
+                    }
+                    ekm = static_cast<int64_t>(qm + 1ULL);
+                } else if (!f_pos && v_clip.neg) {
+                    if (qm == static_cast<uint64_t>(kI64Max)) {
+                        return V15_SIM_ARITH_OVERFLOW;
+                    }
+                    ekm = -static_cast<int64_t>(qm + 1ULL);
+                }
+            }
+            if (ekm != 0LL && eta_u[k][m] != 0ULL) {
+                const bool e_neg = ekm < 0LL;
+                const uint64_t e_mag =
+                    e_neg ? static_cast<uint64_t>(-ekm) : static_cast<uint64_t>(ekm);
+                const u128 prod = static_cast<u128>(eta_u[k][m]) * static_cast<u128>(e_mag);
+                const SInt512 u_term{e_neg, u512_from_u128(prod)};
+                if (!s512_add_checked(u_quote[k], u_term, u_quote[k])) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+            }
+        }
+    }
+
+    // Pass 2: Per-asset symmetric cross-impact delta_px & exact 0-femto work (O(N * K_f))
+    // Stage outputs locally only if needed or write after E1 check? Compute total_work first,
+    // writing to caller arrays ONLY after E1 + overflow validation succeeds (transactional!).
+    i128 total_work = 0;
+    for (uint32_t i = 0U; i < n_assets; ++i) {
+        const int64_t qi = q_filled_micro[i];
+        if (qi == 0LL) {
+            continue;
+        }
+        uint64_t s_q32 = 0ULL;
+        if (!compute_s_q32(open_px_i64[i], adv_micro[i], sigma_q32[i], s_q32)) {
+            return V15_SIM_ARITH_OVERFLOW;
+        }
+        SInt512 acc_p = s512_zero();
+        for (uint32_t k = 0U; k < n_factors; ++k) {
+            if (u_quote[k].mag.is_zero()) {
+                continue;
+            }
+            const std::size_t idx =
+                static_cast<std::size_t>(i) * static_cast<std::size_t>(n_factors) +
+                static_cast<std::size_t>(k);
+            int64_t bh = 0LL;
+            if (!compute_b_hat(b_tilde_q32_nk[idx], s_q32, bh)) {
+                return V15_SIM_ARITH_OVERFLOW;
+            }
+            if (bh == 0LL) {
+                continue;
+            }
+            const bool b_neg = bh < 0LL;
+            const uint64_t b_mag = b_neg ? static_cast<uint64_t>(-bh) : static_cast<uint64_t>(bh);
+            UInt512 term_mag = UInt512::zero();
+            if (!u512_mul_u64_checked(u_quote[k].mag, b_mag, term_mag)) {
+                return V15_SIM_ARITH_OVERFLOW;
+            }
+            const SInt512 term{b_neg != u_quote[k].neg, term_mag};
+            if (!s512_add_checked(acc_p, term, acc_p)) {
+                return V15_SIM_ARITH_OVERFLOW;
+            }
+        }
+        UInt512 p_num_mag = UInt512::zero();
+        if (!u512_mul_u64_checked(acc_p.mag, kCrossRatePpbScale, p_num_mag)) {
+            return V15_SIM_ARITH_OVERFLOW;
+        }
+        const bool q_pos = qi > 0LL;
+        const bool rem_nz = (p_num_mag.w[0] != 0ULL) || ((p_num_mag.w[1] & 0xFFFFFFFFULL) != 0ULL);
+        UInt512 q_px = u512_shr(p_num_mag, 96U);
+        const bool neg_p = acc_p.neg && !p_num_mag.is_zero();
+        const bool round_away = rem_nz && (neg_p != q_pos);
+        if (round_away) {
+            if (!u512_add_checked(q_px, u512_from_u64(1ULL), q_px)) {
+                return V15_SIM_ARITH_OVERFLOW;
+            }
+        }
+        if (!u512_fits_u128(q_px)) {
+            return V15_SIM_ARITH_OVERFLOW;
+        }
+        const u128 dp_u = u512_to_u128(q_px);
+        if (dp_u > static_cast<u128>(kI64Max)) {
+            return V15_SIM_ARITH_OVERFLOW;
+        }
+        const int64_t dp = neg_p ? -static_cast<int64_t>(dp_u) : static_cast<int64_t>(dp_u);
+        const i128 w_i = static_cast<i128>(qi) * static_cast<i128>(dp);
+        if (!checked_add_i128(total_work, w_i, total_work)) {
+            return V15_SIM_ARITH_OVERFLOW;
+        }
+    }
+
+    // Step 3: Unconditional Multivariate Gatheral E1 Passivity Check + 30-step pullback!
+    auto sum_sq_matrix = [n_factors](const int64_t mat[W4_CROSS_MAX_FACTORS][W4_CROSS_MODES],
+                                     UInt512 &out_e) noexcept -> bool {
+        out_e = UInt512::zero();
+        for (uint32_t k = 0U; k < n_factors; ++k) {
+            for (uint32_t m = 0U; m < W4_CROSS_MODES; ++m) {
+                const int64_t v = mat[k][m];
+                const uint64_t a =
+                    (v < 0LL) ? static_cast<uint64_t>(-v) : static_cast<uint64_t>(v);
+                const UInt512 sq = u512_from_u128(static_cast<u128>(a) * static_cast<u128>(a));
+                if (!u512_add_checked(out_e, sq, out_e)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+
+    auto check_e1_holds = [&](const UInt512 &cur_e, const UInt512 &base_e) noexcept -> int32_t {
+        SInt512 diff_e{};
+        if (u512_cmp(cur_e, base_e) >= 0) {
+            diff_e = SInt512{false, u512_sub_unchecked(cur_e, base_e)};
+        } else {
+            diff_e = SInt512{true, u512_sub_unchecked(base_e, cur_e)};
+        }
+        UInt512 lhs_mag = UInt512::zero();
+        if (!u512_mul_u64_checked(diff_e.mag, kCrossFemtoScale, lhs_mag)) {
+            return -1;
+        }
+        const SInt512 lhs{diff_e.neg && !lhs_mag.is_zero(), lhs_mag};
+
+        const SInt512 w_s = s512_from_i128(total_work);
+        UInt512 rhs_mag = UInt512::zero();
+        if (!u512_shl_checked(w_s.mag, 65U, rhs_mag)) {
+            return -1;
+        }
+        const SInt512 rhs{w_s.neg && !rhs_mag.is_zero(), rhs_mag};
+        return (s512_cmp(lhs, rhs) <= 0) ? 1 : 0;
+    };
+
+    UInt512 old_e = UInt512::zero();
+    UInt512 new_e = UInt512::zero();
+    if (!sum_sq_matrix(h, old_e) || !sum_sq_matrix(z, new_e)) {
+        return V15_SIM_ARITH_OVERFLOW;
+    }
+
+    uint8_t pullback = 0U;
+    const int32_t e1_init = check_e1_holds(new_e, old_e);
+    if (e1_init < 0) {
+        return V15_SIM_ARITH_OVERFLOW;
+    }
+    if (e1_init == 0) {
+        if (total_work < 0) {
+            return V15_SIM_ARITH_OVERFLOW;
+        }
+        pullback = 1U;
+        int64_t d_mat[W4_CROSS_MAX_FACTORS][W4_CROSS_MODES]{};
+        UInt512 a_quad = UInt512::zero();
+        SInt512 dot_hd = s512_zero();
+        for (uint32_t k = 0U; k < n_factors; ++k) {
+            for (uint32_t m = 0U; m < W4_CROSS_MODES; ++m) {
+                const i128 dm = static_cast<i128>(z[k][m]) - static_cast<i128>(h[k][m]);
+                const bool d_neg = dm < 0;
+                const u128 d_mag = d_neg ? static_cast<u128>(-dm) : static_cast<u128>(dm);
+                if (d_mag > static_cast<u128>(kI64Max)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+                d_mat[k][m] = d_neg ? -static_cast<int64_t>(d_mag) : static_cast<int64_t>(d_mag);
+                const UInt512 dsq = u512_from_u128(d_mag * d_mag);
+                if (!u512_add_checked(a_quad, dsq, a_quad)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+                const bool h_neg = h[k][m] < 0LL;
+                const uint64_t h_mag =
+                    h_neg ? static_cast<uint64_t>(-h[k][m]) : static_cast<uint64_t>(h[k][m]);
+                const UInt512 hd_mag = u512_from_u128(static_cast<u128>(h_mag) * d_mag);
+                const SInt512 hd_term{(h_neg != d_neg) && !hd_mag.is_zero(), hd_mag};
+                if (!s512_add_checked(dot_hd, hd_term, dot_hd)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+            }
+        }
+        UInt512 rhs_pb = UInt512::zero();
+        if (!u512_shl_checked(u512_from_u128(static_cast<u128>(total_work)), 125U, rhs_pb)) {
+            return V15_SIM_ARITH_OVERFLOW;
+        }
+        const SInt512 rhs_pb_s{false, rhs_pb};
+        uint64_t lo_k = 0ULL;
+        uint64_t hi_k = kCrossPullbackDen;
+        for (int it = 0; it < 30; ++it) {
+            const uint64_t mid = lo_k + ((hi_k - lo_k) >> 1U);
+            UInt512 t1_mag = UInt512::zero();
+            UInt512 t2_mag = UInt512::zero();
+            if (!u512_mul_u64_checked(dot_hd.mag, mid << 31U, t1_mag) ||
+                !u512_mul_u64_checked(a_quad, mid * mid, t2_mag)) {
+                return V15_SIM_ARITH_OVERFLOW;
+            }
+            const SInt512 t1{dot_hd.neg && !t1_mag.is_zero(), t1_mag};
+            const SInt512 t2{false, t2_mag};
+            SInt512 inner{};
+            if (!s512_add_checked(t1, t2, inner)) {
+                return V15_SIM_ARITH_OVERFLOW;
+            }
+            UInt512 lhs_pb_mag = UInt512::zero();
+            if (!u512_mul_u64_checked(inner.mag, kCrossFemtoScale, lhs_pb_mag)) {
+                return V15_SIM_ARITH_OVERFLOW;
+            }
+            const SInt512 lhs_pb{inner.neg && !lhs_pb_mag.is_zero(), lhs_pb_mag};
+            if (s512_cmp(lhs_pb, rhs_pb_s) <= 0) {
+                lo_k = mid;
+            } else {
+                hi_k = mid;
+            }
+        }
+        for (uint32_t k = 0U; k < n_factors; ++k) {
+            for (uint32_t m = 0U; m < W4_CROSS_MODES; ++m) {
+                const i128 num_pb =
+                    static_cast<i128>(kCrossPullbackDen) * static_cast<i128>(h[k][m]) +
+                    static_cast<i128>(lo_k) * static_cast<i128>(d_mat[k][m]);
+                const bool neg_pb = num_pb < 0;
+                const u128 mag_pb =
+                    neg_pb ? static_cast<u128>(-num_pb) : static_cast<u128>(num_pb);
+                const u128 q_pb = mag_pb >> 30U;
+                if (q_pb > static_cast<u128>(kI64Max)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+                z[k][m] = neg_pb ? -static_cast<int64_t>(q_pb) : static_cast<int64_t>(q_pb);
+            }
+        }
+        UInt512 fin_e = UInt512::zero();
+        if (!sum_sq_matrix(z, fin_e) || check_e1_holds(fin_e, old_e) != 1) {
+            return V15_SIM_ARITH_OVERFLOW;
+        }
+    }
+
+    // Finalize cumulative work & stored energy before committing atomically
+    i128 new_cum_work = 0;
+    if (!checked_add_i128(prev_cross->cross_impact_work_cum_femto.to_i128(), total_work,
+                          new_cum_work)) {
+        return V15_SIM_ARITH_OVERFLOW;
+    }
+    for (uint32_t k = 0U; k < n_factors; ++k) {
+        for (uint32_t m = 0U; m < W4_CROSS_MODES; ++m) {
+            staged.j_factor_q32[k][m] = z[k][m];
+        }
+    }
+    i128 e_tr = 0;
+    i128 e_tot = 0;
+    if (!compute_cross_energy_checked(n_factors, staged.j_factor_q32, e_tr, e_tot)) {
+        return V15_SIM_ARITH_OVERFLOW;
+    }
+    staged.cross_impact_work_cum_femto = V15I128Wire::from_i128(new_cum_work);
+    staged.cross_energy_trans_femto = V15I128Wire::from_i128(e_tr);
+    staged.cross_energy_total_femto = V15I128Wire::from_i128(e_tot);
+
+    // Emit optional per-asset delta_px and work ONLY after all checks succeeded (0-heap, transactional!)
+    if (out_delta_px_i64 != nullptr || out_asset_work_femto != nullptr) {
+        for (uint32_t i = 0U; i < n_assets; ++i) {
+            const int64_t qi = q_filled_micro[i];
+            if (qi == 0LL) {
+                if (out_delta_px_i64 != nullptr) {
+                    out_delta_px_i64[i] = 0LL;
+                }
+                if (out_asset_work_femto != nullptr) {
+                    out_asset_work_femto[i] = V15I128Wire::from_i128(0);
+                }
+                continue;
+            }
+            uint64_t s_q32 = 0ULL;
+            (void)compute_s_q32(open_px_i64[i], adv_micro[i], sigma_q32[i], s_q32);
+            SInt512 acc_p = s512_zero();
+            for (uint32_t k = 0U; k < n_factors; ++k) {
+                if (u_quote[k].mag.is_zero()) {
+                    continue;
+                }
+                const std::size_t idx =
+                    static_cast<std::size_t>(i) * static_cast<std::size_t>(n_factors) +
+                    static_cast<std::size_t>(k);
+                int64_t bh = 0LL;
+                (void)compute_b_hat(b_tilde_q32_nk[idx], s_q32, bh);
+                if (bh == 0LL) {
+                    continue;
+                }
+                const bool b_neg = bh < 0LL;
+                const uint64_t b_mag =
+                    b_neg ? static_cast<uint64_t>(-bh) : static_cast<uint64_t>(bh);
+                UInt512 term_mag = UInt512::zero();
+                (void)u512_mul_u64_checked(u_quote[k].mag, b_mag, term_mag);
+                const SInt512 term{b_neg != u_quote[k].neg, term_mag};
+                (void)s512_add_checked(acc_p, term, acc_p);
+            }
+            UInt512 p_num_mag = UInt512::zero();
+            (void)u512_mul_u64_checked(acc_p.mag, kCrossRatePpbScale, p_num_mag);
+            const bool q_pos = qi > 0LL;
+            const bool rem_nz =
+                (p_num_mag.w[0] != 0ULL) || ((p_num_mag.w[1] & 0xFFFFFFFFULL) != 0ULL);
+            UInt512 q_px = u512_shr(p_num_mag, 96U);
+            const bool neg_p = acc_p.neg && !p_num_mag.is_zero();
+            if (rem_nz && (neg_p != q_pos)) {
+                (void)u512_add_checked(q_px, u512_from_u64(1ULL), q_px);
+            }
+            const int64_t dp = neg_p ? -static_cast<int64_t>(u512_to_u128(q_px))
+                                     : static_cast<int64_t>(u512_to_u128(q_px));
+            if (out_delta_px_i64 != nullptr) {
+                out_delta_px_i64[i] = dp;
+            }
+            if (out_asset_work_femto != nullptr) {
+                out_asset_work_femto[i] =
+                    V15I128Wire::from_i128(static_cast<i128>(qi) * static_cast<i128>(dp));
+            }
+        }
+    }
+
+    *next_cross = staged;
+    if (out_total_work_femto != nullptr) {
+        *out_total_work_femto = V15I128Wire::from_i128(total_work);
+    }
+    if (out_pullback_applied != nullptr) {
+        *out_pullback_applied = pullback;
+    }
+    return V15_SIM_OK;
+}
+
+int32_t v15_step_world_v3_wave4_cross(
+    const mars_titan::v15::V15StepConfigV3 *cfg,
+    const mars_titan::v15::V15AssetStateV3 *prev_assets,
+    const mars_titan::v15::V15BarInputV3 *bars,
+    const int64_t *bar_low_px_i64,
+    const mars_titan::v15::V15AccountStateV3 *prev_account,
+    const mars_titan::v15::V15AccountExtV3 *prev_ext,
+    mars_titan::v15::V15FlatBookL2 *books,
+    mars_titan::v15::V15AssetStateV3 *next_assets,
+    mars_titan::v15::V15AccountStateV3 *next_account,
+    mars_titan::v15::V15AccountExtV3 *next_ext,
+    mars_titan::v15::V15TradeOutputV3 *trades,
+    const mars_titan::v15::wave4::V15StepConfigV3Ex *cfg_ex,
+    const mars_titan::v15::wave4::V15AssetStateV3Ex *prev_assets_ex,
+    const mars_titan::v15::wave4::V15BarInputV3Ex *bars_ex,
+    const mars_titan::v15::wave4::V15AccountWave4Ext *prev_w4_ext,
+    mars_titan::v15::wave4::V15AssetStateV3Ex *next_assets_ex,
+    mars_titan::v15::wave4::V15AccountWave4Ext *next_w4_ext,
+    const mars_titan::v15::wave4::V15MarketCrossImpactState *prev_cross,
+    const int64_t *b_tilde_q32_nk,
+    mars_titan::v15::wave4::V15MarketCrossImpactState *next_cross) {
+    using namespace mars_titan::v15;
+    using namespace mars_titan::v15::wave4;
+
+    if (prev_cross == nullptr || prev_cross->enable_cross_impact == 0U) {
+        const int32_t st = v15_step_world_v3_wave4(
+            cfg, prev_assets, bars, bar_low_px_i64, prev_account, prev_ext, books, next_assets,
+            next_account, next_ext, trades, cfg_ex, prev_assets_ex, bars_ex, prev_w4_ext,
+            next_assets_ex, next_w4_ext);
+        if (st == V15_SIM_OK && prev_cross != nullptr && next_cross != nullptr) {
+            const V15MarketCrossImpactState copy_state = *prev_cross;
+            *next_cross = copy_state;
+        }
+        return st;
+    }
+
+    if (prev_cross->enable_cross_impact != 1U || prev_cross->n_factors < 1U ||
+        prev_cross->n_factors > W4_CROSS_MAX_FACTORS ||
+        prev_cross->domain_id < V15_MARKET_US_EQ ||
+        prev_cross->domain_id > V15_MARKET_CRYPTO_24X7) {
+        return V15_SIM_INVALID_ARGUMENT;
+    }
+    if (cfg == nullptr || prev_assets == nullptr || bars == nullptr || prev_account == nullptr ||
+        next_assets == nullptr || next_account == nullptr || trades == nullptr ||
+        next_cross == nullptr) {
+        return V15_SIM_INVALID_ARGUMENT;
+    }
+    const uint32_t n_assets = cfg->n_assets;
+    if (n_assets > 0U && b_tilde_q32_nk == nullptr) {
+        return V15_SIM_INVALID_ARGUMENT;
+    }
+
+    // [W5E2-P0-1]: Unconditional FM-8 strict market domain isolation lock (zero US<->CN<->Crypto!)
+    for (uint32_t i = 0U; i < n_assets; ++i) {
+        if (prev_assets[i].market_id != prev_cross->domain_id) {
+            return V15_SIM_INVALID_ARGUMENT;
+        }
+    }
+
+    // Transactional staging buffers so caller outputs stay pristine on ANY error
+    struct CrossStepStaged {
+        std::vector<V15AssetStateV3> assets;
+        std::vector<V15TradeOutputV3> trades;
+        std::vector<V15FlatBookL2> books;
+        std::vector<V15AssetStateV3Ex> assets_ex;
+        std::vector<V15I128Wire> asset_work;
+        V15AccountStateV3 acc{};
+        V15AccountExtV3 ext{};
+        V15AccountWave4Ext w4_ext{};
+        V15MarketCrossImpactState cross{};
+        i128 total_work{0};
+    };
+
+    auto eval_trial = [&](const V15BarInputV3 *use_bars, const V15BarInputV3Ex *use_bars_ex,
+                          CrossStepStaged &out) -> int32_t {
+        out.assets.assign(n_assets, V15AssetStateV3{});
+        out.trades.assign(n_assets, V15TradeOutputV3{});
+        out.books.clear();
+        if (books != nullptr && n_assets > 0U) {
+            out.books.assign(books, books + n_assets);
+        }
+        out.assets_ex.clear();
+        if (next_assets_ex != nullptr && n_assets > 0U) {
+            out.assets_ex.assign(n_assets, V15AssetStateV3Ex{});
+        }
+        out.asset_work.assign(n_assets, V15I128Wire::from_i128(0));
+        out.acc = V15AccountStateV3{};
+        out.ext = V15AccountExtV3{};
+        out.w4_ext = V15AccountWave4Ext{};
+        out.cross = *prev_cross;
+        out.total_work = 0;
+
+        const int32_t st = v15_step_world_v3_wave4(
+            cfg, prev_assets, use_bars, bar_low_px_i64, prev_account, prev_ext,
+            out.books.empty() ? nullptr : out.books.data(), out.assets.data(), &out.acc,
+            (next_ext != nullptr) ? &out.ext : nullptr, out.trades.data(), cfg_ex, prev_assets_ex,
+            use_bars_ex, prev_w4_ext, out.assets_ex.empty() ? nullptr : out.assets_ex.data(),
+            (next_w4_ext != nullptr) ? &out.w4_ext : nullptr);
+        if (st != V15_SIM_OK) {
+            return st;
+        }
+
+        // [W5E2-P0-2(c)]: Absorbing pre-existing bankruptcy freezes cross-impact state (0 decay!)
+        if (prev_account->is_bankrupt != 0U) {
+            out.cross = *prev_cross;
+            out.total_work = 0;
+            return V15_SIM_OK;
+        }
+
+        std::vector<int64_t> open_px_v(n_assets, 1LL);
+        std::vector<int64_t> adv_v(n_assets, 1LL);
+        std::vector<int64_t> sigma_v(n_assets, 0LL);
+        std::vector<int64_t> q_v(n_assets, 0LL);
+        for (uint32_t i = 0U; i < n_assets; ++i) {
+            q_v[i] = out.trades[i].exec_qty_micro;
+            if (use_bars[i].open_px_i64 > 0LL && use_bars[i].adv_micro > 0LL) {
+                open_px_v[i] = use_bars[i].open_px_i64;
+                adv_v[i] = use_bars[i].adv_micro;
+                sigma_v[i] = (use_bars[i].sigma_q32 >= 0LL) ? use_bars[i].sigma_q32 : 0LL;
+            } else {
+                open_px_v[i] = (prev_assets[i].last_valid_mark_px_i64 > 0LL)
+                                   ? prev_assets[i].last_valid_mark_px_i64
+                                   : 1LL;
+                adv_v[i] = 1LL;
+                sigma_v[i] = 0LL;
+            }
+        }
+
+        V15I128Wire total_work_w = V15I128Wire::from_i128(0);
+        uint8_t pullback_applied = 0U;
+        const int32_t cst = v15_wave4_ow3_cross_step_checked(
+            n_assets, prev_cross, open_px_v.empty() ? nullptr : open_px_v.data(),
+            adv_v.empty() ? nullptr : adv_v.data(), sigma_v.empty() ? nullptr : sigma_v.data(),
+            b_tilde_q32_nk, q_v.empty() ? nullptr : q_v.data(), 1U, &out.cross, nullptr,
+            out.asset_work.empty() ? nullptr : out.asset_work.data(), &total_work_w,
+            &pullback_applied);
+        if (cst != V15_SIM_OK) {
+            return cst;
+        }
+        out.total_work = total_work_w.to_i128();
+        return V15_SIM_OK;
+    };
+
+    CrossStepStaged staged;
+    const int32_t st0 = eval_trial(bars, bars_ex, staged);
+    if (st0 != V15_SIM_OK) {
+        return st0;
+    }
+
+    // [W5E2-P0-3(b)]: Cash-only / CN_A pre-trade solvency guard under OW3-Cross (cash_femto >= 0!)
+    const uint8_t eff_margin_mode =
+        (prev_account->has_committed_avail_ts != 0U && cfg->margin_mode == V15_MARGIN_AUTO)
+            ? prev_account->margin_mode
+            : cfg->margin_mode;
+    const bool enforce_cash_nonneg =
+        (cfg->enforce_margin_and_bankruptcy != 0U) &&
+        ((prev_cross->domain_id == V15_MARKET_CN_A) ||
+         (resolve_asset_margin_mode(eff_margin_mode, prev_cross->domain_id) == V15_MARGIN_CASH));
+    if (enforce_cash_nonneg && prev_account->is_bankrupt == 0U && staged.acc.is_bankrupt == 0U) {
+        i128 post_cash_est = 0;
+        if (!checked_sub_i128(staged.acc.cash_femto.to_i128(), staged.total_work, post_cash_est)) {
+            return V15_SIM_ARITH_OVERFLOW;
+        }
+        bool has_pos_buy = false;
+        std::vector<int64_t> base_buys(n_assets, 0LL);
+        for (uint32_t i = 0U; i < n_assets; ++i) {
+            if (staged.trades[i].exec_qty_micro > 0LL) {
+                base_buys[i] = staged.trades[i].exec_qty_micro;
+                has_pos_buy = true;
+            }
+        }
+        if (post_cash_est < 0 && has_pos_buy) {
+            std::vector<V15BarInputV3> b_try(bars, bars + n_assets);
+            std::vector<V15BarInputV3Ex> bx_try;
+            if (bars_ex != nullptr && n_assets > 0U) {
+                bx_try.assign(bars_ex, bars_ex + n_assets);
+            }
+            auto apply_scale = [&](uint64_t s_q30) {
+                for (uint32_t i = 0U; i < n_assets; ++i) {
+                    if (base_buys[i] > 0LL) {
+                        const int64_t scaled = static_cast<int64_t>(
+                            (static_cast<u128>(static_cast<uint64_t>(base_buys[i])) *
+                             static_cast<u128>(s_q30)) >>
+                            30U);
+                        b_try[i].target_delta_qty_micro = scaled;
+                        if (!bx_try.empty()) {
+                            bx_try[i].base.target_delta_qty_micro = scaled;
+                        }
+                    } else {
+                        b_try[i].target_delta_qty_micro = bars[i].target_delta_qty_micro;
+                        if (!bx_try.empty()) {
+                            bx_try[i].base.target_delta_qty_micro =
+                                bars_ex[i].base.target_delta_qty_micro;
+                        }
+                    }
+                }
+            };
+
+            CrossStepStaged best_stage;
+            apply_scale(0ULL);
+            const int32_t st_z =
+                eval_trial(b_try.data(), bx_try.empty() ? nullptr : bx_try.data(), best_stage);
+            if (st_z != V15_SIM_OK) {
+                return st_z;
+            }
+            i128 z_cash = 0;
+            if (!checked_sub_i128(best_stage.acc.cash_femto.to_i128(), best_stage.total_work,
+                                  z_cash)) {
+                return V15_SIM_ARITH_OVERFLOW;
+            }
+            if (best_stage.acc.is_bankrupt == 0U && z_cash >= 0) {
+                uint64_t lo_s = 0ULL;
+                uint64_t hi_s = (1ULL << 30U) - 1ULL;
+                for (int it = 0; it < 30 && lo_s < hi_s; ++it) {
+                    const uint64_t mid_s = lo_s + ((hi_s - lo_s + 1ULL) >> 1U);
+                    apply_scale(mid_s);
+                    CrossStepStaged cand;
+                    const int32_t st_c = eval_trial(
+                        b_try.data(), bx_try.empty() ? nullptr : bx_try.data(), cand);
+                    if (st_c != V15_SIM_OK) {
+                        return st_c;
+                    }
+                    i128 cand_cash = 0;
+                    if (!checked_sub_i128(cand.acc.cash_femto.to_i128(), cand.total_work,
+                                          cand_cash)) {
+                        return V15_SIM_ARITH_OVERFLOW;
+                    }
+                    if (cand.acc.is_bankrupt == 0U && cand_cash >= 0) {
+                        lo_s = mid_s;
+                        best_stage = std::move(cand);
+                    } else {
+                        hi_s = mid_s - 1ULL;
+                    }
+                }
+                staged = std::move(best_stage);
+            }
+        }
+    }
+
+    // [W5E2-P0-2(a/b)]: Reconcile per-asset trades.notional_femto & exec_px_i64 + cash/NAV/ruin!
+    if (prev_account->is_bankrupt == 0U) {
+        for (uint32_t i = 0U; i < n_assets; ++i) {
+            const int64_t eqty = staged.trades[i].exec_qty_micro;
+            const i128 aw_i = staged.asset_work[i].to_i128();
+            if (eqty == 0LL || aw_i == 0) {
+                continue;
+            }
+            i128 nxt_not = 0;
+            if (!checked_add_i128(staged.trades[i].notional_femto.to_i128(), aw_i, nxt_not)) {
+                return V15_SIM_ARITH_OVERFLOW;
+            }
+            staged.trades[i].notional_femto = V15I128Wire::from_i128(nxt_not);
+            const i128 eff_num = (eqty > 0LL) ? nxt_not : -nxt_not;
+            if (eff_num <= 0) {
+                staged.trades[i].exec_px_i64 = 1LL;
+            } else {
+                i128 cum_avg_px = 0;
+                const uint64_t abs_net = abs_i64_to_u64(eqty);
+                if (!round_ties_even_div_i128(eff_num, static_cast<i128>(abs_net), cum_avg_px) ||
+                    cum_avg_px > static_cast<i128>(std::numeric_limits<int64_t>::max())) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+                staged.trades[i].exec_px_i64 =
+                    (cum_avg_px > 1) ? static_cast<int64_t>(cum_avg_px) : 1LL;
+            }
+        }
+
+        const i128 total_work = staged.total_work;
+        if (total_work != 0) {
+            i128 imp_femto = staged.acc.realized_impact_femto.to_i128();
+            if (!checked_add_i128(imp_femto, total_work, imp_femto)) {
+                return V15_SIM_ARITH_OVERFLOW;
+            }
+            staged.acc.realized_impact_femto = V15I128Wire::from_i128(imp_femto);
+
+            if (staged.acc.is_bankrupt != 0U) {
+                // Same-step bankruptcy already occurred inside v15_step_world_v3_wave4:
+                // fold total_work into realized_ruin_writeoff_femto consistently!
+                if (next_ext != nullptr) {
+                    const i128 prev_rw =
+                        (prev_ext != nullptr) ? prev_ext->realized_ruin_writeoff_femto.to_i128() : 0;
+                    i128 cur_rw = staged.ext.realized_ruin_writeoff_femto.to_i128();
+                    const i128 step_rw = cur_rw - prev_rw;
+                    const i128 adj = (total_work >= 0) ? total_work : std::max(-step_rw, total_work);
+                    if (!checked_add_i128(cur_rw, adj, cur_rw)) {
+                        return V15_SIM_ARITH_OVERFLOW;
+                    }
+                    staged.ext.realized_ruin_writeoff_femto = V15I128Wire::from_i128(cur_rw);
+                }
+            } else {
+                i128 cash_femto = staged.acc.cash_femto.to_i128();
+                i128 nav_femto = staged.acc.nav_femto.to_i128();
+                if (!checked_sub_i128(cash_femto, total_work, cash_femto) ||
+                    !checked_sub_i128(nav_femto, total_work, nav_femto)) {
+                    return V15_SIM_ARITH_OVERFLOW;
+                }
+                staged.acc.cash_femto = V15I128Wire::from_i128(cash_femto);
+                staged.acc.nav_femto = V15I128Wire::from_i128(nav_femto);
+
+                // Cross-impact-triggered absorbing bankruptcy: write off exact -nav_femto
+                // (immune to stale_haircut_ppb mark drift!) and zero cash/receivable/positions!
+                if (cfg->enforce_margin_and_bankruptcy != 0U && nav_femto <= 0) {
+                    staged.acc.is_bankrupt = 1U;
+                    staged.acc.margin_call_active = 1U;
+                    for (uint32_t i = 0U; i < n_assets; ++i) {
+                        if (staged.assets[i].qty_micro != 0LL) {
+                            staged.assets[i].qty_micro = 0LL;
+                            staged.assets[i].locked_buy_qty_micro = 0LL;
+                            staged.assets[i].sellable_start_micro = 0LL;
+                            if (!staged.assets_ex.empty()) {
+                                staged.assets_ex[i].base = staged.assets[i];
+                            }
+                            staged.trades[i].reason = V15_EXEC_MARGIN_LIQUIDATION;
+                        }
+                    }
+                    if (nav_femto < 0 && next_ext != nullptr) {
+                        i128 rw = staged.ext.realized_ruin_writeoff_femto.to_i128();
+                        if (!checked_add_i128(rw, -nav_femto, rw)) {
+                            return V15_SIM_ARITH_OVERFLOW;
+                        }
+                        staged.ext.realized_ruin_writeoff_femto = V15I128Wire::from_i128(rw);
+                    }
+                    staged.acc.cash_femto = V15I128Wire::from_i128(0);
+                    staged.acc.receivable_femto = V15I128Wire::from_i128(0);
+                    staged.acc.nav_femto = V15I128Wire::from_i128(0);
+                    if (next_w4_ext != nullptr) {
+                        staged.w4_ext.short_proceeds_femto = V15I128Wire::from_i128(0);
+                    }
+                }
+            }
+        }
+    }
+
+    // Commit transactional outputs atomically
+    if (n_assets > 0U) {
+        std::memcpy(next_assets, staged.assets.data(), n_assets * sizeof(V15AssetStateV3));
+        std::memcpy(trades, staged.trades.data(), n_assets * sizeof(V15TradeOutputV3));
+        if (books != nullptr && !staged.books.empty()) {
+            std::memcpy(books, staged.books.data(), n_assets * sizeof(V15FlatBookL2));
+        }
+        if (next_assets_ex != nullptr && !staged.assets_ex.empty()) {
+            std::memcpy(next_assets_ex, staged.assets_ex.data(),
+                        n_assets * sizeof(V15AssetStateV3Ex));
+        }
+    }
+    *next_account = staged.acc;
+    if (next_ext != nullptr) {
+        *next_ext = staged.ext;
+    }
+    if (next_w4_ext != nullptr) {
+        *next_w4_ext = staged.w4_ext;
+    }
+    *next_cross = staged.cross;
+    return V15_SIM_OK;
+}
+
+}  // extern "C"

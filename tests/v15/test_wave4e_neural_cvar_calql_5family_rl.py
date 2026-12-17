@@ -845,3 +845,259 @@ def test_w2c_wave4e_window2_continuous_expanding_protocol_mode() -> None:
         ro_cont.rollout(z, af, sigma_vec=sig, participation_phi=phi, cur_day=13500, mat_day=13500)
     with pytest.raises(w4e.Wave4ETemporalSealError, match="SEALED_EVAL_OR_CAP_FORBIDDEN"):
         ro_cont.rollout(z, af, sigma_vec=sig, participation_phi=phi, cur_day=18628, mat_day=18626)
+
+
+def test_wave4e_dynamic_breadth_n64_to_n15300_and_d8192_and_decoupled_g_epi():
+    """Verify Wave 4E dynamic breadth N=64..15,300+, D=256..8192+, perm-equivariance, and g_epi."""
+    # 1. Config safety up to D=8192 and N=15,300
+    cfg_big = w4e.Wave4EConfig(
+        family="F5",
+        state_dim=8192,
+        hidden_dim=256,
+        action_dim=15300,
+        verify_pins=False,
+        use_breadth_invariant_critic=True,
+        use_decoupled_g_epi=True,
+        protocol_mode=w4e.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+    )
+    cfg_big.validate()
+
+    # 2. Single O(1)-param actor-critic handles N = 64, 500, 4096, 15300 seamlessly
+    cfg = w4e.Wave4EConfig(
+        family="F1",
+        state_dim=16,
+        hidden_dim=32,
+        action_dim=64,
+        n_ensemble=2,
+        n_quantiles=8,
+        verify_pins=False,
+        use_breadth_invariant_critic=True,
+        use_decoupled_g_epi=True,
+        protocol_mode=w4e.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+    )
+    agent = w4e.StandaloneNeuralActorCritic4E(cfg)
+    rollout = w4e.ImaginedImpactRollout4E(cfg)
+    rng = np.random.default_rng(2026)
+
+    for n_assets in (64, 500, 4096, 15300):
+        s_t = torch.from_numpy(rng.normal(0.0, 0.5, size=(1, 16)).astype(np.float32))
+        a_hat = torch.from_numpy(rng.normal(0.0, 0.008, size=(1, n_assets)).astype(np.float32))
+        h_d = torch.full((1, n_assets), 0.04, dtype=torch.float32)
+        cur_w = torch.zeros((1, n_assets), dtype=torch.float32)
+        c1 = torch.full((1, n_assets), 0.0005, dtype=torch.float32)
+        adv = torch.full((1, n_assets), 5e7, dtype=torch.float32)
+        mask = torch.ones((1, n_assets), dtype=torch.bool)
+        halt = torch.zeros((1, n_assets), dtype=torch.bool)
+        dd = torch.zeros((1,), dtype=torch.float32)
+        mask[0, -3:] = False
+        a_hat[0, -3:] = float("nan")
+        out = agent.act(
+            state=s_t,
+            alpha_calibrated=a_hat,
+            h_diag=h_d,
+            w_prev=cur_w,
+            c1_friction=c1,
+            valid_mask=mask,
+            halt_mask=halt,
+            adv_usd=adv,
+            drawdown_cur=dd,
+        )
+        w_t = out["w_target"]
+        assert w_t.shape == (1, n_assets)
+        assert bool(torch.isfinite(w_t).all())
+        assert float(w_t[0, -3:].abs().max().item()) == 0.0
+        # Critic and ImaginedImpactRollout also accept dynamic N!
+        c_out = agent.critic_ensemble(s_t, w_t, valid_mask=mask)
+        assert c_out["cvar_lcb"].shape == (1,) and bool(torch.isfinite(c_out["cvar_lcb"]).all())
+        ro = rollout.rollout(
+            s_t,
+            torch.zeros((1, n_assets), dtype=torch.float32),
+            sigma_vec=torch.full((1, n_assets), 0.02, dtype=torch.float32),
+            participation_phi=torch.full((1, n_assets), 0.01, dtype=torch.float32),
+            cur_day=13500,
+            mat_day=13498,
+        )
+        assert all(
+            bool(torch.isfinite(v).all()) for v in ro.values() if isinstance(v, torch.Tensor)
+        )
+
+    # 3. Exact permutation equivariance across N=64
+    s_p = torch.randn(1, 16, dtype=torch.float32, generator=torch.Generator().manual_seed(5))
+    a_p = torch.randn(1, 64, dtype=torch.float32, generator=torch.Generator().manual_seed(6)) * 0.01
+    h_p = torch.full((1, 64), 0.04, dtype=torch.float32)
+    cw_p = torch.zeros((1, 64), dtype=torch.float32)
+    c1_p = torch.full((1, 64), 0.0005, dtype=torch.float32)
+    adv_p = torch.full((1, 64), 5e7, dtype=torch.float32)
+    vm_p = torch.ones((1, 64), dtype=torch.bool)
+    hm_p = torch.zeros((1, 64), dtype=torch.bool)
+    dd_p = torch.zeros((1,), dtype=torch.float32)
+    perm = torch.randperm(64, generator=torch.Generator().manual_seed(9))
+    w1 = agent.act(
+        state=s_p,
+        alpha_calibrated=a_p,
+        h_diag=h_p,
+        w_prev=cw_p,
+        c1_friction=c1_p,
+        valid_mask=vm_p,
+        halt_mask=hm_p,
+        adv_usd=adv_p,
+        drawdown_cur=dd_p,
+    )["w_target"]
+    w2 = agent.act(
+        state=s_p,
+        alpha_calibrated=a_p[:, perm],
+        h_diag=h_p[:, perm],
+        w_prev=cw_p[:, perm],
+        c1_friction=c1_p[:, perm],
+        valid_mask=vm_p[:, perm],
+        halt_mask=hm_p[:, perm],
+        adv_usd=adv_p[:, perm],
+        drawdown_cur=dd_p,
+    )["w_target"]
+    torch.testing.assert_close(w2, w1[:, perm], rtol=1e-5, atol=1e-6)
+
+    # 4. Crash-safe decoupled g_epi (g_min=0.0, NO forced exposure floor!) + decoupled r_eff
+    # Inject massive epistemic disagreement between ensemble critics -> g_epi -> 0, cash!
+    cfg_crash = w4e.Wave4EConfig(
+        family="F1",
+        state_dim=16,
+        hidden_dim=32,
+        action_dim=64,
+        n_ensemble=5,
+        n_quantiles=8,
+        epistemic_risk_beta=1.0,
+        verify_pins=False,
+        use_breadth_invariant_critic=True,
+        use_decoupled_g_epi=True,
+    )
+    ag_crash = w4e.StandaloneNeuralActorCritic4E(cfg_crash)
+    # Both bidirectional (+50/-50) AND one-sided crash alarm ([0,0,0,0,-50]) collapse to 0.0 cash
+    # even at DEFAULT epistemic_risk_beta=1.0 (proving TRUE g_min=0.0 with ZERO hidden floor!)
+    for biases in ([50.0, -50.0, 50.0, -50.0, 0.0], [0.0, 0.0, 0.0, 0.0, -50.0]):
+        with torch.no_grad():
+            for ci, bval in enumerate(biases):
+                ag_crash.critic_ensemble.critics[ci].head.bias.fill_(bval)
+        out_hi_epi = ag_crash.act(
+            state=s_p,
+            alpha_calibrated=a_p,
+            h_diag=h_p,
+            w_prev=cw_p,
+            c1_friction=c1_p,
+            valid_mask=vm_p,
+            halt_mask=hm_p,
+            adv_usd=adv_p,
+            drawdown_cur=dd_p,
+        )
+        assert float(out_hi_epi["risk_scale"].item()) < 1e-6
+        assert float(out_hi_epi["w_target"].abs().sum().item()) < 1e-5
+    # Conversely, agreeing high-positive critics ([100.0, 100.1, ...]) are NOT over-shrunk!
+    with torch.no_grad():
+        for ci, bval in enumerate([100.0, 100.1, 99.9, 100.0, 100.0]):
+            ag_crash.critic_ensemble.critics[ci].head.bias.fill_(bval)
+    out_agree = ag_crash.act(
+        state=s_p,
+        alpha_calibrated=a_p,
+        h_diag=h_p,
+        w_prev=cw_p,
+        c1_friction=c1_p,
+        valid_mask=vm_p,
+        halt_mask=hm_p,
+        adv_usd=adv_p,
+        drawdown_cur=dd_p,
+    )
+    assert float(out_agree["risk_scale"].item()) > 0.2
+
+    # Compare r_eff decoupling: under moderate disagreement, use_decoupled_g_epi=True keeps r_eff
+    # uncrushed by g_epi while still shrinking risk_scale/gross_cap cleanly!
+    cfg_dec = w4e.Wave4EConfig(
+        family="F1",
+        state_dim=8,
+        hidden_dim=16,
+        action_dim=4,
+        n_ensemble=2,
+        n_quantiles=8,
+        epistemic_risk_beta=2.0,
+        verify_pins=False,
+        use_breadth_invariant_critic=False,
+        use_decoupled_g_epi=True,
+    )
+    cfg_leg = w4e.Wave4EConfig(
+        family="F1",
+        state_dim=8,
+        hidden_dim=16,
+        action_dim=4,
+        n_ensemble=2,
+        n_quantiles=8,
+        epistemic_risk_beta=2.0,
+        verify_pins=False,
+        use_breadth_invariant_critic=False,
+        use_decoupled_g_epi=False,
+    )
+    ag_dec = w4e.StandaloneNeuralActorCritic4E(cfg_dec)
+    ag_leg = w4e.StandaloneNeuralActorCritic4E(cfg_leg)
+    ag_leg.load_state_dict(ag_dec.state_dict())
+    with torch.no_grad():
+        ag_dec.critic_ensemble.critics[0].head.bias.fill_(1.0)
+        ag_dec.critic_ensemble.critics[1].head.bias.fill_(-1.0)
+        ag_leg.critic_ensemble.critics[0].head.bias.fill_(1.0)
+        ag_leg.critic_ensemble.critics[1].head.bias.fill_(-1.0)
+    s8 = torch.zeros((1, 8), dtype=torch.float32)
+    a4 = torch.tensor([[0.01, -0.01, 0.005, -0.005]], dtype=torch.float32)
+    h4 = torch.full((1, 4), 0.04, dtype=torch.float32)
+    c1_4 = torch.full((1, 4), 0.0005, dtype=torch.float32)
+    adv4 = torch.full((1, 4), 5e7, dtype=torch.float32)
+    vm4 = torch.ones((1, 4), dtype=torch.bool)
+    hm4 = torch.zeros((1, 4), dtype=torch.bool)
+    out_dec = ag_dec.act(
+        state=s8,
+        alpha_calibrated=a4,
+        h_diag=h4,
+        w_prev=torch.zeros_like(a4),
+        c1_friction=c1_4,
+        valid_mask=vm4,
+        halt_mask=hm4,
+        adv_usd=adv4,
+        drawdown_cur=dd_p,
+    )
+    out_leg = ag_leg.act(
+        state=s8,
+        alpha_calibrated=a4,
+        h_diag=h4,
+        w_prev=torch.zeros_like(a4),
+        c1_friction=c1_4,
+        valid_mask=vm4,
+        halt_mask=hm4,
+        adv_usd=adv4,
+        drawdown_cur=dd_p,
+    )
+    assert float(out_dec["r_eff"].abs().mean().item()) > float(out_leg["r_eff"].abs().mean().item())
+
+    # 5. Dynamic breadth 0-femto rollout smoke when panel N (12) != config.action_dim (64)
+    n_smoke = 12
+    px_i64 = np.full((16, n_smoke), 100_000_000, dtype=np.int64)
+    smoke = w4e.run_wave4e_0femto_rollout_smoke(
+        config=w4e.Wave4EConfig(
+            family="F5",
+            state_dim=16,
+            hidden_dim=24,
+            action_dim=64,
+            n_ensemble=2,
+            n_quantiles=8,
+            verify_pins=False,
+            use_breadth_invariant_critic=True,
+            use_decoupled_g_epi=True,
+            protocol_mode=w4e.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+        ),
+        day_ints=np.arange(13150, 13166, dtype=np.int64),
+        close_px_i64=px_i64,
+        alpha_panel=rng.normal(0.0, 0.01, size=(16, n_smoke)).astype(np.float64),
+        sigma_panel=np.full((16, n_smoke), 0.02, dtype=np.float64),
+        adv_micro=np.full((16, n_smoke), 50_000_000_000_000, dtype=np.int64),
+        fm8_partition_ids=np.full(n_smoke, 17, dtype=np.int64),
+        cost_mult=1,
+    )
+    assert (
+        smoke["enabled"] is True
+        and smoke["dual_ledger_residual_femto"] == 0
+        and smoke["final_nav_usd"] > 0.0
+    )

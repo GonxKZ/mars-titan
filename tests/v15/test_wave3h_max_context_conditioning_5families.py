@@ -996,3 +996,53 @@ def test_static_p1_04_gaussian_crps_0d_ndarray_exact_fp64() -> None:
         np.array(1.25, dtype=np.float64),
     )
     assert np.isfinite(c_sub_0d) and abs(c_sub_0d - 1.25) < 1e-15
+
+
+def test_wave3h_ctx_window2_continuous_expanding_protocol_mode():
+    """Verify Window-2 continuous_expanding accepts 2006-2009 GFC while sealed rejects it."""
+    gfc_ep = np.array([13145, 13149, 13500, 14609, 14612], dtype=np.int64)
+    with pytest.raises(w3h_ctx.Wave3HContextSealError):
+        w3h_ctx.validate_mode_a_epochs_ctx(gfc_ep)
+
+    ok_ep = w3h_ctx.validate_mode_a_epochs_ctx(
+        gfc_ep,
+        require_strictly_increasing=True,
+        protocol_mode=w3h_ctx.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+    )
+    assert np.array_equal(ok_ep, gfc_ep)
+
+    for pm in (
+        w3h_ctx.PROTOCOL_MODE_RESERVE_SEALED,
+        w3h_ctx.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+    ):
+        for bad in (-16072, 18628, 19723):
+            with pytest.raises(w3h_ctx.Wave3HContextSealError):
+                w3h_ctx.validate_mode_a_epochs_ctx(
+                    np.array([bad], dtype=np.int64), protocol_mode=pm
+                )
+    with pytest.raises(w3h_ctx.Wave3HContextSealError, match="INVALID_PROTOCOL_MODE"):
+        w3h_ctx.validate_mode_a_epochs_ctx(gfc_ep, protocol_mode="invalid_mode")
+
+    # DualGramMPRMTShellBuilder3H & DecoupledUTCMarketModeConfig3H accept Window-2 GFC
+    builder = w3h_ctx.DualGramMPRMTShellBuilder3H(
+        t_win=10,
+        k_top=2,
+        n_bellwethers=4,
+        protocol_mode=w3h_ctx.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+    )
+    ep_seq = np.arange(13145, 13165, dtype=np.int64)
+    rng = np.random.default_rng(19)
+    res = builder.build(
+        session_epochs=ep_seq,
+        r_cc=rng.normal(0.0, 0.02, size=(20, 12)),
+        dollar_vol=np.full((20, 12), 1e6, dtype=np.float64),
+        active_mask=np.ones((20, 12), dtype=bool),
+        fm8_partition_ids=np.full(12, 17, dtype=np.int64),
+    )
+    assert bool(np.all(np.isfinite(res.shell3_stock)))
+    cfg_utc = w3h_ctx.DecoupledUTCMarketModeConfig3H(
+        train_cutoff_day=13500,
+        cal_end_day=14000,
+        protocol_mode=w3h_ctx.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+    )
+    cfg_utc.validate()

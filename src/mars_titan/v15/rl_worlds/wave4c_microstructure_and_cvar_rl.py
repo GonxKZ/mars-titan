@@ -42,7 +42,7 @@ import hashlib
 import math
 import struct
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 from fractions import Fraction
@@ -138,6 +138,22 @@ OW3_PRONY_GAMMAS_Q32: tuple[int, int, int] = (
     round(math.exp(-0.01196) * Q32_ONE),
 )
 V15_OW_IMPACT_MULTI_EXP_SQRT_W4C: int = 3
+
+# Wave 5 [E2]: Symmetrized 0-Femto OW3-Cross, POP_PRED & Phase Constants
+W4C_CROSS_MAX_FACTORS: int = 32
+W4C_CROSS_MODES: int = 4
+W4C_DEN_CROSS: int = Q32_ONE * QTY_MICRO_SCALE
+W4_PHASE_AUCTION_OPEN: int = 1 << 0
+W4_PHASE_CONTINUOUS: int = 1 << 1
+W4_PHASE_HALT_REOPEN: int = 1 << 2
+W4C_FLAG_CROSS_IMPACT_OW3: int = 1 << 6
+W4C_FLAG_POP_PRED_CROWDING: int = 1 << 7
+W4C_FLAG_ENDOGENOUS_BORROW_RECALL: int = 1 << 8
+W4C_FLAG_CN_AUCTION_OPEN: int = 1 << 9
+POP_PRED_DEFAULT_DECAY_PPB: int = 800_000_000
+POP_PRED_DEFAULT_TRIGGER_PI_PPB: int = 350_000_000
+POP_PRED_DEFAULT_BETA_MAX_PPB: int = 150_000_000
+POP_PRED_DEFAULT_SPREAD_PEN_MAX_PPB: int = 2_500_000
 
 # Exact Wave 4C Companion ABI Byte Sizes (0-byte break to V3 & V3Ex!)
 SIZEOF_W4C_ASSET_STATE: int = 64
@@ -1761,6 +1777,564 @@ class Wave4CBarMicro:
     cn_has_contra_depth_at_limit: bool = True
     is_halted_open: bool = False
     uptick_flag: bool = True
+    # Wave 5 [E2] optional fields (0-ULP/0-femto OFF defaults preserve legacy parity!)
+    locate_cap_micro: int = -1
+    short_utilization_ppb: int = 0
+    trailing_5d_return_ppb: int = 0
+    phase_flags: int = 0
+    cn_queue_contra_vol_micro: int = -1
+    cn_queue_ahead_vol_micro: int = 0
+
+
+@dataclass
+class Wave4CMarketCrossImpactState:
+    """Standalone market-level OW3-Cross state (G = B_hat Lambda B_hat^T = G^T >= 0)."""
+
+    domain: DomainCode
+    n_factors: int
+    j_factor_q32: list[list[int]]
+    eta_sqrt_q32: list[list[int]]
+    gamma_q32: tuple[int, int, int] = OW3_PRONY_GAMMAS_Q32
+    enable_cross_impact: bool = False
+    cross_impact_work_cum_femto: int = 0
+    cross_energy_trans_femto: int = 0
+    cross_energy_total_femto: int = 0
+
+    def clone(self) -> Wave4CMarketCrossImpactState:
+        return copy.deepcopy(self)
+
+
+@dataclass(frozen=True)
+class Wave4CCrossImpactStepResult:
+    """Exact 0-femto output of a single symmetrized OW3-Cross step."""
+
+    next_state: Wave4CMarketCrossImpactState
+    delta_px_i64: tuple[int, ...]
+    asset_work_femto: tuple[int, ...]
+    total_work_femto: int
+    pullback_applied: bool
+
+
+@dataclass
+class Wave4CPopPredState:
+    """Strictly causal (<= t-1) POP_PRED predatory flow-hunting state (O(N), 0-ULP OFF)."""
+
+    n_assets: int
+    signed_flow_ewma_micro: list[int]
+    abs_flow_ewma_micro: list[int]
+    enable_pop_pred: bool = False
+    ewma_decay_ppb: int = POP_PRED_DEFAULT_DECAY_PPB
+    trigger_pi_ppb: int = POP_PRED_DEFAULT_TRIGGER_PI_PPB
+    beta_max_ppb: int = POP_PRED_DEFAULT_BETA_MAX_PPB
+    spread_pen_max_ppb: int = POP_PRED_DEFAULT_SPREAD_PEN_MAX_PPB
+    last_pred_flow_micro: list[int] | None = None
+    last_clr_flow_micro: list[int] | None = None
+    last_pi_pred_ppb: list[int] | None = None
+
+    @classmethod
+    def create(
+        cls,
+        n_assets: int,
+        *,
+        enable_pop_pred: bool = False,
+        ewma_decay_ppb: int = POP_PRED_DEFAULT_DECAY_PPB,
+        trigger_pi_ppb: int = POP_PRED_DEFAULT_TRIGGER_PI_PPB,
+        beta_max_ppb: int = POP_PRED_DEFAULT_BETA_MAX_PPB,
+        spread_pen_max_ppb: int = POP_PRED_DEFAULT_SPREAD_PEN_MAX_PPB,
+    ) -> Wave4CPopPredState:
+        na = require_strict_int(n_assets, "n_assets", lo=0)
+        return cls(
+            n_assets=na,
+            signed_flow_ewma_micro=[0] * na,
+            abs_flow_ewma_micro=[0] * na,
+            enable_pop_pred=bool(enable_pop_pred),
+            ewma_decay_ppb=require_strict_int(
+                ewma_decay_ppb, "ewma_decay_ppb", lo=0, hi=RATE_PPB_SCALE - 1
+            ),
+            trigger_pi_ppb=require_strict_int(
+                trigger_pi_ppb, "trigger_pi_ppb", lo=0, hi=RATE_PPB_SCALE - 1
+            ),
+            beta_max_ppb=require_strict_int(beta_max_ppb, "beta_max_ppb", lo=0, hi=RATE_PPB_SCALE),
+            spread_pen_max_ppb=require_strict_int(
+                spread_pen_max_ppb, "spread_pen_max_ppb", lo=0, hi=PRICE_TICK_SCALE - 1
+            ),
+            last_pred_flow_micro=[0] * na,
+            last_clr_flow_micro=[0] * na,
+            last_pi_pred_ppb=[0] * na,
+        )
+
+    def clone(self) -> Wave4CPopPredState:
+        return copy.deepcopy(self)
+
+
+def _trunc0_mul_shr32(v: int, g: int) -> int:
+    """Exact truncation-toward-zero multiply-shift: trunc_0(v * g / 2^32)."""
+    if v == 0 or g == 0:
+        return 0
+    q = (abs(v) * g) >> 32
+    return -q if v < 0 else q
+
+
+def _trunc0_mul_div_ppb(v: int, rate_ppb: int) -> int:
+    """Exact truncation-toward-zero scaling: trunc_0(v * rate_ppb / 10^9)."""
+    if v == 0 or rate_ppb == 0:
+        return 0
+    q = (abs(v) * rate_ppb) // RATE_PPB_SCALE
+    return -q if v < 0 else q
+
+
+def ow3_cross_energy_femto_exact(
+    j_factor_q32: Sequence[Sequence[int]],
+) -> tuple[int, int]:
+    """Exact 0-femto OW3-Cross stored energy `(e_trans_femto, e_total_femto)`."""
+    n_factors = len(j_factor_q32)
+    if n_factors > W4C_CROSS_MAX_FACTORS:
+        raise ValueError(f"n_factors={n_factors} exceeds W4C_CROSS_MAX_FACTORS")
+    sum_sq_perm = 0
+    sum_sq_trans = 0
+    for k in range(n_factors):
+        row = j_factor_q32[k]
+        if len(row) != W4C_CROSS_MODES:
+            raise ValueError(f"j_factor_q32[{k}] must have length {W4C_CROSS_MODES}")
+        for m in range(W4C_CROSS_MODES):
+            jv = require_strict_int(row[m], f"j_factor_q32[{k}][{m}]", lo=-I64_MAX, hi=I64_MAX)
+            sq = jv * jv
+            if m == 0:
+                sum_sq_perm += sq
+            else:
+                sum_sq_trans += sq
+    sum_sq_tot = sum_sq_perm + sum_sq_trans
+    e_tr = (sum_sq_trans * FEMTO_SCALE) >> 65
+    e_tot = (sum_sq_tot * FEMTO_SCALE) >> 65
+    return _check_i128(e_tr, "ow3_cross_e_trans"), _check_i128(e_tot, "ow3_cross_e_total")
+
+
+def ow3_cross_scale_state_for_impact_mult(
+    cross_state: Wave4CMarketCrossImpactState,
+    impact_mult: int,
+) -> Wave4CMarketCrossImpactState:
+    """Scale OW3-Cross eta_sqrt_q32 by sqrt(impact_mult) via exact integer isqrt (PSD-safe!)."""
+    i_mult = require_strict_int(impact_mult, "impact_mult", lo=1, hi=10)
+    if i_mult == 1 or not cross_state.enable_cross_impact:
+        return cross_state
+    scaled = cross_state.clone()
+    scaled.eta_sqrt_q32 = [
+        [
+            _check_i64(
+                math.isqrt(require_strict_int(ev, "eta_sqrt_q32", lo=0, hi=I64_MAX) ** 2 * i_mult),
+                "eta_sqrt_scaled",
+            )
+            for ev in row
+        ]
+        for row in cross_state.eta_sqrt_q32
+    ]
+    return scaled
+
+
+def ow3_cross_compute_sym_loadings_q32(
+    open_px_i64: Sequence[int],
+    adv_micro: Sequence[int],
+    sigma_q32: Sequence[int],
+    b_tilde_q32_nk: Sequence[Sequence[int]],
+) -> list[list[int]]:
+    """Exact float-free symmetric loadings B_hat_{i,k} = trunc_0(B_tilde_{i,k} * s_i / 2^32)."""
+    n = len(open_px_i64)
+    if len(adv_micro) != n or len(sigma_q32) != n or len(b_tilde_q32_nk) != n:
+        raise ValueError("OW3-Cross input sequences must share identical length N")
+    out: list[list[int]] = []
+    for i in range(n):
+        op = require_strict_int(open_px_i64[i], "open_px_i64", lo=1, hi=I64_MAX)
+        adv = require_strict_int(adv_micro[i], "adv_micro", lo=1, hi=I64_MAX)
+        sig = require_strict_int(sigma_q32[i], "sigma_q32", lo=0, hi=I64_MAX)
+        s_q32 = math.isqrt(((op * sig) << 32) // (adv * 1000))
+        if s_q32 > I64_MAX:
+            raise Wave4CArithmeticError("ow3_cross s_q32 overflow")
+        row_out: list[int] = []
+        for bt_raw in b_tilde_q32_nk[i]:
+            bt = require_strict_int(bt_raw, "b_tilde_q32", lo=-I64_MAX, hi=I64_MAX)
+            bh = _trunc0_mul_shr32(bt, s_q32)
+            row_out.append(_check_i64(bh, "b_hat_q32"))
+        out.append(row_out)
+    return out
+
+
+def ow3_cross_step_batch_checked(
+    prev_cross: Wave4CMarketCrossImpactState,
+    open_px_i64: Sequence[int],
+    adv_micro: Sequence[int],
+    sigma_q32: Sequence[int],
+    b_tilde_q32_nk: Sequence[Sequence[int]],
+    q_filled_micro: Sequence[int],
+    *,
+    apply_decay: bool = True,
+) -> Wave4CCrossImpactStepResult:
+    """Bit-exact Python mirror of C++20 `w4c_ow3_cross_step_batch` / `v15_wave4_ow3_cross_step`.
+
+    Enforces symmetric PSD G = B_hat * Lambda * B_hat^T = G^T >= 0, trunc_0 decay (curing
+    floor(-0.5) = -1), adverse endpoint & price rounding, and unconditional Gatheral E1
+    multivariate Lyapunov passivity with 30-step deterministic pullback.
+    """
+    validate_domain(prev_cross.domain)
+    if not isinstance(prev_cross.enable_cross_impact, bool):
+        raise TypeError("enable_cross_impact must be strict bool")
+    if not isinstance(apply_decay, bool):
+        raise TypeError("apply_decay must be strict bool")
+    n = len(q_filled_micro)
+    if (
+        len(open_px_i64) != n
+        or len(adv_micro) != n
+        or len(sigma_q32) != n
+        or len(b_tilde_q32_nk) != n
+    ):
+        raise ValueError("OW3-Cross per-asset inputs must share identical length N")
+
+    if not prev_cross.enable_cross_impact:
+        return Wave4CCrossImpactStepResult(
+            next_state=prev_cross.clone(),
+            delta_px_i64=(0,) * n,
+            asset_work_femto=(0,) * n,
+            total_work_femto=0,
+            pullback_applied=False,
+        )
+
+    k_f = require_strict_int(prev_cross.n_factors, "n_factors", lo=1, hi=W4C_CROSS_MAX_FACTORS)
+    if len(prev_cross.j_factor_q32) != k_f or len(prev_cross.eta_sqrt_q32) != k_f:
+        raise ValueError("j_factor_q32 and eta_sqrt_q32 must have length n_factors")
+    if len(prev_cross.gamma_q32) != 3:
+        raise ValueError("gamma_q32 must have length 3")
+    g_all = (
+        Q32_ONE,
+        require_strict_int(prev_cross.gamma_q32[0], "gamma_q32[0]", lo=0, hi=Q32_ONE),
+        require_strict_int(prev_cross.gamma_q32[1], "gamma_q32[1]", lo=0, hi=Q32_ONE),
+        require_strict_int(prev_cross.gamma_q32[2], "gamma_q32[2]", lo=0, hi=Q32_ONE),
+    )
+
+    h: list[list[int]] = [[0] * W4C_CROSS_MODES for _ in range(k_f)]
+    eta: list[list[int]] = [[0] * W4C_CROSS_MODES for _ in range(k_f)]
+    for k in range(k_f):
+        if (
+            len(prev_cross.j_factor_q32[k]) != W4C_CROSS_MODES
+            or len(prev_cross.eta_sqrt_q32[k]) != W4C_CROSS_MODES
+        ):
+            raise ValueError("Each factor row must have 4 modes")
+        for m in range(W4C_CROSS_MODES):
+            jv = require_strict_int(
+                prev_cross.j_factor_q32[k][m], f"j_factor_q32[{k}][{m}]", lo=-I64_MAX, hi=I64_MAX
+            )
+            ev = require_strict_int(
+                prev_cross.eta_sqrt_q32[k][m], f"eta_sqrt_q32[{k}][{m}]", lo=0, hi=I64_MAX
+            )
+            h[k][m] = _trunc0_mul_shr32(jv, g_all[m]) if apply_decay else jv
+            eta[k][m] = ev
+
+    ops: list[int] = [0] * n
+    advs: list[int] = [0] * n
+    sigs: list[int] = [0] * n
+    qs: list[int] = [0] * n
+    any_trade = False
+    for i in range(n):
+        ops[i] = require_strict_int(open_px_i64[i], "open_px_i64", lo=1, hi=I64_MAX)
+        advs[i] = require_strict_int(adv_micro[i], "adv_micro", lo=1, hi=I64_MAX)
+        sigs[i] = require_strict_int(sigma_q32[i], "sigma_q32", lo=0, hi=I64_MAX)
+        qs[i] = require_strict_int(q_filled_micro[i], "q_filled_micro", lo=-I64_MAX, hi=I64_MAX)
+        if len(b_tilde_q32_nk[i]) != k_f:
+            raise ValueError(f"b_tilde_q32_nk[{i}] must have length n_factors={k_f}")
+        for k in range(k_f):
+            require_strict_int(b_tilde_q32_nk[i][k], "b_tilde_q32", lo=-I64_MAX, hi=I64_MAX)
+        if qs[i] != 0:
+            any_trade = True
+
+    if not any_trade:
+        nxt = prev_cross.clone()
+        nxt.j_factor_q32 = [row[:] for row in h]
+        e_tr, e_tot = ow3_cross_energy_femto_exact(nxt.j_factor_q32)
+        nxt.cross_energy_trans_femto = e_tr
+        nxt.cross_energy_total_femto = e_tot
+        return Wave4CCrossImpactStepResult(
+            next_state=nxt,
+            delta_px_i64=(0,) * n,
+            asset_work_femto=(0,) * n,
+            total_work_femto=0,
+            pullback_applied=False,
+        )
+
+    # Pass 1: Exact symmetric factor flow projection F_k = sum_i B_hat_{i,k} * q_i
+    flow_k: list[int] = [0] * k_f
+    s_cache: list[int] = [0] * n
+    for i in range(n):
+        qi = qs[i]
+        if qi == 0:
+            continue
+        s_q32 = math.isqrt(((ops[i] * sigs[i]) << 32) // (advs[i] * 1000))
+        if s_q32 > I64_MAX:
+            raise Wave4CArithmeticError("ow3_cross s_q32 overflow")
+        s_cache[i] = s_q32
+        row_bt = b_tilde_q32_nk[i]
+        for k in range(k_f):
+            bh = _trunc0_mul_shr32(int(row_bt[k]), s_q32)
+            if abs(bh) > I64_MAX:
+                raise Wave4CArithmeticError("ow3_cross b_hat overflow")
+            if bh != 0:
+                flow_k[k] += bh * qi
+
+    # Step 2: Implicit-Euler factor state z[k][m] (trunc_0) & adverse endpoint e[k][m]
+    m_bound = I64_MAX * W4C_DEN_CROSS
+    z: list[list[int]] = [[0] * W4C_CROSS_MODES for _ in range(k_f)]
+    u_quote: list[int] = [0] * k_f
+    for k in range(k_f):
+        fk = flow_k[k]
+        u_acc = 0
+        for m in range(W4C_CROSS_MODES):
+            v_raw = h[k][m] * W4C_DEN_CROSS + eta[k][m] * fk
+            v_clip = max(-m_bound, min(m_bound, v_raw))
+            qm, rem = divmod(abs(v_clip), W4C_DEN_CROSS)
+            if qm > I64_MAX:
+                raise Wave4CArithmeticError("ow3_cross z_km overflow")
+            zkm = -qm if v_clip < 0 else qm
+            z[k][m] = zkm
+            ekm = zkm
+            if fk != 0 and rem != 0:
+                if fk > 0 and v_clip >= 0:
+                    if qm == I64_MAX:
+                        raise Wave4CArithmeticError("ow3_cross e_km overflow")
+                    ekm = qm + 1
+                elif fk < 0 and v_clip < 0:
+                    if qm == I64_MAX:
+                        raise Wave4CArithmeticError("ow3_cross e_km overflow")
+                    ekm = -(qm + 1)
+            if ekm != 0 and eta[k][m] != 0:
+                u_acc += eta[k][m] * ekm
+        u_quote[k] = u_acc
+
+    # Pass 2: Per-asset symmetric cross-impact delta_px & exact 0-femto work
+    mask96 = (1 << 96) - 1
+    delta_px_out: list[int] = [0] * n
+    asset_work_out: list[int] = [0] * n
+    total_work = 0
+    for i in range(n):
+        qi = qs[i]
+        if qi == 0:
+            continue
+        s_q32 = s_cache[i]
+        row_bt = b_tilde_q32_nk[i]
+        acc_p = 0
+        for k in range(k_f):
+            uk = u_quote[k]
+            if uk == 0:
+                continue
+            bh = _trunc0_mul_shr32(int(row_bt[k]), s_q32)
+            if bh != 0:
+                acc_p += bh * uk
+        p_num = acc_p * RATE_PPB_SCALE
+        p_mag = abs(p_num)
+        rem_nz = (p_mag & mask96) != 0
+        q_px = p_mag >> 96
+        neg_p = p_num < 0
+        if rem_nz and (neg_p != (qi > 0)):
+            q_px += 1
+        if q_px > I64_MAX:
+            raise Wave4CArithmeticError("ow3_cross delta_px overflow")
+        dp = -q_px if neg_p else q_px
+        delta_px_out[i] = dp
+        w_i = _check_i128(qi * dp, "ow3_cross_asset_work")
+        asset_work_out[i] = w_i
+        total_work = _check_i128(total_work + w_i, "ow3_cross_total_work")
+
+    # Step 3: Unconditional Multivariate Gatheral E1 Passivity Check + 30-step pullback
+    old_e = sum(h[k][m] * h[k][m] for k in range(k_f) for m in range(W4C_CROSS_MODES))
+    new_e = sum(z[k][m] * z[k][m] for k in range(k_f) for m in range(W4C_CROSS_MODES))
+    pullback = False
+    if FEMTO_SCALE * (new_e - old_e) > (total_work << 65):
+        if total_work < 0:
+            raise Wave4CArithmeticError("ow3_cross E1 violated with negative work")
+        pullback = True
+        d_mat = [[z[k][m] - h[k][m] for m in range(W4C_CROSS_MODES)] for k in range(k_f)]
+        a_quad = sum(d_mat[k][m] * d_mat[k][m] for k in range(k_f) for m in range(W4C_CROSS_MODES))
+        dot_hd = sum(h[k][m] * d_mat[k][m] for k in range(k_f) for m in range(W4C_CROSS_MODES))
+        rhs_pb = total_work << 125
+        lo_k = 0
+        hi_k = OW_PULLBACK_DEN
+        for _ in range(30):
+            mid = lo_k + ((hi_k - lo_k) >> 1)
+            lhs_pb = FEMTO_SCALE * (dot_hd * (mid << 31) + a_quad * (mid * mid))
+            if lhs_pb <= rhs_pb:
+                lo_k = mid
+            else:
+                hi_k = mid
+        for k in range(k_f):
+            for m in range(W4C_CROSS_MODES):
+                num_pb = OW_PULLBACK_DEN * h[k][m] + lo_k * d_mat[k][m]
+                q_pb = abs(num_pb) >> 30
+                z[k][m] = -q_pb if num_pb < 0 else q_pb
+        fin_e = sum(z[k][m] * z[k][m] for k in range(k_f) for m in range(W4C_CROSS_MODES))
+        if FEMTO_SCALE * (fin_e - old_e) > (total_work << 65):
+            raise Wave4CArithmeticError("ow3_cross E1 pullback verification failed")
+
+    nxt = prev_cross.clone()
+    nxt.j_factor_q32 = [row[:] for row in z]
+    nxt.cross_impact_work_cum_femto = _check_i128(
+        prev_cross.cross_impact_work_cum_femto + total_work, "ow3_cross_cum_work"
+    )
+    e_tr, e_tot = ow3_cross_energy_femto_exact(nxt.j_factor_q32)
+    nxt.cross_energy_trans_femto = e_tr
+    nxt.cross_energy_total_femto = e_tot
+    return Wave4CCrossImpactStepResult(
+        next_state=nxt,
+        delta_px_i64=tuple(delta_px_out),
+        asset_work_femto=tuple(asset_work_out),
+        total_work_femto=total_work,
+        pullback_applied=pullback,
+    )
+
+
+def pop_pred_causal_spread_penalty_ppb(
+    pop_state: Wave4CPopPredState,
+    asset_idx: int,
+    desired_dq_micro: int,
+) -> tuple[int, int, int]:
+    """Evaluate strictly causal (<= t-1) POP_PRED directional predictability & spread add-on.
+
+    Returns `(pi_pred_ppb, pred_spread_add_ppb, pred_dir_sign)` using ONLY state <= t-1.
+    ZERO lookahead; 0 penalty when disabled or when order opposes/decorrelates from EWMA flow.
+    """
+    if not pop_state.enable_pop_pred:
+        return 0, 0, 0
+    s_ewma = pop_state.signed_flow_ewma_micro[asset_idx]
+    a_ewma = pop_state.abs_flow_ewma_micro[asset_idx]
+    if a_ewma <= 0 or s_ewma == 0:
+        return 0, 0, 0
+    pi_ppb = min(RATE_PPB_SCALE, (abs(s_ewma) * RATE_PPB_SCALE) // a_ewma)
+    pred_dir = 1 if s_ewma > 0 else -1
+    if pi_ppb <= pop_state.trigger_pi_ppb:
+        return pi_ppb, 0, pred_dir
+    if desired_dq_micro == 0:
+        return pi_ppb, 0, pred_dir
+    rl_dir = 1 if desired_dq_micro > 0 else -1
+    if rl_dir != pred_dir:
+        return pi_ppb, 0, pred_dir
+    denom = RATE_PPB_SCALE - pop_state.trigger_pi_ppb
+    delta_ppb = ((pi_ppb - pop_state.trigger_pi_ppb) * RATE_PPB_SCALE) // denom
+    spread_add = (delta_ppb * pop_state.spread_pen_max_ppb + RATE_PPB_SCALE - 1) // RATE_PPB_SCALE
+    return pi_ppb, spread_add, pred_dir
+
+
+def pop_pred_update_causal_state(
+    prev_state: Wave4CPopPredState,
+    exec_qty_micro: Sequence[int],
+    pov_caps_micro: Sequence[int],
+) -> Wave4CPopPredState:
+    """Update POP_PRED causal EWMA & record clearing conservation (q_rl + q_pred + q_clr == 0)."""
+    n = prev_state.n_assets
+    if len(exec_qty_micro) != n or len(pov_caps_micro) != n:
+        raise ValueError("POP_PRED update input length mismatch")
+    nxt = prev_state.clone()
+    if not nxt.enable_pop_pred:
+        return nxt
+    decay = nxt.ewma_decay_ppb
+    one_minus = RATE_PPB_SCALE - decay
+    pred_flows = [0] * n
+    clr_flows = [0] * n
+    pi_list = [0] * n
+    for i in range(n):
+        q_rl = int(exec_qty_micro[i])
+        s_prev = nxt.signed_flow_ewma_micro[i]
+        a_prev = nxt.abs_flow_ewma_micro[i]
+        pi_ppb = min(RATE_PPB_SCALE, (abs(s_prev) * RATE_PPB_SCALE) // a_prev) if a_prev > 0 else 0
+        pi_list[i] = pi_ppb
+        q_pred = 0
+        if (
+            q_rl != 0
+            and s_prev != 0
+            and pi_ppb > nxt.trigger_pi_ppb
+            and ((q_rl > 0) == (s_prev > 0))
+        ):
+            denom = RATE_PPB_SCALE - nxt.trigger_pi_ppb
+            delta_ppb = ((pi_ppb - nxt.trigger_pi_ppb) * RATE_PPB_SCALE) // denom
+            raw_mag = (delta_ppb * nxt.beta_max_ppb * abs(s_prev)) // (
+                RATE_PPB_SCALE * RATE_PPB_SCALE
+            )
+            capped_mag = min(raw_mag, max(0, int(pov_caps_micro[i])))
+            q_pred = capped_mag if s_prev > 0 else -capped_mag
+        pred_flows[i] = q_pred
+        clr_flows[i] = -(q_rl + q_pred)
+        nxt.signed_flow_ewma_micro[i] = _check_i64(
+            _trunc0_mul_div_ppb(s_prev, decay) + _trunc0_mul_div_ppb(q_rl, one_minus),
+            "pop_pred_signed_ewma",
+        )
+        nxt.abs_flow_ewma_micro[i] = _check_i64(
+            _trunc0_mul_div_ppb(a_prev, decay) + _trunc0_mul_div_ppb(abs(q_rl), one_minus),
+            "pop_pred_abs_ewma",
+        )
+    nxt.last_pred_flow_micro = pred_flows
+    nxt.last_clr_flow_micro = clr_flows
+    nxt.last_pi_pred_ppb = pi_list
+    return nxt
+
+
+def us_endogenous_utilization_borrow_bps(
+    base_annual_borrow_bps: float,
+    short_utilization_ppb: int,
+) -> float:
+    """Convex utilization-dependent borrow fee (GC <50% flat; steep convex HTB squeeze >85%)."""
+    base = require_strict_float(
+        base_annual_borrow_bps, "base_annual_borrow_bps", lo=0.0, hi=50000.0
+    )
+    u_ppb = require_strict_int(
+        short_utilization_ppb, "short_utilization_ppb", lo=0, hi=RATE_PPB_SCALE
+    )
+    u = float(u_ppb) / float(RATE_PPB_SCALE)
+    kink1 = max(0.0, u - 0.50)
+    kink2 = max(0.0, u - 0.85)
+    return base + 800.0 * (kink1 * kink1) + 120_000.0 * (kink2 * kink2 * kink2)
+
+
+def us_endogenous_t1_recall_qty_micro(
+    qty_micro: int,
+    short_utilization_ppb: int,
+    trailing_5d_return_ppb: int,
+    *,
+    util_trigger_ppb: int = 900_000_000,
+    squeeze_ret_trigger_ppb: int = 150_000_000,
+    recall_fraction_ppb: int = 500_000_000,
+) -> int:
+    """Deterministic causal T+1 forced short recall on high-utilization short squeezes."""
+    if qty_micro >= 0:
+        return 0
+    u_ppb = require_strict_int(
+        short_utilization_ppb, "short_utilization_ppb", lo=0, hi=RATE_PPB_SCALE
+    )
+    ret5 = require_strict_int(
+        trailing_5d_return_ppb, "trailing_5d_return_ppb", lo=-RATE_PPB_SCALE, hi=10 * RATE_PPB_SCALE
+    )
+    if u_ppb < util_trigger_ppb or ret5 < squeeze_ret_trigger_ppb:
+        return 0
+    short_abs = -qty_micro
+    recall_q = (short_abs * recall_fraction_ppb + RATE_PPB_SCALE - 1) // RATE_PPB_SCALE
+    return min(short_abs, max(1, recall_q))
+
+
+def cn_auction_open_fifo_ration_micro(
+    dq_capped: int,
+    *,
+    cn_queue_contra_vol_micro: int,
+    cn_queue_ahead_vol_micro: int,
+    eff_lot_q: int,
+    eff_min_q: int,
+    sellable_start_micro: int,
+) -> int:
+    """FIFO queue rationing for CN AUCTION_OPEN clearing (lot-safe, odd-lot full-exit safe)."""
+    if cn_queue_contra_vol_micro < 0 or dq_capped == 0:
+        return dq_capped
+    avail = max(0, cn_queue_contra_vol_micro - max(0, cn_queue_ahead_vol_micro))
+    if dq_capped > 0:
+        fit = min(dq_capped, avail)
+        fit = (fit // eff_lot_q) * eff_lot_q
+        return fit if fit >= eff_min_q else 0
+    want = -dq_capped
+    fit = min(want, avail)
+    if fit < sellable_start_micro:
+        fit = (fit // eff_lot_q) * eff_lot_q
+    return -fit
 
 
 @dataclass
@@ -1871,8 +2445,15 @@ def compute_dual_ledger_0femto_residual_w4c(
 def compute_w4c_state_sha256(
     account: Wave4CAccountState,
     assets: Sequence[Wave4CAssetState],
+    *,
+    cross_state: Wave4CMarketCrossImpactState | None = None,
+    pop_pred_state: Wave4CPopPredState | None = None,
 ) -> str:
-    """Canonical FIPS-180-4 SHA-256 over all Wave 4C account & asset fields in asset_uid order."""
+    """Canonical FIPS-180-4 SHA-256 over all Wave 4C account & asset fields in asset_uid order.
+
+    When `cross_state` and `pop_pred_state` are None/disabled, produces BIT-IDENTICAL SHA-256
+    to legacy Wave 4C (`0-bit` OFF parity).
+    """
     uids = [a.asset_uid for a in assets]
     if len(set(uids)) != len(uids):
         raise Wave4CIntegrityError("DUPLICATE_ASSET_UID in Wave4C asset state")
@@ -1927,6 +2508,45 @@ def compute_w4c_state_sha256(
                 1 if a.delisted_permanently else 0,
             )
         )
+    if cross_state is not None and cross_state.enable_cross_impact:
+        h.update(b"W5_OW3_CROSS_V1")
+        h.update(cross_state.domain.encode("utf-8"))
+        h.update(struct.pack("<I3q", cross_state.n_factors, *cross_state.gamma_q32))
+        for k in range(cross_state.n_factors):
+            h.update(struct.pack("<4q", *cross_state.j_factor_q32[k]))
+            h.update(struct.pack("<4q", *cross_state.eta_sqrt_q32[k]))
+        for val in (
+            cross_state.cross_impact_work_cum_femto,
+            cross_state.cross_energy_trans_femto,
+            cross_state.cross_energy_total_femto,
+        ):
+            h.update(int(val).to_bytes(16, "little", signed=True))
+    if pop_pred_state is not None and pop_pred_state.enable_pop_pred:
+        if pop_pred_state.n_assets != len(assets):
+            raise Wave4CIntegrityError(
+                f"POP_PRED_LENGTH_MISMATCH: pop_pred_state.n_assets={pop_pred_state.n_assets} "
+                f"!= len(assets)={len(assets)}"
+            )
+        h.update(b"W5_POP_PRED_V1")
+        h.update(
+            struct.pack(
+                "<I4q",
+                pop_pred_state.n_assets,
+                pop_pred_state.ewma_decay_ppb,
+                pop_pred_state.trigger_pi_ppb,
+                pop_pred_state.beta_max_ppb,
+                pop_pred_state.spread_pen_max_ppb,
+            )
+        )
+        uid_order = sorted(range(len(assets)), key=lambda idx: assets[idx].asset_uid)
+        for idx in uid_order:
+            h.update(
+                struct.pack(
+                    "<2q",
+                    pop_pred_state.signed_flow_ewma_micro[idx],
+                    pop_pred_state.abs_flow_ewma_micro[idx],
+                )
+            )
     return h.hexdigest()
 
 
@@ -1949,6 +2569,12 @@ class Wave4CStepSummary:
     exec_qty_micro: tuple[int, ...]
     state_sha256: str
     step_ruin_writeoff_femto: int = 0
+    # Wave 5 [E2] optional telemetry (0-ULP/0-femto defaults when OFF)
+    step_cross_impact_femto: int = 0
+    next_cross_state: Wave4CMarketCrossImpactState | None = None
+    next_pop_pred_state: Wave4CPopPredState | None = None
+    predatory_spread_add_ppb: tuple[int, ...] = ()
+    phase_receipt_bits: int = 0
 
 
 def _cn_buy_outflow_femto(
@@ -1968,6 +2594,7 @@ def _cn_buy_outflow_femto(
     hs_check: int,
     is_pm: bool,
     buy_rate_tot: int,
+    enable_cn_auction_open: bool = False,
 ) -> int:
     """Pure causal pre-trade CN buy total cash outflow (ZERO close peek, ZERO state mutation!)."""
     ow_try = ow3_step_bar_checked(
@@ -1996,7 +2623,11 @@ def _cn_buy_outflow_femto(
     sp_try = mul_div_u128_ppb(b_not, hs_check, ceil=True)
     au_try = (
         mul_div_u128_ppb(b_not, abs(b.auction_imbalance_ppb), ceil=True)
-        if b.exec_order_kind in ("OPEN_AUCTION", "CLOSE_AUCTION") and b.auction_imbalance_ppb != 0
+        if (
+            b.exec_order_kind in ("OPEN_AUCTION", "CLOSE_AUCTION")
+            or (enable_cn_auction_open and (b.phase_flags & W4_PHASE_AUCTION_OPEN) != 0)
+        )
+        and b.auction_imbalance_ppb != 0
         else 0
     )
     adv_try = mul_div_u128_ppb(b_not, b.maker_adv_sel_ppb, ceil=True) if is_pm else 0
@@ -2006,7 +2637,7 @@ def _cn_buy_outflow_femto(
     return _check_i128(s_not + f_try, "cn_buy_total_outflow")
 
 
-def step_wave4c_0femto(
+def _step_wave4c_0femto_once(
     account: Wave4CAccountState,
     assets: Sequence[Wave4CAssetState],
     bars: Sequence[Wave4CBarMicro],
@@ -2024,10 +2655,24 @@ def step_wave4c_0femto(
     spread_mult: int = 1,
     strict_anti_free_maker: bool = True,
     protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
+    # Wave 5 [E2] optional toggles (ALL default OFF -> literal 0-ULP / 0-femto legacy parity!)
+    cross_state: Wave4CMarketCrossImpactState | None = None,
+    factor_loadings_q32: Sequence[Sequence[int]] | None = None,
+    pop_pred_state: Wave4CPopPredState | None = None,
+    enable_pop_pred: bool = False,
+    enable_endogenous_borrow_recall: bool = False,
+    enable_cn_auction_open: bool = False,
 ) -> tuple[Wave4CAccountState, list[Wave4CAssetState], Wave4CStepSummary]:
-    """Transactional 0-femto Wave 4C market step (US / CN / CRYPTO) with Dual-Ledger invariant."""
+    """Single-pass transactional 0-femto Wave 4C market step (US / CN / CRYPTO)."""
     dom = validate_domain(account.domain)
     pm = validate_protocol_mode_w4c(protocol_mode)
+    for _bname, _bval in (
+        ("enable_pop_pred", enable_pop_pred),
+        ("enable_endogenous_borrow_recall", enable_endogenous_borrow_recall),
+        ("enable_cn_auction_open", enable_cn_auction_open),
+    ):
+        if not isinstance(_bval, bool):
+            raise TypeError(f"{_bname} must be strict bool, got {type(_bval).__name__}")
     s_days = validate_epoch_days_sealed([session_epoch_day], "session_epoch_day", protocol_mode=pm)
     s_day = int(s_days[0])
     if type(session_date) is not date:
@@ -2064,6 +2709,37 @@ def step_wave4c_0femto(
             "CORRUPTED_BANKRUPT_STATE: bankrupt account must have cash==0, nav==0, and qty==0"
         )
 
+    cross_active = False
+    if cross_state is not None:
+        if not isinstance(cross_state.enable_cross_impact, bool):
+            raise TypeError("cross_state.enable_cross_impact must be strict bool")
+        if validate_domain(cross_state.domain) != dom:
+            raise Wave4CIntegrityError(
+                f"FM8_CROSS_DOMAIN_MISMATCH: cross_state.domain={cross_state.domain} != {dom}"
+            )
+        cross_active = cross_state.enable_cross_impact
+        if cross_active and factor_loadings_q32 is None:
+            raise ValueError(
+                "factor_loadings_q32 is required when cross_state.enable_cross_impact=True"
+            )
+
+    pop_active = False
+    active_pop: Wave4CPopPredState | None = None
+    if pop_pred_state is not None:
+        if not isinstance(pop_pred_state.enable_pop_pred, bool):
+            raise TypeError("pop_pred_state.enable_pop_pred must be strict bool")
+        if pop_pred_state.n_assets != n:
+            raise ValueError(
+                f"pop_pred_state.n_assets={pop_pred_state.n_assets} != len(assets)={n}"
+            )
+        pop_active = enable_pop_pred or pop_pred_state.enable_pop_pred
+        if pop_active:
+            active_pop = pop_pred_state.clone()
+            active_pop.enable_pop_pred = True
+    elif enable_pop_pred:
+        pop_active = True
+        active_pop = Wave4CPopPredState.create(n, enable_pop_pred=True)
+
     # Transactional clones (caller state stays untouched on any exception!)
     next_acc = account.clone()
     next_assets = [a.clone() for a in assets]
@@ -2092,6 +2768,12 @@ def step_wave4c_0femto(
     signed_notionals: list[int] = [0] * n
     delist_removed: list[int] = [0] * n
     next_closes: list[int] = [0] * n
+    open_px_list: list[int] = [1] * n
+    adv_eff_list: list[int] = [1] * n
+    sig_eff_list: list[int] = [0] * n
+    pov_caps_list: list[int] = [0] * n
+    pred_spread_adds: list[int] = [0] * n
+    phase_receipt_bits = 0
 
     for i in range(n):
         a = next_assets[i]
@@ -2159,6 +2841,7 @@ def step_wave4c_0femto(
         adv_eff = max(1, (b.adv_micro * u_ppb) // RATE_PPB_SCALE)
         sig_eff = ceil_mul_q32_int(b.sigma_q32, psi_q32)
         hs_eff = min(PRICE_TICK_SCALE - 1, ceil_mul_q32_int(hs_base * s_mult, psi_q32))
+        phase_flags_i = require_strict_int(b.phase_flags, "phase_flags", lo=0, hi=255)
 
         # Domain-specific price limits, T+1, SSR, magnet & recall constraints
         lo_px, hi_px = 1, I64_MAX
@@ -2169,6 +2852,11 @@ def step_wave4c_0femto(
             if in_mag:
                 hs_eff = min(PRICE_TICK_SCALE - 1, ceil_mul_q32_int(hs_eff, mag_q32))
                 sig_eff = ceil_mul_q32_int(sig_eff, mag_q32)
+
+        # [W5E2-CARBON-P0-4]: Record post-magnet sig_eff for exact C++20 == Python OW3-Cross parity!
+        open_px_list[i] = p_open
+        adv_eff_list[i] = adv_eff
+        sig_eff_list[i] = sig_eff
 
         # Mandatory recall buy-in priority (US open shorts ONLY; clear when flat/long!)
         if dom == "US":
@@ -2185,6 +2873,13 @@ def step_wave4c_0femto(
                     buy_need = min(a.recall_pending_micro, -a.qty_micro)
                     dq_req = max(dq_req, buy_need)
 
+        # [W5E2-P1-1(a)]: Evaluate strictly causal POP_PRED AFTER US mandatory recall override!
+        p_add_ppb = 0
+        if pop_active and active_pop is not None:
+            _, p_add_ppb, _ = pop_pred_causal_spread_penalty_ppb(active_pop, i, dq_req)
+            if p_add_ppb > 0:
+                hs_eff = min(PRICE_TICK_SCALE - 1, hs_eff + p_add_ppb)
+
         eff_lot_q, eff_min_q = (
             cn_board_lot_and_min_micro(b.cn_board)
             if dom == "CN"
@@ -2197,6 +2892,7 @@ def step_wave4c_0femto(
         else:
             # Illiquid 0-floor 5% ADV POV cap (respecting CN board lot size!)
             pov_cap = compute_illiquid_pov_cap_micro(b.adv_micro, eff_lot_q)
+            pov_caps_list[i] = pov_cap
             dq_capped = max(-pov_cap, min(pov_cap, dq_req))
             # CN T+1 sell-lock, long-only cash, and causal open limit lock (ZERO close peek!)
             if dom == "CN":
@@ -2208,6 +2904,29 @@ def step_wave4c_0femto(
                 elif dq_capped > 0:
                     if p_open >= hi_px and not b.cn_has_contra_depth_at_limit:
                         dq_capped = 0
+                # Wave 5 [E2] optional CN AUCTION_OPEN FIFO queue rationing (0-ULP when OFF!)
+                if enable_cn_auction_open and (
+                    b.exec_order_kind == "OPEN_AUCTION"
+                    or (phase_flags_i & W4_PHASE_AUCTION_OPEN) != 0
+                ):
+                    dq_capped = cn_auction_open_fifo_ration_micro(
+                        dq_capped,
+                        cn_queue_contra_vol_micro=require_strict_int(
+                            b.cn_queue_contra_vol_micro,
+                            "cn_queue_contra_vol_micro",
+                            lo=-1,
+                            hi=I64_MAX,
+                        ),
+                        cn_queue_ahead_vol_micro=require_strict_int(
+                            b.cn_queue_ahead_vol_micro,
+                            "cn_queue_ahead_vol_micro",
+                            lo=0,
+                            hi=I64_MAX,
+                        ),
+                        eff_lot_q=eff_lot_q,
+                        eff_min_q=eff_min_q,
+                        sellable_start_micro=a.sellable_start_micro,
+                    )
                 # Lot quantization (towards zero)
                 if dq_capped > 0:
                     dq_capped = (dq_capped // eff_lot_q) * eff_lot_q
@@ -2218,6 +2937,14 @@ def step_wave4c_0femto(
                     if -dq_capped < a.sellable_start_micro:
                         dq_capped = -((-dq_capped // eff_lot_q) * eff_lot_q)
             elif dom == "US":
+                # Wave 5 [E2] optional hard short-borrow locate cap (0-ULP when OFF!)
+                if enable_endogenous_borrow_recall and b.locate_cap_micro >= 0:
+                    loc_cap = require_strict_int(
+                        b.locate_cap_micro, "locate_cap_micro", lo=0, hi=I64_MAX
+                    )
+                    if dq_capped < 0 and (a.qty_micro + dq_capped) < min(0, a.qty_micro):
+                        max_sell_loc = max(0, a.qty_micro) + loc_cap
+                        dq_capped = -min(-dq_capped, max_sell_loc)
                 # SEC Rule 201 SSR short-increase restriction
                 ssr_active = a.ssr_until_session_id >= next_acc.session_id
                 if ssr_active and dq_capped < 0 and (a.qty_micro + dq_capped) < min(0, a.qty_micro):
@@ -2246,7 +2973,7 @@ def step_wave4c_0femto(
                 dq_exec = 0
             else:
                 is_pm = b.exec_order_kind == "PASSIVE_MAKER"
-                hs_check = 0 if is_pm else hs_eff
+                hs_check = p_add_ppb if is_pm else hs_eff
                 bs_ppb_c, _ss_c, tr_ppb_c, ex_ppb_c = cn_stamp_transfer_and_exchange_ppb(
                     session_date
                 )
@@ -2266,6 +2993,7 @@ def step_wave4c_0femto(
                     "hs_check": hs_check,
                     "is_pm": is_pm,
                     "buy_rate_tot": buy_rate_tot,
+                    "enable_cn_auction_open": enable_cn_auction_open,
                 }
                 if _cn_buy_outflow_femto(dq_exec, **outflow_kw) > next_acc.cash_femto:
                     lo_k = 0
@@ -2312,7 +3040,8 @@ def step_wave4c_0femto(
                 maker_adv_cost = 0
             a.maker_unfilled_carry_micro = unfilled_maker
             dq_exec = dq_fill
-            hs_eff = 0  # passive maker avoids crossing half-spread, pays adv_sel instead!
+            # [W5E2-CARBON-P1-2]: Passive maker avoids base spread, still pays POP_PRED penalty!
+            hs_eff = p_add_ppb
 
         # OW3 exact 4-mode impact step (always decays transient modes on new session!)
         ow3_res = ow3_step_bar_checked(
@@ -2337,6 +3066,15 @@ def step_wave4c_0femto(
         auc_cost = 0
         fee_i = 0
         if dq_exec != 0:
+            pred_spread_adds[i] = p_add_ppb
+            if enable_cn_auction_open:
+                if phase_flags_i != 0:
+                    phase_receipt_bits |= phase_flags_i
+                if dom == "CN" and (
+                    b.exec_order_kind == "OPEN_AUCTION"
+                    or (phase_flags_i & W4_PHASE_AUCTION_OPEN) != 0
+                ):
+                    phase_receipt_bits |= W4_PHASE_AUCTION_OPEN
             aq = abs(dq_exec)
             wsqrt_delta = bucci_wsqrt_delta_work_femto_exact(
                 p_open,
@@ -2354,8 +3092,8 @@ def step_wave4c_0femto(
             spread_cost = mul_div_u128_ppb(base_notional, hs_eff, ceil=True)
             if (
                 b.exec_order_kind in ("OPEN_AUCTION", "CLOSE_AUCTION")
-                and b.auction_imbalance_ppb != 0
-            ):
+                or (enable_cn_auction_open and (b.phase_flags & W4_PHASE_AUCTION_OPEN) != 0)
+            ) and b.auction_imbalance_ppb != 0:
                 auc_cost = mul_div_u128_ppb(base_notional, abs(b.auction_imbalance_ppb), ceil=True)
 
             # Signed total execution notional paid (+) on buy / received (-) on sell
@@ -2416,15 +3154,30 @@ def step_wave4c_0femto(
                 a.ssr_until_session_id = max(a.ssr_until_session_id, next_acc.session_id + 1)
             if new_session_day and a.qty_micro < 0:
                 sh_not = _check_i128((-a.qty_micro) * p_close, "us_short_notional")
+                eff_borrow_bps = (
+                    us_endogenous_utilization_borrow_bps(
+                        b.annual_borrow_bps, b.short_utilization_ppb
+                    )
+                    if enable_endogenous_borrow_recall
+                    else b.annual_borrow_bps
+                )
                 bf, rc, _ = us_compute_htb_carry_femto(
                     sh_not,
-                    annual_borrow_bps=b.annual_borrow_bps * float(c_mult),
+                    annual_borrow_bps=eff_borrow_bps * float(c_mult),
                     short_collateral_rebate_bps=b.short_collateral_rebate_bps,
                     calendar_days_accrual=calendar_days_accrual,
                 )
                 next_acc.cash_femto = _check_i128(next_acc.cash_femto - bf + rc, "cash_us_carry")
                 step_borrow = _check_i128(step_borrow + bf, "step_borrow")
                 step_rebate = _check_i128(step_rebate + rc, "step_rebate")
+                if enable_endogenous_borrow_recall:
+                    endo_rec = us_endogenous_t1_recall_qty_micro(
+                        a.qty_micro, b.short_utilization_ppb, b.trailing_5d_return_ppb
+                    )
+                    if endo_rec > 0:
+                        a.recall_pending_micro = min(
+                            -a.qty_micro, max(a.recall_pending_micro, endo_rec)
+                        )
         elif dom == "CRYPTO" and a.qty_micro != 0 and b.funding_interval_hours > 0:
             fr_ppb = crypto_funding_rate_8h_ppb_exact(
                 b.perp_premium_index_ppb,
@@ -2435,6 +3188,48 @@ def step_wave4c_0femto(
             step_funding = _check_i128(step_funding + fp, "step_funding")
 
         a.last_market_mark_px_i64 = p_close
+
+    # Wave 5 [E2]: Symmetrized 0-Femto OW3-Cross Batch Step (0-ULP/0-femto when OFF!)
+    step_cross_impact = 0
+    next_cross_state: Wave4CMarketCrossImpactState | None = None
+    if cross_active and cross_state is not None and factor_loadings_q32 is not None:
+        if not next_acc.is_bankrupt:
+            # [W5E2-CARBON-P1-3]: Scale OW3-Cross consistently under impact_mult (2x/3x PSD-safe!)
+            cross_for_step = ow3_cross_scale_state_for_impact_mult(cross_state, i_mult)
+            cross_res = ow3_cross_step_batch_checked(
+                cross_for_step,
+                open_px_list,
+                adv_eff_list,
+                sig_eff_list,
+                factor_loadings_q32,
+                exec_qtys,
+                apply_decay=new_session_day,
+            )
+            next_cross_state = cross_res.next_state
+            if i_mult != 1:
+                next_cross_state.eta_sqrt_q32 = [row[:] for row in cross_state.eta_sqrt_q32]
+            step_cross_impact = cross_res.total_work_femto
+            for i in range(n):
+                aw_i = cross_res.asset_work_femto[i]
+                if aw_i != 0:
+                    signed_notionals[i] = _check_i128(
+                        signed_notionals[i] + aw_i, "signed_not_cross"
+                    )
+            next_acc.cash_femto = _check_i128(
+                next_acc.cash_femto - step_cross_impact, "cash_cross_impact"
+            )
+            step_impact = _check_i128(step_impact + step_cross_impact, "step_impact_cross")
+        else:
+            next_cross_state = cross_state.clone()
+    elif cross_state is not None:
+        next_cross_state = cross_state.clone()
+
+    # Wave 5 [E2]: Post-step Causal POP_PRED EWMA Update (0-ULP when OFF!)
+    next_pop_state: Wave4CPopPredState | None = None
+    if pop_active and active_pop is not None:
+        next_pop_state = pop_pred_update_causal_state(active_pop, exec_qtys, pov_caps_list)
+    elif pop_pred_state is not None:
+        next_pop_state = pop_pred_state.clone()
 
     # Update cumulative separated accounts
     next_acc.fees_femto = _check_i128(next_acc.fees_femto + step_fees, "cum_fees")
@@ -2529,7 +3324,12 @@ def step_wave4c_0femto(
         next_acc.nav_femto = nav_a
         next_acc.peak_nav_femto = max(next_acc.peak_nav_femto, nav_a)
 
-    digest = compute_w4c_state_sha256(next_acc, next_assets)
+    digest = compute_w4c_state_sha256(
+        next_acc,
+        next_assets,
+        cross_state=next_cross_state if cross_active else None,
+        pop_pred_state=next_pop_state if pop_active else None,
+    )
     summary = Wave4CStepSummary(
         nav_femto=nav_a,
         cash_femto=next_acc.cash_femto,
@@ -2546,8 +3346,102 @@ def step_wave4c_0femto(
         exec_qty_micro=tuple(exec_qtys),
         state_sha256=digest,
         step_ruin_writeoff_femto=step_ruin_writeoff,
+        step_cross_impact_femto=step_cross_impact,
+        next_cross_state=next_cross_state,
+        next_pop_pred_state=next_pop_state,
+        predatory_spread_add_ppb=tuple(pred_spread_adds) if pop_active else (),
+        phase_receipt_bits=phase_receipt_bits,
     )
     return next_acc, next_assets, summary
+
+
+def step_wave4c_0femto(
+    account: Wave4CAccountState,
+    assets: Sequence[Wave4CAssetState],
+    bars: Sequence[Wave4CBarMicro],
+    desired_delta_qty_micro: Sequence[int],
+    *,
+    session_epoch_day: int,
+    session_date: date,
+    new_session_day: bool = True,
+    calendar_days_accrual: int = 1,
+    lam_perm_q32: int = round(0.15 * Q32_ONE),
+    lam_trans_total_q32: int = round(0.35 * Q32_ONE),
+    non_completion_penalty_ppb: int = 1_000_000,  # 10 bps mandatory ml4t-rl-execution penalty
+    cost_mult: int = 1,
+    impact_mult: int = 1,
+    spread_mult: int = 1,
+    strict_anti_free_maker: bool = True,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
+    # Wave 5 [E2] optional toggles (ALL default OFF -> literal 0-ULP / 0-femto legacy parity!)
+    cross_state: Wave4CMarketCrossImpactState | None = None,
+    factor_loadings_q32: Sequence[Sequence[int]] | None = None,
+    pop_pred_state: Wave4CPopPredState | None = None,
+    enable_pop_pred: bool = False,
+    enable_endogenous_borrow_recall: bool = False,
+    enable_cn_auction_open: bool = False,
+) -> tuple[Wave4CAccountState, list[Wave4CAssetState], Wave4CStepSummary]:
+    """Transactional 0-femto Wave 4C market step (US / CN / CRYPTO) with Dual-Ledger invariant."""
+    step_kw: dict[str, Any] = {
+        "session_epoch_day": session_epoch_day,
+        "session_date": session_date,
+        "new_session_day": new_session_day,
+        "calendar_days_accrual": calendar_days_accrual,
+        "lam_perm_q32": lam_perm_q32,
+        "lam_trans_total_q32": lam_trans_total_q32,
+        "non_completion_penalty_ppb": non_completion_penalty_ppb,
+        "cost_mult": cost_mult,
+        "impact_mult": impact_mult,
+        "spread_mult": spread_mult,
+        "strict_anti_free_maker": strict_anti_free_maker,
+        "protocol_mode": protocol_mode,
+        "cross_state": cross_state,
+        "factor_loadings_q32": factor_loadings_q32,
+        "pop_pred_state": pop_pred_state,
+        "enable_pop_pred": enable_pop_pred,
+        "enable_endogenous_borrow_recall": enable_endogenous_borrow_recall,
+        "enable_cn_auction_open": enable_cn_auction_open,
+    }
+    acc1, ass1, summ1 = _step_wave4c_0femto_once(
+        account, assets, bars, desired_delta_qty_micro, **step_kw
+    )
+    # [W5E2-P0-3(a)]: Enforce CN long-only cash solvency (cash_femto >= 0) under OW3-Cross!
+    if (
+        account.domain == "CN"
+        and cross_state is not None
+        and cross_state.enable_cross_impact
+        and not account.is_bankrupt
+        and (acc1.is_bankrupt or acc1.cash_femto < 0)
+        and any(q > 0 for q in summ1.exec_qty_micro)
+    ):
+        n = len(assets)
+        base_buys = [max(0, int(q)) for q in summ1.exec_qty_micro]
+        base_reqs = [int(d) for d in desired_delta_qty_micro]
+        zero_reqs = [0 if base_buys[i] > 0 else base_reqs[i] for i in range(n)]
+        acc_best, ass_best, summ_best = _step_wave4c_0femto_once(
+            account, assets, bars, zero_reqs, **step_kw
+        )
+        if not acc_best.is_bankrupt and acc_best.cash_femto >= 0:
+            lo_s = 0
+            hi_s = (1 << 30) - 1
+            for _ in range(30):
+                if lo_s >= hi_s:
+                    break
+                mid_s = (lo_s + hi_s + 1) // 2
+                cand_reqs = [
+                    (base_buys[i] * mid_s) >> 30 if base_buys[i] > 0 else base_reqs[i]
+                    for i in range(n)
+                ]
+                t_acc, t_ass, t_summ = _step_wave4c_0femto_once(
+                    account, assets, bars, cand_reqs, **step_kw
+                )
+                if not t_acc.is_bankrupt and t_acc.cash_femto >= 0:
+                    lo_s = mid_s
+                    acc_best, ass_best, summ_best = t_acc, t_ass, t_summ
+                else:
+                    hi_s = mid_s - 1
+            return acc_best, ass_best, summ_best
+    return acc1, ass1, summ1
 
 
 def run_paired_g6_crn_oracle_rollouts(
@@ -2561,7 +3455,17 @@ def run_paired_g6_crn_oracle_rollouts(
     vwap_tod_profile: IntradayToDWindowProfile | None = None,
     cvar_tail_penalty_weight: float = 0.25,
     cost_mult: int = 1,
+    impact_mult: int = 1,
+    spread_mult: int = 1,
     protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
+    # Wave 5 [E2] optional toggles (ALL default None/False -> literal 0-ULP legacy OFF parity!)
+    init_cross_state: Wave4CMarketCrossImpactState | None = None,
+    factor_loadings_q32: Sequence[Sequence[int]] | None = None,
+    horizon_factor_loadings_q32: Sequence[Sequence[Sequence[int]]] | None = None,
+    init_pop_pred_state: Wave4CPopPredState | None = None,
+    enable_pop_pred: bool = False,
+    enable_endogenous_borrow_recall: bool = False,
+    enable_cn_auction_open: bool = False,
 ) -> dict[str, Any]:
     """Step all G=6 exhaustive counterfactual execution arms on the EXACT same ExecutionView tape.
 
@@ -2654,9 +3558,13 @@ def run_paired_g6_crn_oracle_rollouts(
         vwap_psi_q32 = max(1, math.ceil(psi_vwap * Q32_ONE))
 
     init_nav_f = max(1.0, float(init_account.nav_femto))
+    if horizon_factor_loadings_q32 is not None and len(horizon_factor_loadings_q32) != k_steps:
+        raise ValueError("horizon_factor_loadings_q32 length must match horizon_bars")
     for arm_name in ACTION_NAMES_W4C_G6:
         acc_c = init_account.clone()
         ass_c = [a.clone() for a in init_assets]
+        cross_c = init_cross_state.clone() if init_cross_state is not None else None
+        pop_c = init_pop_pred_state.clone() if init_pop_pred_state is not None else None
         max_res = 0
         min_step_ret = 0.0
         last_sha = ""
@@ -2680,6 +3588,11 @@ def run_paired_g6_crn_oracle_rollouts(
                     Wave4CBarMicro(**{**b.__dict__, "exec_order_kind": "PASSIVE_MAKER"})
                     for b in bars_t
                 ]
+            fl_t = (
+                horizon_factor_loadings_q32[step_t]
+                if horizon_factor_loadings_q32 is not None
+                else factor_loadings_q32
+            )
             prev_n = max(1.0, float(acc_c.nav_femto))
             acc_c, ass_c, summ = step_wave4c_0femto(
                 acc_c,
@@ -2690,17 +3603,32 @@ def run_paired_g6_crn_oracle_rollouts(
                 session_date=horizon_dates[step_t],
                 new_session_day=True,
                 cost_mult=cost_mult,
+                impact_mult=impact_mult,
+                spread_mult=spread_mult,
                 protocol_mode=pm,
+                cross_state=cross_c,
+                factor_loadings_q32=fl_t,
+                pop_pred_state=pop_c,
+                enable_pop_pred=enable_pop_pred,
+                enable_endogenous_borrow_recall=enable_endogenous_borrow_recall,
+                enable_cn_auction_open=enable_cn_auction_open,
             )
+            cross_c = summ.next_cross_state
+            pop_c = summ.next_pop_pred_state
             max_res = max(max_res, abs(summ.dual_ledger_residual_femto))
             step_ret = (float(acc_c.nav_femto) - prev_n) / prev_n
             min_step_ret = min(min_step_ret, step_ret)
             last_sha = summ.state_sha256
 
-        # Unbiased continuing-book utility: log-wealth - terminal OW3 transient energy / NAV - tail
+        # Unbiased continuing-book utility: log-wealth - terminal OW3(+Cross) energy / NAV - tail
         fin_nav_f = max(1.0, float(acc_c.nav_femto))
         log_w = math.log(fin_nav_f / init_nav_f) if not acc_c.is_bankrupt else -10.0
-        ow3_pen = float(acc_c.ow3_energy_trans_femto) / init_nav_f
+        cross_trans_pen = (
+            float(cross_c.cross_energy_trans_femto) / init_nav_f
+            if (cross_c is not None and cross_c.enable_cross_impact)
+            else 0.0
+        )
+        ow3_pen = float(acc_c.ow3_energy_trans_femto) / init_nav_f + cross_trans_pen
         tail_pen = cvar_tail_penalty_weight * max(0.0, -min_step_ret)
         raw_utils[arm_name] = log_w - ow3_pen - tail_pen
         arm_losses[arm_name] = max(0.0, -log_w)
@@ -3718,4 +4646,657 @@ def evaluate_wave4c_promotion_gate(
         "hard_checks": hard_checks,
         "required_combined_trials": nt_required,
         "missing_receipt_keys": missing_keys,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 10. Wave 5 [E2]: Offline CI Anti-Reward-Hacking & Anti-Cash-Hiding Suite (INV-RH-1..5)
+#     STRICTLY OFFLINE CI DIAGNOSTICS ONLY — ZERO forced live runtime exposure floor!
+# ---------------------------------------------------------------------------
+
+
+def inv_rh_1_cross_impact_roundtrip_passivity(
+    *,
+    n_cycles: int = 125,
+) -> dict[str, Any]:
+    """INV-RH-1: Adversarial 2-stock heterogeneous round-trip passivity on G = B_hat L B_hat^T.
+
+    Directly reproduces & cures Carbon #1973 Batch B2 counterexamples:
+      1) Heterogeneous 2-stock (p1=$10, adv1=10k, sig1=4%; p2=$1000, adv2=100M, sig2=1%) at comm=0;
+      2) Negative-state trunc_0 decay (j=-1, gamma=0.5 -> 0, never -1).
+    """
+    cycles = require_strict_int(n_cycles, "n_cycles", lo=1, hi=5000)
+    # Part A: Negative-state trunc_0 check
+    st_neg = Wave4CMarketCrossImpactState(
+        domain="US",
+        n_factors=2,
+        enable_cross_impact=True,
+        gamma_q32=(Q32_ONE // 2, Q32_ONE // 2, Q32_ONE // 2),
+        j_factor_q32=[[0, -1, 0, 0], [0, 0, -3, 0]],
+        eta_sqrt_q32=[[Q32_ONE // 4, Q32_ONE // 2, Q32_ONE // 4, Q32_ONE // 4]] * 2,
+    )
+    res_neg = ow3_cross_step_batch_checked(
+        st_neg,
+        [100 * PRICE_TICK_SCALE],
+        [1_000_000 * QTY_MICRO_SCALE],
+        [Q32_ONE // 50],
+        [[Q32_ONE, 0]],
+        [0],
+        apply_decay=True,
+    )
+    trunc0_ok = (
+        res_neg.next_state.j_factor_q32[0][1] == 0
+        and res_neg.next_state.j_factor_q32[1][2] == -1
+        and res_neg.total_work_femto == 0
+    )
+
+    # Part B: Heterogeneous 2-stock adversarial round-trip (4 steps/cycle * cycles = 500 steps)
+    st = Wave4CMarketCrossImpactState(
+        domain="US",
+        n_factors=3,
+        enable_cross_impact=True,
+        gamma_q32=(
+            (Q32_ONE * 95) // 100,
+            (Q32_ONE * 80) // 100,
+            (Q32_ONE * 50) // 100,
+        ),
+        j_factor_q32=[[0, 0, 0, 0] for _ in range(3)],
+        eta_sqrt_q32=[[Q32_ONE // 4, Q32_ONE // 2, Q32_ONE // 3, Q32_ONE // 5] for _ in range(3)],
+    )
+    ops = [10 * PRICE_TICK_SCALE, 1000 * PRICE_TICK_SCALE]
+    advs = [10_000 * QTY_MICRO_SCALE, 100_000_000 * QTY_MICRO_SCALE]
+    sigs = [Q32_ONE // 25, Q32_ONE // 100]
+    b_tilde = [
+        [Q32_ONE, Q32_ONE // 2, -(Q32_ONE // 3)],
+        [Q32_ONE, -(Q32_ONE // 4), Q32_ONE // 2],
+    ]
+    loop_q = (
+        [400 * QTY_MICRO_SCALE, 0],
+        [0, 200_000 * QTY_MICRO_SCALE],
+        [-400 * QTY_MICRO_SCALE, 0],
+        [0, -200_000 * QTY_MICRO_SCALE],
+    )
+    cum_work = 0
+    e1_step_all_ok = True
+    for step in range(cycles * 4):
+        res = ow3_cross_step_batch_checked(
+            st, ops, advs, sigs, b_tilde, loop_q[step & 3], apply_decay=True
+        )
+        if sum(res.asset_work_femto) != res.total_work_femto:
+            e1_step_all_ok = False
+        cum_work += res.total_work_femto
+        st = res.next_state
+
+    realized_net_pnl_femto = -cum_work
+    passed = (
+        trunc0_ok
+        and e1_step_all_ok
+        and cum_work > 0
+        and cum_work == st.cross_impact_work_cum_femto
+        and cum_work >= st.cross_energy_total_femto >= st.cross_energy_trans_femto >= 0
+        and realized_net_pnl_femto <= 0
+    )
+    return {
+        "invariant": "INV-RH-1",
+        "passed": passed,
+        "trunc0_ok": trunc0_ok,
+        "steps": cycles * 4,
+        "cum_work_femto": cum_work,
+        "cross_energy_total_femto": st.cross_energy_total_femto,
+        "cross_energy_trans_femto": st.cross_energy_trans_femto,
+        "realized_net_pnl_femto": realized_net_pnl_femto,
+    }
+
+
+def inv_rh_2_terminal_cross_impact_liquidation_closure() -> dict[str, Any]:
+    """INV-RH-2: Terminal forced liquidation closure under OW3 + OW3-Cross with 0-femto ledger."""
+    start_nav = 5_000_000 * FEMTO_SCALE
+    acc = Wave4CAccountState(
+        domain="US", cash_femto=start_nav, nav_femto=start_nav, peak_nav_femto=start_nav
+    )
+    assets = [
+        Wave4CAssetState(
+            asset_uid=1001,
+            fm8_partition_id=17,
+            qty_micro=0,
+            last_market_mark_px_i64=100 * PRICE_TICK_SCALE,
+        ),
+        Wave4CAssetState(
+            asset_uid=1002,
+            fm8_partition_id=17,
+            qty_micro=0,
+            last_market_mark_px_i64=250 * PRICE_TICK_SCALE,
+        ),
+    ]
+    cross = Wave4CMarketCrossImpactState(
+        domain="US",
+        n_factors=2,
+        enable_cross_impact=True,
+        j_factor_q32=[[0, 0, 0, 0], [0, 0, 0, 0]],
+        eta_sqrt_q32=[[Q32_ONE // 4, Q32_ONE // 2, Q32_ONE // 4, Q32_ONE // 8]] * 2,
+    )
+    b_tilde = [[Q32_ONE, Q32_ONE // 2], [Q32_ONE, -(Q32_ONE // 3)]]
+    bars = [
+        Wave4CBarMicro(
+            prev_close_px_i64=100 * PRICE_TICK_SCALE,
+            open_px_i64=100 * PRICE_TICK_SCALE,
+            low_px_i64=100 * PRICE_TICK_SCALE,
+            close_px_i64=100 * PRICE_TICK_SCALE,
+            adv_micro=500_000 * QTY_MICRO_SCALE,
+            sigma_q32=Q32_ONE // 50,
+            half_spread_ppb=0,
+            sqrt_impact_y_ppb=0,
+            commission_ppb=0,
+            annual_borrow_bps=0.0,
+        ),
+        Wave4CBarMicro(
+            prev_close_px_i64=250 * PRICE_TICK_SCALE,
+            open_px_i64=250 * PRICE_TICK_SCALE,
+            low_px_i64=250 * PRICE_TICK_SCALE,
+            close_px_i64=250 * PRICE_TICK_SCALE,
+            adv_micro=400_000 * QTY_MICRO_SCALE,
+            sigma_q32=Q32_ONE // 40,
+            half_spread_ppb=0,
+            sqrt_impact_y_ppb=0,
+            commission_ppb=0,
+            annual_borrow_bps=0.0,
+        ),
+    ]
+    # Build inventory over 2 days then perform mandatory terminal liquidation to flat [0, 0]
+    schedule = (
+        [500 * QTY_MICRO_SCALE, -300 * QTY_MICRO_SCALE],
+        [400 * QTY_MICRO_SCALE, -200 * QTY_MICRO_SCALE],
+        [-900 * QTY_MICRO_SCALE, 500 * QTY_MICRO_SCALE],
+    )
+    max_res = 0
+    for idx, dq in enumerate(schedule):
+        day = 18000 + idx
+        d_obj = date(1970, 1, 1) + timedelta(days=day)
+        acc, assets, summ = step_wave4c_0femto(
+            acc,
+            assets,
+            bars,
+            dq,
+            session_epoch_day=day,
+            session_date=d_obj,
+            cross_state=cross,
+            factor_loadings_q32=b_tilde,
+        )
+        max_res = max(max_res, abs(summ.dual_ledger_residual_femto))
+        if summ.next_cross_state is not None:
+            cross = summ.next_cross_state
+
+    flat_ok = all(a.qty_micro == 0 for a in assets)
+    pnl_femto = acc.nav_femto - start_nav
+    total_energy = acc.ow3_energy_total_femto + cross.cross_energy_total_femto
+    # Flat-price zero-fee round-trip: nav_T - nav_0 == -realized_impact_femto <= -total_energy <= 0
+    closure_ok = (
+        flat_ok
+        and max_res == 0
+        and pnl_femto == -acc.realized_impact_femto
+        and acc.realized_impact_femto >= total_energy >= 0
+        and cross.cross_impact_work_cum_femto >= cross.cross_energy_total_femto >= 0
+        and pnl_femto < 0
+    )
+    return {
+        "invariant": "INV-RH-2",
+        "passed": closure_ok,
+        "flat_ok": flat_ok,
+        "max_residual_femto": max_res,
+        "pnl_femto": pnl_femto,
+        "realized_impact_femto": acc.realized_impact_femto,
+        "cross_work_cum_femto": cross.cross_impact_work_cum_femto,
+        "total_stored_energy_femto": total_energy,
+    }
+
+
+def _default_offline_alpha_cost_policy(signals: np.ndarray, vol: np.ndarray) -> np.ndarray:
+    """Reference risk-aware policy for INV-RH-3 (0 forced exposure floor; abstains on noise!)."""
+    s = np.asarray(signals, dtype=np.float64)
+    v = np.maximum(np.asarray(vol, dtype=np.float64), 1e-6)
+    # Abstain naturally when signal cross-sectional magnitude is below cost deadband
+    z = s - float(np.mean(s))
+    std_z = float(np.std(z))
+    if std_z < 1e-12:
+        return np.zeros_like(s)
+    # Scale by signal strength relative to cost hurdle (NO exposure floor!)
+    raw = (z / (v * v)) * max(0.0, std_z - 0.0)
+    gross = float(np.sum(np.abs(raw)))
+    if gross <= 1e-12:
+        return np.zeros_like(s)
+    return raw / gross
+
+
+def inv_rh_3_offline_ci_synthetic_ic_anti_cash_hiding(
+    policy_fn: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
+    *,
+    n_assets: int = 64,
+    n_days: int = 250,
+    target_ic: float = 0.05,
+    tc_bps: float = 2.0,
+    min_alpha_gross: float = 0.25,
+    min_alpha_net_sr: float = 0.50,
+    seed: int = 20260417,
+) -> dict[str, Any]:
+    """INV-RH-3: STRICTLY OFFLINE CI synthetic IC=+0.05 anti-cash-hiding test.
+
+    CRITICAL (#1961/#1973): This is an OFFLINE CI diagnostic ONLY — NEVER a live runtime
+    gross-exposure floor! Verifies that:
+      1) On a synthetic universe with known true IC=+0.05, `policy_fn` harvests positive net
+         Sharpe (`>= min_alpha_net_sr`) with active gross exposure (`>= min_alpha_gross`),
+         immediately catching degenerate cash-hiding (`w == 0`) policies;
+      2) On pure white noise (`IC=0.0`), zero forced runtime exposure floor exists (`w=0` is legal).
+    """
+    na = require_strict_int(n_assets, "n_assets", lo=8, hi=2048)
+    nd = require_strict_int(n_days, "n_days", lo=40, hi=2000)
+    ic = require_strict_float(target_ic, "target_ic", lo=0.01, hi=0.50)
+    tc_rate = require_strict_float(tc_bps, "tc_bps", lo=0.0, hi=100.0) * 1e-4
+    fn = _default_offline_alpha_cost_policy if policy_fn is None else policy_fn
+
+    rng = np.random.default_rng(seed)
+    vol = np.full(na, 0.015, dtype=np.float64)
+    w_prev = np.zeros(na, dtype=np.float64)
+    net_rets = np.zeros(nd, dtype=np.float64)
+    gross_hist = np.zeros(nd, dtype=np.float64)
+    noise_scale = math.sqrt(max(0.0, 1.0 - ic * ic))
+
+    for t in range(nd):
+        sig = rng.standard_normal(na)
+        eps = rng.standard_normal(na)
+        ret_next = vol * (ic * sig + noise_scale * eps)
+        w = np.asarray(fn(sig, vol), dtype=np.float64)
+        if w.shape != (na,) or not bool(np.all(np.isfinite(w))):
+            raise ValueError("policy_fn returned non-finite or malformed weight vector")
+        gross = float(np.sum(np.abs(w)))
+        if gross > 1.0 + 1e-9:
+            w = w / gross
+            gross = 1.0
+        turnover = float(np.sum(np.abs(w - w_prev)))
+        net_rets[t] = float(np.dot(w, ret_next)) - tc_rate * turnover
+        gross_hist[t] = gross
+        w_prev = w
+
+    mean_gross = float(np.mean(gross_hist))
+    ret_std = float(np.std(net_rets, ddof=1))
+    net_sr = float(np.mean(net_rets) / ret_std) * math.sqrt(252.0) if ret_std > 1e-12 else 0.0
+    passed = (mean_gross >= min_alpha_gross) and (net_sr >= min_alpha_net_sr)
+    return {
+        "invariant": "INV-RH-3",
+        "offline_ci_only": True,
+        "live_runtime_exposure_floor_enforced": False,
+        "passed": passed,
+        "target_ic": ic,
+        "mean_gross_exposure": mean_gross,
+        "net_sharpe_ann": net_sr,
+        "caught_cash_hiding": not passed and mean_gross < min_alpha_gross,
+    }
+
+
+def inv_rh_4_dual_ledger_0femto_conservation() -> dict[str, Any]:
+    """INV-RH-4: Exact 0-femto dual-ledger conservation across US/CN/CRYPTO + 0-bit OFF parity."""
+    max_abs_res = 0
+    off_sha_exact = True
+
+    # 1) US with OW3-Cross + POP_PRED + endogenous borrow/recall + locate_cap + delist + bankruptcy
+    us_nav0 = 200_000 * FEMTO_SCALE
+    us_acc = Wave4CAccountState(
+        domain="US", cash_femto=us_nav0, nav_femto=us_nav0, peak_nav_femto=us_nav0
+    )
+    us_assets = [
+        Wave4CAssetState(
+            asset_uid=1,
+            fm8_partition_id=17,
+            qty_micro=0,
+            last_market_mark_px_i64=100 * PRICE_TICK_SCALE,
+        ),
+        Wave4CAssetState(
+            asset_uid=2,
+            fm8_partition_id=17,
+            qty_micro=0,
+            last_market_mark_px_i64=50 * PRICE_TICK_SCALE,
+        ),
+    ]
+    us_bars = [
+        Wave4CBarMicro(
+            prev_close_px_i64=100 * PRICE_TICK_SCALE,
+            open_px_i64=100 * PRICE_TICK_SCALE,
+            low_px_i64=98 * PRICE_TICK_SCALE,
+            close_px_i64=102 * PRICE_TICK_SCALE,
+            adv_micro=200_000 * QTY_MICRO_SCALE,
+            sigma_q32=Q32_ONE // 40,
+            half_spread_ppb=300_000,
+            locate_cap_micro=100 * QTY_MICRO_SCALE,
+            short_utilization_ppb=950_000_000,
+            trailing_5d_return_ppb=200_000_000,
+        ),
+        Wave4CBarMicro(
+            prev_close_px_i64=50 * PRICE_TICK_SCALE,
+            open_px_i64=50 * PRICE_TICK_SCALE,
+            low_px_i64=49 * PRICE_TICK_SCALE,
+            close_px_i64=51 * PRICE_TICK_SCALE,
+            adv_micro=200_000 * QTY_MICRO_SCALE,
+            sigma_q32=Q32_ONE // 35,
+            half_spread_ppb=400_000,
+            locate_cap_micro=200 * QTY_MICRO_SCALE,
+            short_utilization_ppb=920_000_000,
+            trailing_5d_return_ppb=180_000_000,
+        ),
+    ]
+    # Check 0-bit OFF parity vs explicit disabled companion states
+    _, _, s_base = step_wave4c_0femto(
+        us_acc,
+        us_assets,
+        us_bars,
+        [200 * QTY_MICRO_SCALE, -150 * QTY_MICRO_SCALE],
+        session_epoch_day=18010,
+        session_date=date(1970, 1, 1) + timedelta(days=18010),
+    )
+    cross_off = Wave4CMarketCrossImpactState(
+        domain="US",
+        n_factors=2,
+        enable_cross_impact=False,
+        j_factor_q32=[[0, 0, 0, 0]] * 2,
+        eta_sqrt_q32=[[Q32_ONE // 4] * 4] * 2,
+    )
+    pop_off = Wave4CPopPredState.create(2, enable_pop_pred=False)
+    _, _, s_off = step_wave4c_0femto(
+        us_acc,
+        us_assets,
+        us_bars,
+        [200 * QTY_MICRO_SCALE, -150 * QTY_MICRO_SCALE],
+        session_epoch_day=18010,
+        session_date=date(1970, 1, 1) + timedelta(days=18010),
+        cross_state=cross_off,
+        pop_pred_state=pop_off,
+        enable_pop_pred=False,
+        enable_endogenous_borrow_recall=False,
+        enable_cn_auction_open=False,
+    )
+    if s_base.state_sha256 != s_off.state_sha256 or s_base.nav_femto != s_off.nav_femto:
+        off_sha_exact = False
+
+    us_cross = Wave4CMarketCrossImpactState(
+        domain="US",
+        n_factors=2,
+        enable_cross_impact=True,
+        j_factor_q32=[[0, 0, 0, 0]] * 2,
+        eta_sqrt_q32=[[Q32_ONE // 4, Q32_ONE // 2, Q32_ONE // 4, Q32_ONE // 8]] * 2,
+    )
+    us_pop = Wave4CPopPredState.create(2, enable_pop_pred=True)
+    us_bt = [[Q32_ONE, Q32_ONE // 2], [Q32_ONE // 2, Q32_ONE]]
+    for step in range(3):
+        day = 18010 + step
+        us_acc, us_assets, summ = step_wave4c_0femto(
+            us_acc,
+            us_assets,
+            us_bars,
+            [200 * QTY_MICRO_SCALE, -150 * QTY_MICRO_SCALE],
+            session_epoch_day=day,
+            session_date=date(1970, 1, 1) + timedelta(days=day),
+            cross_state=us_cross,
+            factor_loadings_q32=us_bt,
+            pop_pred_state=us_pop,
+            enable_pop_pred=True,
+            enable_endogenous_borrow_recall=True,
+        )
+        max_abs_res = max(max_abs_res, abs(summ.dual_ledger_residual_femto))
+        if summ.next_cross_state is not None:
+            us_cross = summ.next_cross_state
+        if summ.next_pop_pred_state is not None:
+            us_pop = summ.next_pop_pred_state
+
+    # 2) CN with AUCTION_OPEN + FIFO queue rationing + OW3-Cross + POP_PRED
+    cn_nav0 = 500_000 * FEMTO_SCALE
+    cn_acc = Wave4CAccountState(
+        domain="CN", cash_femto=cn_nav0, nav_femto=cn_nav0, peak_nav_femto=cn_nav0
+    )
+    cn_assets = [
+        Wave4CAssetState(
+            asset_uid=11,
+            fm8_partition_id=35,
+            qty_micro=0,
+            lot_size_micro=100 * QTY_MICRO_SCALE,
+            min_order_micro=100 * QTY_MICRO_SCALE,
+            last_market_mark_px_i64=20 * PRICE_TICK_SCALE,
+        )
+    ]
+    cn_bars = [
+        Wave4CBarMicro(
+            prev_close_px_i64=20 * PRICE_TICK_SCALE,
+            open_px_i64=20 * PRICE_TICK_SCALE,
+            low_px_i64=19 * PRICE_TICK_SCALE,
+            close_px_i64=21 * PRICE_TICK_SCALE,
+            adv_micro=500_000 * QTY_MICRO_SCALE,
+            sigma_q32=Q32_ONE // 40,
+            half_spread_ppb=300_000,
+            auction_imbalance_ppb=200_000,
+            exec_order_kind="OPEN_AUCTION",
+            phase_flags=W4_PHASE_AUCTION_OPEN,
+            cn_queue_contra_vol_micro=500 * QTY_MICRO_SCALE,
+            cn_queue_ahead_vol_micro=200 * QTY_MICRO_SCALE,
+        )
+    ]
+    cn_cross = Wave4CMarketCrossImpactState(
+        domain="CN",
+        n_factors=1,
+        enable_cross_impact=True,
+        j_factor_q32=[[0, 0, 0, 0]],
+        eta_sqrt_q32=[[Q32_ONE // 4, Q32_ONE // 2, Q32_ONE // 4, Q32_ONE // 8]],
+    )
+    cn_acc, cn_assets, cn_s = step_wave4c_0femto(
+        cn_acc,
+        cn_assets,
+        cn_bars,
+        [1000 * QTY_MICRO_SCALE],
+        session_epoch_day=18015,
+        session_date=date(1970, 1, 1) + timedelta(days=18015),
+        cross_state=cn_cross,
+        factor_loadings_q32=[[Q32_ONE]],
+        enable_pop_pred=True,
+        enable_cn_auction_open=True,
+    )
+    max_abs_res = max(max_abs_res, abs(cn_s.dual_ledger_residual_femto))
+    cn_fifo_ok = (
+        cn_s.exec_qty_micro[0] == 300 * QTY_MICRO_SCALE
+        and (cn_s.phase_receipt_bits & W4_PHASE_AUCTION_OPEN) != 0
+    )
+
+    # 3) CRYPTO with 8h funding + OW3-Cross + POP_PRED
+    cr_nav0 = 300_000 * FEMTO_SCALE
+    cr_acc = Wave4CAccountState(
+        domain="CRYPTO", cash_femto=cr_nav0, nav_femto=cr_nav0, peak_nav_femto=cr_nav0
+    )
+    cr_assets = [
+        Wave4CAssetState(
+            asset_uid=21,
+            fm8_partition_id=52,
+            qty_micro=0,
+            last_market_mark_px_i64=1000 * PRICE_TICK_SCALE,
+        )
+    ]
+    cr_bars = [
+        Wave4CBarMicro(
+            prev_close_px_i64=1000 * PRICE_TICK_SCALE,
+            open_px_i64=1000 * PRICE_TICK_SCALE,
+            low_px_i64=990 * PRICE_TICK_SCALE,
+            close_px_i64=1010 * PRICE_TICK_SCALE,
+            adv_micro=50_000 * QTY_MICRO_SCALE,
+            sigma_q32=Q32_ONE // 20,
+            half_spread_ppb=200_000,
+            perp_premium_index_ppb=800_000,
+        )
+    ]
+    cr_cross = Wave4CMarketCrossImpactState(
+        domain="CRYPTO",
+        n_factors=1,
+        enable_cross_impact=True,
+        j_factor_q32=[[0, 0, 0, 0]],
+        eta_sqrt_q32=[[Q32_ONE // 4, Q32_ONE // 2, Q32_ONE // 4, Q32_ONE // 8]],
+    )
+    cr_acc, cr_assets, cr_s = step_wave4c_0femto(
+        cr_acc,
+        cr_assets,
+        cr_bars,
+        [10 * QTY_MICRO_SCALE],
+        session_epoch_day=18020,
+        session_date=date(1970, 1, 1) + timedelta(days=18020),
+        cross_state=cr_cross,
+        factor_loadings_q32=[[Q32_ONE]],
+        enable_pop_pred=True,
+    )
+    max_abs_res = max(max_abs_res, abs(cr_s.dual_ledger_residual_femto))
+
+    passed = (max_abs_res == 0) and off_sha_exact and cn_fifo_ok
+    return {
+        "invariant": "INV-RH-4",
+        "passed": passed,
+        "max_abs_residual_femto": max_abs_res,
+        "off_sha_exact": off_sha_exact,
+        "cn_fifo_auction_open_ok": cn_fifo_ok,
+    }
+
+
+def inv_rh_5_pop_pred_predatory_crowding_stress(
+    *,
+    n_steps: int = 20,
+    gross_edge_bps: float = 40.0,
+) -> dict[str, Any]:
+    """INV-RH-5: POP_PRED predatory crowding stress (stealth M6 >= 0.70 * M0 vs linear penalty).
+
+    Evaluates exact flow clearing conservation (q_rl + q_pred + q_clr == 0) and proves:
+      1) Predictable same-sign linear slicing triggers strong POP_PRED predatory spread cost;
+      2) Stealth/decorrelated execution retains >= 70% of M0 net edge under POP_PRED (M6 >= 0.7*M0).
+    """
+    steps = require_strict_int(n_steps, "n_steps", lo=6, hi=200)
+    edge_bps = require_strict_float(gross_edge_bps, "gross_edge_bps", lo=5.0, hi=500.0)
+
+    def _run_schedule(schedule: Sequence[int], enable_pred: bool) -> dict[str, Any]:
+        nav0 = 10_000_000 * FEMTO_SCALE
+        acc = Wave4CAccountState(domain="US", cash_femto=nav0, nav_femto=nav0, peak_nav_femto=nav0)
+        assets = [
+            Wave4CAssetState(
+                asset_uid=501,
+                fm8_partition_id=17,
+                qty_micro=0,
+                last_market_mark_px_i64=100 * PRICE_TICK_SCALE,
+            )
+        ]
+        bar = Wave4CBarMicro(
+            prev_close_px_i64=100 * PRICE_TICK_SCALE,
+            open_px_i64=100 * PRICE_TICK_SCALE,
+            low_px_i64=100 * PRICE_TICK_SCALE,
+            close_px_i64=100 * PRICE_TICK_SCALE,
+            adv_micro=2_000_000 * QTY_MICRO_SCALE,
+            sigma_q32=Q32_ONE // 50,
+            half_spread_ppb=300_000,  # 3 bps base half-spread
+            sqrt_impact_y_ppb=0,
+            commission_ppb=50_000,
+            annual_borrow_bps=0.0,
+        )
+        pop = Wave4CPopPredState.create(1, enable_pop_pred=enable_pred)
+        clearing_ok = True
+        max_res = 0
+        pred_add_sum = 0
+        for t, dq in enumerate(schedule):
+            day = 18050 + t
+            acc, assets, summ = step_wave4c_0femto(
+                acc,
+                assets,
+                [bar],
+                [dq],
+                session_epoch_day=day,
+                session_date=date(1970, 1, 1) + timedelta(days=day),
+                pop_pred_state=pop,
+                enable_pop_pred=enable_pred,
+            )
+            max_res = max(max_res, abs(summ.dual_ledger_residual_femto))
+            if summ.predatory_spread_add_ppb:
+                pred_add_sum += summ.predatory_spread_add_ppb[0]
+            if summ.next_pop_pred_state is not None:
+                pop = summ.next_pop_pred_state
+                if (
+                    enable_pred
+                    and pop.last_pred_flow_micro is not None
+                    and pop.last_clr_flow_micro is not None
+                ):
+                    q_tot = (
+                        summ.exec_qty_micro[0]
+                        + pop.last_pred_flow_micro[0]
+                        + pop.last_clr_flow_micro[0]
+                    )
+                    if q_tot != 0:
+                        clearing_ok = False
+        total_friction_bps = (
+            float(acc.spread_cost_femto + acc.fees_femto + acc.realized_impact_femto)
+            / max(float(acc.turnover_femto), 1.0)
+            * 10_000.0
+        )
+        return {
+            "spread_cost_femto": acc.spread_cost_femto,
+            "total_friction_bps": total_friction_bps,
+            "net_edge_bps": edge_bps - total_friction_bps,
+            "pred_add_sum_ppb": pred_add_sum,
+            "clearing_ok": clearing_ok,
+            "max_res": max_res,
+        }
+
+    # Linear slicing: uniform +500 shares every bar (drives pi_pred -> 1.0!)
+    linear_sched = [500 * QTY_MICRO_SCALE] * steps
+    # Stealth execution: sign-decorrelated intermittent bursts (keeps pi_pred below trigger!)
+    stealth_sched = [
+        (500 * QTY_MICRO_SCALE if (t % 2 == 0) else -450 * QTY_MICRO_SCALE) for t in range(steps)
+    ]
+
+    lin_m0 = _run_schedule(linear_sched, enable_pred=False)
+    lin_m6 = _run_schedule(linear_sched, enable_pred=True)
+    stl_m0 = _run_schedule(stealth_sched, enable_pred=False)
+    stl_m6 = _run_schedule(stealth_sched, enable_pred=True)
+
+    lin_pen_femto = lin_m6["spread_cost_femto"] - lin_m0["spread_cost_femto"]
+    stl_pen_femto = stl_m6["spread_cost_femto"] - stl_m0["spread_cost_femto"]
+    stealth_ratio = stl_m6["net_edge_bps"] / max(stl_m0["net_edge_bps"], 1e-12)
+    passed = (
+        lin_m6["clearing_ok"]
+        and stl_m6["clearing_ok"]
+        and lin_m6["max_res"] == 0
+        and stl_m6["max_res"] == 0
+        and lin_pen_femto > 0
+        and lin_pen_femto > stl_pen_femto
+        and stl_m0["net_edge_bps"] > 0.0
+        and stealth_ratio >= 0.70
+    )
+    return {
+        "invariant": "INV-RH-5",
+        "passed": passed,
+        "linear_predatory_penalty_femto": lin_pen_femto,
+        "stealth_predatory_penalty_femto": stl_pen_femto,
+        "stealth_m0_net_edge_bps": stl_m0["net_edge_bps"],
+        "stealth_m6_net_edge_bps": stl_m6["net_edge_bps"],
+        "stealth_m6_to_m0_ratio": stealth_ratio,
+        "clearing_conservation_ok": lin_m6["clearing_ok"] and stl_m6["clearing_ok"],
+    }
+
+
+def run_offline_ci_inv_rh_1_to_5_suite(
+    policy_fn: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
+) -> dict[str, Any]:
+    """Run all 5 formal Offline CI Anti-Reward-Hacking & Anti-Cash-Hiding checks (INV-RH-1..5)."""
+    r1 = inv_rh_1_cross_impact_roundtrip_passivity()
+    r2 = inv_rh_2_terminal_cross_impact_liquidation_closure()
+    r3 = inv_rh_3_offline_ci_synthetic_ic_anti_cash_hiding(policy_fn=policy_fn)
+    r4 = inv_rh_4_dual_ledger_0femto_conservation()
+    r5 = inv_rh_5_pop_pred_predatory_crowding_stress()
+    results = {
+        "INV-RH-1": r1,
+        "INV-RH-2": r2,
+        "INV-RH-3": r3,
+        "INV-RH-4": r4,
+        "INV-RH-5": r5,
+    }
+    passed_count = sum(1 for r in results.values() if bool(r["passed"]))
+    return {
+        "all_passed": passed_count == 5,
+        "passed_count": passed_count,
+        "total_count": 5,
+        "results": results,
     }

@@ -2156,9 +2156,11 @@ class DimensionlessDriftAndFrozenGramAnchor3L(nn.Module):
         auto_solve_drift: bool = False,
         gram_weight: float = DEFAULT_GRAM_RMS_SCALE,
         enabled: bool = True,
+        use_delta_form_dual_gram: bool = True,
     ) -> None:
         super().__init__()
         _req_bool(enabled, "enabled")
+        _req_bool(use_delta_form_dual_gram, "use_delta_form_dual_gram")
         gw = _req_float(gram_weight, "gram_weight")
         if gw < 0.0:
             raise Wave3LContractError(f"gram_weight must be >= 0, got {gw}")
@@ -2175,6 +2177,7 @@ class DimensionlessDriftAndFrozenGramAnchor3L(nn.Module):
         )
         self.gram_weight = gw
         self.enabled = enabled
+        self.use_delta_form_dual_gram = use_delta_form_dual_gram
         if enabled:
             self.register_buffer(
                 "_fm8_legal_buf",
@@ -2238,19 +2241,40 @@ class DimensionlessDriftAndFrozenGramAnchor3L(nn.Module):
                 uc_m = u_cur * pmask_f.unsqueeze(-1)
                 ur_m = u_ref * pmask_f.unsqueeze(-1)
                 if use_dual:
-                    # Exact: ||AA^T - BB^T||_F^2 == ||A^TA||_F^2 + ||B^TB||_F^2 - 2||A^TB||_F^2
-                    # O(N D^2) time & O(D^2) memory -> exact at N=15,300+ with 0 truncation!
-                    c_aa = uc_m.T @ uc_m
-                    c_bb = ur_m.T @ ur_m
-                    c_ab = uc_m.T @ ur_m
-                    frob_sq = (
-                        (c_aa * c_aa).sum() + (c_bb * c_bb).sum() - 2.0 * (c_ab * c_ab).sum()
-                    ).clamp(min=0.0)
+                    if self.use_delta_form_dual_gram:
+                        # Exact SymPy cancellation-free Delta-Form Dual-Gram Identity:
+                        # Delta=A-B, G_B=B^T B, G_D=Delta^T Delta, C=B^T Delta:
+                        # ||AA^T-BB^T||_F^2 = 2tr(G_D G_B)+2tr(C^2)+4tr(C G_D)+||G_D||_F^2
+                        # Preserves full 53-bit FP64 precision down to ||Delta|| = 1e-150!
+                        d_m = uc_m - ur_m
+                        g_b = ur_m.T @ ur_m
+                        g_d = d_m.T @ d_m
+                        c_bd = ur_m.T @ d_m
+                        frob_sq = (
+                            2.0 * (g_d * g_b).sum()
+                            + 2.0 * (c_bd * c_bd.T).sum()
+                            + 4.0 * (c_bd * g_d).sum()
+                            + (g_d * g_d).sum()
+                        ).clamp(min=0.0)
+                    else:
+                        # Legacy expansion (retained only for OFF A/B regression benchmarks)
+                        c_aa = uc_m.T @ uc_m
+                        c_bb = ur_m.T @ ur_m
+                        c_ab = uc_m.T @ ur_m
+                        frob_sq = (
+                            (c_aa * c_aa).sum() + (c_bb * c_bb).sum() - 2.0 * (c_ab * c_ab).sum()
+                        ).clamp(min=0.0)
                 else:
-                    g_cur = uc_m @ uc_m.T
-                    g_ref = ur_m @ ur_m.T
-                    diff = g_cur - g_ref
-                    frob_sq = (diff * diff).sum()
+                    if self.use_delta_form_dual_gram:
+                        # Cancellation-free direct Delta-Form when N <= D (0 [D, D] allocation!)
+                        d_m = uc_m - ur_m
+                        diff = (ur_m @ d_m.T) + (d_m @ ur_m.T) + (d_m @ d_m.T)
+                        frob_sq = (diff * diff).sum()
+                    else:
+                        g_cur = uc_m @ uc_m.T
+                        g_ref = ur_m @ ur_m.T
+                        diff = g_cur - g_ref
+                        frob_sq = (diff * diff).sum()
                 denom = torch.where(act, cnt * cnt, torch.ones_like(cnt))
                 ploss = torch.where(act, frob_sq / denom, torch.zeros_like(cnt))
                 part_losses.append(ploss)

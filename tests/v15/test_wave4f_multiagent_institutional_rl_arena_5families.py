@@ -1823,3 +1823,175 @@ def test_w2c_wave4f_window2_continuous_expanding_and_upstream_pins() -> None:
                 desired_delta_qty_micro=[0, 0],
                 new_session_day=True,
             )
+
+
+def test_wave4f_ville_boundary_dynamic_breadth_and_upstream_pins():
+    """Verify Wave 4F Ville Gaussian-mixture boundary, dynamic breadth N=64..15300, and pins."""
+    # 1. Upstream SHA-256 pins MUST pass 100%
+    from mars_titan.v15.rl_worlds import wave4e_neural_cvar_calql_5family_rl as w4e
+
+    pins_4e = w4e.verify_wave4e_upstream_pins()
+    assert len(pins_4e) >= 1 and all(v["verified"] is True for v in pins_4e.values())
+    pins_4f = w4f.verify_wave4f_upstream_pins()
+    assert "wave4e_neural_cvar_calql" in pins_4f and len(pins_4f["wave4e_neural_cvar_calql"]) == 64
+
+    # 2. Exact one-sided Ville Gaussian mixture boundary z_ville ~ 2.77..2.86 (vs Bonferroni 5.18)
+    z50 = w4f.compute_ville_gaussian_mixture_z_4f(50, alpha=0.05, k0=10.0)
+    z250 = w4f.compute_ville_gaussian_mixture_z_4f(250, alpha=0.05, k0=10.0)
+    assert 2.5 < z50 < 3.0 and 2.5 < z250 < 3.1
+
+    # Anytime false-positive rate <= 5% under white noise AND > 98% power on real IC=+0.0897!
+    rng = np.random.default_rng(777)
+    n_trials = 800
+    k_max = 120
+    ks = np.arange(20, k_max + 1, dtype=np.int64)
+    z_grid = np.array([w4f.compute_ville_gaussian_mixture_z_4f(int(k)) for k in ks])
+    eps = rng.normal(0.0, 1.0, size=(n_trials, k_max))
+    csum = np.cumsum(eps, axis=1)[:, ks - 1]
+    t_null = csum / np.sqrt(ks)[None, :]
+    fp_rate = float(np.mean(np.any(t_null >= z_grid[None, :], axis=1)))
+    assert fp_rate <= 0.05
+
+    # Real signal (mean_ic = 0.0897, std = 0.15, N = 500) -> power > 98%!
+    sig_draws = rng.normal(0.0897, 0.15, size=(500, 500))
+    t_sig = sig_draws.mean(axis=1) / (sig_draws.std(axis=1, ddof=1) / np.sqrt(500.0))
+    z500 = w4f.compute_ville_gaussian_mixture_z_4f(500)
+    assert float(np.mean(t_sig >= z500)) > 0.98
+
+    # Causal IC shrinkage: real alpha (true IC ~ 0.09, T=250, N=64) passes with Ville,
+    # while legacy OFF (Bonferroni z_seq ~ 5.18) gives strictly smaller shrinkage; white noise == 0!
+    t_hist, n_hist = 250, 64
+    a_real = rng.normal(0.0, 1.0, size=(t_hist, n_hist))
+    r_real = 0.09 * a_real + np.sqrt(1.0 - 0.09**2) * rng.normal(0.0, 1.0, size=(t_hist, n_hist))
+    s_ville = w4f.compute_causal_ic_shrinkage_4f(
+        a_real, r_real, min_steps=20, use_ville_boundary=True
+    )
+    s_leg = w4f.compute_causal_ic_shrinkage_4f(
+        a_real, r_real, min_steps=20, use_ville_boundary=False
+    )
+    assert s_ville > 0.04 and s_ville > s_leg
+
+    # Pure white noise yields exact 0.0 shrinkage (zero turnover!)
+    a_null = rng.normal(0.0, 1.0, size=(t_hist, n_hist))
+    r_null = rng.normal(0.0, 1.0, size=(t_hist, n_hist))
+    s_null = w4f.compute_causal_ic_shrinkage_4f(
+        a_null, r_null, min_steps=20, use_ville_boundary=True
+    )
+    assert s_null == 0.0
+
+    # 3. StandaloneFamilyArenaPolicy4F forwards dynamic breadth + decoupled g_epi + protocol_mode
+    cfg_4f = w4f.Wave4FConfig(
+        family="F5",
+        enabled=True,
+        action_dim=64,
+        use_breadth_invariant_critic=True,
+        use_decoupled_g_epi=True,
+        use_ville_ic_boundary=True,
+        protocol_mode=w4f.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+    )
+    policy = w4f.StandaloneFamilyArenaPolicy4F(cfg_4f)
+    assert policy.neural_agent.config.use_breadth_invariant_critic is True
+    assert policy.neural_agent.config.use_decoupled_g_epi is True
+    assert policy.neural_agent.config.protocol_mode == w4f.PROTOCOL_MODE_CONTINUOUS_EXPANDING
+
+    for n_dyn in (64, 500, 4096, 15300):
+        a_dyn = rng.normal(0.0, 0.01, size=n_dyn).astype(np.float64)
+        s_dyn = np.full(n_dyn, 0.02, dtype=np.float64)
+        w_cur = np.zeros(n_dyn, dtype=np.float64)
+        adv_dyn = np.full(n_dyn, 5e7, dtype=np.float64)
+        act_dyn = np.ones(n_dyn, dtype=np.bool_)
+        halt_dyn = np.zeros(n_dyn, dtype=np.bool_)
+        prop = policy.propose_target_weights(
+            stage="PRE_SFT_SPEC_RL",
+            alpha_t=a_dyn,
+            sigma_t=s_dyn,
+            w_live=w_cur,
+            valid_mask=act_dyn,
+            halt_mask=halt_dyn,
+            adv_usd_t=adv_dyn,
+            nav_usd=1_000_000.0,
+            drawdown_cur=0.0,
+            ic_shrink=s_ville,
+            step_frac=0.5,
+        )
+        w_tgt = prop["w_target"]
+        assert w_tgt.shape == (n_dyn,) and bool(np.all(np.isfinite(w_tgt)))
+
+
+def test_wave4f_r2_ville_legal_corners_and_cn_window2_gfc_episode():
+    """R2 regressions: Ville upper-bracket expansion across all legal corners + CN GFC episode."""
+    import math
+
+    # 1. [W0C-P1-1] Exact FP64 Ville root across ALL extreme legal (k, alpha, k0) corners!
+    inv_sqrt2 = 1.0 / math.sqrt(2.0)
+    corners = [
+        (5, 0.05, 500.0),
+        (2, 0.05, 500.0),
+        (1, 1e-4, 500.0),
+        (1, 0.25, 1.0),
+        (10_000_000, 1e-4, 1.0),
+        (10_000_000, 0.05, 500.0),
+        (20, 0.05, 10.0),
+        (250, 0.05, 10.0),
+    ]
+    for k_val, alpha_val, k0_val in corners:
+        z_star = w4f.compute_ville_gaussian_mixture_z_4f(k_val, alpha=alpha_val, k0=k0_val)
+        assert math.isfinite(z_star) and z_star > 0.0
+        scale = math.sqrt(float(k_val) / (float(k_val) + float(k0_val)))
+        pref = 2.0 * math.sqrt(float(k0_val) / (float(k_val) + float(k0_val)))
+        u = z_star * scale
+        phi_u = 0.5 * math.erfc(-u * inv_sqrt2)
+        m_val = pref * phi_u * math.exp(0.5 * u * u)
+        target = 1.0 / alpha_val
+        assert abs(m_val - target) / target < 1e-13
+    # Confirm extreme corners exceed old 16.0 ceiling cleanly
+    assert w4f.compute_ville_gaussian_mixture_z_4f(5, alpha=0.05, k0=500.0) > 21.0
+    assert w4f.compute_ville_gaussian_mixture_z_4f(1, alpha=1e-4, k0=500.0) > 90.0
+
+    # 2. [W0C-CARBON-P1-1] run_arena_episode_4f(domain="CN") on 2008 GFC [14080..14090]
+    days_gfc = np.array(
+        [14080, 14081, 14082, 14083, 14086, 14087, 14088, 14089, 14090],
+        dtype=np.int64,
+    )
+    t_len, n_a = days_gfc.size, 6
+    rng = np.random.default_rng(2008)
+    base_px = np.full((t_len, n_a), 20_000_000, dtype=np.int64)
+    cn_panel = {
+        "day_ints": days_gfc,
+        "fm8_partition_ids": np.full((n_a,), 35, dtype=np.int64),
+        "open_px_i64": base_px.copy(),
+        "low_px_i64": (base_px * 99) // 100,
+        "close_px_i64": base_px.copy(),
+        "adv_micro": np.full((t_len, n_a), 50_000_000_000, dtype=np.int64),
+        "sigma_q32": np.full((t_len, n_a), int(0.02 * (1 << 32)), dtype=np.int64),
+        "alpha_panel": rng.normal(0.0, 0.008, size=(t_len, n_a)).astype(np.float64),
+        "sigma_panel": np.full((t_len, n_a), 0.02, dtype=np.float64),
+        "valid_mask": np.ones((t_len, n_a), dtype=np.bool_),
+        "halt_mask": np.zeros((t_len, n_a), dtype=np.bool_),
+        "source_name": "synthetic_cn_gfc_window2_test",
+    }
+    # Verify wave4e upstream pin bit-exact (without touching concurrent W5 wave4c pin)
+    w4e_pin_only = {"wave4e_neural_cvar_calql": w4f.PINNED_W4F_UPSTREAM["wave4e_neural_cvar_calql"]}
+    assert len(w4f.verify_wave4f_upstream_pins(expected_pins=w4e_pin_only)) == 1
+
+    cfg_cn_cont = w4f.Wave4FConfig(
+        family="F5",
+        domain="CN",
+        action_dim=n_a,
+        verify_pins=False,
+        protocol_mode=w4f.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+    )
+    res_cn = w4f.run_arena_episode_4f(config=cfg_cn_cont, panel=cn_panel, stage="PRE_SFT_SPEC_RL")
+    assert res_cn["n_steps"] == t_len - 1
+    assert res_cn["max_ledger_residual_femto"] == 0
+
+    # Default mode_a_reserve_sealed MUST still fail closed on CN GFC [14080..14090]!
+    cfg_cn_sealed = w4f.Wave4FConfig(
+        family="F5",
+        domain="CN",
+        action_dim=n_a,
+        verify_pins=False,
+        protocol_mode=w4f.PROTOCOL_MODE_RESERVE_SEALED,
+    )
+    with pytest.raises(w4f.Wave4FTemporalSealError):
+        w4f.run_arena_episode_4f(config=cfg_cn_sealed, panel=cn_panel, stage="PRE_SFT_SPEC_RL")

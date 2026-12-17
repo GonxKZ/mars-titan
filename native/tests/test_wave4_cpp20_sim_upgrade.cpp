@@ -2065,6 +2065,308 @@ void test_native_1926_day0_clock_sentinel_regressions() {
     std::printf("[PASS] test_native_1926_day0_clock_sentinel_regressions\n");
 }
 
+void test_wave5_e2_ow3_cross_symmetry_passivity_and_abi() {
+    // 9A. ABI freeze: V15AssetStateV3Ex stays 1552B untouched; V15MarketCrossImpactState is 2128B!
+    CHECK(sizeof(V15AssetStateV3Ex) == 1552U);
+    CHECK(sizeof(V15MarketCrossImpactState) == 2128U);
+    CHECK(alignof(V15MarketCrossImpactState) == 8U);
+
+    // 9B. Negative-state trunc_0 decay cures #1973 Batch B2 floor(-0.5) == -1 bug!
+    {
+        V15MarketCrossImpactState st{};
+        std::memset(&st, 0, sizeof(st));
+        st.n_factors = 2U;
+        st.enable_cross_impact = 1U;
+        st.domain_id = V15_MARKET_US_EQ;
+        st.gamma_q32[0] = static_cast<int64_t>(Q32_ONE / 2ULL);
+        st.gamma_q32[1] = static_cast<int64_t>(Q32_ONE / 2ULL);
+        st.gamma_q32[2] = static_cast<int64_t>(Q32_ONE / 2ULL);
+        st.j_factor_q32[0][1] = -1LL;
+        st.j_factor_q32[1][2] = -3LL;
+        st.eta_sqrt_q32[0][1] = static_cast<int64_t>(Q32_ONE);
+        V15MarketCrossImpactState nxt{};
+        V15I128Wire tw = V15I128Wire::from_i128(0);
+        uint8_t pb = 1U;
+        const int64_t op[1] = {PX(100LL)};
+        const int64_t adv[1] = {QTY(1'000'000LL)};
+        const int64_t sig[1] = {static_cast<int64_t>(Q32_ONE / 50ULL)};
+        const int64_t bt[2] = {static_cast<int64_t>(Q32_ONE), 0LL};
+        const int64_t qz[1] = {0LL};
+        CHECK(v15_wave4_ow3_cross_step_checked(1U, &st, op, adv, sig, bt, qz, 1U, &nxt, nullptr,
+                                               nullptr, &tw, &pb) == V15_SIM_OK);
+        CHECK(nxt.j_factor_q32[0][1] == 0LL);   // trunc_0(-0.5) == 0 (NOT -1!)
+        CHECK(nxt.j_factor_q32[1][2] == -1LL);  // trunc_0(-1.5) == -1 (NOT -2!)
+        CHECK(tw.to_i128() == 0 && pb == 0U);
+    }
+
+    // 9C. Heterogeneous 2-stock adversarial round-trip (cures #1973 Batch B2 G != G^T arbitrage!):
+    // p1 = $10, adv1 = 10k, sig1 = 4%; p2 = $1000, adv2 = 100M, sig2 = 1%, 500 cycles, comm = 0!
+    {
+        V15MarketCrossImpactState st{};
+        std::memset(&st, 0, sizeof(st));
+        st.n_factors = 3U;
+        st.enable_cross_impact = 1U;
+        st.domain_id = V15_MARKET_US_EQ;
+        st.gamma_q32[0] = static_cast<int64_t>((Q32_ONE * 95ULL) / 100ULL);
+        st.gamma_q32[1] = static_cast<int64_t>((Q32_ONE * 80ULL) / 100ULL);
+        st.gamma_q32[2] = static_cast<int64_t>((Q32_ONE * 50ULL) / 100ULL);
+        for (uint32_t k = 0U; k < 3U; ++k) {
+            st.eta_sqrt_q32[k][0] = static_cast<int64_t>(Q32_ONE / 4ULL);
+            st.eta_sqrt_q32[k][1] = static_cast<int64_t>(Q32_ONE / 2ULL);
+            st.eta_sqrt_q32[k][2] = static_cast<int64_t>(Q32_ONE / 3ULL);
+            st.eta_sqrt_q32[k][3] = static_cast<int64_t>(Q32_ONE / 5ULL);
+        }
+        const int64_t op[2] = {PX(10LL), PX(1000LL)};
+        const int64_t adv[2] = {QTY(10'000LL), QTY(100'000'000LL)};
+        const int64_t sig[2] = {static_cast<int64_t>(Q32_ONE / 25ULL),
+                                static_cast<int64_t>(Q32_ONE / 100ULL)};
+        const int64_t bt[6] = {
+            static_cast<int64_t>(Q32_ONE),        static_cast<int64_t>(Q32_ONE / 2ULL),
+            -static_cast<int64_t>(Q32_ONE / 3ULL), static_cast<int64_t>(Q32_ONE),
+            -static_cast<int64_t>(Q32_ONE / 4ULL), static_cast<int64_t>(Q32_ONE / 2ULL),
+        };
+        // 4-step closed round-trip loop (buy 1, buy 2, sell 1, sell 2) repeated 125x = 500 steps!
+        const int64_t loop_q[4][2] = {
+            {QTY(400LL), 0LL},
+            {0LL, QTY(200'000LL)},
+            {-QTY(400LL), 0LL},
+            {0LL, -QTY(200'000LL)},
+        };
+        i128 cum_w = 0;
+        for (int step = 0; step < 500; ++step) {
+            V15MarketCrossImpactState nxt{};
+            int64_t dp[2] = {0LL, 0LL};
+            V15I128Wire aw[2]{};
+            V15I128Wire tw = V15I128Wire::from_i128(0);
+            uint8_t pb = 0U;
+            CHECK(v15_wave4_ow3_cross_step_checked(2U, &st, op, adv, sig, bt, loop_q[step & 3], 1U,
+                                                   &nxt, dp, aw, &tw, &pb) == V15_SIM_OK);
+            CHECK(aw[0].to_i128() + aw[1].to_i128() == tw.to_i128());
+            cum_w += tw.to_i128();
+            st = nxt;
+        }
+        CHECK(cum_w == st.cross_impact_work_cum_femto.to_i128());
+        CHECK(cum_w > 0);
+        CHECK(cum_w >= st.cross_energy_total_femto.to_i128());
+        CHECK(st.cross_energy_total_femto.to_i128() >= st.cross_energy_trans_femto.to_i128());
+    }
+
+    // 9D. v15_step_world_v3_wave4_cross: 0-bit OFF parity, FM-8 domain fail-closed, & ON 0-femto!
+    {
+        V15AssetStateV3 assets[2] = {
+            make_asset(701LL, V15_MARKET_US_EQ, 0LL, PX(100LL)),
+            make_asset(702LL, V15_MARKET_US_EQ, 0LL, PX(200LL)),
+        };
+        V15BarInputV3 bars[2] = {
+            make_bar(PX(100LL), PX(100LL), PX(101LL), QTY(500LL)),
+            make_bar(PX(200LL), PX(200LL), PX(199LL), -QTY(250LL)),
+        };
+        V15AccountStateV3 acc =
+            make_account(USD(500'000LL), V15_MARGIN_REG_T, 2U, V15_OW_IMPACT_GATHERAL_Q64_OW2);
+        V15StepConfigV3 cfg =
+            make_cfg(2U, V15_MARGIN_REG_T, 2U, V15_OW_IMPACT_GATHERAL_Q64_OW2, 0LL);
+
+        // Baseline v15_step_world_v3_wave4 vs cross wrapper with enable_cross_impact == 0
+        V15AssetStateV3 na_base[2]{}, na_off[2]{};
+        V15AccountStateV3 acc_base{}, acc_off{};
+        V15TradeOutputV3 tr_base[2]{}, tr_off[2]{};
+        CHECK(v15_step_world_v3_wave4(&cfg, assets, bars, nullptr, &acc, nullptr, nullptr, na_base,
+                                      &acc_base, nullptr, tr_base, nullptr, nullptr, nullptr,
+                                      nullptr, nullptr, nullptr) == V15_SIM_OK);
+
+        V15MarketCrossImpactState cross_off{};
+        std::memset(&cross_off, 0, sizeof(cross_off));
+        cross_off.enable_cross_impact = 0U;
+        V15MarketCrossImpactState cross_off_out{};
+        CHECK(v15_step_world_v3_wave4_cross(&cfg, assets, bars, nullptr, &acc, nullptr, nullptr,
+                                            na_off, &acc_off, nullptr, tr_off, nullptr, nullptr,
+                                            nullptr, nullptr, nullptr, nullptr, &cross_off, nullptr,
+                                            &cross_off_out) == V15_SIM_OK);
+        CHECK(std::memcmp(na_base, na_off, sizeof(na_base)) == 0);
+        CHECK(std::memcmp(&acc_base, &acc_off, sizeof(acc_base)) == 0);
+        CHECK(std::memcmp(tr_base, tr_off, sizeof(tr_base)) == 0);
+
+        // FM-8 domain isolation fail-closed: domain_id = CN_A with US_EQ assets MUST fail closed!
+        V15MarketCrossImpactState cross_bad{};
+        std::memset(&cross_bad, 0, sizeof(cross_bad));
+        cross_bad.n_factors = 2U;
+        cross_bad.enable_cross_impact = 1U;
+        cross_bad.domain_id = V15_MARKET_CN_A;
+        const int64_t bt[4] = {
+            static_cast<int64_t>(Q32_ONE),
+            static_cast<int64_t>(Q32_ONE / 2ULL),
+            static_cast<int64_t>(Q32_ONE / 2ULL),
+            static_cast<int64_t>(Q32_ONE),
+        };
+        CHECK(v15_step_world_v3_wave4_cross(&cfg, assets, bars, nullptr, &acc, nullptr, nullptr,
+                                            na_off, &acc_off, nullptr, tr_off, nullptr, nullptr,
+                                            nullptr, nullptr, nullptr, nullptr, &cross_bad, bt,
+                                            &cross_off_out) == V15_SIM_INVALID_ARGUMENT);
+
+        // ON execution with W4_PHASE_AUCTION_OPEN + locate_cap_micro + cross-impact: 0-femto check!
+        V15MarketCrossImpactState cross_on{};
+        std::memset(&cross_on, 0, sizeof(cross_on));
+        cross_on.n_factors = 2U;
+        cross_on.enable_cross_impact = 1U;
+        cross_on.domain_id = V15_MARKET_US_EQ;
+        cross_on.gamma_q32[0] = static_cast<int64_t>((Q32_ONE * 90ULL) / 100ULL);
+        cross_on.gamma_q32[1] = static_cast<int64_t>((Q32_ONE * 70ULL) / 100ULL);
+        cross_on.gamma_q32[2] = static_cast<int64_t>((Q32_ONE * 40ULL) / 100ULL);
+        for (uint32_t k = 0U; k < 2U; ++k) {
+            cross_on.eta_sqrt_q32[k][0] = static_cast<int64_t>(Q32_ONE / 4ULL);
+            cross_on.eta_sqrt_q32[k][1] = static_cast<int64_t>(Q32_ONE / 2ULL);
+        }
+        V15StepConfigV3Ex cfg_ex{};
+        std::memset(&cfg_ex, 0, sizeof(cfg_ex));
+        cfg_ex.base = cfg;
+        cfg_ex.wave4_flags = W4_FLAG_LOCATE_RECALL_QUEUE | W4_FLAG_CROSS_IMPACT_OW3;
+        V15BarInputV3Ex bars_ex[2]{};
+        for (int i = 0; i < 2; ++i) {
+            bars_ex[i].base = bars[i];
+            bars_ex[i].low_px_i64 = bars[i].close_px_i64;
+            bars_ex[i].locate_cap_micro = (i == 1) ? QTY(100LL) : -1LL;  // caps asset 1 short at 100
+            bars_ex[i].session_id = 100LL;
+            bars_ex[i].phase_flags = W4_PHASE_AUCTION_OPEN;
+        }
+        V15AssetStateV3 na_on[2]{};
+        V15AssetStateV3Ex nax_on[2]{};
+        V15AccountStateV3 acc_on{};
+        V15AccountWave4Ext w4_on{};
+        V15TradeOutputV3 tr_on[2]{};
+        V15MarketCrossImpactState cross_on_out{};
+        CHECK(v15_step_world_v3_wave4_cross(&cfg, assets, bars, nullptr, &acc, nullptr, nullptr,
+                                            na_on, &acc_on, nullptr, tr_on, &cfg_ex, nullptr,
+                                            bars_ex, nullptr, nax_on, &w4_on, &cross_on, bt,
+                                            &cross_on_out) == V15_SIM_OK);
+        const int64_t marks[2] = {bars[0].close_px_i64, bars[1].close_px_i64};
+        CHECK(verify_0femto_conservation(2U, na_on, marks, acc_on));
+        CHECK(tr_on[1].exec_qty_micro == -QTY(100LL));  // locate_cap_micro enforced!
+        CHECK((w4_on.phase_receipt_bits & W4_PHASE_AUCTION_OPEN) != 0ULL);
+        CHECK(cross_on_out.cross_impact_work_cum_femto.to_i128() > 0);
+        CHECK(cross_on_out.cross_energy_total_femto.to_i128() > 0);
+
+        // [W5E2-P0-2(a)]: Trade-notional vs cash dual-ledger conservation (exact 0-femto!)
+        const i128 cash_drop = acc.cash_femto.to_i128() - acc_on.cash_femto.to_i128();
+        const i128 sum_not_fee =
+            tr_on[0].notional_femto.to_i128() + tr_on[1].notional_femto.to_i128() +
+            tr_on[0].fee_femto.to_i128() + tr_on[1].fee_femto.to_i128();
+        CHECK(cash_drop == sum_not_fee);
+        CHECK(tr_on[0].exec_px_i64 > 0LL && tr_on[1].exec_px_i64 > 0LL);
+
+        // [W5E2-P0-1]: domain_id == 0U with enable_cross_impact == 1U MUST fail closed!
+        V15MarketCrossImpactState cross_zero_dom = cross_on;
+        cross_zero_dom.domain_id = 0U;
+        V15MarketCrossImpactState cross_z_out{};
+        const int64_t op_z[1] = {PX(100LL)};
+        const int64_t adv_z[1] = {QTY(1'000'000LL)};
+        const int64_t sig_z[1] = {static_cast<int64_t>(Q32_ONE / 50ULL)};
+        const int64_t bt_z[2] = {static_cast<int64_t>(Q32_ONE), 0LL};
+        const int64_t q_z[1] = {QTY(100LL)};
+        CHECK(v15_wave4_ow3_cross_step_checked(1U, &cross_zero_dom, op_z, adv_z, sig_z, bt_z, q_z,
+                                               1U, &cross_z_out, nullptr, nullptr, nullptr,
+                                               nullptr) == V15_SIM_INVALID_ARGUMENT);
+        V15AssetStateV3 mixed_assets[2] = {
+            make_asset(711LL, V15_MARKET_US_EQ, 0LL, PX(100LL)),
+            make_asset(712LL, V15_MARKET_CN_A, 0LL, PX(200LL)),
+        };
+        CHECK(v15_step_world_v3_wave4_cross(&cfg, mixed_assets, bars, nullptr, &acc, nullptr,
+                                            nullptr, na_on, &acc_on, nullptr, tr_on, nullptr,
+                                            nullptr, nullptr, nullptr, nullptr, nullptr,
+                                            &cross_zero_dom, bt,
+                                            &cross_z_out) == V15_SIM_INVALID_ARGUMENT);
+
+        // [W5E2-P0-2(c)]: Pre-existing absorbing bankruptcy freezes cross state (0 decay!)
+        V15AccountStateV3 bk_acc = make_account(0, V15_MARGIN_REG_T, 2U, V15_OW_IMPACT_GATHERAL_Q64_OW2);
+        bk_acc.is_bankrupt = 1U;
+        V15MarketCrossImpactState cross_bk_in = cross_on_out;
+        V15MarketCrossImpactState cross_bk_out{};
+        V15AssetStateV3 na_bk[2]{};
+        V15AccountStateV3 acc_bk_out{};
+        V15TradeOutputV3 tr_bk[2]{};
+        CHECK(v15_step_world_v3_wave4_cross(&cfg, assets, bars, nullptr, &bk_acc, nullptr, nullptr,
+                                            na_bk, &acc_bk_out, nullptr, tr_bk, nullptr, nullptr,
+                                            nullptr, nullptr, nullptr, nullptr, &cross_bk_in, bt,
+                                            &cross_bk_out) == V15_SIM_OK);
+        CHECK(std::memcmp(&cross_bk_in, &cross_bk_out, sizeof(V15MarketCrossImpactState)) == 0);
+        CHECK(acc_bk_out.is_bankrupt == 1U && acc_bk_out.nav_femto.to_i128() == 0);
+
+        // [W5E2-P0-3(b)]: CN_A / V15_MARGIN_CASH under OW3-Cross NEVER overdrafts cash_femto < 0!
+        V15AssetStateV3 cn_a = make_asset(801LL, V15_MARKET_CN_A, 0LL, PX(100LL));
+        cn_a.lot_size_micro = QTY(100LL);
+        cn_a.min_order_micro = QTY(100LL);
+        V15BarInputV3 cn_b = make_bar(PX(100LL), PX(100LL), PX(100LL), QTY(1000LL));
+        cn_b.adv_micro = QTY(50'000LL);
+        cn_b.sigma_q32 = static_cast<int64_t>(Q32_ONE / 10ULL);
+        V15AccountStateV3 cn_acc =
+            make_account(USD(100'000LL), V15_MARGIN_CASH, 1U, V15_OW_IMPACT_GATHERAL_Q64_OW2);
+        V15StepConfigV3 cn_cfg =
+            make_cfg(1U, V15_MARGIN_CASH, 1U, V15_OW_IMPACT_GATHERAL_Q64_OW2, 0LL);
+        cn_cfg.ow_lambda_trans_q32 = 0ULL;
+        cn_cfg.ow_lambda_perm_q32 = 0ULL;
+        V15MarketCrossImpactState cn_cross{};
+        std::memset(&cn_cross, 0, sizeof(cn_cross));
+        cn_cross.n_factors = 1U;
+        cn_cross.enable_cross_impact = 1U;
+        cn_cross.domain_id = V15_MARKET_CN_A;
+        cn_cross.gamma_q32[0] = static_cast<int64_t>(Q32_ONE / 2ULL);
+        cn_cross.gamma_q32[1] = static_cast<int64_t>(Q32_ONE / 2ULL);
+        cn_cross.gamma_q32[2] = static_cast<int64_t>(Q32_ONE / 2ULL);
+        cn_cross.eta_sqrt_q32[0][0] = static_cast<int64_t>(Q32_ONE * 2ULL);
+        cn_cross.eta_sqrt_q32[0][1] = static_cast<int64_t>(Q32_ONE * 2ULL);
+        const int64_t cn_bt[1] = {static_cast<int64_t>(Q32_ONE)};
+        V15AssetStateV3 cn_na{};
+        V15AccountStateV3 cn_nacc{};
+        V15TradeOutputV3 cn_tr{};
+        V15MarketCrossImpactState cn_cross_out{};
+        CHECK(v15_step_world_v3_wave4_cross(&cn_cfg, &cn_a, &cn_b, nullptr, &cn_acc, nullptr,
+                                            nullptr, &cn_na, &cn_nacc, nullptr, &cn_tr, nullptr,
+                                            nullptr, nullptr, nullptr, nullptr, nullptr, &cn_cross,
+                                            cn_bt, &cn_cross_out) == V15_SIM_OK);
+        CHECK(cn_nacc.cash_femto.to_i128() >= 0);  // ZERO CN cash overdraft!
+        CHECK(cn_tr.exec_qty_micro > 0LL && cn_tr.exec_qty_micro < QTY(1000LL));
+        const int64_t cn_mk[1] = {cn_b.close_px_i64};
+        CHECK(verify_0femto_conservation(1U, &cn_na, cn_mk, cn_nacc));
+        CHECK(cn_acc.cash_femto.to_i128() - cn_nacc.cash_femto.to_i128() ==
+              cn_tr.notional_femto.to_i128() + cn_tr.fee_femto.to_i128());
+
+        // [W5E2-P0-2(b/d)]: Same-step bankruptcy folds cross work into realized_impact & writeoff!
+        V15AssetStateV3 bk2_a = make_asset(802LL, V15_MARKET_US_EQ, -QTY(1000LL), PX(100LL));
+        V15BarInputV3 bk2_b = make_bar(PX(100LL), PX(100LL), PX(300LL), QTY(50LL));
+        V15AccountStateV3 bk2_acc =
+            make_account(USD(200'000LL), V15_MARGIN_REG_T, 2U, V15_OW_IMPACT_GATHERAL_Q64_OW2);
+        bk2_acc.nav_femto = V15I128Wire::from_i128(USD(100'000LL));
+        V15AccountExtV3 bk2_ext_in{};
+        std::memset(&bk2_ext_in, 0, sizeof(bk2_ext_in));
+        V15StepConfigV3 bk2_cfg =
+            make_cfg(1U, V15_MARGIN_REG_T, 2U, V15_OW_IMPACT_GATHERAL_Q64_OW2, 0LL);
+        V15MarketCrossImpactState bk2_cross = cn_cross;
+        bk2_cross.domain_id = V15_MARKET_US_EQ;
+        V15AssetStateV3 bk2_na_base{}, bk2_na_cross{};
+        V15AccountStateV3 bk2_nacc_base{}, bk2_nacc_cross{};
+        V15AccountExtV3 bk2_ext_base{}, bk2_ext_cross{};
+        V15TradeOutputV3 bk2_tr_base{}, bk2_tr_cross{};
+        V15MarketCrossImpactState bk2_cross_out{};
+        CHECK(v15_step_world_v3_wave4(&bk2_cfg, &bk2_a, &bk2_b, nullptr, &bk2_acc, &bk2_ext_in,
+                                      nullptr, &bk2_na_base, &bk2_nacc_base, &bk2_ext_base,
+                                      &bk2_tr_base, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                      nullptr) == V15_SIM_OK);
+        CHECK(v15_step_world_v3_wave4_cross(&bk2_cfg, &bk2_a, &bk2_b, nullptr, &bk2_acc,
+                                            &bk2_ext_in, nullptr, &bk2_na_cross, &bk2_nacc_cross,
+                                            &bk2_ext_cross, &bk2_tr_cross, nullptr, nullptr,
+                                            nullptr, nullptr, nullptr, nullptr, &bk2_cross, cn_bt,
+                                            &bk2_cross_out) == V15_SIM_OK);
+        CHECK(bk2_nacc_base.is_bankrupt == 1U && bk2_nacc_cross.is_bankrupt == 1U);
+        const i128 cw2 = bk2_cross_out.cross_impact_work_cum_femto.to_i128();
+        CHECK(cw2 > 0);
+        CHECK(bk2_nacc_cross.realized_impact_femto.to_i128() ==
+              bk2_nacc_base.realized_impact_femto.to_i128() + cw2);
+        CHECK(bk2_ext_cross.realized_ruin_writeoff_femto.to_i128() ==
+              bk2_ext_base.realized_ruin_writeoff_femto.to_i128() + cw2);
+    }
+
+    std::printf("[PASS] test_wave5_e2_ow3_cross_symmetry_passivity_and_abi\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2076,6 +2378,7 @@ int main() {
     test_round2_neon_and_carbon_p0_closures();
     test_round4_codex_team5_turn03_9defect_closures();
     test_native_1926_day0_clock_sentinel_regressions();
+    test_wave5_e2_ow3_cross_symmetry_passivity_and_abi();
     if (g_failures != 0) {
         std::fprintf(stderr, "WAVE4 C++20 TEST SUITE FAILED (%d failures)\n", g_failures);
         return 1;

@@ -1316,3 +1316,43 @@ def test_18_r3_f2_step0_full_theta_and_mutant_kills() -> None:
     # 6. Kill CMTL-M03 (L1552): F1Wave3HConfig(family="F2") rejected (#419)!
     with pytest.raises(w3h.Wave3HFamilyIsolationError):
         w3h.F1Wave3HConfig(family="F2")  # type: ignore[arg-type]
+
+
+def test_wave3h_cmtl_window2_continuous_expanding_protocol_mode():
+    """Verify Window-2 continuous_expanding in Wave 3H Contrastive MTL 5 families."""
+    gfc_od = np.array([13140, 13149, 13500, 14609], dtype=np.int64)
+    gfc_md = np.array([14620, 13155, 13510, 14615], dtype=np.int64)
+
+    with pytest.raises(w3h.Wave3HSealError):
+        w3h.validate_mode_a_epoch_days(gfc_od, maturity_days=gfc_md)
+
+    ok_od = w3h.validate_mode_a_epoch_days(
+        gfc_od,
+        maturity_days=gfc_md,
+        protocol_mode=w3h.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+    )
+    assert np.array_equal(ok_od, gfc_od)
+
+    for pm in (w3h.PROTOCOL_MODE_RESERVE_SEALED, w3h.PROTOCOL_MODE_CONTINUOUS_EXPANDING):
+        for bad in (-16072, 18628, 19723):
+            with pytest.raises(w3h.Wave3HSealError):
+                w3h.validate_mode_a_epoch_day(bad, protocol_mode=pm)
+        with pytest.raises(w3h.Wave3HSealError):
+            w3h.validate_mode_a_epoch_days(
+                np.array([15005], dtype=np.int64),
+                maturity_days=np.array([15000], dtype=np.int64),
+                protocol_mode=pm,
+            )
+    with pytest.raises(w3h.Wave3HSealError, match="INVALID_PROTOCOL_MODE"):
+        w3h.validate_mode_a_epoch_day(15000, protocol_mode="invalid_mode")
+
+    # Standalone F5 module forward accepts GFC day 13500 under continuous_expanding
+    mod = w3h.F5Wave3HContrastiveMTLModule(
+        w3h.F5Wave3HConfig(
+            hidden_dim=16,
+            har_dim=4,
+            protocol_mode=w3h.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+        )
+    )
+    out = mod(torch.randn(4, 16, dtype=torch.float32), epoch_day=13500)
+    assert bool(torch.isfinite(out["h_out"]).all())

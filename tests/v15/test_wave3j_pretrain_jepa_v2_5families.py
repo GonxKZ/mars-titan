@@ -840,3 +840,48 @@ def test_15_r2_audit_witnesses_mode_a_seals_disabled_head_fm8_and_family_attr() 
         bt_off.cutoff_day = 19723
         with pytest.raises(w3j.Wave3JSealError):
             head_off.pretrain_loss(bt_off)
+
+
+# ---------------------------------------------------------------------------
+# W0-A (`#1995`) Permanent Test: Pre-Scaled `_safe_norm` Across FP32/FP64 Extremes & D=256..8192
+# ---------------------------------------------------------------------------
+
+
+def test_w0a_prescaled_safe_norm_fp32_fp64_extremes_and_d256_to_d8192() -> None:
+    """Prove wave3j._safe_norm never underflows/overflows across [1e-300..1e200] with exact grad."""
+    import math
+
+    # 1. FP32 small (1e-25, 1e-35) & large (1e30), plus FP64 extreme (1e-300, 1e200)
+    for dt_t, mag in (
+        (torch.float32, 1e-25),
+        (torch.float32, 1e-35),
+        (torch.float32, 1e30),
+        (torch.float64, 1e-300),
+        (torch.float64, 1e200),
+    ):
+        v = torch.tensor([mag, mag], dtype=dt_t, requires_grad=True)
+        nrm = w3j._safe_norm(v, dim=-1)
+        expected = math.sqrt(2.0) * mag
+        assert bool(torch.isfinite(nrm).all())
+        assert abs(float(nrm.detach().item()) - expected) <= 1e-5 * expected
+        nrm.backward()
+        assert v.grad is not None and bool(torch.isfinite(v.grad).all())
+        assert abs(float(v.grad[0].item()) - (1.0 / math.sqrt(2.0))) < 1e-5
+
+    # 2. Exact origin 0.0 -> 0.0 norm and 0.0 finite gradient (never NaN!)
+    v0 = torch.zeros(4, dtype=torch.float32, requires_grad=True)
+    n0 = w3j._safe_norm(v0, dim=-1)
+    assert float(n0.detach().item()) == 0.0
+    n0.backward()
+    assert (
+        v0.grad is not None and bool((v0.grad == 0.0).all()) and bool(torch.isfinite(v0.grad).all())
+    )
+
+    # 3. FP64 gradcheck + explicit D = 256, 1024, 5128, 8192 scaling
+    vg = torch.randn(2, 8, dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(lambda t: w3j._safe_norm(t, dim=-1), (vg,))
+    gen = torch.Generator(device="cpu").manual_seed(202631)
+    for d_wide in (256, 1024, 5128, 8192):
+        vw = torch.randn(4, d_wide, generator=gen, dtype=torch.float32) * 1e-25
+        nw = w3j._safe_norm(vw, dim=-1)
+        assert nw.shape == (4,) and bool(torch.isfinite(nw).all()) and bool((nw > 0.0).all())

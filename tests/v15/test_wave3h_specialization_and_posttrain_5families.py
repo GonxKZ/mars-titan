@@ -1320,3 +1320,121 @@ def test_15_r2_neon_carbon_p1_closures_firewall_sync_neg0_and_lifecycle() -> Non
         fm8_partition_ids=np.full(3, 17, dtype=np.int64),
     )
     assert np.array_equal(out_ttt_nz.view(np.int64), bp_neg0.view(np.int64))
+
+
+def test_wave3h_spec_window2_continuous_expanding_huber_irls_and_cholesky_mahal():
+    """Verify Window-2 continuous_expanding, Huber-IRLS 100-sigma bound, and Cholesky Mahal."""
+    gfc_od = np.array([13140, 13149, 13500, 14609, 14615], dtype=np.int64)
+    gfc_md = np.array([14620, 13155, 13510, 14615, 14625], dtype=np.int64)
+
+    # Default sealed rejects GFC [13149..14609] and spanning
+    with pytest.raises(w3h.Wave3HSealError):
+        w3h.validate_mode_a_epoch_days(gfc_od, mat_days=gfc_md)
+    with pytest.raises(w3h.Wave3HSealError):
+        w3h.validate_mode_a_epoch_days(np.array([13140]), mat_days=np.array([14620]))
+
+    # Window-2 continuous_expanding accepts GFC & spanning
+    od_ok, md_ok = w3h.validate_mode_a_epoch_days(
+        gfc_od, mat_days=gfc_md, protocol_mode=w3h.PROTOCOL_MODE_CONTINUOUS_EXPANDING
+    )
+    assert od_ok.shape == (5,) and md_ok is not None and md_ok.shape == (5,)
+
+    # Both modes still reject pre-1926, EVAL (18628), Mode B (19723), mat < origin, unknown mode
+    for pm in (w3h.PROTOCOL_MODE_RESERVE_SEALED, w3h.PROTOCOL_MODE_CONTINUOUS_EXPANDING):
+        for bad in (-16072, 18628, 19723):
+            with pytest.raises(w3h.Wave3HSealError):
+                w3h.validate_mode_a_epoch_days(np.array([bad], dtype=np.int64), protocol_mode=pm)
+        with pytest.raises(w3h.Wave3HSealError):
+            w3h.validate_mode_a_epoch_days(
+                np.array([15005], dtype=np.int64),
+                mat_days=np.array([15000], dtype=np.int64),
+                protocol_mode=pm,
+            )
+    with pytest.raises(w3h.Wave3HSealError, match="INVALID_PROTOCOL_MODE"):
+        w3h.validate_mode_a_epoch_days(np.array([15000]), protocol_mode="bogus_mode")
+
+    # Huber-IRLS 100-sigma shock robustness + SPD Cholesky solve + Window-2 GFC execution
+    rng = np.random.default_rng(42)
+    X_tr = rng.normal(0.0, 1.0, size=(32, 4))
+    sig_tr = np.full(32, 0.02, dtype=np.float64)
+    tr_d = np.arange(13150, 13182, dtype=np.int64)
+    pids = np.full(32, 17, dtype=np.int64)
+
+    X_day = np.ones((8, 4), dtype=np.float64)
+    bp_day = np.zeros(8, dtype=np.float64)
+    sig_day = np.full(8, 0.02, dtype=np.float64)
+    pids_d = np.full(8, 17, dtype=np.int64)
+
+    def _run_shock(use_huber: bool, y_val: float) -> float:
+        cfg = w3h.CausalEWCResidualTTTConfig3H(
+            ewc_lambda=100.0,
+            fisher_scale_n=250.0,
+            train_cutoff_day=13200,
+            use_huber_irls=use_huber,
+            huber_delta=3.0,
+            protocol_mode=w3h.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+        )
+        ttt = w3h.CausalEWCResidualTTT3H(cfg)
+        ttt.fit_generalist_anchor(X_tr, sig_tr, tr_d, tr_d + 1, fm8_partition_ids=pids)
+        ttt.predict_and_enqueue_session(
+            13500,
+            X_day,
+            bp_day,
+            sig_day,
+            y_day_for_future_maturation=np.full(8, y_val, dtype=np.float64),
+            mat_day=13501,
+            fm8_partition_ids=pids_d,
+        )
+        ttt.predict_and_enqueue_session(13502, X_day, bp_day, sig_day, fm8_partition_ids=pids_d)
+        return ttt.get_partition_diagnostics(17)["delta_l2_norm"]
+
+    # 0-ULP inlier parity (1-sigma = 0.02 <= 3-sigma = 0.06)
+    d_h_in = _run_shock(True, 0.02)
+    d_r_in = _run_shock(False, 0.02)
+    assert d_h_in == d_r_in
+
+    # 100-sigma shock (2.0) and 1000-sigma shock (20.0): Huber influence strictly bounded!
+    d_h_100 = _run_shock(True, 2.0)
+    d_r_100 = _run_shock(False, 2.0)
+    d_h_1000 = _run_shock(True, 20.0)
+    d_r_1000 = _run_shock(False, 20.0)
+    assert np.isfinite(d_h_100) and np.isfinite(d_h_1000)
+    assert d_h_100 < 0.05 * d_r_100
+    assert abs(d_h_1000 - d_h_100) < 0.05 * d_h_100
+    assert d_r_1000 > 9.5 * d_r_100
+
+    # Cholesky + solve_triangular Mahalanobis at kappa(X) ~ 1e7 -> d_M >= 0, no np.linalg.inv!
+    scales = np.array([1e3, 1.0, 1e-4, 1e-4], dtype=np.float64)
+    X_ill_tr = rng.normal(0.0, 1.0, size=(64, 4)) * scales[None, :]
+    X_ill_ca = rng.normal(0.0, 1.0, size=(32, 4)) * scales[None, :]
+    X_ill_ev = rng.normal(0.0, 1.0, size=(16, 4)) * scales[None, :]
+    gate = w3h.ComposedEpistemicAbstentionGate3H(
+        w3h.ComposedEpistemicAbstentionConfig3H(
+            mahal_ridge=1e-10,
+            train_cutoff_day=13500,
+            cal_cutoff_day=14000,
+            protocol_mode=w3h.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+        )
+    )
+    gate.fit_train_and_cal(
+        X_ill_tr,
+        np.arange(13150, 13214, dtype=np.int64),
+        np.arange(13151, 13215, dtype=np.int64),
+        X_ill_ca,
+        rng.normal(0.0, 0.01, size=32),
+        np.full(32, 0.01, dtype=np.float64),
+        np.full(32, 0.02, dtype=np.float64),
+        np.arange(13600, 13632, dtype=np.int64),
+        np.arange(13601, 13633, dtype=np.int64),
+    )
+    assert gate._chol_cov_x is not None and not hasattr(gate, "_inv_cov_x")
+    res_ev = gate.gate(
+        X_ill_ev,
+        rng.normal(0.0, 0.01, size=16),
+        np.full(16, 0.01, dtype=np.float64),
+        np.full(16, 0.02, dtype=np.float64),
+        np.arange(14100, 14116, dtype=np.int64),
+    )
+    assert bool(np.all(np.isfinite(res_ev["mahal_dist"])))
+    assert bool(np.all(res_ev["mahal_dist"] >= 0.0))
+    assert float(gate._mahalanobis(gate._mu_x[None, :])[0]) == 0.0

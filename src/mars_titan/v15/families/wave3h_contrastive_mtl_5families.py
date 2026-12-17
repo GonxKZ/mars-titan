@@ -68,6 +68,12 @@ RESERVE_END_EPOCH_DAY: int = 14609  # 2009-12-31 UTC (SEALED RESERVE END)
 TRAIN_END_EPOCH_DAY: int = 17149  # 2016-12-14 UTC (MAX TRAIN MATURITY DAY)
 DEV_END_EPOCH_DAY: int = 18627  # 2020-12-31 UTC (MAX MODE-A DAY)
 MODE_B_EPOCH_DAY: int = 19723  # 2024-01-01 UTC (SEALED MODE-B START)
+PROTOCOL_MODE_RESERVE_SEALED: str = "mode_a_reserve_sealed"
+PROTOCOL_MODE_CONTINUOUS_EXPANDING: str = "continuous_expanding"
+VALID_PROTOCOL_MODES_3H: tuple[str, ...] = (
+    PROTOCOL_MODE_RESERVE_SEALED,
+    PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+)
 
 FM8_LEGAL_CODES: tuple[int, ...] = (17, 18, 22, 23, 35, 38, 39, 52, 53)
 VALID_FAMILIES: tuple[str, ...] = ("F1", "F2", "F3", "F4", "F5")
@@ -258,27 +264,38 @@ def validate_unknown_fm8_policy(policy: Any) -> Literal["mask", "raise"]:
     return policy  # type: ignore[return-value]
 
 
+def _validate_protocol_mode_3h(protocol_mode: Any) -> str:
+    if not isinstance(protocol_mode, str) or protocol_mode not in VALID_PROTOCOL_MODES_3H:
+        raise Wave3HSealError(
+            f"INVALID_PROTOCOL_MODE: got {protocol_mode!r}; expected {VALID_PROTOCOL_MODES_3H}"
+        )
+    return protocol_mode
+
+
 def validate_mode_a_epoch_day(
     day: Any,
     name: str = "epoch_day",
     *,
     max_cap: int = DEV_END_EPOCH_DAY,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> int:
-    """Fail-closed Mode-A seal rejecting Reserve, EVAL (> max_cap), and Mode-B."""
+    """Fail-closed Mode-A seal (`mode_a_reserve_sealed` default or `continuous_expanding`)."""
+    pm = _validate_protocol_mode_3h(protocol_mode)
+    reserve_sealed = pm == PROTOCOL_MODE_RESERVE_SEALED
     d = _require_int(day, name)
     cap = _require_int(max_cap, "max_cap")
     if cap < MODE_A_START_EPOCH_DAY:
         raise Wave3HSealError(f"PRE_MODE_A_CAP_BREACH: max_cap={cap} < {MODE_A_START_EPOCH_DAY}")
     if cap > DEV_END_EPOCH_DAY:
         raise Wave3HSealError(f"EVAL_CAP_SEAL_BREACH: max_cap={cap} > {DEV_END_EPOCH_DAY}")
-    if RESERVE_START_EPOCH_DAY <= cap <= RESERVE_END_EPOCH_DAY:
+    if reserve_sealed and RESERVE_START_EPOCH_DAY <= cap <= RESERVE_END_EPOCH_DAY:
         raise Wave3HSealError(
             f"RESERVE_CAP_SEAL_BREACH: max_cap={cap} in "
             f"[{RESERVE_START_EPOCH_DAY}..{RESERVE_END_EPOCH_DAY}]"
         )
     if d < MODE_A_START_EPOCH_DAY:
         raise Wave3HSealError(f"PRE_MODE_A_FLOOR_BREACH[{name}]: {d} < {MODE_A_START_EPOCH_DAY}")
-    if RESERVE_START_EPOCH_DAY <= d <= RESERVE_END_EPOCH_DAY:
+    if reserve_sealed and RESERVE_START_EPOCH_DAY <= d <= RESERVE_END_EPOCH_DAY:
         raise Wave3HSealError(
             f"RESERVE_2006_2009_SEAL_BREACH[{name}]: {d} in "
             f"[{RESERVE_START_EPOCH_DAY}..{RESERVE_END_EPOCH_DAY}]"
@@ -296,9 +313,12 @@ def validate_mode_a_epoch_days(
     *,
     max_cap: int = DEV_END_EPOCH_DAY,
     maturity_days: np.ndarray | Sequence[int] | None = None,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> np.ndarray:
-    """Vectorized Mode-A seal rejecting Reserve, EVAL, Mode-B, pre-1926, and MaskedArrays."""
-    cap = validate_mode_a_epoch_day(max_cap, "max_cap", max_cap=DEV_END_EPOCH_DAY)
+    """Vectorized Mode-A seal (`mode_a_reserve_sealed` default or `continuous_expanding`)."""
+    pm = _validate_protocol_mode_3h(protocol_mode)
+    reserve_sealed = pm == PROTOCOL_MODE_RESERVE_SEALED
+    cap = validate_mode_a_epoch_day(max_cap, "max_cap", max_cap=DEV_END_EPOCH_DAY, protocol_mode=pm)
     if isinstance(days, np.ma.MaskedArray) or (
         isinstance(days, np.ndarray) and type(days) is not np.ndarray
     ):
@@ -313,7 +333,9 @@ def validate_mode_a_epoch_days(
         raise Wave3HSealError(
             f"PRE_MODE_A_FLOOR_BREACH[{name}]: min={int(arr64.min())} < {MODE_A_START_EPOCH_DAY}"
         )
-    if bool(np.any((arr64 >= RESERVE_START_EPOCH_DAY) & (arr64 <= RESERVE_END_EPOCH_DAY))):
+    if reserve_sealed and bool(
+        np.any((arr64 >= RESERVE_START_EPOCH_DAY) & (arr64 <= RESERVE_END_EPOCH_DAY))
+    ):
         raise Wave3HSealError(f"RESERVE_2006_2009_SEAL_BREACH[{name}]")
     if bool(np.any(arr64 >= MODE_B_EPOCH_DAY)):
         raise Wave3HSealError(f"MODE_B_SEAL_BREACH[{name}]")
@@ -336,7 +358,9 @@ def validate_mode_a_epoch_days(
             )
         if bool(np.any(m64 < MODE_A_START_EPOCH_DAY)):
             raise Wave3HSealError("PRE_MODE_A_FLOOR_BREACH[maturity_days]")
-        if bool(np.any((m64 >= RESERVE_START_EPOCH_DAY) & (m64 <= RESERVE_END_EPOCH_DAY))):
+        if reserve_sealed and bool(
+            np.any((m64 >= RESERVE_START_EPOCH_DAY) & (m64 <= RESERVE_END_EPOCH_DAY))
+        ):
             raise Wave3HSealError("RESERVE_2006_2009_SEAL_BREACH[maturity_days]")
         if bool(np.any(m64 >= MODE_B_EPOCH_DAY)):
             raise Wave3HSealError("MODE_B_SEAL_BREACH[maturity_days]")
@@ -344,7 +368,9 @@ def validate_mode_a_epoch_days(
             raise Wave3HSealError("EVAL_SEAL_BREACH[maturity_days]")
         if bool(np.any(m64 < arr64)):
             raise Wave3HSealError("NEGATIVE_MATURITY_SPAN_BREACH: maturity_day < origin_day")
-        if bool(np.any((arr64 < RESERVE_START_EPOCH_DAY) & (m64 > RESERVE_END_EPOCH_DAY))):
+        if reserve_sealed and bool(
+            np.any((arr64 < RESERVE_START_EPOCH_DAY) & (m64 > RESERVE_END_EPOCH_DAY))
+        ):
             raise Wave3HSealError(
                 "RESERVE_BRIDGE_SEAL_BREACH: origin < 13149 spans sealed Reserve into > 14609"
             )
@@ -593,6 +619,7 @@ class PolarRDVolRnCConfig:
     active_fm8_codes: tuple[int, ...] = FM8_LEGAL_CODES
     unknown_fm8_policy: Literal["mask", "raise"] = "mask"
     dtype: torch.dtype = torch.float32
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def __post_init__(self) -> None:
         _require_bool(self.enabled, "enabled")
@@ -624,6 +651,7 @@ class PolarRDVolRnCConfig:
         object.__setattr__(self, "active_fm8_codes", codes)
         validate_unknown_fm8_policy(self.unknown_fm8_policy)
         validate_float_dtype(self.dtype, "dtype")
+        _validate_protocol_mode_3h(self.protocol_mode)
 
 
 class PolarRDVolRnCLoss3H(nn.Module):
@@ -700,7 +728,7 @@ class PolarRDVolRnCLoss3H(nn.Module):
         """Compute polar-decoupled RD-Vol-RnC loss (0 host syncs under 'mask')."""
         cfg = self.config
         if epoch_day is not None:
-            validate_mode_a_epoch_day(epoch_day, "epoch_day")
+            validate_mode_a_epoch_day(epoch_day, "epoch_day", protocol_mode=cfg.protocol_mode)
         validate_fp32_fp64_tensor(h, "h")
         validate_fp32_fp64_tensor(y, "y")
         validate_fp32_fp64_tensor(sigma, "sigma")
@@ -880,9 +908,11 @@ class AffineTangentPreferenceConfig:
     eps: float = 1e-12
     active_fm8_codes: tuple[int, ...] = FM8_LEGAL_CODES
     unknown_fm8_policy: Literal["mask", "raise"] = "mask"
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def __post_init__(self) -> None:
         _require_bool(self.enabled, "enabled")
+        _validate_protocol_mode_3h(self.protocol_mode)
         b = _require_finite_float(self.beta, "beta")
         if b <= 0.0:
             raise Wave3HContrastiveMTLError(f"beta must be > 0, got {b}")
@@ -944,7 +974,7 @@ class AffineTangentPreferenceLoss3H(nn.Module):
         """Compute affine-tangent preference surrogate loss (0 host syncs under 'mask')."""
         cfg = self.config
         if epoch_day is not None:
-            validate_mode_a_epoch_day(epoch_day, "epoch_day")
+            validate_mode_a_epoch_day(epoch_day, "epoch_day", protocol_mode=cfg.protocol_mode)
         validate_fp32_fp64_tensor(mu_z, "mu_z")
         validate_fp32_fp64_tensor(y_z, "y_z")
         if mu_z.ndim != 1 or y_z.shape != mu_z.shape:
@@ -1096,6 +1126,7 @@ class PLEHARSkipFiLMConfig:
     active_fm8_codes: tuple[int, ...] = FM8_LEGAL_CODES
     unknown_fm8_policy: Literal["mask", "raise"] = "mask"
     dtype: torch.dtype = torch.float32
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def __post_init__(self) -> None:
         _require_bool(self.enabled, "enabled")
@@ -1115,6 +1146,7 @@ class PLEHARSkipFiLMConfig:
         object.__setattr__(self, "active_fm8_codes", codes)
         validate_unknown_fm8_policy(self.unknown_fm8_policy)
         validate_float_dtype(self.dtype, "dtype")
+        _validate_protocol_mode_3h(self.protocol_mode)
 
 
 class PLEHARSkipFiLMHead3H(nn.Module):
@@ -1198,7 +1230,7 @@ class PLEHARSkipFiLMHead3H(nn.Module):
         """Run PLE + HAR-Skip + Stop-Grad FiLM forward (0 host syncs under 'mask')."""
         cfg = self.config
         if epoch_day is not None:
-            validate_mode_a_epoch_day(epoch_day, "epoch_day")
+            validate_mode_a_epoch_day(epoch_day, "epoch_day", protocol_mode=cfg.protocol_mode)
         validate_fp32_fp64_tensor(x, "x")
         validate_fp32_fp64_tensor(x_har, "x_har")
         validate_fp32_fp64_tensor(sigma, "sigma")
@@ -1376,9 +1408,11 @@ class CAGradConfig:
     mode: Literal["cagrad", "asym_return_pcgrad"] = "cagrad"
     asym_struct_cap_ratio: float = 0.5
     eps: float = 1e-12
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def __post_init__(self) -> None:
         _require_bool(self.enabled, "enabled")
+        _validate_protocol_mode_3h(self.protocol_mode)
         cv = _require_finite_float(self.c, "c")
         if cv < 0.0:
             raise Wave3HContrastiveMTLError(f"c must be >= 0, got {cv}")
@@ -1430,7 +1464,7 @@ class SharedExpertCAGradStep3H:
         """Execute combined backward with closed-form CAGrad on shared_params (0 host syncs)."""
         cfg = self.config
         if epoch_day is not None:
-            validate_mode_a_epoch_day(epoch_day, "epoch_day")
+            validate_mode_a_epoch_day(epoch_day, "epoch_day", protocol_mode=cfg.protocol_mode)
         validate_fp32_fp64_tensor(loss_ret, "loss_ret")
         validate_fp32_fp64_tensor(loss_str, "loss_str")
         sw = _require_finite_float(struct_weight, "struct_weight")
@@ -1549,6 +1583,7 @@ class F1Wave3HConfig:
     active_fm8_codes: tuple[int, ...] = FM8_LEGAL_CODES
     unknown_fm8_policy: Literal["mask", "raise"] = "mask"
     dtype: torch.dtype = torch.float32
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def __post_init__(self) -> None:
         _require_bool(self.enabled, "enabled")
@@ -1569,6 +1604,7 @@ class F1Wave3HConfig:
         )
         validate_unknown_fm8_policy(self.unknown_fm8_policy)
         validate_float_dtype(self.dtype, "dtype")
+        _validate_protocol_mode_3h(self.protocol_mode)
 
 
 class F1Wave3HContrastiveMTLModule(nn.Module):
@@ -1623,7 +1659,7 @@ class F1Wave3HContrastiveMTLModule(nn.Module):
     ) -> dict[str, Tensor]:
         cfg = self.config
         if epoch_day is not None:
-            validate_mode_a_epoch_day(epoch_day, "epoch_day")
+            validate_mode_a_epoch_day(epoch_day, "epoch_day", protocol_mode=cfg.protocol_mode)
         validate_fp32_fp64_tensor(h, "h")
         if h.ndim != 2 or h.shape[1] != cfg.hidden_dim:
             raise Wave3HContrastiveMTLError(
@@ -1721,6 +1757,7 @@ class F2Wave3HConfig:
     active_fm8_codes: tuple[int, ...] = FM8_LEGAL_CODES
     unknown_fm8_policy: Literal["mask", "raise"] = "mask"
     dtype: torch.dtype = torch.float32
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def __post_init__(self) -> None:
         _require_bool(self.enabled, "enabled")
@@ -1743,6 +1780,7 @@ class F2Wave3HConfig:
         )
         validate_unknown_fm8_policy(self.unknown_fm8_policy)
         validate_float_dtype(self.dtype, "dtype")
+        _validate_protocol_mode_3h(self.protocol_mode)
 
 
 class F2Wave3HContrastiveMTLModule(nn.Module):
@@ -1793,7 +1831,7 @@ class F2Wave3HContrastiveMTLModule(nn.Module):
     ) -> dict[str, Tensor]:
         cfg = self.config
         if epoch_day is not None:
-            validate_mode_a_epoch_day(epoch_day, "epoch_day")
+            validate_mode_a_epoch_day(epoch_day, "epoch_day", protocol_mode=cfg.protocol_mode)
         validate_fp32_fp64_tensor(h, "h")
         if h.ndim != 2 or h.shape[1] != cfg.hidden_dim:
             raise Wave3HContrastiveMTLError(
@@ -1889,6 +1927,7 @@ class F3Wave3HConfig:
     active_fm8_codes: tuple[int, ...] = FM8_LEGAL_CODES
     unknown_fm8_policy: Literal["mask", "raise"] = "mask"
     dtype: torch.dtype = torch.float32
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def __post_init__(self) -> None:
         _require_bool(self.enabled, "enabled")
@@ -1905,6 +1944,7 @@ class F3Wave3HConfig:
         )
         validate_unknown_fm8_policy(self.unknown_fm8_policy)
         validate_float_dtype(self.dtype, "dtype")
+        _validate_protocol_mode_3h(self.protocol_mode)
 
 
 class F3Wave3HContrastiveMTLModule(nn.Module):
@@ -1952,7 +1992,7 @@ class F3Wave3HContrastiveMTLModule(nn.Module):
     ) -> dict[str, Tensor]:
         cfg = self.config
         if epoch_day is not None:
-            validate_mode_a_epoch_day(epoch_day, "epoch_day")
+            validate_mode_a_epoch_day(epoch_day, "epoch_day", protocol_mode=cfg.protocol_mode)
         validate_fp32_fp64_tensor(h, "h")
         if h.ndim != 2 or h.shape[1] != cfg.hidden_dim:
             raise Wave3HContrastiveMTLError(
@@ -2035,6 +2075,7 @@ class F4Wave3HConfig:
     active_fm8_codes: tuple[int, ...] = FM8_LEGAL_CODES
     unknown_fm8_policy: Literal["mask", "raise"] = "mask"
     dtype: torch.dtype = torch.float32
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def __post_init__(self) -> None:
         _require_bool(self.enabled, "enabled")
@@ -2058,6 +2099,7 @@ class F4Wave3HConfig:
         )
         validate_unknown_fm8_policy(self.unknown_fm8_policy)
         validate_float_dtype(self.dtype, "dtype")
+        _validate_protocol_mode_3h(self.protocol_mode)
 
     @property
     def certified_contraction_limit(self) -> float:
@@ -2134,7 +2176,7 @@ class F4Wave3HContrastiveMTLModule(nn.Module):
     ) -> dict[str, Tensor]:
         cfg = self.config
         if epoch_day is not None:
-            validate_mode_a_epoch_day(epoch_day, "epoch_day")
+            validate_mode_a_epoch_day(epoch_day, "epoch_day", protocol_mode=cfg.protocol_mode)
         validate_fp32_fp64_tensor(h, "h")
         if h.ndim != 2 or h.shape[1] != cfg.hidden_dim:
             raise Wave3HContrastiveMTLError(
@@ -2251,6 +2293,7 @@ class F5Wave3HConfig:
     active_fm8_codes: tuple[int, ...] = FM8_LEGAL_CODES
     unknown_fm8_policy: Literal["mask", "raise"] = "mask"
     dtype: torch.dtype = torch.float32
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def __post_init__(self) -> None:
         _require_bool(self.enabled, "enabled")
@@ -2275,6 +2318,7 @@ class F5Wave3HConfig:
         )
         validate_unknown_fm8_policy(self.unknown_fm8_policy)
         validate_float_dtype(self.dtype, "dtype")
+        _validate_protocol_mode_3h(self.protocol_mode)
 
 
 class F5Wave3HContrastiveMTLModule(nn.Module):
@@ -2345,7 +2389,7 @@ class F5Wave3HContrastiveMTLModule(nn.Module):
     ) -> dict[str, Tensor]:
         cfg = self.config
         if epoch_day is not None:
-            validate_mode_a_epoch_day(epoch_day, "epoch_day")
+            validate_mode_a_epoch_day(epoch_day, "epoch_day", protocol_mode=cfg.protocol_mode)
         validate_fp32_fp64_tensor(h, "h")
         if h.ndim != 2 or h.shape[1] != cfg.hidden_dim:
             raise Wave3HContrastiveMTLError(
@@ -2505,7 +2549,8 @@ class Wave3HContrastiveMTLHandle:
     ) -> dict[str, Tensor]:
         """Compute combined Pillar A losses (enforcing #1934 & Mode-A seals even when OFF)."""
         if epoch_day is not None:
-            validate_mode_a_epoch_day(epoch_day, "epoch_day")
+            pm = self.cfg.protocol_mode if self.cfg is not None else PROTOCOL_MODE_RESERVE_SEALED
+            validate_mode_a_epoch_day(epoch_day, "epoch_day", protocol_mode=pm)
         validate_fp32_fp64_tensor(h, "h")
         validate_fp32_fp64_tensor(mu_z, "mu_z")
         validate_fp32_fp64_tensor(y, "y")
@@ -2987,8 +3032,11 @@ __all__ = [
     "DEV_END_EPOCH_DAY",
     "FM8_LEGAL_CODES",
     "MODE_B_EPOCH_DAY",
+    "PROTOCOL_MODE_CONTINUOUS_EXPANDING",
+    "PROTOCOL_MODE_RESERVE_SEALED",
     "RESERVE_END_EPOCH_DAY",
     "RESERVE_START_EPOCH_DAY",
+    "VALID_PROTOCOL_MODES_3H",
     "TRAIN_END_EPOCH_DAY",
     "VALID_FAMILIES",
     "AffineTangentPreferenceConfig",

@@ -1342,3 +1342,282 @@ def test_12_w2_d_wave4c_bridge_and_wave4f_arena_2008_gfc_continuous_expanding(
                 sigma_q32=sig2,
                 desired_delta_qty_micro=[0, 0],
             )
+
+
+def test_13_wave5_e2_ow3_cross_pop_pred_0bit_cpp20_parity(native_accel: Any) -> None:
+    """W5 [E2]: 0-bit C++20 == Python OW3-Cross parity (trunc_0, 2-stock 500x, N=15300, SHA)."""
+    from datetime import date, timedelta
+
+    # 1. Bridge upstream SHA-256 pins (3/3 including updated wave4c_microstructure_and_cvar_rl.py!)
+    assert len(bridge.verify_frozen_wave4_pins()) == 3
+    off = bridge.Wave4CNativeAccelerator(enabled=False)
+
+    # 2. Negative-state trunc_0 decay 0-bit parity (cures #1973 floor(-0.5) = -1!)
+    st_neg = w4c.Wave4CMarketCrossImpactState(
+        domain="US",
+        n_factors=2,
+        enable_cross_impact=True,
+        gamma_q32=(w4c.Q32_ONE // 2, w4c.Q32_ONE // 2, w4c.Q32_ONE // 2),
+        j_factor_q32=[[0, -1, 0, 0], [0, 0, -3, 0]],
+        eta_sqrt_q32=[[w4c.Q32_ONE // 4, w4c.Q32_ONE // 2, w4c.Q32_ONE // 4, w4c.Q32_ONE // 4]] * 2,
+    )
+    r_cpp = native_accel.ow3_cross_step_batch(
+        st_neg,
+        [100 * w4c.PRICE_TICK_SCALE],
+        [1_000_000 * w4c.QTY_MICRO_SCALE],
+        [w4c.Q32_ONE // 50],
+        [[w4c.Q32_ONE, 0]],
+        [0],
+        apply_decay=True,
+    )
+    r_py = off.ow3_cross_step_batch(
+        st_neg,
+        [100 * w4c.PRICE_TICK_SCALE],
+        [1_000_000 * w4c.QTY_MICRO_SCALE],
+        [w4c.Q32_ONE // 50],
+        [[w4c.Q32_ONE, 0]],
+        [0],
+        apply_decay=True,
+    )
+    assert r_cpp.next_state.j_factor_q32 == r_py.next_state.j_factor_q32
+    assert r_cpp.next_state.j_factor_q32[0][1] == 0
+    assert r_cpp.next_state.j_factor_q32[1][2] == -1
+    assert r_cpp.total_work_femto == r_py.total_work_femto == 0
+
+    # 3. Heterogeneous 2-stock 500-step adversarial round-trip: 0-bit C++20 == Python parity!
+    st_c = w4c.Wave4CMarketCrossImpactState(
+        domain="US",
+        n_factors=3,
+        enable_cross_impact=True,
+        gamma_q32=(
+            (w4c.Q32_ONE * 95) // 100,
+            (w4c.Q32_ONE * 80) // 100,
+            (w4c.Q32_ONE * 50) // 100,
+        ),
+        j_factor_q32=[[0, 0, 0, 0] for _ in range(3)],
+        eta_sqrt_q32=[
+            [w4c.Q32_ONE // 4, w4c.Q32_ONE // 2, w4c.Q32_ONE // 3, w4c.Q32_ONE // 5]
+            for _ in range(3)
+        ],
+    )
+    st_p = st_c.clone()
+    ops = np.array([10 * w4c.PRICE_TICK_SCALE, 1000 * w4c.PRICE_TICK_SCALE], dtype=np.int64)
+    advs = np.array(
+        [10_000 * w4c.QTY_MICRO_SCALE, 100_000_000 * w4c.QTY_MICRO_SCALE], dtype=np.int64
+    )
+    sigs = np.array([w4c.Q32_ONE // 25, w4c.Q32_ONE // 100], dtype=np.int64)
+    bt = np.array(
+        [
+            [w4c.Q32_ONE, w4c.Q32_ONE // 2, -(w4c.Q32_ONE // 3)],
+            [w4c.Q32_ONE, -(w4c.Q32_ONE // 4), w4c.Q32_ONE // 2],
+        ],
+        dtype=np.int64,
+    )
+    loop_q = (
+        np.array([400 * w4c.QTY_MICRO_SCALE, 0], dtype=np.int64),
+        np.array([0, 200_000 * w4c.QTY_MICRO_SCALE], dtype=np.int64),
+        np.array([-400 * w4c.QTY_MICRO_SCALE, 0], dtype=np.int64),
+        np.array([0, -200_000 * w4c.QTY_MICRO_SCALE], dtype=np.int64),
+    )
+    for step in range(500):
+        rc = native_accel.ow3_cross_step_batch(st_c, ops, advs, sigs, bt, loop_q[step & 3])
+        rp = off.ow3_cross_step_batch(st_p, ops, advs, sigs, bt, loop_q[step & 3])
+        assert rc.delta_px_i64 == rp.delta_px_i64
+        assert rc.asset_work_femto == rp.asset_work_femto
+        assert rc.total_work_femto == rp.total_work_femto
+        assert rc.next_state.j_factor_q32 == rp.next_state.j_factor_q32
+        assert rc.next_state.cross_energy_trans_femto == rp.next_state.cross_energy_trans_femto
+        assert rc.next_state.cross_energy_total_femto == rp.next_state.cross_energy_total_femto
+        st_c = rc.next_state
+        st_p = rp.next_state
+    assert st_c.cross_impact_work_cum_femto > 0
+    assert st_c.cross_impact_work_cum_femto >= st_c.cross_energy_total_femto
+
+    # 4. Large-scale N = 15,300, K_f = 16: 0-bit C++20 == Python parity & permutation invariance!
+    n_big, k_big = 15_300, 16
+    rng = np.random.default_rng(20260417)
+    op_b = rng.integers(5, 400, size=(n_big,), dtype=np.int64) * w4c.PRICE_TICK_SCALE
+    adv_b = rng.integers(50_000, 5_000_000, size=(n_big,), dtype=np.int64) * w4c.QTY_MICRO_SCALE
+    sig_b = rng.integers(10, 50, size=(n_big,), dtype=np.int64) * (w4c.Q32_ONE // 1000)
+    q_b = rng.integers(-3, 4, size=(n_big,), dtype=np.int64) * (100 * w4c.QTY_MICRO_SCALE)
+    bt_b = rng.integers(-5, 6, size=(n_big, k_big), dtype=np.int64) * (w4c.Q32_ONE // 10)
+    st_big = w4c.Wave4CMarketCrossImpactState(
+        domain="US",
+        n_factors=k_big,
+        enable_cross_impact=True,
+        j_factor_q32=[[0, 0, 0, 0] for _ in range(k_big)],
+        eta_sqrt_q32=[
+            [w4c.Q32_ONE // 2, w4c.Q32_ONE // 3, w4c.Q32_ONE // 4, w4c.Q32_ONE // 5]
+            for _ in range(k_big)
+        ],
+    )
+    rb_cpp = native_accel.ow3_cross_step_batch(st_big, op_b, adv_b, sig_b, bt_b, q_b)
+    rb_rev = native_accel.ow3_cross_step_batch(
+        st_big, op_b[::-1], adv_b[::-1], sig_b[::-1], bt_b[::-1], q_b[::-1]
+    )
+    assert rb_cpp.total_work_femto == rb_rev.total_work_femto > 0
+    assert rb_cpp.next_state.j_factor_q32 == rb_rev.next_state.j_factor_q32
+    # Spot-verify 0-bit C++20 == Python parity on first 512 assets slice (exact identical inputs)
+    rb_py512 = off.ow3_cross_step_batch(
+        st_big, op_b[:512], adv_b[:512], sig_b[:512], bt_b[:512], q_b[:512]
+    )
+    rb_cpp512 = native_accel.ow3_cross_step_batch(
+        st_big, op_b[:512], adv_b[:512], sig_b[:512], bt_b[:512], q_b[:512]
+    )
+    assert rb_cpp512.total_work_femto == rb_py512.total_work_femto
+    assert rb_cpp512.delta_px_i64 == rb_py512.delta_px_i64
+    assert rb_cpp512.next_state.j_factor_q32 == rb_py512.next_state.j_factor_q32
+
+    # 5. Full step 0-bit SHA-256 parity with OW3-Cross + POP_PRED + borrow/recall + GFC Window-2!
+    acc0 = w4c.Wave4CAccountState(
+        domain="US",
+        cash_femto=1_000_000 * w4c.FEMTO_SCALE,
+        nav_femto=1_000_000 * w4c.FEMTO_SCALE,
+        peak_nav_femto=1_000_000 * w4c.FEMTO_SCALE,
+    )
+    ass0 = [
+        w4c.Wave4CAssetState(
+            asset_uid=101,
+            fm8_partition_id=17,
+            qty_micro=0,
+            last_market_mark_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        ),
+        w4c.Wave4CAssetState(
+            asset_uid=102,
+            fm8_partition_id=17,
+            qty_micro=0,
+            last_market_mark_px_i64=200 * w4c.PRICE_TICK_SCALE,
+        ),
+    ]
+    bars = [
+        w4c.Wave4CBarMicro(
+            prev_close_px_i64=100 * w4c.PRICE_TICK_SCALE,
+            open_px_i64=100 * w4c.PRICE_TICK_SCALE,
+            low_px_i64=98 * w4c.PRICE_TICK_SCALE,
+            close_px_i64=102 * w4c.PRICE_TICK_SCALE,
+            adv_micro=500_000 * w4c.QTY_MICRO_SCALE,
+            sigma_q32=w4c.Q32_ONE // 40,
+            half_spread_ppb=300_000,
+            locate_cap_micro=200 * w4c.QTY_MICRO_SCALE,
+            short_utilization_ppb=920_000_000,
+            trailing_5d_return_ppb=180_000_000,
+        ),
+        w4c.Wave4CBarMicro(
+            prev_close_px_i64=200 * w4c.PRICE_TICK_SCALE,
+            open_px_i64=200 * w4c.PRICE_TICK_SCALE,
+            low_px_i64=196 * w4c.PRICE_TICK_SCALE,
+            close_px_i64=199 * w4c.PRICE_TICK_SCALE,
+            adv_micro=400_000 * w4c.QTY_MICRO_SCALE,
+            sigma_q32=w4c.Q32_ONE // 35,
+            half_spread_ppb=350_000,
+            locate_cap_micro=100 * w4c.QTY_MICRO_SCALE,
+            short_utilization_ppb=950_000_000,
+            trailing_5d_return_ppb=200_000_000,
+        ),
+    ]
+    cross_s = w4c.Wave4CMarketCrossImpactState(
+        domain="US",
+        n_factors=2,
+        enable_cross_impact=True,
+        j_factor_q32=[[0, 0, 0, 0], [0, 0, 0, 0]],
+        eta_sqrt_q32=[[w4c.Q32_ONE // 4, w4c.Q32_ONE // 2, w4c.Q32_ONE // 4, w4c.Q32_ONE // 8]] * 2,
+    )
+    pop_s = w4c.Wave4CPopPredState.create(2, enable_pop_pred=True)
+    fl = [[w4c.Q32_ONE, w4c.Q32_ONE // 2], [w4c.Q32_ONE // 2, w4c.Q32_ONE]]
+    d_13880 = date(1970, 1, 1) + timedelta(days=13880)
+    _, _, s_py = w4c.step_wave4c_0femto(
+        acc0,
+        ass0,
+        bars,
+        [250 * w4c.QTY_MICRO_SCALE, -150 * w4c.QTY_MICRO_SCALE],
+        session_epoch_day=13880,
+        session_date=d_13880,
+        protocol_mode=w4c.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+        cross_state=cross_s,
+        factor_loadings_q32=fl,
+        pop_pred_state=pop_s,
+        enable_pop_pred=True,
+        enable_endogenous_borrow_recall=True,
+    )
+    _, _, s_cpp = native_accel.run_pillar1_state_sha256_parity_step(
+        acc0,
+        ass0,
+        bars,
+        [250 * w4c.QTY_MICRO_SCALE, -150 * w4c.QTY_MICRO_SCALE],
+        session_epoch_day=13880,
+        session_date=d_13880,
+        protocol_mode=w4c.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+        cross_state=cross_s,
+        factor_loadings_q32=fl,
+        pop_pred_state=pop_s,
+        enable_pop_pred=True,
+        enable_endogenous_borrow_recall=True,
+    )
+    assert s_cpp.dual_ledger_residual_femto == 0
+    assert s_cpp.step_cross_impact_femto == s_py.step_cross_impact_femto > 0
+    assert s_cpp.step_impact_femto == s_py.step_impact_femto
+    assert s_cpp.state_sha256 == s_py.state_sha256
+
+    # 6. [W5E2-CARBON-P0-4] & [W5E2-CARBON-P1-3]: 0-bit C++20 == Python parity on CN limit-magnet
+    #    bar (+9.5% open, 1.75x magnet) AND stressed impact_mult=2,3!
+    cn_acc = w4c.Wave4CAccountState(
+        domain="CN",
+        cash_femto=500_000 * w4c.FEMTO_SCALE,
+        nav_femto=500_000 * w4c.FEMTO_SCALE,
+        peak_nav_femto=500_000 * w4c.FEMTO_SCALE,
+    )
+    cn_ass = [
+        w4c.Wave4CAssetState(
+            asset_uid=301,
+            fm8_partition_id=35,
+            qty_micro=0,
+            lot_size_micro=100 * w4c.QTY_MICRO_SCALE,
+            min_order_micro=100 * w4c.QTY_MICRO_SCALE,
+            last_market_mark_px_i64=10 * w4c.PRICE_TICK_SCALE,
+        )
+    ]
+    cn_bar_mag = w4c.Wave4CBarMicro(
+        prev_close_px_i64=10 * w4c.PRICE_TICK_SCALE,
+        open_px_i64=10_950_000_000,  # +9.5% open -> CN Main-board 1.75x limit-magnet!
+        low_px_i64=10_900_000_000,
+        close_px_i64=10_950_000_000,
+        adv_micro=500_000 * w4c.QTY_MICRO_SCALE,
+        sigma_q32=w4c.Q32_ONE // 30,
+        half_spread_ppb=300_000,
+        cn_board="MAIN",
+    )
+    cn_cross = w4c.Wave4CMarketCrossImpactState(
+        domain="CN",
+        n_factors=1,
+        enable_cross_impact=True,
+        j_factor_q32=[[0, 0, 0, 0]],
+        eta_sqrt_q32=[[w4c.Q32_ONE // 2, w4c.Q32_ONE // 2, w4c.Q32_ONE // 4, w4c.Q32_ONE // 8]],
+    )
+    d_mag = date(1970, 1, 1) + timedelta(days=18000)
+    for imult in (1, 2, 3):
+        _, _, m_py = w4c.step_wave4c_0femto(
+            cn_acc,
+            cn_ass,
+            [cn_bar_mag],
+            [500 * w4c.QTY_MICRO_SCALE],
+            session_epoch_day=18000,
+            session_date=d_mag,
+            impact_mult=imult,
+            cross_state=cn_cross,
+            factor_loadings_q32=[[w4c.Q32_ONE]],
+        )
+        _, _, m_cpp = native_accel.run_pillar1_state_sha256_parity_step(
+            cn_acc,
+            cn_ass,
+            [cn_bar_mag],
+            [500 * w4c.QTY_MICRO_SCALE],
+            session_epoch_day=18000,
+            session_date=d_mag,
+            impact_mult=imult,
+            cross_state=cn_cross,
+            factor_loadings_q32=[[w4c.Q32_ONE]],
+        )
+        assert m_cpp.dual_ledger_residual_femto == 0
+        assert m_cpp.step_cross_impact_femto == m_py.step_cross_impact_femto > 0
+        assert m_cpp.step_impact_femto == m_py.step_impact_femto
+        assert m_cpp.state_sha256 == m_py.state_sha256

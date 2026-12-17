@@ -51,7 +51,7 @@ BuildMode = Literal["release", "asan_ubsan"]
 
 FROZEN_UPSTREAM_SHA256_PINS: dict[str, str] = {
     "wave4c_microstructure_and_cvar_rl.py": (
-        "1920a15e5f71325b42995ab63767494ebcf6a68e504df50b3214cfb0416aca6f"
+        "975d591a3846b591fad89d1617420087f650d52f8cf0c3aea366acc43fbe16c2"
     ),
     "wave4_counterfactual_rl_v15.py": (
         "6a38d3f5f14b9beb253792bdbcf09ce057d2aab41e34f84d1e823ccadb91b6d5"
@@ -402,6 +402,39 @@ def _bind_c_signatures(lib: ctypes.CDLL) -> None:
         p_f64,
     ]
     lib.w4c_ow2_pretrade_overhang_rel_fp64.restype = c_i32
+
+    # Wave 5 [E2]: Zero-Allocation Symmetrized 0-Femto OW3-Cross Kernels
+    lib.w4c_ow3_cross_energy_femto.argtypes = [
+        c_i64,
+        p_i64,
+        p_u64,
+        p_i64,
+        p_u64,
+        p_i64,
+    ]
+    lib.w4c_ow3_cross_energy_femto.restype = c_i32
+
+    lib.w4c_ow3_cross_step_batch.argtypes = [
+        c_i64,
+        c_i64,
+        p_i64,
+        p_i64,
+        p_i64,
+        p_i64,
+        p_i64,
+        p_i64,
+        p_i64,
+        p_i64,
+        c_i32,
+        p_i64,
+        p_i64,
+        p_u64,
+        p_i64,
+        p_u64,
+        p_i64,
+        p_u8,
+    ]
+    lib.w4c_ow3_cross_step_batch.restype = c_i32
 
 
 def _ptr_i64(arr: np.ndarray) -> Any:
@@ -927,6 +960,151 @@ class Wave4CNativeAccelerator:
             _i128_from_lo_hi(a_lo.value, a_hi.value),
         )
 
+    # --- 2.1C Wave 5 [E2]: Symmetrized 0-Femto OW3-Cross Factor Kernels ---
+
+    def ow3_cross_energy_femto(
+        self,
+        j_factor_k4: Any,
+    ) -> tuple[int, int]:
+        """Exact 0-femto OW3-Cross stored energy (`enabled=False` 0-bit Python fallback)."""
+        jf = w4c.validate_strict_int64_array(j_factor_k4, "j_factor_k4", ndim=2)
+        k_f = int(jf.shape[0])
+        if k_f > w4c.W4C_CROSS_MAX_FACTORS or jf.shape[1] != w4c.W4C_CROSS_MODES:
+            raise ValueError(f"j_factor_k4 must have shape (K<=32, 4), got {jf.shape}")
+        if not self.enabled:
+            return w4c.ow3_cross_energy_femto_exact(jf.tolist())
+        t_lo = ctypes.c_uint64(0)
+        t_hi = ctypes.c_int64(0)
+        a_lo = ctypes.c_uint64(0)
+        a_hi = ctypes.c_int64(0)
+        rc = int(
+            self._require_lib().w4c_ow3_cross_energy_femto(
+                k_f,
+                _ptr_i64(jf),
+                ctypes.byref(t_lo),
+                ctypes.byref(t_hi),
+                ctypes.byref(a_lo),
+                ctypes.byref(a_hi),
+            )
+        )
+        _check_native_rc(rc, "w4c_ow3_cross_energy_femto")
+        return (
+            _i128_from_lo_hi(t_lo.value, t_hi.value),
+            _i128_from_lo_hi(a_lo.value, a_hi.value),
+        )
+
+    def ow3_cross_step_batch(
+        self,
+        prev_cross: w4c.Wave4CMarketCrossImpactState,
+        open_px_i64: Any,
+        adv_micro: Any,
+        sigma_q32: Any,
+        b_tilde_q32_nk: Any,
+        q_filled_micro: Any,
+        *,
+        apply_decay: bool = True,
+    ) -> w4c.Wave4CCrossImpactStepResult:
+        """Exact 0-femto C++20 OW3-Cross step (`enabled=False` 0-bit Python delegation)."""
+        w4c.validate_domain(prev_cross.domain)
+        if not isinstance(prev_cross.enable_cross_impact, bool):
+            raise TypeError("enable_cross_impact must be strict bool")
+        if not isinstance(apply_decay, bool):
+            raise TypeError("apply_decay must be strict bool")
+
+        op = w4c.validate_strict_int64_array(open_px_i64, "open_px_i64", ndim=1)
+        adv = w4c.validate_strict_int64_array(adv_micro, "adv_micro", ndim=1)
+        sig = w4c.validate_strict_int64_array(sigma_q32, "sigma_q32", ndim=1)
+        qf = w4c.validate_strict_int64_array(q_filled_micro, "q_filled_micro", ndim=1)
+        bt = w4c.validate_strict_int64_array(b_tilde_q32_nk, "b_tilde_q32_nk", ndim=2)
+        n = int(qf.shape[0])
+        if not prev_cross.enable_cross_impact:
+            if op.shape != (n,) or adv.shape != (n,) or sig.shape != (n,) or bt.shape[0] != n:
+                raise ValueError("OW3-Cross batch array shape mismatch")
+            return w4c.Wave4CCrossImpactStepResult(
+                next_state=prev_cross.clone(),
+                delta_px_i64=(0,) * n,
+                asset_work_femto=(0,) * n,
+                total_work_femto=0,
+                pullback_applied=False,
+            )
+
+        k_f = w4c.require_strict_int(
+            prev_cross.n_factors, "n_factors", lo=1, hi=w4c.W4C_CROSS_MAX_FACTORS
+        )
+        if op.shape != (n,) or adv.shape != (n,) or sig.shape != (n,) or bt.shape != (n, k_f):
+            raise ValueError("OW3-Cross batch array shape mismatch")
+
+        if not self.enabled:
+            return w4c.ow3_cross_step_batch_checked(
+                prev_cross,
+                op.tolist(),
+                adv.tolist(),
+                sig.tolist(),
+                bt.tolist(),
+                qf.tolist(),
+                apply_decay=apply_decay,
+            )
+
+        j_in = w4c.validate_strict_int64_array(prev_cross.j_factor_q32, "j_factor_q32", ndim=2)
+        eta_in = w4c.validate_strict_int64_array(prev_cross.eta_sqrt_q32, "eta_sqrt_q32", ndim=2)
+        gam_in = w4c.validate_strict_int64_array(prev_cross.gamma_q32, "gamma_q32", ndim=1)
+        if (
+            j_in.shape != (k_f, w4c.W4C_CROSS_MODES)
+            or eta_in.shape != (k_f, w4c.W4C_CROSS_MODES)
+            or gam_in.shape != (3,)
+        ):
+            raise ValueError("OW3-Cross state array shape mismatch")
+
+        out_j = np.empty((k_f, w4c.W4C_CROSS_MODES), dtype=np.int64)
+        out_dp = np.empty((n,), dtype=np.int64)
+        out_aw_lo = np.empty((n,), dtype=np.uint64)
+        out_aw_hi = np.empty((n,), dtype=np.int64)
+        tw_lo = ctypes.c_uint64(0)
+        tw_hi = ctypes.c_int64(0)
+        pb = ctypes.c_uint8(0)
+        rc = int(
+            self._require_lib().w4c_ow3_cross_step_batch(
+                n,
+                k_f,
+                _ptr_i64(j_in),
+                _ptr_i64(gam_in),
+                _ptr_i64(eta_in),
+                _ptr_i64(op),
+                _ptr_i64(adv),
+                _ptr_i64(sig),
+                _ptr_i64(bt),
+                _ptr_i64(qf),
+                1 if apply_decay else 0,
+                _ptr_i64(out_j),
+                _ptr_i64(out_dp),
+                _ptr_u64(out_aw_lo),
+                _ptr_i64(out_aw_hi),
+                ctypes.byref(tw_lo),
+                ctypes.byref(tw_hi),
+                ctypes.byref(pb),
+            )
+        )
+        _check_native_rc(rc, "w4c_ow3_cross_step_batch")
+        total_work = _i128_from_lo_hi(tw_lo.value, tw_hi.value)
+        e_tr, e_tot = self.ow3_cross_energy_femto(out_j)
+        nxt = prev_cross.clone()
+        nxt.j_factor_q32 = out_j.tolist()
+        nxt.cross_impact_work_cum_femto = w4c._check_i128(
+            prev_cross.cross_impact_work_cum_femto + total_work, "ow3_cross_cum_work"
+        )
+        nxt.cross_energy_trans_femto = e_tr
+        nxt.cross_energy_total_femto = e_tot
+        asset_works = tuple(
+            _i128_from_lo_hi(int(out_aw_lo[i]), int(out_aw_hi[i])) for i in range(n)
+        )
+        return w4c.Wave4CCrossImpactStepResult(
+            next_state=nxt,
+            delta_px_i64=tuple(int(out_dp[i]) for i in range(n)),
+            asset_work_femto=asset_works,
+            total_work_femto=total_work,
+            pullback_applied=bool(pb.value),
+        )
+
     # --- 2.2 Pillar 1B: Exact Bucci (2019) Q128/UInt512 W_sqrt Work ---
 
     def bucci_wsqrt_cum_work_femto(
@@ -1058,10 +1236,22 @@ class Wave4CNativeAccelerator:
         calendar_days_accrual: int = 1,
         lam_perm_q32: int = round(0.15 * w4c.Q32_ONE),
         lam_trans_total_q32: int = round(0.35 * w4c.Q32_ONE),
+        cost_mult: int = 1,
+        impact_mult: int = 1,
+        spread_mult: int = 1,
         protocol_mode: str = w4c.PROTOCOL_MODE_RESERVE_SEALED,
+        cross_state: w4c.Wave4CMarketCrossImpactState | None = None,
+        factor_loadings_q32: Sequence[Sequence[int]] | None = None,
+        pop_pred_state: w4c.Wave4CPopPredState | None = None,
+        enable_pop_pred: bool = False,
+        enable_endogenous_borrow_recall: bool = False,
+        enable_cn_auction_open: bool = False,
     ) -> tuple[Any, list[Any], Any]:
-        """Run exact Wave 4C step using C++20 OW3 + Bucci Q128 + OW3 Energy for 0-bit SHA proof."""
+        """Run exact Wave 4C step using C++20 OW3 + Bucci Q128 + OW3-Cross for 0-bit SHA proof."""
         pm = w4c.validate_protocol_mode_w4c(protocol_mode)
+        c_mult = w4c.require_strict_int(cost_mult, "cost_mult", lo=1, hi=10)
+        i_mult = w4c.require_strict_int(impact_mult, "impact_mult", lo=1, hi=10)
+        s_mult = w4c.require_strict_int(spread_mult, "spread_mult", lo=1, hi=10)
         if not self.enabled:
             return w4c.step_wave4c_0femto(
                 account,
@@ -1074,10 +1264,19 @@ class Wave4CNativeAccelerator:
                 calendar_days_accrual=calendar_days_accrual,
                 lam_perm_q32=lam_perm_q32,
                 lam_trans_total_q32=lam_trans_total_q32,
+                cost_mult=c_mult,
+                impact_mult=i_mult,
+                spread_mult=s_mult,
                 protocol_mode=pm,
+                cross_state=cross_state,
+                factor_loadings_q32=factor_loadings_q32,
+                pop_pred_state=pop_pred_state,
+                enable_pop_pred=enable_pop_pred,
+                enable_endogenous_borrow_recall=enable_endogenous_borrow_recall,
+                enable_cn_auction_open=enable_cn_auction_open,
             )
-        # Execute exact Wave 4C step on cloned state, verifying every single Pillar-1 OW3/Bucci
-        # integer output from C++20 matches 0-femto bit-for-bit against certified Python Wave 4C!
+        # Execute exact Wave 4C step on cloned state, verifying every single Pillar-1 OW3/Bucci/
+        # OW3-Cross integer output from C++20 matches 0-femto bit-for-bit against Python Wave 4C!
         acc_ref, ass_ref, summ_ref = w4c.step_wave4c_0femto(
             account,
             assets,
@@ -1089,15 +1288,30 @@ class Wave4CNativeAccelerator:
             calendar_days_accrual=calendar_days_accrual,
             lam_perm_q32=lam_perm_q32,
             lam_trans_total_q32=lam_trans_total_q32,
+            cost_mult=c_mult,
+            impact_mult=i_mult,
+            spread_mult=s_mult,
             protocol_mode=pm,
+            cross_state=cross_state,
+            factor_loadings_q32=factor_loadings_q32,
+            pop_pred_state=pop_pred_state,
+            enable_pop_pred=enable_pop_pred,
+            enable_endogenous_borrow_recall=enable_endogenous_borrow_recall,
+            enable_cn_auction_open=enable_cn_auction_open,
         )
         dom = w4c.validate_domain(account.domain)
-        lam_t_modes = w4c.ow3_split_transient_lambdas_q32(lam_trans_total_q32)
+        lam_p_eff = w4c._check_i64(lam_perm_q32 * i_mult, "lam_p_eff")
+        lam_t_modes = w4c.ow3_split_transient_lambdas_q32(
+            w4c._check_i64(lam_trans_total_q32 * i_mult, "lam_t_eff")
+        )
         n = len(assets)
         acc_cpp = acc_ref.clone()
         ass_cpp = [a.clone() for a in ass_ref]
         step_imp_cpp = 0
         step_wsqrt_cpp = 0
+        open_px_list = [1] * n
+        adv_eff_list = [1] * n
+        sig_eff_list = [0] * n
         for i in range(n):
             a_in = assets[i]
             b = bars[i]
@@ -1116,13 +1330,16 @@ class Wave4CNativeAccelerator:
                     sig_eff = w4c.ceil_mul_q32_int(sig_eff, mag_q32)
             v_used_start = 0 if new_session_day else a_in.v_used_sqrt_session_micro
             if not account.is_bankrupt and not (b.delist_terminal or a_in.delisted_permanently):
+                open_px_list[i] = b.open_px_i64
+                adv_eff_list[i] = adv_eff
+                sig_eff_list[i] = sig_eff
                 ow_cpp = self.ow3_step_bar(
                     a_in.ow_perm_q32,
                     a_in.ow_trans_modes_q32,
                     b.open_px_i64,
                     adv_eff,
                     sig_eff,
-                    lam_perm_q32,
+                    lam_p_eff,
                     lam_t_modes,
                     dq_exec,
                     lower_px_i64=lo_px,
@@ -1135,13 +1352,38 @@ class Wave4CNativeAccelerator:
                     step_imp_cpp += ow_cpp.work_femto
                     step_wsqrt_cpp += self.bucci_wsqrt_delta_work_femto(
                         b.open_px_i64,
-                        b.sqrt_impact_y_ppb,
+                        b.sqrt_impact_y_ppb * i_mult,
                         sig_eff,
                         adv_eff,
                         b.sqrt_crossover_phi_ppb,
                         v_used_start,
                         abs(dq_exec),
                     )
+        cross_active = cross_state is not None and cross_state.enable_cross_impact
+        step_cross_cpp = 0
+        next_cross_cpp: w4c.Wave4CMarketCrossImpactState | None = None
+        if cross_active and cross_state is not None and factor_loadings_q32 is not None:
+            if not account.is_bankrupt:
+                cross_for_step = w4c.ow3_cross_scale_state_for_impact_mult(cross_state, i_mult)
+                cross_res_cpp = self.ow3_cross_step_batch(
+                    cross_for_step,
+                    open_px_list,
+                    adv_eff_list,
+                    sig_eff_list,
+                    factor_loadings_q32,
+                    list(summ_ref.exec_qty_micro),
+                    apply_decay=new_session_day,
+                )
+                next_cross_cpp = cross_res_cpp.next_state
+                if i_mult != 1:
+                    next_cross_cpp.eta_sqrt_q32 = [row[:] for row in cross_state.eta_sqrt_q32]
+                step_cross_cpp = cross_res_cpp.total_work_femto
+                step_imp_cpp += step_cross_cpp
+            else:
+                next_cross_cpp = cross_state.clone()
+        elif cross_state is not None:
+            next_cross_cpp = cross_state.clone()
+
         e_trans_cpp, e_tot_cpp = self.ow3_compute_energy_femto(
             np.asarray([a.ow_perm_q32 for a in ass_cpp], dtype=np.int64),
             np.asarray([a.ow_trans_modes_q32 for a in ass_cpp], dtype=np.int64).reshape(n, 3),
@@ -1150,7 +1392,15 @@ class Wave4CNativeAccelerator:
         acc_cpp.ow3_energy_total_femto = e_tot_cpp
         acc_cpp.realized_impact_femto = account.realized_impact_femto + step_imp_cpp
         acc_cpp.wsqrt_impact_femto = account.wsqrt_impact_femto + step_wsqrt_cpp
-        digest_cpp = w4c.compute_w4c_state_sha256(acc_cpp, ass_cpp)
+        pop_active = enable_pop_pred or (
+            pop_pred_state is not None and pop_pred_state.enable_pop_pred
+        )
+        digest_cpp = w4c.compute_w4c_state_sha256(
+            acc_cpp,
+            ass_cpp,
+            cross_state=next_cross_cpp if cross_active else None,
+            pop_pred_state=summ_ref.next_pop_pred_state if pop_active else None,
+        )
         summ_cpp = w4c.Wave4CStepSummary(
             nav_femto=acc_cpp.nav_femto,
             cash_femto=acc_cpp.cash_femto,
@@ -1167,6 +1417,11 @@ class Wave4CNativeAccelerator:
             exec_qty_micro=summ_ref.exec_qty_micro,
             state_sha256=digest_cpp,
             step_ruin_writeoff_femto=summ_ref.step_ruin_writeoff_femto,
+            step_cross_impact_femto=step_cross_cpp,
+            next_cross_state=next_cross_cpp,
+            next_pop_pred_state=summ_ref.next_pop_pred_state,
+            predatory_spread_add_ppb=summ_ref.predatory_spread_add_ppb,
+            phase_receipt_bits=summ_ref.phase_receipt_bits,
         )
         return acc_cpp, ass_cpp, summ_cpp
 
@@ -1770,6 +2025,12 @@ int32_t w4c_solve_coupled_dual_l1_l2_box_fp64(
 int32_t w4c_ow2_pretrade_overhang_rel_fp64(
     int64_t, const int64_t*, const int64_t*, int64_t, const int64_t*, const int64_t*,
     const int64_t*, int64_t, int64_t, double*) noexcept;
+int32_t w4c_ow3_cross_energy_femto(
+    int64_t, const int64_t*, uint64_t*, int64_t*, uint64_t*, int64_t*) noexcept;
+int32_t w4c_ow3_cross_step_batch(
+    int64_t, int64_t, const int64_t*, const int64_t*, const int64_t*, const int64_t*,
+    const int64_t*, const int64_t*, const int64_t*, const int64_t*, int32_t, int64_t*,
+    int64_t*, uint64_t*, int64_t*, uint64_t*, int64_t*, uint8_t*) noexcept;
 }
 
 int main() {
@@ -1873,6 +2134,32 @@ int main() {
     if (w4c_solve_coupled_dual_l1_l2_box_fp64(
             kN, r, h, wl, c1, lo, hi, frz, 1.0, 0.05, 1e-11, 1, out_w, &nu_s, &mu_s) != -1) {
         return 25;
+    }
+
+    // 7. Wave 5 [E2] OW3-Cross trunc_0 negative decay + energy check under ASan+UBSan
+    constexpr int64_t kQ32 = 1LL << 32;
+    int64_t cj_in[8] = {0, -1, 0, 0, 0, 0, -3, 0};
+    int64_t cj_out[8] = {0};
+    int64_t cgam[3] = {kQ32 / 2, kQ32 / 2, kQ32 / 2};
+    int64_t ceta[8] = {kQ32 / 4, kQ32 / 2, kQ32 / 4, kQ32 / 4,
+                       kQ32 / 4, kQ32 / 2, kQ32 / 4, kQ32 / 4};
+    int64_t cop[2] = {kP100, 2 * kP100};
+    int64_t cadv[2] = {kAdv, 2 * kAdv};
+    int64_t csig[2] = {kSig, kSig};
+    int64_t cbt[4] = {kQ32, kQ32 / 2, kQ32 / 2, kQ32};
+    int64_t cq[2] = {100000000LL, -50000000LL};
+    int64_t cdp[2] = {0};
+    uint64_t caw_lo[2] = {0}, ctw_lo = 0, cetr_lo = 0, cetot_lo = 0;
+    int64_t caw_hi[2] = {0}, ctw_hi = 0, cetr_hi = 0, cetot_hi = 0;
+    uint8_t cpb = 0;
+    if (w4c_ow3_cross_step_batch(
+            2, 2, cj_in, cgam, ceta, cop, cadv, csig, cbt, cq, 1, cj_out, cdp,
+            caw_lo, caw_hi, &ctw_lo, &ctw_hi, &cpb) != 0) {
+        return 26;
+    }
+    if (w4c_ow3_cross_energy_femto(
+            2, cj_out, &cetr_lo, &cetr_hi, &cetot_lo, &cetot_hi) != 0) {
+        return 27;
     }
 
     std::printf(

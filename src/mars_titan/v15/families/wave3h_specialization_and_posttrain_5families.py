@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import scipy.linalg
 import torch
 from torch import Tensor, nn
 
@@ -39,8 +40,11 @@ __all__ = [
     "FM8_PADDING_CODE",
     "MODE_A_MAX_EPOCH_DAY",
     "MODE_A_MIN_EPOCH_DAY",
+    "PROTOCOL_MODE_CONTINUOUS_EXPANDING",
+    "PROTOCOL_MODE_RESERVE_SEALED",
     "RESERVE_END_EPOCH_DAY",
     "RESERVE_START_EPOCH_DAY",
+    "VALID_PROTOCOL_MODES_3H",
     "STANDALONE_FAMILIES",
     "BoundedSPOPlusCalEB3H",
     "BoundedSPOPlusConfig3H",
@@ -80,6 +84,12 @@ RESERVE_START_EPOCH_DAY: int = 13149  # 2006-01-01
 RESERVE_END_EPOCH_DAY: int = 14609  # 2009-12-31
 MODE_A_MAX_EPOCH_DAY: int = 18627  # 2020-12-31
 MODE_B_MIN_EPOCH_DAY: int = 19723  # 2024-01-01
+PROTOCOL_MODE_RESERVE_SEALED: str = "mode_a_reserve_sealed"
+PROTOCOL_MODE_CONTINUOUS_EXPANDING: str = "continuous_expanding"
+VALID_PROTOCOL_MODES_3H: tuple[str, ...] = (
+    PROTOCOL_MODE_RESERVE_SEALED,
+    PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+)
 
 FM8_LEGAL_CODES: tuple[int, ...] = (17, 18, 22, 23, 35, 38, 39, 52, 53)
 FM8_LEGAL_SET: frozenset[int] = frozenset(FM8_LEGAL_CODES)
@@ -360,12 +370,53 @@ def validate_mode_a_source_path(path_like: Any) -> str:
     return raw
 
 
-def _check_single_mode_a_day(day_val: int, name: str) -> None:
+def _validate_protocol_mode_3h(protocol_mode: Any) -> str:
+    if not isinstance(protocol_mode, str) or protocol_mode not in VALID_PROTOCOL_MODES_3H:
+        raise Wave3HSealError(
+            f"INVALID_PROTOCOL_MODE: got {protocol_mode!r}; expected {VALID_PROTOCOL_MODES_3H}"
+        )
+    return protocol_mode
+
+
+def _factor_spd_cholesky_fp64(mat: np.ndarray, *, base_jitter: float = 1e-12) -> np.ndarray:
+    """Symmetrized FP64 Cholesky factorization with bounded diagonal jitter fallback."""
+    sym = 0.5 * (mat + mat.T)
+    n = sym.shape[0]
+    eye = np.eye(n, dtype=np.float64)
+    scale = max(float(np.max(np.abs(np.diag(sym)))), 1.0)
+    jitter = 0.0
+    for attempt in range(8):
+        try:
+            return np.linalg.cholesky(sym if jitter == 0.0 else sym + jitter * eye)
+        except np.linalg.LinAlgError:
+            jitter = base_jitter * scale if attempt == 0 else jitter * 10.0
+    raise Wave3HContractError("SPD Cholesky factorization failed after bounded jitter retries")
+
+
+def _solve_spd_cholesky_fp64(
+    mat: np.ndarray, rhs: np.ndarray, *, base_jitter: float = 1e-12
+) -> np.ndarray:
+    """Solve symmetric positive-definite linear system M x = b via FP64 Cholesky."""
+    chol = _factor_spd_cholesky_fp64(mat, base_jitter=base_jitter)
+    y = scipy.linalg.solve_triangular(chol, rhs, lower=True, check_finite=False)
+    return scipy.linalg.solve_triangular(chol.T, y, lower=False, check_finite=False)
+
+
+def _check_single_mode_a_day(
+    day_val: int,
+    name: str,
+    *,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
+) -> None:
+    pm = _validate_protocol_mode_3h(protocol_mode)
     if day_val < MODE_A_MIN_EPOCH_DAY:
         raise Wave3HSealError(
             f"{name}={day_val} precedes Mode-A floor {MODE_A_MIN_EPOCH_DAY} (1926-01-01)"
         )
-    if RESERVE_START_EPOCH_DAY <= day_val <= RESERVE_END_EPOCH_DAY:
+    if (
+        pm == PROTOCOL_MODE_RESERVE_SEALED
+        and RESERVE_START_EPOCH_DAY <= day_val <= RESERVE_END_EPOCH_DAY
+    ):
         raise Wave3HSealError(
             f"{name}={day_val} violates sealed Reserve 2006-2009 "
             f"[{RESERVE_START_EPOCH_DAY}..{RESERVE_END_EPOCH_DAY}]"
@@ -385,11 +436,16 @@ def validate_mode_a_epoch_days(
     max_allowed_day: int | None = None,
     min_required_day: int | None = None,
     name: str = "epoch_days",
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """
     Validates ALL epoch days BEFORE any valid_mask filtering or enabled=False short-circuit.
-    Enforces [-16071..13148] U [14610..18627], mat_day >= origin_day, and no Reserve spans.
+    Under default ``mode_a_reserve_sealed`` enforces [-16071..13148] U [14610..18627] and no
+    Reserve spans; under ``continuous_expanding`` admits Window-2 GFC [13149..14609] while
+    unconditionally blocking < -16071, EVAL (> 18627), Mode-B (>= 19723), and mat_day < origin_day.
     """
+    pm = _validate_protocol_mode_3h(protocol_mode)
+    reserve_sealed = pm == PROTOCOL_MODE_RESERVE_SEALED
     if isinstance(origin_days, (int, np.integer)) and not isinstance(origin_days, (bool, np.bool_)):
         od = np.array([int(origin_days)], dtype=np.int64)
     else:
@@ -398,7 +454,9 @@ def validate_mode_a_epoch_days(
     if od.size > 0:
         if bool(np.any(od < MODE_A_MIN_EPOCH_DAY)):
             raise Wave3HSealError(f"{name} contains pre-1926 day < {MODE_A_MIN_EPOCH_DAY}")
-        if bool(np.any((od >= RESERVE_START_EPOCH_DAY) & (od <= RESERVE_END_EPOCH_DAY))):
+        if reserve_sealed and bool(
+            np.any((od >= RESERVE_START_EPOCH_DAY) & (od <= RESERVE_END_EPOCH_DAY))
+        ):
             raise Wave3HSealError(f"{name} contains sealed Reserve 2006-2009 day")
         if bool(np.any(od >= MODE_B_MIN_EPOCH_DAY)):
             raise Wave3HSealError(f"{name} contains sealed Mode-B day >= {MODE_B_MIN_EPOCH_DAY}")
@@ -424,7 +482,9 @@ def validate_mode_a_epoch_days(
         if md.size > 0:
             if bool(np.any(md < MODE_A_MIN_EPOCH_DAY)):
                 raise Wave3HSealError(f"{name}_mat_days contains pre-1926 day")
-            if bool(np.any((md >= RESERVE_START_EPOCH_DAY) & (md <= RESERVE_END_EPOCH_DAY))):
+            if reserve_sealed and bool(
+                np.any((md >= RESERVE_START_EPOCH_DAY) & (md <= RESERVE_END_EPOCH_DAY))
+            ):
                 raise Wave3HSealError(f"{name}_mat_days contains sealed Reserve 2006-2009 day")
             if bool(np.any(md >= MODE_B_MIN_EPOCH_DAY)):
                 raise Wave3HSealError(f"{name}_mat_days contains sealed Mode-B day")
@@ -434,7 +494,9 @@ def validate_mode_a_epoch_days(
                 raise Wave3HSealError(
                     f"{name}_mat_days contains mat_day < origin_day (causal violation)"
                 )
-            if bool(np.any((od < RESERVE_START_EPOCH_DAY) & (md > RESERVE_END_EPOCH_DAY))):
+            if reserve_sealed and bool(
+                np.any((od < RESERVE_START_EPOCH_DAY) & (md > RESERVE_END_EPOCH_DAY))
+            ):
                 raise Wave3HSealError(
                     f"{name} contains Reserve-spanning pair (origin < 13149 & mat > 14609)"
                 )
@@ -446,7 +508,14 @@ def validate_mode_a_epoch_days(
     return od, md_out
 
 
-def _crosses_gap_or_reserve(prev_day: int | None, cur_day: int, gap_reset_days: int) -> bool:
+def _crosses_gap_or_reserve(
+    prev_day: int | None,
+    cur_day: int,
+    gap_reset_days: int,
+    *,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
+) -> bool:
+    pm = _validate_protocol_mode_3h(protocol_mode)
     if prev_day is None:
         return False
     if cur_day < prev_day:
@@ -455,7 +524,11 @@ def _crosses_gap_or_reserve(prev_day: int | None, cur_day: int, gap_reset_days: 
         )
     if (cur_day - prev_day) > gap_reset_days:
         return True
-    return prev_day < RESERVE_START_EPOCH_DAY and cur_day > RESERVE_END_EPOCH_DAY
+    return (
+        pm == PROTOCOL_MODE_RESERVE_SEALED
+        and prev_day < RESERVE_START_EPOCH_DAY
+        and cur_day > RESERVE_END_EPOCH_DAY
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -472,16 +545,22 @@ class EWCWiSEFTConfig3H:
     train_cutoff_day: int = 17149
     cal_cutoff_day: int = 17531
     sync_schedule_free_keys: tuple[str, ...] = SCHEDULE_FREE_PRIMAL_KEYS
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def __post_init__(self) -> None:
         _validate_strict_bool(self.enabled, "enabled")
+        pm = _validate_protocol_mode_3h(self.protocol_mode)
         _validate_finite_float(self.ewc_lambda, "ewc_lambda", min_val=0.0)
         _validate_finite_float(self.min_rel_cal_improvement, "min_rel_cal_improvement", min_val=0.0)
         _check_single_mode_a_day(
-            _validate_int_scalar(self.train_cutoff_day, "train_cutoff_day"), "train_cutoff_day"
+            _validate_int_scalar(self.train_cutoff_day, "train_cutoff_day"),
+            "train_cutoff_day",
+            protocol_mode=pm,
         )
         _check_single_mode_a_day(
-            _validate_int_scalar(self.cal_cutoff_day, "cal_cutoff_day"), "cal_cutoff_day"
+            _validate_int_scalar(self.cal_cutoff_day, "cal_cutoff_day"),
+            "cal_cutoff_day",
+            protocol_mode=pm,
         )
         if self.cal_cutoff_day <= self.train_cutoff_day:
             raise Wave3HSealError("cal_cutoff_day must be strictly > train_cutoff_day")
@@ -502,13 +581,17 @@ def compute_diagonal_empirical_fisher_fp64(
     train_mat_days: np.ndarray | None = None,
     train_cutoff_day: int = 17149,
     normalize_mean_unit: bool = True,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> dict[str, Tensor]:
     """
     Computes exact FP64 diagonal Empirical Fisher F_i = E[(d L / d theta_i)^2] strictly
     on Mode-A TRAIN batches (mat_day <= train_cutoff_day), leaving model gradients cleared.
     """
+    pm = _validate_protocol_mode_3h(protocol_mode)
     _check_single_mode_a_day(
-        _validate_int_scalar(train_cutoff_day, "train_cutoff_day"), "train_cutoff_day"
+        _validate_int_scalar(train_cutoff_day, "train_cutoff_day"),
+        "train_cutoff_day",
+        protocol_mode=pm,
     )
     _validate_strict_bool(normalize_mean_unit, "normalize_mean_unit")
     if train_origin_days is not None:
@@ -517,6 +600,7 @@ def compute_diagonal_empirical_fisher_fp64(
             mat_days=train_mat_days,
             max_allowed_day=train_cutoff_day,
             name="fisher_train_days",
+            protocol_mode=pm,
         )
 
     was_training = model.training
@@ -753,12 +837,13 @@ class EWCWiSEFTSpecializer3H:
             max_allowed_day=self.cfg.cal_cutoff_day,
             min_required_day=self.cfg.train_cutoff_day + 1,
             name="wise_cal_days",
+            protocol_mode=self.cfg.protocol_mode,
         )
         if od.shape[0] != X_cal.shape[0]:
             raise Wave3HContractError("cal_origin_days length mismatch with X_cal")
         if eval_min_day is not None:
             e_day = _validate_int_scalar(eval_min_day, "eval_min_day")
-            _check_single_mode_a_day(e_day, "eval_min_day")
+            _check_single_mode_a_day(e_day, "eval_min_day", protocol_mode=self.cfg.protocol_mode)
             if md is not None and int(md.max()) >= e_day:
                 raise Wave3HSealError(f"CAL mat_day {int(md.max())} >= eval_min_day {e_day}")
 
@@ -849,9 +934,13 @@ class CausalEWCResidualTTTConfig3H:
     gap_reset_days: int = 30
     train_cutoff_day: int = 17149
     active_fm8_codes: tuple[int, ...] = FM8_LEGAL_CODES
+    use_huber_irls: bool = True
+    huber_delta: float = 3.0
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def __post_init__(self) -> None:
         _validate_strict_bool(self.enabled, "enabled")
+        pm = _validate_protocol_mode_3h(self.protocol_mode)
         if self.mode not in ("ewc_residual", "rls"):
             raise Wave3HContractError(f"mode must be 'ewc_residual' or 'rls', got {self.mode!r}")
         _validate_finite_float(self.forgetting_gamma, "forgetting_gamma", min_val=0.5, max_val=1.0)
@@ -859,12 +948,16 @@ class CausalEWCResidualTTTConfig3H:
         _validate_finite_float(self.fisher_scale_n, "fisher_scale_n", min_val=1.0)
         _validate_finite_float(self.ridge_eps, "ridge_eps", min_val=0.0, strict_min=True)
         _validate_strict_bool(self.enable_adacov, "enable_adacov")
+        _validate_strict_bool(self.use_huber_irls, "use_huber_irls")
+        _validate_finite_float(self.huber_delta, "huber_delta", min_val=0.0, strict_min=True)
         _validate_finite_float(
             self.adacov_ema_alpha, "adacov_ema_alpha", min_val=0.0, max_val=1.0, strict_min=True
         )
         _validate_int_scalar(self.gap_reset_days, "gap_reset_days", min_val=1)
         _check_single_mode_a_day(
-            _validate_int_scalar(self.train_cutoff_day, "train_cutoff_day"), "train_cutoff_day"
+            _validate_int_scalar(self.train_cutoff_day, "train_cutoff_day"),
+            "train_cutoff_day",
+            protocol_mode=pm,
         )
         if not self.active_fm8_codes or any(c not in FM8_LEGAL_SET for c in self.active_fm8_codes):
             raise Wave3HContractError(f"Invalid active_fm8_codes: {self.active_fm8_codes}")
@@ -935,6 +1028,7 @@ class CausalEWCResidualTTT3H:
             mat_days=train_mat_days,
             max_allowed_day=self.cfg.train_cutoff_day,
             name="ttt_train_days",
+            protocol_mode=self.cfg.protocol_mode,
         )
         if od.shape[0] != n:
             raise Wave3HContractError("train_origin_days length mismatch with X_train")
@@ -1013,8 +1107,9 @@ class CausalEWCResidualTTT3H:
            ONLY for future sessions (> mat_day).
         Atomic transactional rollback: any validation error leaves state 100% unchanged!
         """
+        pm = self.cfg.protocol_mode
         c_day = _validate_int_scalar(cur_day, "cur_day")
-        _check_single_mode_a_day(c_day, "cur_day")
+        _check_single_mode_a_day(c_day, "cur_day", protocol_mode=pm)
         X = validate_strict_fp_numpy(X_day, "X_day", ndim=2, require_finite=False)
         bp = validate_strict_fp_numpy(base_pred_day, "base_pred_day", ndim=1, require_finite=False)
         sig = validate_strict_fp_numpy(sig_day, "sig_day", ndim=1, require_finite=False)
@@ -1035,10 +1130,14 @@ class CausalEWCResidualTTT3H:
                     "mat_day is required when y_day_for_future_maturation is provided"
                 )
             m_day = _validate_int_scalar(mat_day, "mat_day")
-            validate_mode_a_epoch_days(c_day, mat_days=m_day, name="ttt_session_day")
+            validate_mode_a_epoch_days(
+                c_day, mat_days=m_day, name="ttt_session_day", protocol_mode=pm
+            )
         elif mat_day is not None:
             m_day = _validate_int_scalar(mat_day, "mat_day")
-            validate_mode_a_epoch_days(c_day, mat_days=m_day, name="ttt_session_day")
+            validate_mode_a_epoch_days(
+                c_day, mat_days=m_day, name="ttt_session_day", protocol_mode=pm
+            )
             y_arr = None
         else:
             m_day = None
@@ -1069,7 +1168,9 @@ class CausalEWCResidualTTT3H:
             )
             for code in active_present:
                 st = self._state_by_fm8[code]
-                if _crosses_gap_or_reserve(st.last_day, c_day, self.cfg.gap_reset_days):
+                if _crosses_gap_or_reserve(
+                    st.last_day, c_day, self.cfg.gap_reset_days, protocol_mode=pm
+                ):
                     st = self._new_part_state(code)
                     self._state_by_fm8[code] = st
 
@@ -1077,10 +1178,20 @@ class CausalEWCResidualTTT3H:
                 matured_keys = sorted(k for k in st.pending if k < c_day)
                 updated = False
                 for md in matured_keys:
-                    for Xm, resm, wm, _ in st.pending.pop(md):
-                        st.A_res = self.cfg.forgetting_gamma * st.A_res + (Xm * wm[:, None]).T @ Xm
+                    for Xm, resm, wm, sigm in st.pending.pop(md):
+                        if self.cfg.use_huber_irls:
+                            u_std = (resm - Xm @ st.delta) / np.maximum(sigm, 1e-30)
+                            huber_w = np.minimum(
+                                1.0, self.cfg.huber_delta / np.maximum(np.abs(u_std), 1e-12)
+                            )
+                            wm_eff = wm * huber_w
+                        else:
+                            wm_eff = wm
+                        st.A_res = (
+                            self.cfg.forgetting_gamma * st.A_res + (Xm * wm_eff[:, None]).T @ Xm
+                        )
                         st.b_res = (
-                            self.cfg.forgetting_gamma * st.b_res + (Xm * wm[:, None]).T @ resm
+                            self.cfg.forgetting_gamma * st.b_res + (Xm * wm_eff[:, None]).T @ resm
                         )
                         st.n_matured_consumed += int(Xm.shape[0])
                         updated = True
@@ -1097,7 +1208,7 @@ class CausalEWCResidualTTT3H:
                     else:
                         reg_mat = np.eye(d_aug, dtype=np.float64) * max(self.cfg.ridge_eps, 1.0)
                         reg_mat[-1, -1] = self.cfg.ridge_eps
-                    st.delta = np.linalg.solve(st.A_res + reg_mat, st.b_res)
+                    st.delta = _solve_spd_cholesky_fp64(st.A_res + reg_mat, st.b_res)
 
                 # Step 2: Predict on valid active rows of this partition ONLY (0-ULP elsewhere!)
                 m = (
@@ -1147,9 +1258,7 @@ class CausalEWCResidualTTT3H:
                             res_y = y_arr[m_y].astype(np.float64) - bp[m_y].astype(np.float64)
                             sc_y = np.maximum(sig[m_y].astype(np.float64), 1e-30)
                             w_y = np.clip(self._s_ref_by_fm8[code] / sc_y, 0.25, 4.0) ** 2
-                            st.pending.setdefault(m_day, []).append(
-                                (Xaug_y, res_y, w_y, bp[m_y].astype(np.float64))
-                            )
+                            st.pending.setdefault(m_day, []).append((Xaug_y, res_y, w_y, sc_y))
                 st.last_day = c_day
         except Exception:
             self._state_by_fm8 = backup
@@ -1188,9 +1297,11 @@ class OnlineCRCConfig3H:
     gap_reset_days: int = 30
     cal_cutoff_day: int = 17531
     active_fm8_codes: tuple[int, ...] = FM8_LEGAL_CODES
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def __post_init__(self) -> None:
         _validate_strict_bool(self.enabled, "enabled")
+        pm = _validate_protocol_mode_3h(self.protocol_mode)
         _validate_finite_float(
             self.alpha_miscov, "alpha_miscov", min_val=0.0, max_val=0.5, strict_min=True
         )
@@ -1214,7 +1325,9 @@ class OnlineCRCConfig3H:
         _validate_int_scalar(self.max_score_buffer, "max_score_buffer", min_val=64)
         _validate_int_scalar(self.gap_reset_days, "gap_reset_days", min_val=1)
         _check_single_mode_a_day(
-            _validate_int_scalar(self.cal_cutoff_day, "cal_cutoff_day"), "cal_cutoff_day"
+            _validate_int_scalar(self.cal_cutoff_day, "cal_cutoff_day"),
+            "cal_cutoff_day",
+            protocol_mode=pm,
         )
         if not self.active_fm8_codes or any(c not in FM8_LEGAL_SET for c in self.active_fm8_codes):
             raise Wave3HContractError("Invalid active_fm8_codes")
@@ -1285,6 +1398,7 @@ class OnlineCRCDownsideRiskController3H:
             mat_days=cal_mat_days,
             max_allowed_day=self.cfg.cal_cutoff_day,
             name="crc_cal_days",
+            protocol_mode=self.cfg.protocol_mode,
         )
         if od.shape[0] != n:
             raise Wave3HContractError("cal_origin_days length mismatch")
@@ -1356,8 +1470,9 @@ class OnlineCRCDownsideRiskController3H:
           - lower_crc (Online CRC downside-risk-controlled floor)
         When enabled=False, returns bit-exact passthrough lower=mu, upper=mu (-0.0 preserved).
         """
+        pm = self.cfg.protocol_mode
         c_day = _validate_int_scalar(cur_day, "cur_day")
-        _check_single_mode_a_day(c_day, "cur_day")
+        _check_single_mode_a_day(c_day, "cur_day", protocol_mode=pm)
         mu = validate_strict_fp_numpy(mu_day, "mu_day", ndim=1, require_finite=False)
         sig = validate_strict_fp_numpy(sig_day, "sig_day", ndim=1, require_finite=False)
         n = mu.shape[0]
@@ -1378,10 +1493,14 @@ class OnlineCRCDownsideRiskController3H:
                     "mat_day is required when y_day_for_future_maturation is provided"
                 )
             m_day = _validate_int_scalar(mat_day, "mat_day")
-            validate_mode_a_epoch_days(c_day, mat_days=m_day, name="crc_session_day")
+            validate_mode_a_epoch_days(
+                c_day, mat_days=m_day, name="crc_session_day", protocol_mode=pm
+            )
         elif mat_day is not None:
             m_day = _validate_int_scalar(mat_day, "mat_day")
-            validate_mode_a_epoch_days(c_day, mat_days=m_day, name="crc_session_day")
+            validate_mode_a_epoch_days(
+                c_day, mat_days=m_day, name="crc_session_day", protocol_mode=pm
+            )
             y_arr = None
         else:
             m_day = None
@@ -1416,7 +1535,9 @@ class OnlineCRCDownsideRiskController3H:
             )
             for code in active_present:
                 st = self._state_by_fm8[code]
-                if _crosses_gap_or_reserve(st.last_day, c_day, self.cfg.gap_reset_days):
+                if _crosses_gap_or_reserve(
+                    st.last_day, c_day, self.cfg.gap_reset_days, protocol_mode=pm
+                ):
                     st = self._new_part_state(code)
                     self._state_by_fm8[code] = st
 
@@ -1517,9 +1638,11 @@ class ComposedEpistemicAbstentionConfig3H:
     mahal_ridge: float = 1e-3
     train_cutoff_day: int = 17149
     cal_cutoff_day: int = 17531
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def __post_init__(self) -> None:
         _validate_strict_bool(self.enabled, "enabled")
+        pm = _validate_protocol_mode_3h(self.protocol_mode)
         _validate_finite_float(
             self.target_epi_keep_frac,
             "target_epi_keep_frac",
@@ -1544,10 +1667,14 @@ class ComposedEpistemicAbstentionConfig3H:
         _validate_finite_float(self.aleatoric_weight, "aleatoric_weight", min_val=0.0)
         _validate_finite_float(self.mahal_ridge, "mahal_ridge", min_val=0.0, strict_min=True)
         _check_single_mode_a_day(
-            _validate_int_scalar(self.train_cutoff_day, "train_cutoff_day"), "train_cutoff_day"
+            _validate_int_scalar(self.train_cutoff_day, "train_cutoff_day"),
+            "train_cutoff_day",
+            protocol_mode=pm,
         )
         _check_single_mode_a_day(
-            _validate_int_scalar(self.cal_cutoff_day, "cal_cutoff_day"), "cal_cutoff_day"
+            _validate_int_scalar(self.cal_cutoff_day, "cal_cutoff_day"),
+            "cal_cutoff_day",
+            protocol_mode=pm,
         )
         if self.cal_cutoff_day <= self.train_cutoff_day:
             raise Wave3HSealError("cal_cutoff_day must be strictly > train_cutoff_day")
@@ -1562,6 +1689,7 @@ def fit_causal_f1_threshold_exact_fp64(
     eval_min_day: int | None = None,
     min_precision: float = 0.0,
     valid_mask: np.ndarray | None = None,
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED,
 ) -> dict[str, float]:
     """
     Exact FP64 tie-grouped causal F1 threshold optimizer with IEEE-754 1-ULP adjacent-float
@@ -1577,12 +1705,15 @@ def fit_causal_f1_threshold_exact_fp64(
         )
     min_prec = _validate_finite_float(min_precision, "min_precision", min_val=0.0, max_val=1.0)
 
-    od, md = validate_mode_a_epoch_days(cal_origin_days, mat_days=cal_mat_days, name="f1_cal_days")
+    pm = _validate_protocol_mode_3h(protocol_mode)
+    od, md = validate_mode_a_epoch_days(
+        cal_origin_days, mat_days=cal_mat_days, name="f1_cal_days", protocol_mode=pm
+    )
     if od.shape[0] != n:
         raise Wave3HContractError("cal_origin_days length mismatch")
     if eval_min_day is not None:
         e_day = _validate_int_scalar(eval_min_day, "eval_min_day")
-        _check_single_mode_a_day(e_day, "eval_min_day")
+        _check_single_mode_a_day(e_day, "eval_min_day", protocol_mode=pm)
         if md is not None and int(md.max()) >= e_day:
             raise Wave3HSealError(f"CAL mat_day {int(md.max())} >= eval_min_day {e_day}")
 
@@ -1824,17 +1955,18 @@ class ComposedEpistemicAbstentionGate3H:
         self.cfg = cfg if cfg is not None else ComposedEpistemicAbstentionConfig3H()
         self._fitted: bool = False
         self._mu_x: np.ndarray | None = None
-        self._inv_cov_x: np.ndarray | None = None
+        self._chol_cov_x: np.ndarray | None = None
         self._tau_epi: float = math.inf
         self._tau_ood: float = math.inf
         self._tau_snr: float = 0.0
         self._cal_max_mat_day: int | None = None
 
     def _mahalanobis(self, X: np.ndarray) -> np.ndarray:
-        if self._mu_x is None or self._inv_cov_x is None:
+        if self._mu_x is None or self._chol_cov_x is None:
             raise Wave3HContractError("Mahalanobis covariance not fitted")
         xc = X.astype(np.float64) - self._mu_x[None, :]
-        return np.sqrt(np.maximum(np.sum((xc @ self._inv_cov_x) * xc, axis=1), 0.0))
+        z = scipy.linalg.solve_triangular(self._chol_cov_x, xc.T, lower=True, check_finite=False)
+        return np.sqrt(np.sum(z * z, axis=0))
 
     def _snr_score(self, mu: np.ndarray, sig_epi: np.ndarray, sig_ale: np.ndarray) -> np.ndarray:
         denom = np.sqrt(
@@ -1875,6 +2007,7 @@ class ComposedEpistemicAbstentionGate3H:
             mat_days=train_mat_days,
             max_allowed_day=self.cfg.train_cutoff_day,
             name="abstain_tr_days",
+            protocol_mode=self.cfg.protocol_mode,
         )
         od_ca, md_ca = validate_mode_a_epoch_days(
             cal_origin_days,
@@ -1882,6 +2015,7 @@ class ComposedEpistemicAbstentionGate3H:
             max_allowed_day=self.cfg.cal_cutoff_day,
             min_required_day=self.cfg.train_cutoff_day + 1,
             name="abstain_cal_days",
+            protocol_mode=self.cfg.protocol_mode,
         )
         if od_tr.shape[0] != Xtr.shape[0] or od_ca.shape[0] != Xca.shape[0]:
             raise Wave3HContractError("Day array length mismatch")
@@ -1895,7 +2029,7 @@ class ComposedEpistemicAbstentionGate3H:
         cov = (xc.T @ xc) / max(1, Xtr64.shape[0] - 1) + self.cfg.mahal_ridge * np.eye(
             Xtr64.shape[1], dtype=np.float64
         )
-        self._inv_cov_x = np.linalg.inv(cov)
+        self._chol_cov_x = _factor_spd_cholesky_fp64(cov)
 
         dm_ca = self._mahalanobis(Xca)
         snr_ca = self._snr_score(mc, ec, ac)
@@ -1928,7 +2062,9 @@ class ComposedEpistemicAbstentionGate3H:
             raise Wave3HContractError("Eval array length mismatch")
         if bool(np.any(ee < 0.0)) or bool(np.any(ae <= 0.0)):
             raise Wave3HContractError("sig_epi_eval must be >= 0 and sig_ale_eval > 0")
-        od_ev, _ = validate_mode_a_epoch_days(eval_origin_days, name="abstain_eval_days")
+        od_ev, _ = validate_mode_a_epoch_days(
+            eval_origin_days, name="abstain_eval_days", protocol_mode=self.cfg.protocol_mode
+        )
         if od_ev.shape[0] != n:
             raise Wave3HContractError("eval_origin_days length mismatch")
 
@@ -1971,16 +2107,18 @@ class BoundedSPOPlusConfig3H:
     eb_min_slope: float = 1e-4
     train_cutoff_day: int = 17167
     cal_cutoff_day: int = 17531
+    protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED
 
     def __post_init__(self) -> None:
         _validate_strict_bool(self.enabled, "enabled")
+        pm = _validate_protocol_mode_3h(self.protocol_mode)
         _validate_finite_float(self.eta_spo, "eta_spo", min_val=0.0, max_val=SPO_PLUS_MAX_ETA)
         _validate_finite_float(self.k_frac, "k_frac", min_val=0.01, max_val=0.50)
         _validate_finite_float(self.eb_min_slope, "eb_min_slope", min_val=0.0, strict_min=True)
         tr_c = _validate_int_scalar(self.train_cutoff_day, "train_cutoff_day")
         cal_c = _validate_int_scalar(self.cal_cutoff_day, "cal_cutoff_day")
-        _check_single_mode_a_day(tr_c, "train_cutoff_day")
-        _check_single_mode_a_day(cal_c, "cal_cutoff_day")
+        _check_single_mode_a_day(tr_c, "train_cutoff_day", protocol_mode=pm)
+        _check_single_mode_a_day(cal_c, "cal_cutoff_day", protocol_mode=pm)
         if tr_c >= cal_c:
             raise Wave3HSealError(
                 f"train_cutoff_day={tr_c} must be strictly < cal_cutoff_day={cal_c}"
@@ -2177,6 +2315,7 @@ class BoundedSPOPlusCalEB3H:
             mat_days=cal_mat_days,
             max_allowed_day=self.cfg.cal_cutoff_day,
             name="spo_eb_cal_days",
+            protocol_mode=self.cfg.protocol_mode,
         )
         if od.shape[0] != p.shape[0]:
             raise Wave3HContractError("cal_origin_days length mismatch")
@@ -2192,7 +2331,7 @@ class BoundedSPOPlusCalEB3H:
         p64 = p.astype(np.float64)
         y64 = y.astype(np.float64)
         X = np.column_stack([np.ones(len(p64), dtype=np.float64), p64])
-        coef = np.linalg.solve(X.T @ X + np.diag([1e-6, 1e-4]), X.T @ y64)
+        coef = _solve_spd_cholesky_fp64(X.T @ X + np.diag([1e-6, 1e-4]), X.T @ y64)
         self.a_eb = float(coef[0])
         # Enforce strictly positive slope b_eb >= eb_min_slope -> Theorem Z3-T4 rank invariance!
         self.b_eb = float(max(coef[1], self.cfg.eb_min_slope))
@@ -2202,7 +2341,9 @@ class BoundedSPOPlusCalEB3H:
 
     def transform(self, pred_eval: np.ndarray, eval_origin_days: np.ndarray) -> np.ndarray:
         p = validate_strict_fp_numpy(pred_eval, "pred_eval", ndim=1, require_finite=True)
-        od, _ = validate_mode_a_epoch_days(eval_origin_days, name="spo_eb_eval_days")
+        od, _ = validate_mode_a_epoch_days(
+            eval_origin_days, name="spo_eb_eval_days", protocol_mode=self.cfg.protocol_mode
+        )
         if od.shape[0] != p.shape[0]:
             raise Wave3HContractError("eval_origin_days length mismatch")
         if not self.cfg.enabled:

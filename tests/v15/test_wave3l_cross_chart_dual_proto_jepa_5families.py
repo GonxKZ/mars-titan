@@ -1084,3 +1084,55 @@ def test_w2c_wave3l_window2_continuous_expanding_protocol_mode() -> None:
     assert cfg_w2.protocol_mode == "continuous_expanding"
     with pytest.raises(W3L.Wave3LSealError, match="INVALID_PROTOCOL_MODE"):
         W3L.Wave3LConfig(protocol_mode="bad")
+
+
+# ---------------------------------------------------------------------------
+# W0-A (`#1995`) Permanent Test: Exact SymPy Delta-Form Dual-Gram (1.03Tx precision)
+# and D = 256, 1024, 5128, 8192 Zero-O(D^2) Verification
+# ---------------------------------------------------------------------------
+
+
+def test_w0a_delta_form_dual_gram_1e11_precision_and_d256_to_d8192() -> None:
+    """Prove Delta-Form Dual-Gram hits <1e-10 relative error at delta=1e-9 & scales to D=8192."""
+    gen = torch.Generator(device="cpu").manual_seed(202621)
+    # 1. Exact reproduction of Track 8 ZC-09c: N=128 > D=32, delta=1e-9 (legacy >100% error!)
+    n_rows, d_dim = 128, 32
+    h_ref = torch.randn(n_rows, d_dim, generator=gen, dtype=torch.float64)
+    h_cur = (
+        h_ref + 1e-9 * torch.randn(n_rows, d_dim, generator=gen, dtype=torch.float64)
+    ).requires_grad_(True)
+    fm8 = torch.full((n_rows,), 17, dtype=torch.int64)
+    anchor_delta = W3L.DimensionlessDriftAndFrozenGramAnchor3L(
+        gram_weight=1.0, use_delta_form_dual_gram=True
+    )
+    anchor_legacy = W3L.DimensionlessDriftAndFrozenGramAnchor3L(
+        gram_weight=1.0, use_delta_form_dual_gram=False
+    )
+    out_d = anchor_delta(h_cur, h_ref, fm8)
+    out_l = anchor_legacy(h_cur.detach(), h_ref, fm8)
+    # Exact ground-truth cancellation-free direct Delta computation
+    u_c = W3L._safe_scale_invariant_unit_norm_fp64(
+        h_cur.detach(), torch.ones(n_rows, dtype=torch.bool)
+    )
+    u_r = W3L._safe_scale_invariant_unit_norm_fp64(h_ref, torch.ones(n_rows, dtype=torch.bool))
+    d_u = u_c - u_r
+    diff_exact = (u_r @ d_u.T) + (d_u @ u_r.T) + (d_u @ d_u.T)
+    gt_loss = float((diff_exact * diff_exact).sum().item()) / float(n_rows * n_rows)
+
+    rel_err_delta = abs(float(out_d["loss_gram_fp64"].item()) - gt_loss) / max(gt_loss, 1e-30)
+    rel_err_legacy = abs(float(out_l["loss_gram_fp64"].item()) - gt_loss) / max(gt_loss, 1e-30)
+    assert rel_err_delta < 1e-10, f"Delta-Form rel_err={rel_err_delta:.3e}"
+    assert rel_err_legacy > 0.50, f"expected legacy cancellation >50%, got {rel_err_legacy:.3e}"
+    # Backward gradient finiteness
+    out_d["weighted_loss_gram_fp64"].backward()
+    assert h_cur.grad is not None and bool(torch.isfinite(h_cur.grad).all())
+
+    # 2. Explicit D = 256, 1024, 5128, 8192 with small N <= D (0 [D, D] matrix allocation!)
+    for d_wide in (256, 1024, 5128, 8192):
+        n_small = 16
+        hr = torch.randn(n_small, d_wide, generator=gen, dtype=torch.float32)
+        hc = hr + 1e-5 * torch.randn(n_small, d_wide, generator=gen, dtype=torch.float32)
+        pid = torch.full((n_small,), 17, dtype=torch.int64)
+        res_w = anchor_delta(hc, hr, pid)
+        assert bool(torch.isfinite(res_w["loss_gram_fp64"]).all())
+        assert float(res_w["loss_gram_fp64"].item()) > 0.0

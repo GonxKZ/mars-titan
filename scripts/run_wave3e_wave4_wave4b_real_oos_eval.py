@@ -117,11 +117,11 @@ PINNED_CERTIFIED_ARTIFACTS: dict[str, tuple[str, str]] = {
     ),
     "wave4_v15_sim_upgrade_hpp": (
         "native/include/wave4_v15_sim_upgrade.hpp",
-        "8936c16bf8cb58035d10708426483ad362780bd7b2bfa25acbf1b995ccd57c45",
+        "b9aded5ca74d86ee6b3e56fc1af5c73040c8beb7ce12f16620312250526d84c1",
     ),
     "wave4_v15_sim_upgrade_cpp": (
         "native/src/wave4_v15_sim_upgrade.cpp",
-        "c2e011fc2bbd9d5da77fd3efc9f14671640b48c92922fee583a435e209a8e987",
+        "b68e2425d39bebdf64fa86f5213da8a1934739ee04a1f44177a0f9da54ccb50c",
     ),
 }
 

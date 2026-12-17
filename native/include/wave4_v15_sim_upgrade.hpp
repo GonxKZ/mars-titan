@@ -35,6 +35,11 @@ inline constexpr uint32_t W4_FLAG_SEGREGATED_SHORT_PROCEEDS = 1U << 1U;
 inline constexpr uint32_t W4_FLAG_3PIECE_PM_BISECTION = 1U << 2U;
 inline constexpr uint32_t W4_FLAG_LOCATE_RECALL_QUEUE = 1U << 3U;
 inline constexpr uint32_t W4_FLAG_REALISTIC_FORCED_LIQ = 1U << 4U;
+inline constexpr uint32_t W4_FLAG_CROSS_IMPACT_OW3 = 1U << 5U;
+
+// Wave 5 [E2]: Symmetrized 0-Femto OW3-Cross Companion Constants (0B break to 1552B AssetV3Ex!)
+inline constexpr uint32_t W4_CROSS_MAX_FACTORS = 32U;
+inline constexpr uint32_t W4_CROSS_MODES = 4U;  // 0=perm, 1..3=Prony transient
 
 // Lock 4 Stage 2 phase flags (in V15BarInputV3Ex::phase_flags)
 inline constexpr uint8_t W4_PHASE_AUCTION_OPEN = 1U << 0U;
@@ -129,6 +134,29 @@ static_assert(sizeof(V15AccountWave4Ext) == 112);
 static_assert(alignof(V15AccountWave4Ext) == 8);
 static_assert(std::is_standard_layout_v<V15AccountWave4Ext>);
 static_assert(std::is_trivially_copyable_v<V15AccountWave4Ext>);
+
+// Wave 5 [E2]: Standalone Market-Level Companion Struct for Symmetrized 0-Femto OW3-Cross
+// (G = B_hat * Lambda * B_hat^T = G^T >= 0). Preserves V15AssetStateV3Ex 1552B ABI untouched!
+struct V15MarketCrossImpactState {
+    uint32_t n_factors;                                          // 4B (0..32)
+    uint8_t enable_cross_impact;                                 // 1B (0=OFF 0-bit legacy, 1=ON)
+    uint8_t domain_id;                                           // 1B (FM-8 lock: 1=US,2=CN,3=CRYPTO)
+    uint8_t reserved_hdr[2];                                     // 2B
+    int64_t j_factor_q32[W4_CROSS_MAX_FACTORS][W4_CROSS_MODES];  // 1024B (K<=32 x 4 modes Q32)
+    int64_t gamma_q32[3];                                        // 24B (3 Prony decay gammas Q32)
+    int64_t eta_sqrt_q32[W4_CROSS_MAX_FACTORS][W4_CROSS_MODES];  // 1024B (sqrt(eta_{k,m}) Q32 >=0)
+    V15I128Wire cross_impact_work_cum_femto;                     // 16B (cumulative cross work)
+    V15I128Wire cross_energy_trans_femto;                        // 16B (transient factor energy)
+    V15I128Wire cross_energy_total_femto;                        // 16B (total factor energy)
+};
+static_assert(sizeof(V15MarketCrossImpactState) == 2128);
+static_assert(alignof(V15MarketCrossImpactState) == 8);
+static_assert(offsetof(V15MarketCrossImpactState, j_factor_q32) == 8);
+static_assert(offsetof(V15MarketCrossImpactState, gamma_q32) == 1032);
+static_assert(offsetof(V15MarketCrossImpactState, eta_sqrt_q32) == 1056);
+static_assert(offsetof(V15MarketCrossImpactState, cross_impact_work_cum_femto) == 2080);
+static_assert(std::is_standard_layout_v<V15MarketCrossImpactState>);
+static_assert(std::is_trivially_copyable_v<V15MarketCrossImpactState>);
 
 // Lock 2 internal FillResult (0 ABI bytes added to V15TradeOutputV3!)
 struct Wave4FillResult {
@@ -334,6 +362,45 @@ void v15_wave4_sha256_state_digest(uint32_t n_assets,
                                    const mars_titan::v15::wave4::V15AccountWave4Ext *w4_ext,
                                    const mars_titan::v15::wave4::V15AssetStateV3Ex *assets_ex,
                                    uint8_t out_digest[32]);
+
+// Wave 5 [E2]: Exact 0-Femto Symmetrized OW3-Cross (G = B_hat * Lambda * B_hat^T = G^T >= 0)
+int32_t v15_wave4_ow3_cross_step_checked(
+    uint32_t n_assets,
+    const mars_titan::v15::wave4::V15MarketCrossImpactState *prev_cross,
+    const int64_t *open_px_i64,
+    const int64_t *adv_micro,
+    const int64_t *sigma_q32,
+    const int64_t *b_tilde_q32_nk,
+    const int64_t *q_filled_micro,
+    uint8_t apply_decay,
+    mars_titan::v15::wave4::V15MarketCrossImpactState *next_cross,
+    int64_t *out_delta_px_i64,
+    mars_titan::v15::V15I128Wire *out_asset_work_femto,
+    mars_titan::v15::V15I128Wire *out_total_work_femto,
+    uint8_t *out_pullback_applied);
+
+// Wave 5 [E2]: Companion World Step with Optional V15MarketCrossImpactState (0-bit OFF parity!)
+int32_t v15_step_world_v3_wave4_cross(
+    const mars_titan::v15::V15StepConfigV3 *cfg,
+    const mars_titan::v15::V15AssetStateV3 *prev_assets,
+    const mars_titan::v15::V15BarInputV3 *bars,
+    const int64_t *bar_low_px_i64,
+    const mars_titan::v15::V15AccountStateV3 *prev_account,
+    const mars_titan::v15::V15AccountExtV3 *prev_ext,
+    mars_titan::v15::V15FlatBookL2 *books,
+    mars_titan::v15::V15AssetStateV3 *next_assets,
+    mars_titan::v15::V15AccountStateV3 *next_account,
+    mars_titan::v15::V15AccountExtV3 *next_ext,
+    mars_titan::v15::V15TradeOutputV3 *trades,
+    const mars_titan::v15::wave4::V15StepConfigV3Ex *cfg_ex,
+    const mars_titan::v15::wave4::V15AssetStateV3Ex *prev_assets_ex,
+    const mars_titan::v15::wave4::V15BarInputV3Ex *bars_ex,
+    const mars_titan::v15::wave4::V15AccountWave4Ext *prev_w4_ext,
+    mars_titan::v15::wave4::V15AssetStateV3Ex *next_assets_ex,
+    mars_titan::v15::wave4::V15AccountWave4Ext *next_w4_ext,
+    const mars_titan::v15::wave4::V15MarketCrossImpactState *prev_cross,
+    const int64_t *b_tilde_q32_nk,
+    mars_titan::v15::wave4::V15MarketCrossImpactState *next_cross);
 
 }  // extern "C"
 

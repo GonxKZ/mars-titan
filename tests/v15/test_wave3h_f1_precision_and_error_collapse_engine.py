@@ -1011,3 +1011,48 @@ def test_14_r3_neon_carbon_delta_closures_and_mutant_kills() -> None:
     out_pad["mu"].pow(2).sum().backward()
     assert h_pad.grad is not None and bool(torch.isfinite(h_pad.grad).all())
     assert float(h_pad.grad[3].abs().max().item()) == 0.0
+
+
+def test_wave3h_f1_precision_window2_continuous_expanding_protocol_mode():
+    """Verify Window-2 continuous_expanding in Wave 3H F1 precision & calibration engine."""
+    fit_od = np.arange(13150, 13190, dtype=np.int64)
+    fit_md = fit_od + 1
+    eval_od = np.arange(13200, 13220, dtype=np.int64)
+
+    with pytest.raises(w3h.Wave3HPrecisionSealError):
+        w3h.validate_causal_fit_eval_split(fit_od, fit_md, eval_od)
+
+    meta = w3h.validate_causal_fit_eval_split(
+        fit_od,
+        fit_md,
+        eval_od,
+        protocol_mode=w3h.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
+    )
+    assert meta["fit_max_mat_day"] == 13190 and meta["eval_min_origin_day"] == 13200
+
+    for pm in (w3h.PROTOCOL_MODE_RESERVE_SEALED, w3h.PROTOCOL_MODE_CONTINUOUS_EXPANDING):
+        for bad in (-16072, 18628, 19723):
+            with pytest.raises(w3h.Wave3HPrecisionSealError):
+                w3h.validate_mode_a_epochs_strict(np.array([bad], dtype=np.int64), protocol_mode=pm)
+        with pytest.raises(w3h.Wave3HPrecisionSealError):
+            w3h.validate_causal_fit_eval_split(
+                np.array([15005], dtype=np.int64),
+                np.array([15000], dtype=np.int64),
+                protocol_mode=pm,
+            )
+    with pytest.raises(w3h.Wave3HPrecisionSealError, match="INVALID_PROTOCOL_MODE"):
+        w3h.validate_mode_a_epochs_strict(fit_od, protocol_mode="invalid_mode")
+
+    # End-to-end BinaryF1 optimizer on Window-2 GFC days
+    rng = np.random.default_rng(123)
+    p_val = rng.uniform(0.1, 0.9, size=40)
+    y_val = (p_val > 0.5).astype(np.int64)
+    opt = w3h.CausalBinaryF1ThresholdOptimizer3H(
+        w3h.BinaryF1ThresholdConfig3H(
+            family="F5", protocol_mode=w3h.PROTOCOL_MODE_CONTINUOUS_EXPANDING
+        )
+    )
+    fit_res = opt.fit(p_val, y_val, origin_days=fit_od, mat_days=fit_md)
+    assert fit_res.enabled is True
+    preds = opt.predict(rng.uniform(0.1, 0.9, size=20), eval_origin_days=eval_od)
+    assert preds.shape == (20,)

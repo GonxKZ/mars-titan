@@ -1880,3 +1880,438 @@ def test_w2_d_protocol_mode_continuous_expanding_2006_2009_and_seals() -> None:
         protocol_mode=w4c.PROTOCOL_MODE_CONTINUOUS_EXPANDING,
     )
     assert g6["max_dual_ledger_residual_femto"] == 0
+
+
+def test_w5_e2_ow3_cross_pop_pred_borrow_cn_auction_and_inv_rh_1_to_5() -> None:
+    """W5 [E2]: OW3-Cross, POP_PRED, Endogenous Borrow/Recall, CN Auction Open & INV-RH-1..5."""
+    # 1. Full formal Offline CI Anti-Reward-Hacking & Anti-Cash-Hiding suite (INV-RH-1..5)
+    suite = w4c.run_offline_ci_inv_rh_1_to_5_suite()
+    assert suite["all_passed"] is True
+    assert suite["passed_count"] == 5
+    for inv_id in ("INV-RH-1", "INV-RH-2", "INV-RH-3", "INV-RH-4", "INV-RH-5"):
+        assert suite["results"][inv_id]["passed"] is True, (
+            f"{inv_id} failed: {suite['results'][inv_id]}"
+        )
+
+    # 2. INV-RH-3 MUST catch a degenerate cash-hiding policy while keeping ZERO live runtime floor!
+    cash_hider = w4c.inv_rh_3_offline_ci_synthetic_ic_anti_cash_hiding(
+        policy_fn=lambda s, _v: np.zeros_like(s)
+    )
+    assert cash_hider["passed"] is False
+    assert cash_hider["caught_cash_hiding"] is True
+    assert cash_hider["offline_ci_only"] is True
+    assert cash_hider["live_runtime_exposure_floor_enforced"] is False
+
+    # 3. FM-8 domain mismatch on OW3-Cross MUST fail closed!
+    acc_us = w4c.Wave4CAccountState(
+        domain="US",
+        cash_femto=500_000 * w4c.FEMTO_SCALE,
+        nav_femto=500_000 * w4c.FEMTO_SCALE,
+        peak_nav_femto=500_000 * w4c.FEMTO_SCALE,
+    )
+    ass_us = [
+        w4c.Wave4CAssetState(
+            asset_uid=1,
+            fm8_partition_id=17,
+            qty_micro=0,
+            last_market_mark_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        )
+    ]
+    bar_us = w4c.Wave4CBarMicro(
+        prev_close_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        open_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        low_px_i64=99 * w4c.PRICE_TICK_SCALE,
+        close_px_i64=101 * w4c.PRICE_TICK_SCALE,
+        adv_micro=500_000 * w4c.QTY_MICRO_SCALE,
+        sigma_q32=w4c.Q32_ONE // 50,
+        half_spread_ppb=300_000,
+        locate_cap_micro=80 * w4c.QTY_MICRO_SCALE,
+        short_utilization_ppb=950_000_000,
+        trailing_5d_return_ppb=200_000_000,
+    )
+    bad_cn_cross = w4c.Wave4CMarketCrossImpactState(
+        domain="CN",
+        n_factors=1,
+        enable_cross_impact=True,
+        j_factor_q32=[[0, 0, 0, 0]],
+        eta_sqrt_q32=[[w4c.Q32_ONE // 4] * 4],
+    )
+    with pytest.raises(w4c.Wave4CIntegrityError, match="FM8_CROSS_DOMAIN_MISMATCH"):
+        w4c.step_wave4c_0femto(
+            acc_us,
+            ass_us,
+            [bar_us],
+            [100 * w4c.QTY_MICRO_SCALE],
+            session_epoch_day=18100,
+            session_date=date(1970, 1, 1) + timedelta(days=18100),
+            cross_state=bad_cn_cross,
+            factor_loadings_q32=[[w4c.Q32_ONE]],
+        )
+
+    # 4. Endogenous utilization-convex borrow + locate_cap_micro + T+1 forced recall (0-bit OFF!)
+    bps_gc = w4c.us_endogenous_utilization_borrow_bps(35.0, 400_000_000)
+    bps_htb = w4c.us_endogenous_utilization_borrow_bps(35.0, 950_000_000)
+    assert bps_gc == pytest.approx(35.0, abs=1e-12)
+    assert bps_htb > 300.0  # steep convex HTB jump above 85% utilization!
+
+    acc_off, ass_off, s_off = w4c.step_wave4c_0femto(
+        acc_us,
+        ass_us,
+        [bar_us],
+        [-200 * w4c.QTY_MICRO_SCALE],
+        session_epoch_day=18100,
+        session_date=date(1970, 1, 1) + timedelta(days=18100),
+        enable_endogenous_borrow_recall=False,
+    )
+    acc_on, ass_on, s_on = w4c.step_wave4c_0femto(
+        acc_us,
+        ass_us,
+        [bar_us],
+        [-200 * w4c.QTY_MICRO_SCALE],
+        session_epoch_day=18100,
+        session_date=date(1970, 1, 1) + timedelta(days=18100),
+        enable_endogenous_borrow_recall=True,
+    )
+    assert s_off.exec_qty_micro == (-200 * w4c.QTY_MICRO_SCALE,)
+    assert s_on.exec_qty_micro == (-80 * w4c.QTY_MICRO_SCALE,)  # locate_cap_micro enforced!
+    assert ass_off[0].recall_pending_micro == 0
+    assert ass_on[0].recall_pending_micro == 40 * w4c.QTY_MICRO_SCALE  # T+1 50% recall scheduled!
+    assert s_on.step_borrow_femto > s_off.step_borrow_femto
+    assert s_on.dual_ledger_residual_femto == 0
+
+    # Next session: T+1 forced recall forces buy-in of at least 40 shares even if RL asks 0!
+    _, ass_on2, s_on2 = w4c.step_wave4c_0femto(
+        acc_on,
+        ass_on,
+        [bar_us],
+        [0],
+        session_epoch_day=18101,
+        session_date=date(1970, 1, 1) + timedelta(days=18101),
+        enable_endogenous_borrow_recall=True,
+    )
+    assert s_on2.exec_qty_micro == (40 * w4c.QTY_MICRO_SCALE,)
+    assert ass_on2[0].qty_micro == -40 * w4c.QTY_MICRO_SCALE
+    assert s_on2.dual_ledger_residual_femto == 0
+
+    # 5. POP_PRED strict causality: bar t's close_px NEVER leaks into bar t's predatory spread!
+    pop_warm = w4c.Wave4CPopPredState.create(1, enable_pop_pred=True)
+    pop_warm.signed_flow_ewma_micro[0] = 500 * w4c.QTY_MICRO_SCALE
+    pop_warm.abs_flow_ewma_micro[0] = 500 * w4c.QTY_MICRO_SCALE
+    bar_hi_close = w4c.Wave4CBarMicro(
+        prev_close_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        open_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        low_px_i64=99 * w4c.PRICE_TICK_SCALE,
+        close_px_i64=150 * w4c.PRICE_TICK_SCALE,
+        adv_micro=500_000 * w4c.QTY_MICRO_SCALE,
+        sigma_q32=w4c.Q32_ONE // 50,
+        half_spread_ppb=300_000,
+    )
+    _, _, sp1 = w4c.step_wave4c_0femto(
+        acc_us,
+        ass_us,
+        [bar_us],
+        [100 * w4c.QTY_MICRO_SCALE],
+        session_epoch_day=18102,
+        session_date=date(1970, 1, 1) + timedelta(days=18102),
+        pop_pred_state=pop_warm,
+        enable_pop_pred=True,
+    )
+    _, _, sp2 = w4c.step_wave4c_0femto(
+        acc_us,
+        ass_us,
+        [bar_hi_close],
+        [100 * w4c.QTY_MICRO_SCALE],
+        session_epoch_day=18102,
+        session_date=date(1970, 1, 1) + timedelta(days=18102),
+        pop_pred_state=pop_warm,
+        enable_pop_pred=True,
+    )
+    assert sp1.predatory_spread_add_ppb == sp2.predatory_spread_add_ppb
+    assert sp1.predatory_spread_add_ppb[0] == pop_warm.spread_pen_max_ppb
+    assert sp1.step_spread_femto == sp2.step_spread_femto
+    assert sp1.dual_ledger_residual_femto == 0 and sp2.dual_ledger_residual_femto == 0
+
+
+def test_w5_e2_r2_audit_defect_closures_all_python_regressions() -> None:
+    """Permanent regressions killing all #2071 + #2089 Python defects (P0-3, P0-4, P1-1..4, P2)."""
+    d0 = date(1970, 1, 1) + timedelta(days=18110)
+
+    # 1. [W5E2-P0-3(a)]: CN long-only cash solvency under OW3-Cross (NEVER cash_femto < 0!)
+    cn_acc0 = w4c.Wave4CAccountState(
+        domain="CN",
+        cash_femto=90_008 * w4c.FEMTO_SCALE,
+        nav_femto=90_008 * w4c.FEMTO_SCALE,
+        peak_nav_femto=90_008 * w4c.FEMTO_SCALE,
+    )
+    cn_ass0 = [
+        w4c.Wave4CAssetState(
+            asset_uid=1,
+            fm8_partition_id=35,
+            qty_micro=0,
+            lot_size_micro=100 * w4c.QTY_MICRO_SCALE,
+            min_order_micro=100 * w4c.QTY_MICRO_SCALE,
+            last_market_mark_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        )
+    ]
+    cn_bar = w4c.Wave4CBarMicro(
+        prev_close_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        open_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        low_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        close_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        adv_micro=50_000 * w4c.QTY_MICRO_SCALE,
+        sigma_q32=w4c.Q32_ONE // 10,
+        half_spread_ppb=0,
+        sqrt_impact_y_ppb=0,
+        commission_ppb=0,
+    )
+    cn_cross = w4c.Wave4CMarketCrossImpactState(
+        domain="CN",
+        n_factors=1,
+        enable_cross_impact=True,
+        j_factor_q32=[[0, 0, 0, 0]],
+        eta_sqrt_q32=[[2 * w4c.Q32_ONE, 2 * w4c.Q32_ONE, 0, 0]],
+    )
+    cn_acc1, _, cn_s1 = w4c.step_wave4c_0femto(
+        cn_acc0,
+        cn_ass0,
+        [cn_bar],
+        [900 * w4c.QTY_MICRO_SCALE],
+        session_epoch_day=18110,
+        session_date=d0,
+        lam_perm_q32=0,
+        lam_trans_total_q32=0,
+        cross_state=cn_cross,
+        factor_loadings_q32=[[w4c.Q32_ONE]],
+    )
+    assert cn_acc1.cash_femto >= 0
+    assert cn_s1.dual_ledger_residual_femto == 0
+    assert 0 < cn_s1.exec_qty_micro[0] < 900 * w4c.QTY_MICRO_SCALE
+
+    # 2. [W5E2-P0-3(c)]: CN AUCTION_OPEN via phase_flags NEVER overdrafts cash_femto < 0!
+    cn_bar_auc = w4c.Wave4CBarMicro(
+        prev_close_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        open_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        low_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        close_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        adv_micro=500_000 * w4c.QTY_MICRO_SCALE,
+        sigma_q32=w4c.Q32_ONE // 50,
+        half_spread_ppb=0,
+        sqrt_impact_y_ppb=0,
+        commission_ppb=0,
+        auction_imbalance_ppb=50_000_000,  # 5% auction imbalance!
+        exec_order_kind="TAKER_CONT",
+        phase_flags=w4c.W4_PHASE_AUCTION_OPEN,
+    )
+    cn_acc_auc, _, cn_s_auc = w4c.step_wave4c_0femto(
+        cn_acc0,
+        cn_ass0,
+        [cn_bar_auc],
+        [900 * w4c.QTY_MICRO_SCALE],
+        session_epoch_day=18110,
+        session_date=d0,
+        lam_perm_q32=0,
+        lam_trans_total_q32=0,
+        enable_cn_auction_open=True,
+    )
+    assert cn_acc_auc.cash_femto >= 0
+    assert cn_s_auc.dual_ledger_residual_femto == 0
+    assert (cn_s_auc.phase_receipt_bits & w4c.W4_PHASE_AUCTION_OPEN) != 0
+
+    # 3. [W5E2-P2-1]: Halted / 0-fill bar emits phase_receipt_bits == 0 and pred_add == 0!
+    cn_bar_halt = w4c.Wave4CBarMicro(
+        prev_close_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        open_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        low_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        close_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        adv_micro=500_000 * w4c.QTY_MICRO_SCALE,
+        sigma_q32=w4c.Q32_ONE // 50,
+        half_spread_ppb=300_000,
+        phase_flags=w4c.W4_PHASE_AUCTION_OPEN,
+        is_halted_open=True,
+    )
+    pop1_warm = w4c.Wave4CPopPredState.create(1, enable_pop_pred=True)
+    pop1_warm.signed_flow_ewma_micro[0] = 500 * w4c.QTY_MICRO_SCALE
+    pop1_warm.abs_flow_ewma_micro[0] = 500 * w4c.QTY_MICRO_SCALE
+    _, _, s_halt = w4c.step_wave4c_0femto(
+        cn_acc0,
+        cn_ass0,
+        [cn_bar_halt],
+        [100 * w4c.QTY_MICRO_SCALE],
+        session_epoch_day=18110,
+        session_date=d0,
+        pop_pred_state=pop1_warm,
+        enable_pop_pred=True,
+        enable_cn_auction_open=True,
+    )
+    assert s_halt.exec_qty_micro == (0,)
+    assert s_halt.phase_receipt_bits == 0
+    assert s_halt.predatory_spread_add_ppb == (0,)
+
+    # 4. [W5E2-P1-1(a)] + [W5E2-CARBON-P1-2]: US mandatory recall & PASSIVE_MAKER pay POP_PRED!
+    us_acc = w4c.Wave4CAccountState(
+        domain="US",
+        cash_femto=500_000 * w4c.FEMTO_SCALE,
+        nav_femto=400_000 * w4c.FEMTO_SCALE,
+        peak_nav_femto=500_000 * w4c.FEMTO_SCALE,
+    )
+    us_short = [
+        w4c.Wave4CAssetState(
+            asset_uid=10,
+            fm8_partition_id=17,
+            qty_micro=-1000 * w4c.QTY_MICRO_SCALE,
+            recall_pending_micro=500 * w4c.QTY_MICRO_SCALE,
+            last_market_mark_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        )
+    ]
+    us_bar = w4c.Wave4CBarMicro(
+        prev_close_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        open_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        low_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        close_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        adv_micro=500_000 * w4c.QTY_MICRO_SCALE,
+        sigma_q32=w4c.Q32_ONE // 50,
+        half_spread_ppb=300_000,
+    )
+    _, _, s_rec = w4c.step_wave4c_0femto(
+        us_acc,
+        us_short,
+        [us_bar],
+        [0],
+        session_epoch_day=18110,
+        session_date=d0,
+        pop_pred_state=pop1_warm,
+        enable_pop_pred=True,
+    )
+    assert s_rec.exec_qty_micro == (500 * w4c.QTY_MICRO_SCALE,)
+    assert s_rec.predatory_spread_add_ppb == (pop1_warm.spread_pen_max_ppb,)
+
+    us_bar_pm = w4c.Wave4CBarMicro(
+        prev_close_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        open_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        low_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        close_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        adv_micro=500_000 * w4c.QTY_MICRO_SCALE,
+        sigma_q32=w4c.Q32_ONE // 50,
+        half_spread_ppb=300_000,
+        exec_order_kind="PASSIVE_MAKER",
+        maker_fill_prob_ppb=w4c.RATE_PPB_SCALE,
+    )
+    acc_pm_off, _, s_pm_off = w4c.step_wave4c_0femto(
+        us_acc,
+        us_short,
+        [us_bar_pm],
+        [100 * w4c.QTY_MICRO_SCALE],
+        session_epoch_day=18110,
+        session_date=d0,
+        enable_pop_pred=False,
+    )
+    acc_pm_on, _, s_pm_on = w4c.step_wave4c_0femto(
+        us_acc,
+        us_short,
+        [us_bar_pm],
+        [100 * w4c.QTY_MICRO_SCALE],
+        session_epoch_day=18110,
+        session_date=d0,
+        pop_pred_state=pop1_warm,
+        enable_pop_pred=True,
+    )
+    assert s_pm_on.dual_ledger_residual_femto == 0
+    assert s_pm_on.step_spread_femto > s_pm_off.step_spread_femto
+    assert acc_pm_off.nav_femto - acc_pm_on.nav_femto == s_pm_on.step_spread_femto
+
+    # 5. [W5E2-P1-1(b)] + [W5E2-CARBON-P2-2]: POP_PRED SHA perm-invariance & eta_sqrt SHA binding!
+    a10 = w4c.Wave4CAssetState(
+        asset_uid=10, fm8_partition_id=17, last_market_mark_px_i64=100 * w4c.PRICE_TICK_SCALE
+    )
+    a20 = w4c.Wave4CAssetState(
+        asset_uid=20, fm8_partition_id=17, last_market_mark_px_i64=100 * w4c.PRICE_TICK_SCALE
+    )
+    pop_ab = w4c.Wave4CPopPredState.create(2, enable_pop_pred=True)
+    pop_ab.signed_flow_ewma_micro = [100, -300]
+    pop_ab.abs_flow_ewma_micro = [200, 400]
+    pop_ba = w4c.Wave4CPopPredState.create(2, enable_pop_pred=True)
+    pop_ba.signed_flow_ewma_micro = [-300, 100]
+    pop_ba.abs_flow_ewma_micro = [400, 200]
+    sha_ab = w4c.compute_w4c_state_sha256(us_acc, [a10, a20], pop_pred_state=pop_ab)
+    sha_ba = w4c.compute_w4c_state_sha256(us_acc, [a20, a10], pop_pred_state=pop_ba)
+    assert sha_ab == sha_ba
+
+    c_lo = w4c.Wave4CMarketCrossImpactState(
+        domain="US",
+        n_factors=1,
+        enable_cross_impact=True,
+        j_factor_q32=[[0, 0, 0, 0]],
+        eta_sqrt_q32=[[w4c.Q32_ONE // 8] * 4],
+    )
+    c_hi = w4c.Wave4CMarketCrossImpactState(
+        domain="US",
+        n_factors=1,
+        enable_cross_impact=True,
+        j_factor_q32=[[0, 0, 0, 0]],
+        eta_sqrt_q32=[[w4c.Q32_ONE // 2] * 4],
+    )
+    assert w4c.compute_w4c_state_sha256(us_acc, [a10], cross_state=c_lo) != (
+        w4c.compute_w4c_state_sha256(us_acc, [a10], cross_state=c_hi)
+    )
+
+    # 6. [W5E2-CARBON-P1-3]: impact_mult=1,2,3 scales OW3-Cross consistently & preserves base eta!
+    us_acc_flat = w4c.Wave4CAccountState(
+        domain="US",
+        cash_femto=500_000 * w4c.FEMTO_SCALE,
+        nav_femto=500_000 * w4c.FEMTO_SCALE,
+        peak_nav_femto=500_000 * w4c.FEMTO_SCALE,
+    )
+    us_flat = [
+        w4c.Wave4CAssetState(
+            asset_uid=10,
+            fm8_partition_id=17,
+            qty_micro=0,
+            last_market_mark_px_i64=100 * w4c.PRICE_TICK_SCALE,
+        )
+    ]
+    w_by_m: dict[int, int] = {}
+    for mult in (1, 2, 3):
+        _, _, sm = w4c.step_wave4c_0femto(
+            us_acc_flat,
+            us_flat,
+            [us_bar],
+            [500 * w4c.QTY_MICRO_SCALE],
+            session_epoch_day=18110,
+            session_date=d0,
+            impact_mult=mult,
+            cross_state=c_hi,
+            factor_loadings_q32=[[w4c.Q32_ONE]],
+        )
+        assert sm.dual_ledger_residual_femto == 0
+        assert sm.next_cross_state is not None
+        assert sm.next_cross_state.eta_sqrt_q32 == c_hi.eta_sqrt_q32  # no compounding mutation!
+        w_by_m[mult] = sm.step_cross_impact_femto
+    assert w_by_m[1] > 0
+    assert abs(w_by_m[2] / w_by_m[1] - 2.0) < 0.01
+    assert abs(w_by_m[3] / w_by_m[1] - 3.0) < 0.01
+
+    # 7. [W5E2-CARBON-P1-4]: run_paired_g6_crn_oracle_rollouts threads W5 [E2] + cross_energy_trans!
+    g6_off = w4c.run_paired_g6_crn_oracle_rollouts(
+        us_acc_flat,
+        us_flat,
+        [[us_bar], [us_bar]],
+        [18110, 18111],
+        [d0, d0 + timedelta(days=1)],
+        [500 * w4c.QTY_MICRO_SCALE],
+    )
+    g6_on = w4c.run_paired_g6_crn_oracle_rollouts(
+        us_acc_flat,
+        us_flat,
+        [[us_bar], [us_bar]],
+        [18110, 18111],
+        [d0, d0 + timedelta(days=1)],
+        [500 * w4c.QTY_MICRO_SCALE],
+        init_cross_state=c_hi,
+        factor_loadings_q32=[[w4c.Q32_ONE]],
+        enable_pop_pred=True,
+    )
+    assert g6_off["max_dual_ledger_residual_femto"] == 0
+    assert g6_on["max_dual_ledger_residual_femto"] == 0
+    # Active OW3-Cross + cross_energy_trans penalty lowers a_1_gp raw utility vs OFF!
+    assert g6_on["raw_utilities"]["a_1_gp"] < g6_off["raw_utilities"]["a_1_gp"]
+    assert g6_on["diff_utilities_g6"][w4c.GP_ARM_INDEX_W4C] == 0.0
