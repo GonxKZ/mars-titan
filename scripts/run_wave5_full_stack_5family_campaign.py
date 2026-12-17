@@ -1925,24 +1925,24 @@ def _slice_schema_feature_tail_1d(
         if vals.ndim != 1:
             raise Wave5BridgeContractError(f"{label} must be 1D, got shape {tuple(vals.shape)}")
         raw_len = int(vals.shape[0])
-        if raw_len == f_dim + 4:
+        if raw_len in (f_dim + 4, f_dim + 16):
             sliced = vals[-f_dim:]
         elif raw_len == f_dim:
             sliced = vals
         else:
             msg_l = (
                 f"{label} len {raw_len} incompatible with f_dim={f_dim} "
-                f"(expected {f_dim} or {f_dim + 4})"
+                f"(expected {f_dim}, {f_dim + 4}, or {f_dim + 16})"
             )
             raise Wave5BridgeContractError(msg_l)
         return sliced.detach().to(dtype=torch.bool if as_bool else torch.int64)
     seq = list(vals)
-    if len(seq) == f_dim + 4:
+    if len(seq) in (f_dim + 4, f_dim + 16):
         seq = seq[-f_dim:]
     elif len(seq) != f_dim:
         msg_l = (
             f"{label} len {len(seq)} incompatible with f_dim={f_dim} "
-            f"(expected {f_dim} or {f_dim + 4})"
+            f"(expected {f_dim}, {f_dim + 4}, or {f_dim + 16})"
         )
         raise Wave5BridgeContractError(msg_l)
     if as_bool:
@@ -2856,7 +2856,7 @@ def load_mode_a_v15b_panel_5(
                         )
                     if "prices" in batch:
                         px_a = batch["prices"].detach().cpu().numpy()[ri_arr]
-                        if px_a.ndim == 2 and px_a.shape[1] == 4:
+                        if px_a.ndim == 2 and px_a.shape[1] >= 4:
                             px_c = np.nan_to_num(
                                 px_a[:, 3].astype(np.float64),
                                 nan=100.0,
