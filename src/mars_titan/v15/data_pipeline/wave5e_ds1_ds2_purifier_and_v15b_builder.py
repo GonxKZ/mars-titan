@@ -9758,9 +9758,34 @@ def materialize_sealed_slice_to_v15b_5e(
                     protocol_mode=pm,
                 )
                 del op_v2, hi_v2, lo_v2
-                cha_extra28_emit = np.nan_to_num(
-                    cha_extra28_emit, nan=0.0, posinf=0.0, neginf=0.0
-                ).astype(np.float32)
+                seg_act_emit = act_use[emit_local]
+                seg_rp_emit = np.zeros(emit_local.size + 1, dtype=np.int64)
+                np.cumsum(np.sum(seg_act_emit, axis=1, dtype=np.int64), out=seg_rp_emit[1:])
+                nnz_seg_emit = int(seg_rp_emit[-1])
+
+                def _pack_dense_to_csr_f32(
+                    dense_arr: np.ndarray,
+                    *,
+                    index_by_emit: bool,
+                    _nnz: int = nnz_seg_emit,
+                    _em: np.ndarray = emit_local,
+                    _rp: np.ndarray = seg_rp_emit,
+                    _act: np.ndarray = seg_act_emit,
+                ) -> np.ndarray:
+                    out_csr = np.empty((_nnz, dense_arr.shape[2]), dtype=np.float32)
+                    for k_p in range(_em.size):
+                        r0_p, r1_p = int(_rp[k_p]), int(_rp[k_p + 1])
+                        if r1_p <= r0_p:
+                            continue
+                        src_t = k_p if index_by_emit else int(_em[k_p])
+                        blk = dense_arr[src_t, _act[k_p], :]
+                        out_csr[r0_p:r1_p] = np.nan_to_num(
+                            blk, nan=0.0, posinf=0.0, neginf=0.0
+                        ).astype(np.float32)
+                    return out_csr
+
+                cha_extra28_emit = _pack_dense_to_csr_f32(cha_extra28_emit, index_by_emit=True)
+                gc.collect()
                 reg6_raw_seg = np.empty((n_ext, 6), dtype=np.float64)
                 reg6_raw_seg[:, 0] = (
                     np.where(np.isfinite(gfc20_seg[:, 6]), gfc20_seg[:, 6], gfc20_seg[:, 16])
@@ -9780,18 +9805,16 @@ def materialize_sealed_slice_to_v15b_5e(
                         max_allowed_day=max_d,
                         protocol_mode=pm,
                     )
-                bilin6_emit = np.nan_to_num(
-                    compute_fm8_centered_bilinear_interactions_fp64(
-                        asset_signals=cha_aux6_emit,
-                        regime_scalars=reg6_z_seg[emit_local],
-                        active_mask=act_use[emit_local],
-                        fm8_partition_ids=fm8_cols,
-                    ),
-                    nan=0.0,
-                    posinf=0.0,
-                    neginf=0.0,
-                ).astype(np.float32)
+                bilin6_raw = compute_fm8_centered_bilinear_interactions_fp64(
+                    asset_signals=cha_aux6_emit,
+                    regime_scalars=reg6_z_seg[emit_local],
+                    active_mask=seg_act_emit,
+                    fm8_partition_ids=fm8_cols,
+                )
                 del cha_aux6_emit
+                bilin6_emit = _pack_dense_to_csr_f32(bilin6_raw, index_by_emit=True)
+                del bilin6_raw
+                gc.collect()
 
                 if use_gold:
                     # Causal daily c2c returns for 63d rolling asset betas (gap-reset safe!)
@@ -9846,32 +9869,31 @@ def materialize_sealed_slice_to_v15b_5e(
                         # CPI->rate(4), PAYEMS->mkt(0), INDPRO->hml(2),
                         # UNRATE->cred(5), PCE->rate(4), RSXFS->smb(1)
                         conj_betas_emit = us_betas6_ext[emit_local][:, :, [4, 0, 2, 5, 4, 1]]
-                        us_alfred_bilin6_emit = np.nan_to_num(
-                            compute_fm8_centered_bilinear_interactions_fp64(
-                                asset_signals=conj_betas_emit,
-                                regime_scalars=alf6_z_ext[emit_local],
-                                active_mask=act_use[emit_local],
-                                fm8_partition_ids=fm8_cols,
-                            ),
-                            nan=0.0,
-                            posinf=0.0,
-                            neginf=0.0,
-                        ).astype(np.float32)
+                        us_alf_raw = compute_fm8_centered_bilinear_interactions_fp64(
+                            asset_signals=conj_betas_emit,
+                            regime_scalars=alf6_z_ext[emit_local],
+                            active_mask=seg_act_emit,
+                            fm8_partition_ids=fm8_cols,
+                        )
                         del conj_betas_emit
-                        us_betas6_ext = np.nan_to_num(
-                            us_betas6_ext, nan=0.0, posinf=0.0, neginf=0.0
-                        ).astype(np.float32)
+                        us_alfred_bilin6_emit = _pack_dense_to_csr_f32(
+                            us_alf_raw, index_by_emit=True
+                        )
+                        del us_alf_raw
+                        us_b6_raw = us_betas6_ext
+                        us_betas6_ext = _pack_dense_to_csr_f32(us_b6_raw, index_by_emit=False)
+                        del us_b6_raw
+                        gc.collect()
                     else:
-                        cn_em8_ext, cn_em_rec_seg = load_cn_eastmoney_two_clock_pit_5e(
+                        cn_em8_raw, cn_em_rec_seg = load_cn_eastmoney_two_clock_pit_5e(
                             sealed_root=root,
                             session_epochs=ep_ext,
                             tickers=tickers,
                             max_allowed_day=max_d,
                             protocol_mode=pm,
                         )
-                        cn_em8_ext = np.nan_to_num(
-                            cn_em8_ext, nan=0.0, posinf=0.0, neginf=0.0
-                        ).astype(np.float32)
+                        cn_em8_ext = _pack_dense_to_csr_f32(cn_em8_raw, index_by_emit=False)
+                        del cn_em8_raw
                         extra_meta.setdefault("cn_eastmoney_two_clock_receipts", []).append(
                             {"segment": seg_name, **cn_em_rec_seg}
                         )
@@ -9896,20 +9918,18 @@ def materialize_sealed_slice_to_v15b_5e(
                             max_allowed_day=max_d,
                             protocol_mode=pm,
                         )
-                        cn_betas4_ext = np.nan_to_num(
-                            compute_causal_63d_factor_betas_fp64(
-                                session_epochs=ep_ext,
-                                asset_returns=r_cc_ext,
-                                active_mask=act_use,
-                                factor_returns=f4_cn_ext,
-                                max_allowed_day=max_d,
-                                protocol_mode=pm,
-                            ),
-                            nan=0.0,
-                            posinf=0.0,
-                            neginf=0.0,
-                        ).astype(np.float32)
+                        cn_b4_raw = compute_causal_63d_factor_betas_fp64(
+                            session_epochs=ep_ext,
+                            asset_returns=r_cc_ext,
+                            active_mask=act_use,
+                            factor_returns=f4_cn_ext,
+                            max_allowed_day=max_d,
+                            protocol_mode=pm,
+                        )
+                        cn_betas4_ext = _pack_dense_to_csr_f32(cn_b4_raw, index_by_emit=False)
+                        del cn_b4_raw
                     del r_cc_ext
+                    gc.collect()
 
             win_k = 21
             buf_r_cc = np.zeros((win_k, n_a), dtype=np.float64)
@@ -10084,10 +10104,11 @@ def materialize_sealed_slice_to_v15b_5e(
                     ca_t[:, 14] = v_14 if math.isfinite(v_14) else 0.0
                     ca_t = np.nan_to_num(ca_t, nan=0.0, posinf=0.0, neginf=0.0)
                     if is_v2 and cha_extra28_emit is not None and bilin6_emit is not None:
+                        sr0_e, sr1_e = int(seg_rp_emit[seg_k]), int(seg_rp_emit[seg_k + 1])
                         ca_full = np.empty((m, 49), dtype=np.float32)
                         ca_full[:, :15] = ca_t.astype(np.float32)
-                        ca_full[:, 15:43] = cha_extra28_emit[seg_k, cols, :]
-                        ca_full[:, 43:49] = bilin6_emit[seg_k, cols, :]
+                        ca_full[:, 15:43] = cha_extra28_emit[sr0_e:sr1_e, :]
+                        ca_full[:, 43:49] = bilin6_emit[sr0_e:sr1_e, :]
                         ca_parts.append(ca_full)
                     else:
                         ca_parts.append(ca_t.astype(np.float32))
@@ -10115,32 +10136,22 @@ def materialize_sealed_slice_to_v15b_5e(
                         cb_t[:, 11] = v_ted
                         has_b_row[:] = True
                     if is_v2 and use_gold:
+                        sr0_e, sr1_e = int(seg_rp_emit[seg_k]), int(seg_rp_emit[seg_k + 1])
                         if (
                             mkt == "US"
                             and us_betas6_ext is not None
                             and us_alfred_bilin6_emit is not None
                         ):
-                            b6_sl = np.nan_to_num(
-                                us_betas6_ext[t, cols, :], nan=0.0, posinf=0.0, neginf=0.0
-                            )
-                            al6_sl = np.nan_to_num(
-                                us_alfred_bilin6_emit[seg_k, cols, :],
-                                nan=0.0,
-                                posinf=0.0,
-                                neginf=0.0,
-                            )
+                            b6_sl = us_betas6_ext[sr0_e:sr1_e, :]
+                            al6_sl = us_alfred_bilin6_emit[sr0_e:sr1_e, :]
                             cb_t[:, 12:18] = b6_sl
                             cb_t[:, 18:24] = al6_sl
                             has_b_row |= np.any(b6_sl != 0.0, axis=1) | np.any(
                                 al6_sl != 0.0, axis=1
                             )
                         elif mkt == "CN" and cn_em8_ext is not None and cn_betas4_ext is not None:
-                            em8_sl = np.nan_to_num(
-                                cn_em8_ext[t, cols, :], nan=0.0, posinf=0.0, neginf=0.0
-                            )
-                            cb4_sl = np.nan_to_num(
-                                cn_betas4_ext[t, cols, :], nan=0.0, posinf=0.0, neginf=0.0
-                            )
+                            em8_sl = cn_em8_ext[sr0_e:sr1_e, :]
+                            cb4_sl = cn_betas4_ext[sr0_e:sr1_e, :]
                             cb_t[:, 12:20] = em8_sl
                             cb_t[:, 20:24] = cb4_sl
                             has_b_row |= np.any(em8_sl != 0.0, axis=1) | np.any(
