@@ -101,9 +101,7 @@ def _make_synthetic_session(
 
     # Synthetic causal next-day returns with modest signal tied to prices[:, 0]
     next_ret = 0.015 * prices[:, 0:1] + 0.01 * torch.randn((n_assets, 1), generator=g)
-    target_returns = torch.cat(
-        [next_ret, 0.02 * torch.randn((n_assets, 5), generator=g)], dim=-1
-    )
+    target_returns = torch.cat([next_ret, 0.02 * torch.randn((n_assets, 5), generator=g)], dim=-1)
     return dict(
         prices=prices,
         fundamentals=fundamentals,
@@ -181,9 +179,7 @@ def test_dynamic_tanh_fp32_bf16_reference_parity_and_adversarial_stability() -> 
         ],
         dim=0,
     )
-    ref = (
-        dyt.gamma.double() * torch.tanh(dyt.alpha.double() * x_fp64) + dyt.beta.double()
-    )
+    ref = dyt.gamma.double() * torch.tanh(dyt.alpha.double() * x_fp64) + dyt.beta.double()
 
     x_f32 = x_fp64.float().requires_grad_(True)
     y_f32 = dyt(x_f32)
@@ -223,9 +219,7 @@ def test_rmsnorm_sota_fp64_reference_bf16_and_factory() -> None:
         dim=0,
     )
     ref = (
-        x_fp64
-        * torch.rsqrt(x_fp64.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
-        * norm.weight.double()
+        x_fp64 * torch.rsqrt(x_fp64.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * norm.weight.double()
     )
 
     x_f32 = x_fp64.float().requires_grad_(True)
@@ -371,9 +365,9 @@ def test_mup_param_groups_role_isolation_across_all_four_families() -> None:
             low = name.lower()
             leaf = low.rsplit(".", 1)[-1]
             if any(tok in low for tok in ("router", "halt_gate", "balance_bias")):
-                assert math.isclose(
-                    p_to_group[id(p)]["lr"], base_lr, rel_tol=1e-9
-                ), f"Router param {name} in {fam} should remain at 1.0x LR"
+                assert math.isclose(p_to_group[id(p)]["lr"], base_lr, rel_tol=1e-9), (
+                    f"Router param {name} in {fam} should remain at 1.0x LR"
+                )
             if leaf in ("r_in", "s_mid", "tabm_r", "tabm_s"):
                 assert p_to_group[id(p)]["weight_decay"] == 0.0, f"TabM {name} must have wd=0"
                 assert math.isclose(p_to_group[id(p)]["lr"], base_lr, rel_tol=1e-9)
@@ -381,9 +375,9 @@ def test_mup_param_groups_role_isolation_across_all_four_families() -> None:
                 assert p_to_group[id(p)]["mup_role"] == "hidden_2d", f"3D {name} must be hidden_2d"
                 assert math.isclose(p_to_group[id(p)]["lr"], expected_scaled_lr, rel_tol=1e-9)
             if "tool3_proj.0.weight" in low or "tool4_proj.0.weight" in low:
-                assert math.isclose(
-                    p_to_group[id(p)]["lr"], base_lr, rel_tol=1e-9
-                ), f"Fixed small-fan-in scalar tool {name} must remain at 1.0x LR"
+                assert math.isclose(p_to_group[id(p)]["lr"], base_lr, rel_tol=1e-9), (
+                    f"Fixed small-fan-in scalar tool {name} must remain at 1.0x LR"
+                )
 
 
 def test_mup_coordinate_check_invariance_vs_sp_divergence() -> None:
@@ -699,9 +693,7 @@ def test_adaptive_gradient_clip_per_unit_exactness_and_zero_sync() -> None:
     clip_factor = 0.01
     eps = 1e-3
 
-    clipped_frac = adaptive_gradient_clip_(
-        [w2, b1, w3, w_bf16], clip_factor=clip_factor, eps=eps
-    )
+    clipped_frac = adaptive_gradient_clip_([w2, b1, w3, w_bf16], clip_factor=clip_factor, eps=eps)
     assert isinstance(clipped_frac, torch.Tensor)
     assert torch.isfinite(clipped_frac) and float(clipped_frac) > 0.0
 
@@ -891,9 +883,7 @@ def test_causal_ssl_pretrainer_all_four_families_cn_missing_and_loss_reduction()
     for b_name, buf in model_f2.named_buffers():
         if b_name.endswith("write_ptr"):
             buf.fill_(7)
-    opt_f2 = torch.optim.AdamW(
-        list(model_f2.parameters()) + list(ssl_f2.parameters()), lr=1e-3
-    )
+    opt_f2 = torch.optim.AdamW(list(model_f2.parameters()) + list(ssl_f2.parameters()), lr=1e-3)
     sessions = [
         _make_synthetic_session(
             n_assets=20, seed=200 + t, fund_missing_frac=0.95, nan_missing_fund=True

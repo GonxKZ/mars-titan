@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import ast
 import math
+import subprocess
 import sys
 import time
 import tracemalloc
@@ -1805,22 +1806,49 @@ class TestCrossSectionalSSA:
 class TestStatCertificationEngineV15:
     def test_zero_arch_and_statsmodels_imports(self) -> None:
         """Prove zero runtime or AST import of ``arch`` or ``statsmodels`` in v15/stats."""
-        assert "arch" not in sys.modules
-        stats_dir = Path(__file__).resolve().parents[2] / "src" / "mars_titan" / "v15" / "stats"
+        repo_root = Path(__file__).resolve().parents[2]
+        stats_dir = repo_root / "src" / "mars_titan" / "v15" / "stats"
+        dev_verify_oracle_only = frozenset({"v15_external_math_oracles_and_z3.py"})
+        prod_modules: list[str] = ["mars_titan.v15.stats"]
         for py_file in sorted(stats_dir.glob("*.py")):
+            is_oracle = py_file.name in dev_verify_oracle_only
+            if py_file.name != "__init__.py" and not is_oracle:
+                prod_modules.append(f"mars_titan.v15.stats.{py_file.stem}")
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
                         top = alias.name.split(".")[0]
-                        assert top not in ("arch", "statsmodels"), (
-                            f"Forbidden import {top} in {py_file}"
-                        )
+                        assert top != "statsmodels", f"Forbidden import {top} in {py_file}"
+                        if not is_oracle:
+                            assert top != "arch", f"Forbidden import {top} in {py_file}"
+                            assert "v15_external_math_oracles_and_z3" not in alias.name, (
+                                f"Production stats module {py_file.name} must not import dev oracle"
+                            )
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     top = node.module.split(".")[0]
-                    assert top not in ("arch", "statsmodels"), (
-                        f"Forbidden import {top} in {py_file}"
-                    )
+                    assert top != "statsmodels", f"Forbidden import {top} in {py_file}"
+                    if not is_oracle:
+                        assert top != "arch", f"Forbidden import {top} in {py_file}"
+                        assert "v15_external_math_oracles_and_z3" not in node.module, (
+                            f"Production stats module {py_file.name} must not import dev oracle"
+                        )
+        # Clean-room subprocess proof (immune to shared pytest-xdist worker sys.modules pollution)
+        probe = (
+            "import importlib, sys\n"
+            f"for mod_name in {prod_modules!r}:\n"
+            "    importlib.import_module(mod_name)\n"
+            "assert 'arch' not in sys.modules, 'arch leaked into v15.stats runtime'\n"
+            "assert 'statsmodels' not in sys.modules, 'statsmodels leaked into v15.stats runtime'\n"
+            "assert 'mars_titan.v15.stats.v15_external_math_oracles_and_z3' not in sys.modules\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", probe],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Clean-room import check failed:\n{proc.stderr}"
 
     def test_lo_2002_exact_ar1_witness_sign_preservation_and_degeneracy(self) -> None:
         # Exact Astra Pass #2 witness: AR(1) phi = -0.25, q = 12 => eta_Lo = 4.37594975!

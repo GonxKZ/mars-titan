@@ -144,9 +144,7 @@ def test_hessian_exact_analytic_quadratic_eigenvalues_and_trace():
     assert res.hvp_method == "exact_autograd"
     assert len(res.top_eigenvalues) == 4
     expected_top = [12.0, 5.0, 2.0, 0.5]
-    max_eig_err = max(
-        abs(a - b) for a, b in zip(res.top_eigenvalues, expected_top, strict=True)
-    )
+    max_eig_err = max(abs(a - b) for a, b in zip(res.top_eigenvalues, expected_top, strict=True))
     assert max_eig_err < 1e-4
     assert abs(res.lambda_max - 12.0) < 1e-4
     assert abs(res.min_eigenvalue - (-4.0)) < 1e-4
@@ -184,10 +182,7 @@ def test_hessian_exact_analytic_quadratic_eigenvalues_and_trace():
         )
     )
     res_pi = pi_analyzer.analyze(spd_model, spd_model.loss)
-    pi_err = max(
-        abs(a - b)
-        for a, b in zip(res_pi.top_eigenvalues, [15.0, 7.5, 3.0], strict=True)
-    )
+    pi_err = max(abs(a - b) for a, b in zip(res_pi.top_eigenvalues, [15.0, 7.5, 3.0], strict=True))
     assert pi_err < 1e-4
     assert res_pi.negative_eigenvalue_ratio == pytest.approx(0.0, abs=1e-6)
 
@@ -198,9 +193,7 @@ def test_hessian_dense_rotated_quadratic_recovery_fp32():
     d = 10
     mat = torch.randn((d, d), generator=gen, dtype=torch.float64)
     q, _ = torch.linalg.qr(mat)
-    eigs = torch.tensor(
-        [20.0, 11.0, 6.0, 3.5, 2.0, 1.0, 0.5, 0.2, -0.5, -2.5], dtype=torch.float64
-    )
+    eigs = torch.tensor([20.0, 11.0, 6.0, 3.5, 2.0, 1.0, 0.5, 0.2, -0.5, -2.5], dtype=torch.float64)
     H_dense = (q @ torch.diag(eigs) @ q.T).to(dtype=torch.float32)
     init_w = torch.randn((d,), generator=gen, dtype=torch.float32)
     model = _QuadraticModel(H_dense, init_w)
@@ -216,8 +209,7 @@ def test_hessian_dense_rotated_quadratic_recovery_fp32():
     )
     res = analyzer.analyze(model, model.loss)
     max_err = max(
-        abs(a - b)
-        for a, b in zip(res.top_eigenvalues, [20.0, 11.0, 6.0, 3.5], strict=True)
+        abs(a - b) for a, b in zip(res.top_eigenvalues, [20.0, 11.0, 6.0, 3.5], strict=True)
     )
     assert max_err < 1e-4
     assert abs(res.min_eigenvalue - (-2.5)) < 1e-4
@@ -268,9 +260,9 @@ def test_hessian_non_double_differentiable_custom_op_fallback():
     )
     res_fd = fd_analyzer.analyze(model, model.loss)
     assert res_fd.hvp_method == "central_fd_fallback"
-    assert max(
-        abs(a - b) for a, b in zip(res_fd.top_eigenvalues, [8.0, 4.0, 2.0], strict=True)
-    ) < 1e-2
+    assert (
+        max(abs(a - b) for a, b in zip(res_fd.top_eigenvalues, [8.0, 4.0, 2.0], strict=True)) < 1e-2
+    )
     assert abs(res_fd.hessian_trace - 15.0) < 1e-2
     assert torch.equal(model.w.detach(), w_before)
 
@@ -473,9 +465,7 @@ def test_continuous_decile_neural_collapse_separated_etf_and_collapsed():
     z_etf = torch.repeat_interleave(etf_pad, 20, dim=0) + 1e-5 * torch.randn(
         (len(y_etf), d), generator=gen, dtype=torch.float64
     )
-    nc_etf = RepresentationGeometryAnalyzer.analyze_neural_collapse(
-        z_etf, y_etf, n_quantiles=q_etf
-    )
+    nc_etf = RepresentationGeometryAnalyzer.analyze_neural_collapse(z_etf, y_etf, n_quantiles=q_etf)
     assert nc_etf.nc1_active_rank == q_etf - 1
     assert nc_etf.nc2_etf_simplex_deviation < 1e-3
     assert nc_etf.nc1_within_between_ratio < 1e-6
@@ -516,9 +506,7 @@ def test_linear_cka_invariances_and_loop_stagnation_detection():
         x + 1e-3 * torch.randn((n, d1), generator=gen, dtype=torch.float64),
         x + 2e-3 * torch.randn((n, d1), generator=gen, dtype=torch.float64),
     ]
-    res_stag = RepresentationGeometryAnalyzer.analyze_loop_cka(
-        stagnant, stagnation_threshold=0.995
-    )
+    res_stag = RepresentationGeometryAnalyzer.analyze_loop_cka(stagnant, stagnation_threshold=0.995)
     assert isinstance(res_stag, LoopCKAResult)
     assert res_stag.stagnant_loop_detected is True
     assert res_stag.mean_adjacent_cka > 0.995
@@ -528,9 +516,7 @@ def test_linear_cka_invariances_and_loop_stagnation_detection():
         torch.tanh(x @ q_orth + 0.8 * torch.randn((n, d1), generator=gen, dtype=torch.float64)),
         torch.randn((n, d1), generator=gen, dtype=torch.float64),
     ]
-    res_evol = RepresentationGeometryAnalyzer.analyze_loop_cka(
-        evolving, stagnation_threshold=0.995
-    )
+    res_evol = RepresentationGeometryAnalyzer.analyze_loop_cka(evolving, stagnation_threshold=0.995)
     assert res_evol.stagnant_loop_detected is False
     assert res_evol.mean_adjacent_cka < 0.95
 

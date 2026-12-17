@@ -198,9 +198,24 @@ class CampaignPaths:
 
     @classmethod
     def from_config(cls, cfg: WorkerConfig) -> CampaignPaths:
+        from mars_titan.data.crypto_context_v13 import SEALED_MODE_B_PATH_TOKENS
+
         for label, raw in (("data root", cfg.data_root), ("out root", cfg.out_root)):
-            if SEALED_NAME in str(raw):
-                raise ValueError(f"the {label} {raw!r} names {SEALED_NAME}: sealed data is refused")
+            p = Path(str(raw))
+            candidates = (str(p),)
+            try:
+                resolved = str(p.resolve(strict=False))
+                if resolved != candidates[0]:
+                    candidates = (candidates[0], resolved)
+            except OSError:
+                pass
+            for cand in candidates:
+                low = cand.lower().replace("\\", "/")
+                for tok in SEALED_MODE_B_PATH_TOKENS:
+                    if tok in low:
+                        raise ValueError(
+                            f"the {label} {raw!r} matches sealed token {tok!r}: sealed data is refused"
+                        )
         node_dir = Path(cfg.out_root) / cfg.campaign_id / cfg.node
         return cls(node_dir / "dry_run" if cfg.dry_run else node_dir)
 

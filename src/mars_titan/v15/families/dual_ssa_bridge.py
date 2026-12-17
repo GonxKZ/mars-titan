@@ -223,8 +223,13 @@ class DualSSABridgeConfig:
     force_sparse: bool = False
     train_force_sparse_prob: float = 0.0
     # Certified Blackwell kernel dispatch controls (K1-TSSA, K2-CSSSA)
+    # `None` auto-enables certified K2-CSSSA when CUDA Triton is available (exact CPU fallback!).
     use_fused_triton_tssa: bool | None = None
-    use_fused_triton_csssa: bool = False
+    use_fused_triton_csssa: bool | None = None
+    # Vectorized on-device track realign: replaces 5x [B,T,N] `.cpu().tolist()` + triple Python
+    # loops + H2D index copies with an on-device radix sort and 1 compact 3-int `meta_3.tolist()`
+    # sync (exact 0-ULP parity with legacy `use_gpu_track_realign=False` & dynamic `k_total`!).
+    use_gpu_track_realign: bool = True
 
     def __post_init__(self) -> None:
         for bname in (
@@ -235,18 +240,19 @@ class DualSSABridgeConfig:
             "use_pre_norm",
             "enabled",
             "force_sparse",
-            "use_fused_triton_csssa",
+            "use_gpu_track_realign",
         ):
             bval = getattr(self, bname)
             if type(bval) is not bool:
                 raise TypeError(
                     f"{bname} must be a strict bool, got {type(bval).__name__}: {bval!r}"
                 )
-        if self.use_fused_triton_tssa is not None and type(self.use_fused_triton_tssa) is not bool:
-            raise TypeError(
-                "use_fused_triton_tssa must be strict bool or None, "
-                f"got {type(self.use_fused_triton_tssa).__name__}"
-            )
+        for opt_bname in ("use_fused_triton_tssa", "use_fused_triton_csssa"):
+            opt_val = getattr(self, opt_bname)
+            if opt_val is not None and type(opt_val) is not bool:
+                raise TypeError(
+                    f"{opt_bname} must be strict bool or None, got {type(opt_val).__name__}"
+                )
         for iname, lo_val in (
             ("hidden_dim", 1),
             ("n_heads", 1),
@@ -622,6 +628,18 @@ class _SphereRetractFP64Fn(torch.autograd.Function):
         return grad_h, grad_d
 
 
+def _has_cuda_triton_csssa() -> bool:
+    """Return True iff CUDA and certified Triton K2-CSSSA kernels are available."""
+    if not torch.cuda.is_available():
+        return False
+    try:
+        from mars_titan.v15.kernels.triton_v15_ssa_kernels import _HAS_TRITON
+
+        return bool(_HAS_TRITON)
+    except Exception:
+        return False
+
+
 class DualSSABridge(nn.Module):
     """Additive-first Dual-Axis SSA residual bridge (``T-SSA`` -> ``CS-SSA``) over ``(B, T, N, D)``.
 
@@ -644,7 +662,14 @@ class DualSSABridge(nn.Module):
         self.force_sparse = bool(config.force_sparse)
         self.train_force_sparse_prob = float(config.train_force_sparse_prob)
         self.use_fused_triton_tssa = config.use_fused_triton_tssa
-        self.use_fused_triton_csssa = bool(config.use_fused_triton_csssa)
+        self._use_fused_triton_csssa_cfg: bool | None = config.use_fused_triton_csssa
+        eff_csssa_init = (
+            _has_cuda_triton_csssa()
+            if config.use_fused_triton_csssa is None
+            else bool(config.use_fused_triton_csssa)
+        )
+        self.use_fused_triton_csssa: bool = eff_csssa_init
+        self.use_gpu_track_realign: bool = bool(config.use_gpu_track_realign)
         # Isolated deterministic step counter for train_force_sparse_prob (zero global RNG use!)
         self.register_buffer(
             "_sparse_schedule_step",
@@ -696,7 +721,7 @@ class DualSSABridge(nn.Module):
                 softcap=config.softcap,
                 g_land_floor=config.cs_g_land_floor,
                 enabled=True,
-                use_fused_triton_csssa=config.use_fused_triton_csssa,
+                use_fused_triton_csssa=eff_csssa_init,
             )
             if self.use_cross_sectional_ssa
             else None
@@ -939,50 +964,139 @@ class DualSSABridge(nn.Module):
             )
 
         # Canonical realignment by permanent (b_i, market_id, instrument_type, asset_uid, epoch)
-        uid_list = uid_4d.detach().cpu().tolist()
-        mkt_list = mkt_4d.detach().cpu().tolist()
-        inst_list = inst_4d.detach().cpu().tolist()
-        ep_list = epoch_4d.detach().cpu().tolist()
-        vm_list = v_mask_4d.detach().cpu().tolist()
+        if self.use_gpu_track_realign:
+            # On-device vectorized lexicographic sort with 1 compact 3-int `meta_3.tolist()` sync
+            # (eliminates 5x [B,T,N] `.cpu().tolist()` syncs, triple Python loops, and H2D copies;
+            # preserves exact dynamic `k_total`, duplicate-track diagnostics, and 0-ULP parity!).
+            m_all = b * t * n
+            if m_all == 0:
+                return torch.zeros_like(h_t_in), None
+            vm_f = v_mask_4d.reshape(m_all)
+            b_f = (
+                torch.arange(b, device=dev, dtype=torch.int64)
+                .view(b, 1, 1)
+                .expand(b, t, n)
+                .reshape(m_all)
+            )
+            t_f = (
+                torch.arange(t, device=dev, dtype=torch.int64)
+                .view(1, t, 1)
+                .expand(b, t, n)
+                .reshape(m_all)
+            )
+            mkt_f = mkt_4d.reshape(m_all).to(dtype=torch.int64)
+            inst_f = inst_4d.reshape(m_all).to(dtype=torch.int64)
+            uid_f = uid_4d.reshape(m_all).to(dtype=torch.int64)
+            ep_f = epoch_4d.reshape(m_all).to(dtype=torch.int64)
+            inact_f = (~vm_f).to(dtype=torch.int64)
 
-        track_keys_set: set[tuple[int, int, int, int, int]] = set()
-        entries: list[tuple[tuple[int, int, int, int, int], int, int, int]] = []
-        for b_i in range(b):
-            for t_i in range(t):
-                session_seen: set[tuple[int, int, int, int, int]] = set()
-                for n_i in range(n):
-                    if not vm_list[b_i][t_i][n_i]:
-                        continue
-                    key = (
-                        b_i,
-                        int(mkt_list[b_i][t_i][n_i]),
-                        int(inst_list[b_i][t_i][n_i]),
-                        int(uid_list[b_i][t_i][n_i]),
-                        int(ep_list[b_i][t_i][n_i]),
-                    )
-                    if key in session_seen:
-                        raise ValueError(
-                            f"DUPLICATE TRACK IDENTITY {key} within session (b={b_i}, t={t_i})"
+            # Stable LSD radix-order lexicographic sort by (inact, b, mkt, inst, uid, epoch, t)
+            perm = torch.argsort(t_f, stable=True)
+            for key_f in (ep_f, uid_f, inst_f, mkt_f, b_f, inact_f):
+                perm = perm.index_select(0, torch.argsort(key_f.index_select(0, perm), stable=True))
+
+            vm_s = vm_f.index_select(0, perm)
+            b_s = b_f.index_select(0, perm)
+            t_s = t_f.index_select(0, perm)
+            mkt_s = mkt_f.index_select(0, perm)
+            inst_s = inst_f.index_select(0, perm)
+            uid_s = uid_f.index_select(0, perm)
+            ep_s = ep_f.index_select(0, perm)
+
+            is_new_t = torch.zeros((m_all,), dtype=torch.bool, device=dev)
+            is_new_t[0] = vm_s[0]
+            dup_mask_t: Tensor | None = None
+            if m_all > 1:
+                both_act = vm_s[1:] & vm_s[:-1]
+                same_key = (
+                    (b_s[1:] == b_s[:-1])
+                    & (mkt_s[1:] == mkt_s[:-1])
+                    & (inst_s[1:] == inst_s[:-1])
+                    & (uid_s[1:] == uid_s[:-1])
+                    & (ep_s[1:] == ep_s[:-1])
+                )
+                dup_mask_t = both_act & same_key & (t_s[1:] == t_s[:-1])
+                is_new_t[1:] = vm_s[1:] & (~(both_act & same_key))
+                has_dup_t = dup_mask_t.any().to(dtype=torch.int64)
+            else:
+                has_dup_t = torch.zeros((), dtype=torch.int64, device=dev)
+
+            k_all = is_new_t.to(dtype=torch.int64).cumsum(dim=0) - 1
+            meta_3 = torch.stack(
+                [vm_s.to(dtype=torch.int64).sum(), is_new_t.to(dtype=torch.int64).sum(), has_dup_t]
+            )
+            n_active, k_total, has_dup = [int(v) for v in meta_3.tolist()]
+            if has_dup != 0 and dup_mask_t is not None:
+                dup_pos = int(torch.nonzero(dup_mask_t, as_tuple=False)[0].item()) + 1
+                dup_key = (
+                    int(b_s[dup_pos].item()),
+                    int(mkt_s[dup_pos].item()),
+                    int(inst_s[dup_pos].item()),
+                    int(uid_s[dup_pos].item()),
+                    int(ep_s[dup_pos].item()),
+                )
+                raise ValueError(
+                    f"DUPLICATE TRACK IDENTITY {dup_key} within session "
+                    f"(b={dup_key[0]}, t={int(t_s[dup_pos].item())})"
+                )
+            if k_total == 0 or n_active == 0:
+                return torch.zeros_like(h_t_in), None
+
+            src_idx_t = perm[:n_active]
+            k_act = k_all[:n_active]
+            t_act = t_s[:n_active]
+            b_act = b_s[:n_active]
+            dst_idx_t = k_act * t + t_act
+            track_b_idx_pre: Tensor = torch.empty((k_total,), dtype=torch.int64, device=dev)
+            track_b_idx_pre.scatter_(0, k_act, b_act)
+        else:
+            uid_list = uid_4d.detach().cpu().tolist()
+            mkt_list = mkt_4d.detach().cpu().tolist()
+            inst_list = inst_4d.detach().cpu().tolist()
+            ep_list = epoch_4d.detach().cpu().tolist()
+            vm_list = v_mask_4d.detach().cpu().tolist()
+
+            track_keys_set: set[tuple[int, int, int, int, int]] = set()
+            entries: list[tuple[tuple[int, int, int, int, int], int, int, int]] = []
+            for b_i in range(b):
+                for t_i in range(t):
+                    session_seen: set[tuple[int, int, int, int, int]] = set()
+                    for n_i in range(n):
+                        if not vm_list[b_i][t_i][n_i]:
+                            continue
+                        key = (
+                            b_i,
+                            int(mkt_list[b_i][t_i][n_i]),
+                            int(inst_list[b_i][t_i][n_i]),
+                            int(uid_list[b_i][t_i][n_i]),
+                            int(ep_list[b_i][t_i][n_i]),
                         )
-                    session_seen.add(key)
-                    track_keys_set.add(key)
-                    entries.append((key, b_i, t_i, n_i))
+                        if key in session_seen:
+                            raise ValueError(
+                                f"DUPLICATE TRACK IDENTITY {key} within session (b={b_i}, t={t_i})"
+                            )
+                        session_seen.add(key)
+                        track_keys_set.add(key)
+                        entries.append((key, b_i, t_i, n_i))
 
-        sorted_keys = sorted(track_keys_set)
-        k_total = len(sorted_keys)
-        if k_total == 0:
-            return torch.zeros_like(h_t_in), None
+            sorted_keys = sorted(track_keys_set)
+            k_total = len(sorted_keys)
+            if k_total == 0:
+                return torch.zeros_like(h_t_in), None
 
-        key_to_k = {k: idx for idx, k in enumerate(sorted_keys)}
-        src_flat_indices: list[int] = []
-        dst_flat_indices: list[int] = []
-        for key, b_i, t_i, n_i in entries:
-            k_idx = key_to_k[key]
-            src_flat_indices.append((b_i * t + t_i) * n + n_i)
-            dst_flat_indices.append(k_idx * t + t_i)
+            key_to_k = {k: idx for idx, k in enumerate(sorted_keys)}
+            src_flat_indices: list[int] = []
+            dst_flat_indices: list[int] = []
+            for key, b_i, t_i, n_i in entries:
+                k_idx = key_to_k[key]
+                src_flat_indices.append((b_i * t + t_i) * n + n_i)
+                dst_flat_indices.append(k_idx * t + t_i)
 
-        src_idx_t = torch.tensor(src_flat_indices, dtype=torch.long, device=dev)
-        dst_idx_t = torch.tensor(dst_flat_indices, dtype=torch.long, device=dev)
+            src_idx_t = torch.tensor(src_flat_indices, dtype=torch.long, device=dev)
+            dst_idx_t = torch.tensor(dst_flat_indices, dtype=torch.long, device=dev)
+            track_b_idx_pre = torch.tensor(
+                [k[0] for k in sorted_keys], dtype=torch.long, device=dev
+            )
 
         x_tracks_flat = h_t_in.new_zeros((k_total * t, d)).index_put(
             (dst_idx_t,),
@@ -999,8 +1113,9 @@ class DualSSABridge(nn.Module):
         if dec_ts_4d is not None:
             # Fill absent steps with session baseline decision timestamp (masked out by token_valid)
             session_base_dec = dec_ts_4d.amin(dim=-1)  # (B, T)
-            track_b_idx = torch.tensor([k[0] for k in sorted_keys], dtype=torch.long, device=dev)
-            dec_base = session_base_dec.index_select(0, track_b_idx).reshape(k_total * t).clone()
+            dec_base = (
+                session_base_dec.index_select(0, track_b_idx_pre).reshape(k_total * t).clone()
+            )
             dec_base[dst_idx_t] = dec_ts_4d.reshape(b * t * n).index_select(0, src_idx_t)
             dec_tracks = dec_base.view(k_total, t)
 
@@ -1009,11 +1124,8 @@ class DualSSABridge(nn.Module):
                 avail_base = dec_tracks.reshape(k_total * t).clone()
             else:
                 session_base_pub = pub_ts_4d.amin(dim=-1)
-                track_b_idx = torch.tensor(
-                    [k[0] for k in sorted_keys], dtype=torch.long, device=dev
-                )
                 avail_base = (
-                    session_base_pub.index_select(0, track_b_idx).reshape(k_total * t).clone()
+                    session_base_pub.index_select(0, track_b_idx_pre).reshape(k_total * t).clone()
                 )
             avail_base[dst_idx_t] = pub_ts_4d.reshape(b * t * n).index_select(0, src_idx_t)
             avail_tracks = avail_base.view(k_total, t)
@@ -1374,11 +1486,16 @@ class DualSSABridge(nn.Module):
                     check_finite=check_finite,
                 )
 
-            # Opt-in batched K2-CSSSA fast path: folds (B, T) -> B*T in ONE kernel call,
-            # eliminating the B*T Python loop and per-slice .tolist() dict bucketing!
+            # Certified batched K2-CSSSA fast path: enabled by default on CUDA when Triton is
+            # available (exact CPU fallback & 0-ULP parity when explicitly disabled!).
             cs_mod = self.cross_sectional_ssa
-            can_batch_k2 = (
+            eff_k2_csssa = (
                 self.use_fused_triton_csssa
+                if self._use_fused_triton_csssa_cfg is not None
+                else (dev.type == "cuda" and self.use_fused_triton_csssa)
+            )
+            can_batch_k2 = (
+                eff_k2_csssa
                 and lead_ring is None
                 and dec_ts_4d is None
                 and eff_avail_4d is None
@@ -1458,6 +1575,7 @@ class DualSSABridge(nn.Module):
                             enabled=True,
                             force_sparse=eff_force_sparse,
                             return_trace=return_trace,
+                            use_fused_triton_csssa=eff_k2_csssa,
                         )
                         if return_trace:
                             cs_out_slice, cs_tr = cs_res  # type: ignore[misc]

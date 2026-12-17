@@ -1618,8 +1618,8 @@ CANONICAL_45_METRIC_SPECS: tuple[MetricDefinitionSpec, ...] = (
         "lower_is_better",
         None,
         "valid_label_rows_with_quantiles",
-        "discrete_quantile_crps_2x_mean_pinball",
-        "2 * mean_{i,tau}(rho_tau(y_i - q_{i,tau}))",
+        "trapezoidal_quadrature_crps_2x_weighted_pinball",
+        "2 * sum_j(w_j * mean_i(rho_{tau_j}(y_i - q_{i,j})))",
         "scripts/run_master_38metrics_9robustness_v13_fp32.py:130;granular_evaluator.py:374-397",
     ),
     MetricDefinitionSpec(
@@ -1629,8 +1629,8 @@ CANONICAL_45_METRIC_SPECS: tuple[MetricDefinitionSpec, ...] = (
         "lower_is_better",
         None,
         "valid_label_rows_with_quantiles",
-        "mean_pinball_across_all_declared_levels",
-        "mean_{i,tau}(max(tau*(y_i-q), (tau-1)*(y_i-q)))",
+        "trapezoidal_quadrature_pinball_across_declared_levels",
+        "sum_j(w_j * mean_i(max(tau_j*(y_i-q_{i,j}), (tau_j-1)*(y_i-q_{i,j}))))",
         "scripts/run_master_38metrics_9robustness_v13_fp32.py:131;granular_evaluator.py:374-397",
     ),
     MetricDefinitionSpec(
@@ -2307,6 +2307,7 @@ class V15Canonical45MetricsEngine:
         target_valid: np.ndarray | None = None,
         weights: np.ndarray | None = None,
         allow_short_fallback: bool = True,
+        limit_locked_open: np.ndarray | None = None,
     ) -> dict[str, np.ndarray]:
         """Session portfolio returns, turnover, dated Almgren-Chriss costs, and session alpha."""
         cfg = MARKET_COST_PROFILES[market_short]
@@ -2336,6 +2337,11 @@ class V15Canonical45MetricsEngine:
         tv_mask = (
             validate_bool_mask(target_valid, n_rows, name="target_valid")
             if target_valid is not None
+            else None
+        )
+        ll_open_mask = (
+            validate_bool_mask(limit_locked_open, n_rows, name="limit_locked_open")
+            if limit_locked_open is not None
             else None
         )
         y_score = y if tv_mask is None else np.where(tv_mask, np.nan_to_num(y, nan=0.0), 0.0)
@@ -2368,6 +2374,7 @@ class V15Canonical45MetricsEngine:
         prev_v: dict[int, float] = {}
         prev_a: dict[int, float] = {}
         prev_ic: dict[int, bool] = {}
+        prev_y: dict[int, float] = {}
 
         for s_idx, (lo, hi) in enumerate(bounds):
             if hi <= lo:
@@ -2478,6 +2485,17 @@ class V15Canonical45MetricsEngine:
                 eq_sell_stamp_rate = default_stamp_rate
 
             y_raw_s = y[lo:hi]
+            # METRIC-01: Strictly causal CN limit-lock determination — NEVER peek at forward
+            # target return `y_raw_s`! Use explicit decision-time `limit_locked_open` if supplied,
+            # else strictly lagged prior-session realized return `prev_y` (`<= t - 1`).
+            if market_short == "CN":
+                if ll_open_mask is not None:
+                    base_locked = ll_open_mask[lo:hi]
+                else:
+                    prev_y_al = np.array([prev_y.get(int(k), 0.0) for k in ids], dtype=np.float64)
+                    base_locked = np.isfinite(prev_y_al) & (np.abs(prev_y_al) >= lock_thr)
+            else:
+                base_locked = np.zeros(hi - lo, dtype=bool)
             if ic_mask is not None:
                 ic_s = ic_mask[lo:hi]
                 sess_aum_usd = (
@@ -2487,11 +2505,7 @@ class V15Canonical45MetricsEngine:
                 eta_vec: np.ndarray | float = np.where(ic_s, cr_impact_eta, eq_impact_eta)
                 st_sell_vec: np.ndarray | float = np.where(ic_s, 0.0, eq_sell_stamp_rate)
                 st_buy_vec: np.ndarray | float = np.where(ic_s, 0.0, eq_buy_stamp_rate)
-                locked = (
-                    val_s & np.isfinite(y_raw_s) & (np.abs(y_raw_s) >= lock_thr) & (~ic_s)
-                    if market_short == "CN"
-                    else np.zeros(hi - lo, dtype=bool)
-                )
+                locked = base_locked & (~ic_s) if market_short == "CN" else base_locked
             else:
                 ic_s = None
                 sess_aum_usd = aum_usd
@@ -2499,11 +2513,7 @@ class V15Canonical45MetricsEngine:
                 eta_vec = eq_impact_eta
                 st_sell_vec = eq_sell_stamp_rate
                 st_buy_vec = eq_buy_stamp_rate
-                locked = (
-                    val_s & np.isfinite(y_raw_s) & (np.abs(y_raw_s) >= lock_thr)
-                    if market_short == "CN"
-                    else np.zeros(hi - lo, dtype=bool)
-                )
+                locked = base_locked
 
             w_prev_al = np.array([prev_w.get(int(k), 0.0) for k in ids], dtype=np.float64)
             with np.errstate(over="ignore", invalid="ignore"):
@@ -2551,6 +2561,11 @@ class V15Canonical45MetricsEngine:
             prev_w = {int(k): float(wv) for k, wv in zip(ids, wt, strict=True)}
             prev_v = {int(k): float(vv) for k, vv in zip(ids, vs, strict=True)}
             prev_a = {int(k): float(av) for k, av in zip(ids, adv_s, strict=True)}
+            prev_y = {
+                int(k): float(yv)
+                for k, yv, ok_v in zip(ids, y_raw_s, val_s.tolist(), strict=True)
+                if ok_v and np.isfinite(yv)
+            }
             if ic_s is not None:
                 prev_ic = {int(k): bool(cv) for k, cv in zip(ids, ic_s.tolist(), strict=True)}
 
@@ -2611,6 +2626,9 @@ class V15Canonical45MetricsEngine:
         precomputed_net_returns: Mapping[str, np.ndarray] | None = None,
         data_mode: DataMode | str = DataMode.MODE_A_PRE2024,
         var_cov_mode: str = "auto",
+        maturity_day: np.ndarray | None = None,
+        label_horizon_days: int = 0,
+        limit_locked_open: np.ndarray | None = None,
     ) -> dict[str, MetricEvaluationRecord]:
         """Evaluate ALL 45 canonical metrics with `MetricEvaluationRecord` and `na_reason`."""
         mkt_id = _coerce_market_id(market)
@@ -2635,7 +2653,10 @@ class V15Canonical45MetricsEngine:
                 f"Length mismatch: pred={n_rows}, y={y_a.shape[0]}, aid={aid_a.shape[0]}"
             )
 
-        # Fail-closed Mode A < 2024 seal check when `day` is provided (strict signed int64!)
+        # Fail-closed Mode A < 2024 seal check on BOTH `day` AND `maturity_day` (signed int64!)
+        eff_horizon_days = _require_strict_int(
+            label_horizon_days, "label_horizon_days", min_value=0
+        )
         day_a: np.ndarray | None = None
         if day is not None:
             day_a = _as_strict_signed_int64_1d(day, "day")
@@ -2650,6 +2671,33 @@ class V15Canonical45MetricsEngine:
                 raise SealViolationError(
                     f"MODE_A_PRE2024 seal violation: max(day)={int(np.max(day_a))} "
                     f">= {_SEAL_EPOCH_DAY}"
+                )
+            if (
+                self.enforce_mode_a_seal
+                and mode == DataMode.MODE_A_PRE2024
+                and day_a.size > 0
+                and eff_horizon_days > 0
+                and (int(np.max(day_a)) + eff_horizon_days) >= _SEAL_EPOCH_DAY
+            ):
+                raise SealViolationError(
+                    f"MODE_A_PRE2024 maturity seal violation: max(day)+label_horizon_days="
+                    f"{int(np.max(day_a)) + eff_horizon_days} >= {_SEAL_EPOCH_DAY}"
+                )
+        if maturity_day is not None:
+            mat_day_a = _as_strict_signed_int64_1d(maturity_day, "maturity_day")
+            if mat_day_a.shape[0] != n_rows:
+                raise ValueError(f"maturity_day length {mat_day_a.shape[0]} != n_rows {n_rows}")
+            if day_a is not None and mat_day_a.size > 0 and bool(np.any(mat_day_a < day_a)):
+                raise ValueError("maturity_day must be >= decision day for every row")
+            if (
+                self.enforce_mode_a_seal
+                and mode == DataMode.MODE_A_PRE2024
+                and mat_day_a.size > 0
+                and int(np.max(mat_day_a)) >= _SEAL_EPOCH_DAY
+            ):
+                raise SealViolationError(
+                    f"MODE_A_PRE2024 maturity seal violation: max(maturity_day)="
+                    f"{int(np.max(mat_day_a))} >= {_SEAL_EPOCH_DAY}"
                 )
 
         # Enforce #1934 pure IEEE FP32/FP64 & shape contracts on ALL optional numeric inputs
@@ -2782,6 +2830,7 @@ class V15Canonical45MetricsEngine:
             target_valid=scored_mask,
             weights=w_in_a,
             allow_short_fallback=allow_short_b,
+            limit_locked_open=limit_locked_open,
         )
         pre_keys: frozenset[str] = frozenset()
         if precomputed_net_returns is not None:
@@ -4555,13 +4604,78 @@ def _build_local_cuda_hardware_profile(
         if (host_total_bytes is not None and host_total_bytes > 0)
         else 0.0
     )
+    if arch not in ("sm_100", "sm_120", "sm_121"):
+        raise ValueError(
+            f"UNSUPPORTED_NON_BLACKWELL_HARDWARE: detected arch={arch!r} ({device_name!r}); "
+            "MARS-TITAN V15 is strictly Blackwell-only (sm_100 B200, sm_120 RTX 5050 / "
+            "RTX PRO 6000, sm_121 GB10); Hopper sm_90 and legacy architectures are rejected."
+        )
+    per_dev_vram_gb_probe = float(gpu0_bytes) / gib
+    lname = str(device_name).strip().lower()
+    sms_i = int(sms_per_device)
+    is_rtx_5050 = False
+    is_rtx_pro_6000 = False
+    if arch == "sm_120":
+        unverified_consumer_tokens = (
+            "5060",
+            "5070",
+            "5080",
+            "5090",
+            "rtx 5060",
+            "rtx 5070",
+            "rtx 5080",
+            "rtx 5090",
+            "gb203",
+            "gb205",
+            "gb206",
+        )
+        if any(tok in lname for tok in unverified_consumer_tokens):
+            raise ValueError(
+                f"UNSUPPORTED_UNVERIFIED_SM120_SKU: detected unverified consumer sm_120 GPU "
+                f"{device_name!r} (vram_gb={per_dev_vram_gb_probe:.2f}, sms={sms_i}); "
+                "only verified RTX 5050 (<=10 GiB, <=24 SMs) and RTX PRO 6000 "
+                "(>=88 GiB, >=120 SMs) are permitted."
+            )
+        vram_ok_5050 = 0.0 < per_dev_vram_gb_probe <= 10.0
+        sms_ok_5050 = 0 < sms_i <= 24
+        is_rtx_5050 = (
+            vram_ok_5050
+            and sms_ok_5050
+            and (
+                ("5050" in lname)
+                or ("gb207" in lname)
+                or (per_dev_vram_gb_probe <= 10.0 and sms_i <= 24)
+            )
+        )
+        vram_ok_pro6000 = per_dev_vram_gb_probe >= 88.0
+        sms_ok_pro6000 = sms_i >= 120
+        is_rtx_pro_6000 = (
+            (not is_rtx_5050)
+            and vram_ok_pro6000
+            and sms_ok_pro6000
+            and (
+                ("rtx pro 6000" in lname)
+                or ("pro 6000" in lname)
+                or ("gb202" in lname)
+                or (per_dev_vram_gb_probe >= 88.0 and sms_i >= 120)
+            )
+        )
+        if not (is_rtx_5050 or is_rtx_pro_6000):
+            raise ValueError(
+                f"UNSUPPORTED_UNVERIFIED_SM120_SKU: detected unverified sm_120 GPU "
+                f"{device_name!r} (vram_gb={per_dev_vram_gb_probe:.2f}, sms={sms_i}); "
+                "only verified RTX 5050 (<=10 GiB, <=24 SMs) and RTX PRO 6000 "
+                "(>=88 GiB, >=120 SMs) are permitted."
+            )
     spec: HardwareSpec | None = (
-        HARDWARE_SPECS["sm_120"]
-        if arch == "sm_120"
+        None
+        if is_rtx_5050
         else (
-            HARDWARE_SPECS["sm_121"]
-            if arch == "sm_121"
-            else (HARDWARE_SPECS["sm_90"] if arch == "sm_90" else None)
+            HARDWARE_SPECS.get("sm_120")
+            if is_rtx_pro_6000
+            else (
+                HARDWARE_SPECS.get("sm_121") if arch == "sm_121" else HARDWARE_SPECS.get("sm_100")
+            )
         )
     )
     is_unified = (arch == "sm_121") or detect_unified_memory_gpu_profile(
@@ -4636,7 +4750,28 @@ def _build_local_cuda_hardware_profile(
 
     vram_gb = round(float(total_vram_bytes) / gib, 2)
     per_dev_vram_gb = round(float(gpu0_bytes) / gib, 2)
-    if spec is not None:
+    if is_rtx_5050:
+        # G05: Disambiguate local sm_120 RTX 5050 Laptop (8 GiB, 20 SMs, 13.63 TFLOPS, 384 GB/s)
+        # from 96 GiB RTX PRO 6000 Blackwell (never misclassify 8 GiB card as 96 GiB!).
+        per_dev_usable_gb = min(6.37, round(0.875 * per_dev_vram_gb, 2))
+        usable_gb = round(float(dev_count) * per_dev_usable_gb, 2)
+        fp32_tf = round(13.63 * float(dev_count), 2)
+        bw = round(384.0 * float(dev_count), 2)
+        max_w = int(dev_count)
+        pid = f"local_{dev_count}x_rtx_5050_sm120" if dev_count > 1 else "local_rtx_5050_sm120"
+    elif arch == "sm_100":
+        per_dev_usable_gb = min(
+            round(float(spec.usable_vram_gb) if spec is not None else 160.0, 2),
+            round(0.89 * per_dev_vram_gb, 2),
+        )
+        usable_gb = round(float(dev_count) * per_dev_usable_gb, 2)
+        fp32_tf = round(
+            float(dev_count) * (spec.fp32_strict_tflops if spec is not None else 75.0), 2
+        )
+        bw = round(float(dev_count) * (spec.bandwidth_gbs if spec is not None else 7700.0), 2)
+        max_w = int(dev_count * (spec.max_mps_workers if spec is not None else 8))
+        pid = f"local_{dev_count}x_sm_100" if dev_count > 1 else "local_sm_100"
+    elif spec is not None:
         usable_gb = min(
             round(float(dev_count) * spec.usable_vram_gb, 2),
             round(0.875 * vram_gb, 2),
@@ -4648,13 +4783,14 @@ def _build_local_cuda_hardware_profile(
         fp32_tf = round(float(dev_count) * spec.fp32_strict_tflops, 2)
         bw = round(float(dev_count) * spec.bandwidth_gbs, 2)
         max_w = int(dev_count * spec.max_mps_workers)
+        pid = f"local_{dev_count}x_{arch}" if dev_count > 1 else f"local_{arch}"
     else:
         usable_gb = round(0.80 * vram_gb, 2)
         per_dev_usable_gb = round(0.80 * per_dev_vram_gb, 2)
         fp32_tf = round(30.0 * float(dev_count), 2)
         bw = round(250.0 * float(dev_count), 2)
         max_w = int(4 * dev_count)
-    pid = f"local_{dev_count}x_{arch}" if dev_count > 1 else f"local_{arch}"
+        pid = f"local_{dev_count}x_{arch}" if dev_count > 1 else f"local_{arch}"
     dname = f"{dev_count}x {device_name}" if dev_count > 1 else str(device_name)
     return HardwareProfileRecord(
         profile_id=pid,
@@ -4896,19 +5032,72 @@ def get_hardware_profile(
             "Parameterized Google Colab G4 (RTX PRO 6000 Blackwell, 13.08 CCU/h, NOT local host)",
             host_ram_gb=176.0,
         )
-    if key in ("h100_80g", "1x_h100_80g"):
-        return _from_spec(
-            "h100_80g",
-            HARDWARE_SPECS["sm_90"],
-            "Parameterized 1x NVIDIA H100 80 GiB HBM3 (72 GiB safe cap, discrete)",
-            host_ram_gb=160.0,
+    if key in ("rtx_5050", "rtx_5050_8g", "rtx_5050_8gb", "rtx_5050_sm120", "rtx_5050_laptop"):
+        hw_5050 = HardwareProfileRecord(
+            profile_id="rtx_5050_sm120",
+            device_name="NVIDIA GeForce RTX 5050 Laptop GPU",
+            arch="sm_120",
+            verification_status="PARAMETERIZED_TARGET_PROFILE",
+            vram_gb=8.0,
+            usable_vram_gb=6.37,
+            fp32_strict_tflops=13.63,
+            bandwidth_gbs=384.0,
+            sms=20,
+            cpu_cores=16,
+            host_ram_gb=9.7,
+            ccu_per_hour=0.0,
+            max_workers=1,
+            evidence_note=(
+                "Blackwell sm_120 local lab GPU: NVIDIA GeForce RTX 5050 Laptop "
+                "(8 GiB GDDR7 / 6.37 GiB safe usable, 20 SMs, 13.63 FP32 TFLOPS, 384 GB/s)"
+            ),
+            num_gpus=1,
+            per_device_vram_gb=8.0,
+            per_device_usable_vram_gb=6.37,
+            is_unified_memory=False,
+            sharding_mode=smode,
         )
-    if key in ("h100", "sm_90", "h100_sm90", "colab_h100"):
-        return _from_spec(
-            "h100_sm90",
-            HARDWARE_SPECS["sm_90"],
-            "Parameterized target profile from blackwell_fp32_profile.py:172-190 (NOT local host)",
-            host_ram_gb=160.0,
+        _validate_hardware_profile_invariants(hw_5050, eff_sharding=smode)
+        return hw_5050
+    if key in ("b200", "b200_180g", "b200_a4_180g", "b200_sm100", "sm_100"):
+        b200_spec = HARDWARE_SPECS.get("sm_100")
+        hw_b200 = HardwareProfileRecord(
+            profile_id="b200_sm100",
+            device_name=(
+                b200_spec.name if b200_spec is not None else "NVIDIA B200 Blackwell (A4 180 GiB)"
+            ),
+            arch="sm_100",
+            verification_status="PARAMETERIZED_TARGET_PROFILE",
+            vram_gb=float(b200_spec.vram_gb) if b200_spec is not None else 180.0,
+            usable_vram_gb=float(b200_spec.usable_vram_gb) if b200_spec is not None else 160.0,
+            fp32_strict_tflops=(
+                float(b200_spec.fp32_strict_tflops) if b200_spec is not None else 75.0
+            ),
+            bandwidth_gbs=float(b200_spec.bandwidth_gbs) if b200_spec is not None else 7700.0,
+            sms=int(b200_spec.sms) if b200_spec is not None else 148,
+            cpu_cores=32,
+            host_ram_gb=256.0,
+            ccu_per_hour=float(b200_spec.ccu_per_hour) if b200_spec is not None else 0.0,
+            max_workers=int(b200_spec.max_mps_workers) if b200_spec is not None else 8,
+            evidence_note=(
+                "Parameterized Google Cloud A4 NVIDIA B200 Blackwell (sm_100, 180 GiB HBM3e)"
+            ),
+            num_gpus=1,
+            per_device_vram_gb=float(b200_spec.vram_gb) if b200_spec is not None else 180.0,
+            per_device_usable_vram_gb=(
+                float(b200_spec.usable_vram_gb) if b200_spec is not None else 160.0
+            ),
+            is_unified_memory=False,
+            sharding_mode=smode,
+        )
+        _validate_hardware_profile_invariants(hw_b200, eff_sharding=smode)
+        return hw_b200
+    if key in ("h100_80g", "1x_h100_80g", "h100", "sm_90", "h100_sm90", "colab_h100"):
+        raise ValueError(
+            f"UNSUPPORTED_HOPPER_HARDWARE: profile {profile_id!r} targets Hopper H100 (sm_90), "
+            "which is excluded from MARS-TITAN V15 Blackwell-only profiles "
+            "(use rtx_5050_sm120, 1x_rtx_pro_6000_96g, 2x_rtx_pro_6000_192g, "
+            "b200_sm100, or gb10_sm121)."
         )
     if key in (
         "2x_rtx_pro_6000",
@@ -4972,9 +5161,9 @@ def get_hardware_profile(
             sharding_mode=eff_smode,
         )
     raise ValueError(
-        f"Unknown hardware profile {profile_id!r}; expected local, gb10_sm121, "
-        "dgx_gb10_unified_le117g, 1x_rtx_pro_6000_96g, rtx_pro_6000_sm120, colab_g4_sm120, "
-        "2x_rtx_pro_6000_192g, 2x_rtx_pro_6000_sm120, h100_80g, or h100_sm90"
+        f"Unknown hardware profile {profile_id!r}; expected local, rtx_5050_sm120, b200_sm100, "
+        "gb10_sm121, dgx_gb10_unified_le117g, 1x_rtx_pro_6000_96g, rtx_pro_6000_sm120, "
+        "colab_g4_sm120, 2x_rtx_pro_6000_192g, or 2x_rtx_pro_6000_sm120"
     )
 
 

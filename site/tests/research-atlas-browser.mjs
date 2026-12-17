@@ -9,11 +9,16 @@
 import assert from "node:assert/strict";
 import { mkdir, readFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 if (!process.argv[2]) throw new Error("Indica la ruta local de playwright/index.mjs");
 const { chromium } = await import(pathToFileURL(process.argv[2]).href);
-const shotsDir = process.argv[3] ?? "/home/gpic/.cache/v15_audit/site_screenshots";
+const shotsDir =
+  process.argv[3] ??
+  process.env.MARS_TITAN_SCREENSHOTS_DIR ??
+  path.join(os.tmpdir(), "mars-titan-site-screenshots");
 await mkdir(shotsDir, { recursive: true });
 
 const siteRoot = new URL("../", import.meta.url);
@@ -59,11 +64,14 @@ const server = createServer(async (req, res) => {
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 const origin = `http://127.0.0.1:${server.address().port}/`;
 
-const browser = await chromium.launch({
-  executablePath: "/opt/google/chrome/chrome",
+const launchOpts = {
   headless: true,
   args: ["--disable-gpu", "--disable-dev-shm-usage"],
-});
+};
+if (process.env.MARS_TITAN_CHROME_BIN) {
+  launchOpts.executablePath = process.env.MARS_TITAN_CHROME_BIN;
+}
+const browser = await chromium.launch(launchOpts);
 
 const results = [];
 async function check(name, fn) {

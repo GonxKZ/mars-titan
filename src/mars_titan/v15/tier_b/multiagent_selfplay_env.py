@@ -2,7 +2,8 @@
 
 Provides three tightly integrated components built read-only on locked Tier A exact math:
 1. Bit-exact Python mirror + zero-copy naturally 8-byte aligned `ctypes` bridge over
-   `native/src/v15_multiagent_sim.cpp` (compiled strictly into `/tmp/v15_native_build/`),
+   `native/src/v15_multiagent_sim.cpp` (compiled strictly into a private UID-scoped `0o700`
+   temporary build directory with `lstat`/ELF verification prior to `dlopen`),
    guaranteeing literal 0-bit SHA-256 parity across 5 reactive counterparty populations:
    `POP_MM`, `POP_PREDATOR`, `POP_MOMENTUM`, `POP_MEANREV`, `POP_LIQUIDATOR`.
 2. `SelfPlayLeagueManager`: strictly causal Elo + Prioritized Fictitious Self-Play (PFSP)
@@ -24,9 +25,11 @@ import hashlib
 import inspect
 import math
 import os
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import types
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -176,7 +179,85 @@ class InfeasiblePortfolioProjectionError(ValueError):
 
 MAX_BREAKOUT_EXCESS_PPB: int = 500_000_000
 MIN_TOTAL_ADJ_PPB: int = -990_000_000
-DEFAULT_MA_BUILD_DIR: Path = Path("/tmp/v15_native_build")
+
+
+def _default_ma_build_dir() -> Path:
+    return Path(tempfile.gettempdir()) / f"v15_native_build_uid_{os.getuid()}"
+
+
+DEFAULT_MA_BUILD_DIR: Path = _default_ma_build_dir()
+
+
+def _verify_existing_secure_dir(path: Path) -> None:
+    """Fail closed if directory is a symlink, wrong UID, or group/world-writable."""
+    uid = os.getuid()
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        raise PermissionError(f"Refusing symlink native build directory: {path}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise PermissionError(f"Native build path is not a directory: {path}")
+    if st.st_uid != uid:
+        raise PermissionError(
+            f"Refusing native build directory not owned by uid={uid}: {path} (uid={st.st_uid})"
+        )
+    if (st.st_mode & 0o022) != 0:
+        raise PermissionError(
+            f"Refusing group/world-writable native build directory: {path} "
+            f"(mode={oct(st.st_mode & 0o777)})"
+        )
+
+
+def _ensure_secure_dir(path: Path) -> None:
+    """Create private 0o700 directory if absent and verify lstat ownership/mode invariants."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        try:
+            parent_st = os.lstat(path.parent)
+            if stat.S_ISLNK(parent_st.st_mode):
+                raise PermissionError(f"Refusing symlink parent directory: {path.parent}")
+        except FileNotFoundError:
+            pass
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.mkdir(path, 0o700)
+            os.chmod(path, 0o700)
+        except FileExistsError:
+            pass
+    _verify_existing_secure_dir(path)
+
+
+def _verify_secure_so_file(so_path: Path) -> None:
+    """Verify parent dir, lstat/fstat owner+mode, non-symlink, and ELF header before dlopen."""
+    uid = os.getuid()
+    _verify_existing_secure_dir(so_path.parent)
+    st = os.lstat(so_path)
+    if stat.S_ISLNK(st.st_mode):
+        raise PermissionError(f"Refusing symlink shared library: {so_path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise PermissionError(f"Refusing non-regular shared library: {so_path}")
+    if st.st_uid != uid:
+        raise PermissionError(
+            f"Refusing shared library not owned by uid={uid}: {so_path} (uid={st.st_uid})"
+        )
+    if (st.st_mode & 0o022) != 0:
+        raise PermissionError(
+            f"Refusing group/world-writable shared library: {so_path} "
+            f"(mode={oct(st.st_mode & 0o777)})"
+        )
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(so_path, flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_uid != uid or (fst.st_mode & 0o022) != 0:
+            raise PermissionError(f"TOCTOU metadata violation on shared library: {so_path}")
+        magic = os.read(fd, 4)
+        if magic != b"\x7fELF":
+            raise PermissionError(
+                f"Refusing non-ELF shared library payload before dlopen: {so_path}"
+            )
+    finally:
+        os.close(fd)
 
 
 # ---------------------------------------------------------------------------
@@ -1628,7 +1709,7 @@ def build_v15_multiagent_library(
     force_rebuild: bool = False,
     sanitize_ubsan: bool = False,
 ) -> Path:
-    """Compile `native/src/v15_multiagent_sim.cpp` strictly inside `/tmp/v15_native_build/`."""
+    """Compile `native/src/v15_multiagent_sim.cpp` strictly in a UID-scoped `0o700` build dir."""
     root = _repo_root()
     inc_dir = root / "native" / "include"
     exact_hdr = inc_dir / "v15_exact_math.hpp"
@@ -1638,7 +1719,8 @@ def build_v15_multiagent_library(
         if not p.exists():
             raise FileNotFoundError(f"Missing V15 multi-agent native source: {p}")
 
-    build_dir.mkdir(parents=True, exist_ok=True)
+    build_dir = Path(build_dir)
+    _ensure_secure_dir(build_dir)
     suffix = "_ubsan" if sanitize_ubsan else ""
     src_hash = hashlib.sha256(
         exact_hdr.read_bytes()
@@ -1649,6 +1731,7 @@ def build_v15_multiagent_library(
     # P2-B4-New2: Content-addressed .so filename eliminates cross-worktree publication races!
     so_path = build_dir / f"libv15_multiagent_sim{suffix}_{src_hash[:16]}.so"
     if not force_rebuild and so_path.exists():
+        _verify_secure_so_file(so_path)
         return so_path
 
     # P2-B4-New2: Per-invocation unique staging filename prevents intra-process thread collisions!
@@ -1704,7 +1787,9 @@ def build_v15_multiagent_library(
         if tmp_so.exists():
             tmp_so.unlink(missing_ok=True)
         raise RuntimeError(f"Failed compiling {so_path.name}:\n{res.stderr}\n{res.stdout}")
+    os.chmod(tmp_so, 0o700)
     os.replace(tmp_so, so_path)
+    _verify_secure_so_file(so_path)
     return so_path
 
 
@@ -1836,12 +1921,13 @@ class V15MultiAgentNativeBridge:
         sanitize_ubsan: bool = False,
     ) -> None:
         self.so_path = (
-            so_path
+            Path(so_path)
             if so_path is not None
             else build_v15_multiagent_library(
                 force_rebuild=force_rebuild, sanitize_ubsan=sanitize_ubsan
             )
         )
+        _verify_secure_so_file(self.so_path)
         self.lib = ct.CDLL(str(self.so_path))
         self._bind_signatures()
         self.abi_layout = self.verify_abi_layout()
@@ -5390,65 +5476,61 @@ class _EnvelopeSmoothCVaRFn(torch.autograd.Function):
             lo_u = torch.full_like(anchor, -pad_u)
             hi_u = torch.full_like(anchor, pad_u)
 
-        # P1-B4-8 / P1-2 (Pass 6B): Safeguarded log-space bracket + Newton solve:
+        # P1-B4-8 / P1-2 (Pass 6B) / Phase-2A Zero-Sync rtsafe:
+        # Safeguarded log-space bracket + quadratic Newton iterate (`0` host-device syncs!).
+        # Maintaining `u_cur` directly avoids one-sided bracket stalling and converges to
+        # <= 4.4e-16 residual with ONE `_log_g_of_z` call/iter and ZERO `.item()`/`bool()` syncs:
         # - p <= 0.5: decreasing `log_g(u) == log_p` (exact down to subnormal `p = 2^-1074`)
         # - p >  0.5: increasing `log_h(u) == log_q` (exact up to `p = 1 - 2^-53`)
-        for _ in range(128):
-            mid_u = 0.5 * lo_u + 0.5 * hi_u
-            done_mask = (mid_u == lo_u) | (mid_u == hi_u)
-            if bool(done_mask.all()):
-                break
-            z_mid_iter = ell_u - mid_u
+        u_cur = 0.5 * lo_u + 0.5 * hi_u
+        prev_abs_diff = torch.full_like(lo_u, float("inf"))
+        log_target_scale = 1.0 + abs(log_q if use_complement else log_p)
+        for _ in range(36):
+            z_cur = ell_u - u_cur
             if use_complement:
-                log_h_mid, ls_neg_mid = _log_g_of_z(-z_mid_iter)
-                diff = log_h_mid - log_q
-                eq_p = log_h_mid == log_q
-                # log_h is strictly increasing in u: diff < 0 => root > mid_u; diff > 0 => < mid_u
-                lo_u = torch.where(eq_p, mid_u, torch.where(diff < 0.0, mid_u, lo_u))
-                hi_u = torch.where(eq_p, mid_u, torch.where(diff > 0.0, mid_u, hi_u))
-                w_sm = torch.softmax(ls_neg_mid, dim=-1)
-                sig_pos = torch.sigmoid(z_mid_iter.clamp(min=-700.0, max=700.0))
+                log_h_cur, ls_neg_cur = _log_g_of_z(-z_cur)
+                diff = log_h_cur - log_q
+                eq_p = log_h_cur == log_q
+                # log_h is strictly increasing in u: diff < 0 => root > u_cur; diff > 0 => < u_cur
+                lo_u = torch.where(eq_p, u_cur, torch.where(diff < 0.0, u_cur, lo_u))
+                hi_u = torch.where(eq_p, u_cur, torch.where(diff > 0.0, u_cur, hi_u))
+                w_sm = torch.softmax(ls_neg_cur, dim=-1)
+                sig_pos = torch.sigmoid(z_cur.clamp(min=-700.0, max=700.0))
                 df = (w_sm * sig_pos).sum(dim=-1, keepdim=True)
-                safe_df = torch.where(df > 1e-300, df, torch.ones_like(df))
-                newton_u = torch.where(df > 1e-300, mid_u - diff / safe_df, mid_u)
-                in_bounds = (newton_u > lo_u) & (newton_u < hi_u)
-                if bool(in_bounds.any()):
-                    log_h_n, _ = _log_g_of_z(-(ell_u - newton_u))
-                    diff_n = log_h_n - log_q
-                    eq_n = in_bounds & (log_h_n == log_q)
-                    lo_u = torch.where(
-                        eq_n, newton_u, torch.where(in_bounds & (diff_n < 0.0), newton_u, lo_u)
-                    )
-                    hi_u = torch.where(
-                        eq_n, newton_u, torch.where(in_bounds & (diff_n > 0.0), newton_u, hi_u)
-                    )
+                valid_df = df > 1e-300
+                safe_df = torch.where(valid_df, df, torch.ones_like(df))
             else:
-                log_g_mid, ls_mid = _log_g_of_z(z_mid_iter)
-                diff = log_g_mid - log_p
-                eq_p = log_g_mid == log_p
-                lo_u = torch.where(eq_p, mid_u, torch.where(diff > 0.0, mid_u, lo_u))
-                hi_u = torch.where(eq_p, mid_u, torch.where(diff < 0.0, mid_u, hi_u))
-                w_sm = torch.softmax(ls_mid, dim=-1)
-                sig_neg = torch.sigmoid(-z_mid_iter.clamp(min=-700.0, max=700.0))
+                log_g_cur, ls_cur = _log_g_of_z(z_cur)
+                diff = log_g_cur - log_p
+                eq_p = log_g_cur == log_p
+                lo_u = torch.where(eq_p, u_cur, torch.where(diff > 0.0, u_cur, lo_u))
+                hi_u = torch.where(eq_p, u_cur, torch.where(diff < 0.0, u_cur, hi_u))
+                w_sm = torch.softmax(ls_cur, dim=-1)
+                sig_neg = torch.sigmoid(-z_cur.clamp(min=-700.0, max=700.0))
                 df = -(w_sm * sig_neg).sum(dim=-1, keepdim=True)
-                safe_df = torch.where(df < -1e-300, df, torch.full_like(df, -1.0))
-                newton_u = torch.where(df < -1e-300, mid_u - diff / safe_df, mid_u)
-                in_bounds = (newton_u > lo_u) & (newton_u < hi_u)
-                if bool(in_bounds.any()):
-                    log_g_n, _ = _log_g_of_z(ell_u - newton_u)
-                    diff_n = log_g_n - log_p
-                    eq_n = in_bounds & (log_g_n == log_p)
-                    lo_u = torch.where(
-                        eq_n, newton_u, torch.where(in_bounds & (diff_n > 0.0), newton_u, lo_u)
-                    )
-                    hi_u = torch.where(
-                        eq_n, newton_u, torch.where(in_bounds & (diff_n < 0.0), newton_u, hi_u)
-                    )
-            tol_u = 1e-14 * (1.0 + lo_u.abs() + hi_u.abs())
-            if bool((hi_u - lo_u <= tol_u).all()):
-                break
+                valid_df = df < -1e-300
+                safe_df = torch.where(valid_df, df, torch.full_like(df, -1.0))
 
-        u_star = 0.5 * lo_u + 0.5 * hi_u
+            mid_u = 0.5 * lo_u + 0.5 * hi_u
+            abs_diff = diff.abs()
+            tol_u = 1e-14 * (1.0 + lo_u.abs() + hi_u.abs())
+            converged = (
+                eq_p
+                | (abs_diff <= 1e-14 * log_target_scale)
+                | ((hi_u - lo_u) <= tol_u)
+                | (mid_u == lo_u)
+                | (mid_u == hi_u)
+            )
+            newton_u = torch.where(valid_df, u_cur - diff / safe_df, mid_u)
+            in_bounds = valid_df & (newton_u > lo_u) & (newton_u < hi_u)
+            making_progress = (abs_diff < 0.5 * prev_abs_diff) | converged
+            use_newton = in_bounds & making_progress
+            u_cur = torch.where(use_newton, newton_u, torch.where(converged, u_cur, mid_u))
+            prev_abs_diff = torch.where(
+                use_newton, abs_diff, torch.full_like(abs_diff, float("inf"))
+            )
+
+        u_star = torch.clamp(u_cur, min=lo_u, max=hi_u)
         zeta_c = u_star * tau_f
         z_star = ell_u - u_star
         safe_z_mid = z_star.clamp(min=-40.0, max=40.0)
@@ -5545,7 +5627,7 @@ class _EnvelopeSmoothCVaRFn(torch.autograd.Function):
 
         # On a wide-gap exact-integer plateau (on_plateau), zeta cancels identically and
         # F(zeta*) == mean(tail_atoms) computed in max-scaled coords (ZERO overflow on ±1e308!).
-        if is_exact_int_split and bool(on_plateau.any()):
+        if is_exact_int_split:
             tail_vals = ell_sorted[..., k_hi:]
             t_scale = tail_vals.abs().amax(dim=-1, keepdim=True).clamp(min=1.0)
             plat_cvar = (tail_vals / t_scale).mean(dim=-1) * t_scale.squeeze(-1)
@@ -5554,12 +5636,11 @@ class _EnvelopeSmoothCVaRFn(torch.autograd.Function):
             plat_grad = is_tail_mask / is_tail_mask.sum(dim=-1, keepdim=True).clamp(min=1.0)
             grad_w = torch.where(on_plateau, plat_grad, grad_w)
 
-        # P1-B4-8: Exact closed-form analytical value & uniform gradient on constant rows!
-        if bool(is_const_row.any()):
-            const_cvar = _const_row_cvar(ell_sorted[..., 0])
-            cvar = torch.where(is_const_row.squeeze(-1), const_cvar, cvar)
-            unif_grad = torch.full_like(ell_det, 1.0 / float(t_len))
-            grad_w = torch.where(is_const_row, unif_grad, grad_w)
+        # P1-B4-8: Exact closed-form analytical value & uniform gradient on constant rows (0 syncs)!
+        const_cvar = _const_row_cvar(ell_sorted[..., 0])
+        cvar = torch.where(is_const_row.squeeze(-1), const_cvar, cvar)
+        unif_grad = torch.full_like(ell_det, 1.0 / float(t_len))
+        grad_w = torch.where(is_const_row, unif_grad, grad_w)
 
         ctx.save_for_backward(grad_w)
         return cvar

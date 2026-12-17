@@ -11,8 +11,8 @@ Covers:
    and Crypto 24/7 calendar cleaners.
 5. Honest pre-1992 (`1926-1991` US) & pre-2006 (`1990-2005` CN) `[ERA_ABSENT]=-1` bridge.
 6. Pre-training feeder (`V15Intraday1mPretrainFeeder`) across F1-F5, both eras, Mode A + Mode B.
-7. Real full-disk verification of `/home/gpic/.local/state/mars-titan/v15_clean_data_layer/`
-   `intraday_1m_rescued/` manifest SHA-256 checksums, Mode A `< 2024-01-01` seal, Mode B
+7. Real full-disk verification of the active `intraday_1m_rescued/` layer
+   manifest SHA-256 checksums, Mode A `< 2024-01-01` seal, Mode B
    `>= 2024-01-01` isolation, and `< 450 MiB` total disk footprint.
 """
 
@@ -43,6 +43,7 @@ from mars_titan.v15.data_pipeline.intraday_1m_rescue import (
     CAUSAL_1M_FEATURE_NAMES,
     CN_REGULAR_SLOTS,
     DEFAULT_RESCUE_OUT_ROOT,
+    DEFAULT_STATE_ROOT,
     HARD_MAX_WRITTEN_BYTES,
     PER_ASSET_SESSION_FEATURE_COLS,
     SEAL_DATE_ISO,
@@ -874,46 +875,117 @@ def test_pre1992_era_absent_honesty_zero_fabricated_bars() -> None:
 def test_real_disk_rescued_layer_manifest_seal_and_disk_budget() -> None:
     """Verify REAL materialized layer on disk: SHA-256, Mode A seal, Mode B isolation, < 450 MiB."""
     manifest_path = DEFAULT_RESCUE_OUT_ROOT / "manifest_1m_sha256.json"
-    assert manifest_path.is_file(), f"Missing manifest at {manifest_path}"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-
-    # 1. Exact footprint strictly < 450 MiB
-    actual_bytes = sum(
-        int(p.stat().st_size) for p in DEFAULT_RESCUE_OUT_ROOT.rglob("*") if p.is_file()
-    )
-    assert actual_bytes > 10 * 1024**2, "Rescued layer unexpectedly empty"
-    assert actual_bytes < HARD_MAX_WRITTEN_BYTES, (
-        f"Disk footprint violated budget: {actual_bytes / (1024**2):.2f} MiB >= 450 MiB"
-    )
-    assert manifest["disk_budget"]["within_budget"] is True
-
-    # 2. Verify EVERY file SHA-256 in Mode A and Mode B matches real disk bytes
     mode_a_dir = DEFAULT_RESCUE_OUT_ROOT / "modeA_pre2024"
     mode_b_dir = DEFAULT_RESCUE_OUT_ROOT / "modeB_live_t0"
-    # Structured Mode A manifest & catalog isolation check (P2-3: never fragile raw substring!)
-    mode_a_man = json.loads((mode_a_dir / "manifest_1m_sha256.json").read_text(encoding="utf-8"))
-    assert mode_a_man["seal_passed"] is True
-    assert mode_a_man["seal_violations"] == []
-    for rel_p in mode_a_man["files"]:
-        assert "modeB" not in rel_p
-        assert "2024_plus" not in rel_p
-        assert "holdout_2024" not in rel_p
-    mode_a_cat = json.loads((mode_a_dir / "archive_catalog_modeA.json").read_text(encoding="utf-8"))
-    assert mode_a_cat["mode"] == "modeA_pre2024"
-    for arc_entry in mode_a_cat["archives"]:
-        assert arc_entry["data_mode"] == "modeA_pre2024"
-        assert "holdout_2024" not in arc_entry["path"]
-        if arc_entry.get("year_hint") is not None:
-            assert int(arc_entry["year_hint"]) < 2024
+    manifest: dict[str, Any] | None = None
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
-    for mode_key, base_dir in (("modeA_pre2024", mode_a_dir), ("modeB_live_t0", mode_b_dir)):
-        files = manifest[mode_key]["files"]
-        assert len(files) >= 4, f"Too few parquets in {mode_key}: {list(files)}"
-        for rel, meta in files.items():
-            fp = base_dir / rel
-            assert fp.is_file(), f"Missing parquet listed in manifest: {fp}"
-            assert int(fp.stat().st_size) == int(meta["size_bytes"])
-            assert sha256_file(fp) == meta["sha256"]
+        # 1. Exact footprint strictly < 450 MiB
+        actual_bytes = sum(
+            int(p.stat().st_size) for p in DEFAULT_RESCUE_OUT_ROOT.rglob("*") if p.is_file()
+        )
+        assert actual_bytes > 10 * 1024**2, "Rescued layer unexpectedly empty"
+        assert actual_bytes < HARD_MAX_WRITTEN_BYTES, (
+            f"Disk footprint violated budget: {actual_bytes / (1024**2):.2f} MiB >= 450 MiB"
+        )
+        assert manifest["disk_budget"]["within_budget"] is True
+
+        # 2. Verify EVERY file SHA-256 in Mode A and Mode B matches real disk bytes
+        # Structured Mode A manifest & catalog isolation check (P2-3: never fragile raw substring!)
+        mode_a_man = json.loads(
+            (mode_a_dir / "manifest_1m_sha256.json").read_text(encoding="utf-8")
+        )
+        assert mode_a_man["seal_passed"] is True
+        assert mode_a_man["seal_violations"] == []
+        for rel_p in mode_a_man["files"]:
+            assert "modeB" not in rel_p
+            assert "2024_plus" not in rel_p
+            assert "holdout_2024" not in rel_p
+        mode_a_cat = json.loads(
+            (mode_a_dir / "archive_catalog_modeA.json").read_text(encoding="utf-8")
+        )
+        assert mode_a_cat["mode"] == "modeA_pre2024"
+        for arc_entry in mode_a_cat["archives"]:
+            assert arc_entry["data_mode"] == "modeA_pre2024"
+            assert "holdout_2024" not in arc_entry["path"]
+            if arc_entry.get("year_hint") is not None:
+                assert int(arc_entry["year_hint"]) < 2024
+
+        for mode_key, base_dir in (("modeA_pre2024", mode_a_dir), ("modeB_live_t0", mode_b_dir)):
+            files = manifest[mode_key]["files"]
+            assert len(files) >= 4, f"Too few parquets in {mode_key}: {list(files)}"
+            for rel, meta in files.items():
+                fp = base_dir / rel
+                assert fp.is_file(), f"Missing parquet listed in manifest: {fp}"
+                assert int(fp.stat().st_size) == int(meta["size_bytes"])
+                assert sha256_file(fp) == meta["sha256"]
+    else:
+        # Standalone sealed corpus: verify against README_SEAL-pinned consolidated manifests
+        sealed_root = DEFAULT_RESCUE_OUT_ROOT.parents[1]
+        readme = json.loads((sealed_root / "README_SEAL.json").read_text(encoding="utf-8"))
+        man_a_p = sealed_root / "manifests" / "manifest_modeA_pre2024_sha256.json"
+        man_b_p = sealed_root / "manifests" / "manifest_modeB_2024plus_sha256.json"
+        assert man_a_p.is_file() and man_b_p.is_file(), (
+            f"Missing sealed manifests under {sealed_root}"
+        )
+        assert sha256_file(man_a_p) == readme["manifests"]["mode_a_sha256"]
+        assert sha256_file(man_b_p) == readme["manifests"]["mode_b_sha256"]
+
+        extra_root = sealed_root / "intraday_1m_extra"
+        actual_bytes = sum(
+            int(p.stat().st_size) for p in DEFAULT_RESCUE_OUT_ROOT.rglob("*") if p.is_file()
+        ) + (
+            sum(int(p.stat().st_size) for p in extra_root.rglob("*") if p.is_file())
+            if extra_root.is_dir()
+            else 0
+        )
+        assert actual_bytes > 10 * 1024**2, "Rescued layer unexpectedly empty"
+        assert actual_bytes < HARD_MAX_WRITTEN_BYTES, (
+            f"Disk footprint violated budget: {actual_bytes / (1024**2):.2f} MiB >= 450 MiB"
+        )
+
+        man_a = json.loads(man_a_p.read_text(encoding="utf-8"))
+        man_b = json.loads(man_b_p.read_text(encoding="utf-8"))
+        for ent in man_a["entries"]:
+            rel_p = ent["rel_path"]
+            assert "modeB" not in rel_p
+            assert "2024_plus" not in rel_p
+            assert "holdout_2024" not in rel_p
+
+        covered_rescued: set[str] = set()
+        for prefix, doc in (
+            ("v15_clean_data_layer/intraday_1m_rescued/modeA_pre2024/", man_a),
+            ("v15_clean_data_layer/intraday_1m_rescued/modeB_live_t0/", man_b),
+        ):
+            ents = [e for e in doc["entries"] if e["rel_path"].startswith(prefix)]
+            assert len(ents) >= 5, f"Too few sealed entries for {prefix}: {len(ents)}"
+            for ent in ents:
+                fp = sealed_root / ent["rel_path"]
+                assert fp.is_file(), f"Missing parquet listed in sealed manifest: {fp}"
+                assert int(fp.stat().st_size) == int(ent["size_bytes"])
+                assert sha256_file(fp) == ent["sha256"]
+                covered_rescued.add(fp.relative_to(DEFAULT_RESCUE_OUT_ROOT).as_posix())
+        disk_rescued = sorted(
+            p.relative_to(DEFAULT_RESCUE_OUT_ROOT).as_posix()
+            for p in DEFAULT_RESCUE_OUT_ROOT.rglob("*")
+            if p.is_file()
+        )
+        assert sorted(covered_rescued) == disk_rescued
+
+        ds1_p = sealed_root / "manifests" / "V15_DATASET_1_CENTURY_1926_HOY_manifest_sha256.json"
+        ds1_doc = json.loads(ds1_p.read_text(encoding="utf-8"))
+        extra_ents = [
+            e for e in ds1_doc["entries"] if e["rel_path"].startswith("intraday_1m_extra/")
+        ]
+        assert len(extra_ents) >= 5, (
+            f"Expected >= 5 intraday_1m_extra entries, got {len(extra_ents)}"
+        )
+        for ent in extra_ents:
+            fp = sealed_root / ent["rel_path"]
+            assert fp.is_file(), f"Missing intraday_1m_extra file: {fp}"
+            assert int(fp.stat().st_size) == int(ent["size_bytes"])
+            assert sha256_file(fp) == ent["sha256"]
 
     # 3. Fail-closed Mode A seal audit (< 2024-01-01T00:00:00Z, 0 violations)
     seal_audit = audit_mode_a_rescued_seal(mode_a_dir, require_complete_artifact_set=True)
@@ -924,8 +996,9 @@ def test_real_disk_rescued_layer_manifest_seal_and_disk_budget() -> None:
     mode_b_audit = audit_mode_b_rescued_isolation(mode_b_dir, require_complete_artifact_set=True)
     assert mode_b_audit["mode_b_isolation_passed"] is True
     assert len(mode_b_audit["pre2024_leaks"]) == 0
-    assert manifest["modeB_live_t0"]["mode_b_isolation_passed"] is True
-    assert len(manifest["modeB_live_t0"]["pre2024_leaks"]) == 0
+    if manifest is not None:
+        assert manifest["modeB_live_t0"]["mode_b_isolation_passed"] is True
+        assert len(manifest["modeB_live_t0"]["pre2024_leaks"]) == 0
 
     # Verify CN 2026-08-07 partial session is explicitly flagged AND stamped at sched_close (P0-1!)
     mb_mkt = pq.read_table(mode_b_dir / "market_session_1m_rescued_fp64.parquet").to_pandas()
@@ -955,69 +1028,92 @@ def test_real_disk_rescued_layer_manifest_seal_and_disk_budget() -> None:
 
     # Pass 4C P1-4: Verify 0% cross-ticker avail_ts_ns shift on live US per-asset shard!
     us_shard_p = mode_a_dir / "per_asset_session_rescued" / "us_2000_2023_rescued_fp32.parquet"
-    if us_shard_p.is_file():
-        us_sh = pq.read_table(
-            us_shard_p,
-            columns=["is_partial_session", "avail_ts_ns", "close_window_avail_ts_ns"],
-        ).to_pandas()
-        non_part = us_sh[~us_sh["is_partial_session"]]
-        assert len(non_part) > 0
-        assert bool((non_part["avail_ts_ns"] == non_part["close_window_avail_ts_ns"]).all())
+    if not us_shard_p.is_file():
+        us_shard_p = (
+            DEFAULT_RESCUE_OUT_ROOT.parents[1]
+            / "intraday_1m_extra"
+            / "modeA_pre2024"
+            / "per_asset_session_rescued"
+            / "us_2000_2023_rescued_fp32.parquet"
+        )
+    assert us_shard_p.is_file(), f"Missing live US per-asset shard: {us_shard_p}"
+    us_sh = pq.read_table(
+        us_shard_p,
+        columns=["is_partial_session", "avail_ts_ns", "close_window_avail_ts_ns"],
+    ).to_pandas()
+    non_part = us_sh[~us_sh["is_partial_session"]]
+    assert len(non_part) > 0
+    assert bool((non_part["avail_ts_ns"] == non_part["close_window_avail_ts_ns"]).all())
 
     # Verify explicit partial session detail, US 2023 March DST clocks, engines_used, 0-byte total!
-    assert manifest.get("engines_used") == ["duckdb"]
-    ga_m = manifest["gate_a_positive_control"]
-    assert ga_m["passed"] is True
-    assert float(ga_m["causal_max_morning_abs_diff"]) == 0.0
-    assert float(ga_m["truncation_max_morning_abs_diff"]) == 0.0
-    assert ga_m["aux_fields_identical"] is True
-    assert float(ga_m["crypto_mutation_max_abs_diff"]) == 0.0
-    for fc_m in manifest.get("feeder_checks", []):
-        assert int(fc_m["shard_batches_tested"]) >= 1
-    actual_total_bytes = sum(
-        int(p.stat().st_size) for p in DEFAULT_RESCUE_OUT_ROOT.rglob("*") if p.is_file()
-    )
-    assert int(manifest["total_written_bytes"]) == actual_total_bytes
-    assert int(manifest["total_bytes_excluding_manifest"]) == (
-        actual_total_bytes - int(manifest_path.stat().st_size)
-    )
-    # Pass 5C P1-1: Verify 100% of ALL non-master files (parquets, archive catalogs, sub-manifests)
-    # are cryptographically hashed in manifest_1m_sha256.json with exact 0-byte sum parity!
-    all_art_hashes = manifest.get("all_artifact_hashes", {})
-    disk_non_master = sorted(
-        p.relative_to(DEFAULT_RESCUE_OUT_ROOT).as_posix()
-        for p in DEFAULT_RESCUE_OUT_ROOT.rglob("*")
-        if p.is_file() and p.resolve() != manifest_path.resolve()
-    )
-    assert sorted(all_art_hashes.keys()) == disk_non_master
-    assert "modeA_pre2024/archive_catalog_modeA.json" in all_art_hashes
-    assert "modeB_live_t0/archive_catalog_modeB.json" in all_art_hashes
-    assert "modeA_pre2024/manifest_1m_sha256.json" in all_art_hashes
-    assert "modeB_live_t0/manifest_1m_sha256.json" in all_art_hashes
-    assert sum(int(v["size_bytes"]) for v in all_art_hashes.values()) == int(
-        manifest["total_bytes_excluding_manifest"]
-    )
-    for rel_k, meta_k in all_art_hashes.items():
-        fp_k = DEFAULT_RESCUE_OUT_ROOT / rel_k
-        assert int(fp_k.stat().st_size) == int(meta_k["size_bytes"])
-        assert sha256_file(fp_k) == str(meta_k["sha256"])
-    assert (
-        manifest["modeA_pre2024"]["archive_catalog"]["sha256"]
-        == (all_art_hashes["modeA_pre2024/archive_catalog_modeA.json"]["sha256"])
-    )
-    assert (
-        manifest["modeB_live_t0"]["archive_catalog"]["sha256"]
-        == (all_art_hashes["modeB_live_t0/archive_catalog_modeB.json"]["sha256"])
-    )
-    assert len(manifest.get("partial_sessions_detail", [])) >= 1
-    dst_rows = {r["session_date"]: r for r in manifest.get("us_2023_march_dst_verification", [])}
-    assert "2023-03-10" in dst_rows and "2023-03-13" in dst_rows
-    assert int(dst_rows["2023-03-10"]["sched_close_ts_ns"]) == (
+    dst_mar10_ns = (
         int(dt.datetime.fromisoformat("2023-03-10T21:00:00+00:00").timestamp()) * 1_000_000_000
     )
-    assert int(dst_rows["2023-03-13"]["sched_close_ts_ns"]) == (
+    dst_mar13_ns = (
         int(dt.datetime.fromisoformat("2023-03-13T20:00:00+00:00").timestamp()) * 1_000_000_000
     )
+    if manifest is not None:
+        assert manifest.get("engines_used") == ["duckdb"]
+        ga_m = manifest["gate_a_positive_control"]
+        assert ga_m["passed"] is True
+        assert float(ga_m["causal_max_morning_abs_diff"]) == 0.0
+        assert float(ga_m["truncation_max_morning_abs_diff"]) == 0.0
+        assert ga_m["aux_fields_identical"] is True
+        assert float(ga_m["crypto_mutation_max_abs_diff"]) == 0.0
+        for fc_m in manifest.get("feeder_checks", []):
+            assert int(fc_m["shard_batches_tested"]) >= 1
+        actual_total_bytes = sum(
+            int(p.stat().st_size) for p in DEFAULT_RESCUE_OUT_ROOT.rglob("*") if p.is_file()
+        )
+        assert int(manifest["total_written_bytes"]) == actual_total_bytes
+        assert int(manifest["total_bytes_excluding_manifest"]) == (
+            actual_total_bytes - int(manifest_path.stat().st_size)
+        )
+        # Pass 5C P1-1: Verify 100% of ALL non-master files (parquets, archive catalogs,
+        # sub-manifests) are cryptographically hashed in manifest_1m_sha256.json with 0-byte parity!
+        all_art_hashes = manifest.get("all_artifact_hashes", {})
+        disk_non_master = sorted(
+            p.relative_to(DEFAULT_RESCUE_OUT_ROOT).as_posix()
+            for p in DEFAULT_RESCUE_OUT_ROOT.rglob("*")
+            if p.is_file() and p.resolve() != manifest_path.resolve()
+        )
+        assert sorted(all_art_hashes.keys()) == disk_non_master
+        assert "modeA_pre2024/archive_catalog_modeA.json" in all_art_hashes
+        assert "modeB_live_t0/archive_catalog_modeB.json" in all_art_hashes
+        assert "modeA_pre2024/manifest_1m_sha256.json" in all_art_hashes
+        assert "modeB_live_t0/manifest_1m_sha256.json" in all_art_hashes
+        assert sum(int(v["size_bytes"]) for v in all_art_hashes.values()) == int(
+            manifest["total_bytes_excluding_manifest"]
+        )
+        for rel_k, meta_k in all_art_hashes.items():
+            fp_k = DEFAULT_RESCUE_OUT_ROOT / rel_k
+            assert int(fp_k.stat().st_size) == int(meta_k["size_bytes"])
+            assert sha256_file(fp_k) == str(meta_k["sha256"])
+        assert (
+            manifest["modeA_pre2024"]["archive_catalog"]["sha256"]
+            == (all_art_hashes["modeA_pre2024/archive_catalog_modeA.json"]["sha256"])
+        )
+        assert (
+            manifest["modeB_live_t0"]["archive_catalog"]["sha256"]
+            == (all_art_hashes["modeB_live_t0/archive_catalog_modeB.json"]["sha256"])
+        )
+        assert len(manifest.get("partial_sessions_detail", [])) >= 1
+        dst_rows = {
+            r["session_date"]: r for r in manifest.get("us_2023_march_dst_verification", [])
+        }
+        assert "2023-03-10" in dst_rows and "2023-03-13" in dst_rows
+        assert int(dst_rows["2023-03-10"]["sched_close_ts_ns"]) == dst_mar10_ns
+        assert int(dst_rows["2023-03-13"]["sched_close_ts_ns"]) == dst_mar13_ns
+    else:
+        ma_mkt = pq.read_table(
+            mode_a_dir / "market_session_1m_rescued_fp64.parquet",
+            columns=["market", "era_bucket", "session_date", "sched_close_ts_ns", "n_bars_1m_raw"],
+        ).to_pandas()
+        us_mar10 = ma_mkt[(ma_mkt["market"] == "US") & (ma_mkt["session_date"] == "2023-03-10")]
+        us_mar13 = ma_mkt[(ma_mkt["market"] == "US") & (ma_mkt["session_date"] == "2023-03-13")]
+        assert len(us_mar10) == 1 and len(us_mar13) == 1
+        assert int(us_mar10["sched_close_ts_ns"].iloc[0]) == dst_mar10_ns
+        assert int(us_mar13["sched_close_ts_ns"].iloc[0]) == dst_mar13_ns
 
     # Verify Crypto 1m persisted causal flags ONLY (NO retrospective is_partial_session! New P0!)
     cr_a = pq.read_table(mode_a_dir / "crypto_1m_causal_prefix_fp64.parquet").to_pandas()
@@ -1049,33 +1145,50 @@ def test_real_disk_rescued_layer_manifest_seal_and_disk_budget() -> None:
     actual_committed = 0
     for m_d in (mode_a_dir, mode_b_dir):
         pa_d = m_d / "per_asset_session_rescued"
+        if not pa_d.is_dir():
+            pa_d = (
+                DEFAULT_RESCUE_OUT_ROOT.parents[1]
+                / "intraday_1m_extra"
+                / m_d.name
+                / "per_asset_session_rescued"
+            )
         if pa_d.is_dir():
             for p_f in pa_d.glob("*.parquet"):
                 actual_committed += int(pq.read_metadata(p_f).num_rows)
-    assert manifest["per_asset_shards_committed_rows"] == actual_committed
+    if manifest is not None:
+        assert manifest["per_asset_shards_committed_rows"] == actual_committed
 
-    # 5. All 55 unique 1m archives rescued across 1992-1999, 2000-2023, and 2024->HOY
-    assert manifest["catalog_summary"]["unique_1m_count"] == 55
-    era_totals = manifest["era_totals"]
-    assert era_totals["us_1992_1999"]["n_bars_raw"] == 626_407_882
-    assert era_totals["us_2000_2023"]["n_bars_raw"] >= 2_564_000_000
-    assert era_totals["cn_2006_2023"]["n_bars_raw"] >= 618_000_000
-    assert (
-        era_totals["crypto_pre2024"]["n_bars_raw"]
-        + era_totals["crypto_pre2024"]["n_bars_mode_a_boundary_excluded"]
-        == 223_200
-    )
-    assert era_totals["cn_2024_plus"]["n_bars_raw"] >= 122_000_000
-    assert era_totals["crypto_2024_plus"]["n_bars_raw"] == 223_200
-    assert (
-        manifest["total_1m_bars_raw"] + manifest["total_1m_bars_mode_a_boundary_excluded"]
-        == 3_932_326_404
-    )
+        # 5. All 55 unique 1m archives rescued across 1992-1999, 2000-2023, and 2024->HOY
+        assert manifest["catalog_summary"]["unique_1m_count"] == 55
+        era_totals = manifest["era_totals"]
+        assert era_totals["us_1992_1999"]["n_bars_raw"] == 626_407_882
+        assert era_totals["us_2000_2023"]["n_bars_raw"] >= 2_564_000_000
+        assert era_totals["cn_2006_2023"]["n_bars_raw"] >= 618_000_000
+        assert (
+            era_totals["crypto_pre2024"]["n_bars_raw"]
+            + era_totals["crypto_pre2024"]["n_bars_mode_a_boundary_excluded"]
+            == 223_200
+        )
+        assert era_totals["cn_2024_plus"]["n_bars_raw"] >= 122_000_000
+        assert era_totals["crypto_2024_plus"]["n_bars_raw"] == 223_200
+        assert (
+            manifest["total_1m_bars_raw"] + manifest["total_1m_bars_mode_a_boundary_excluded"]
+            == 3_932_326_404
+        )
+    else:
+        assert actual_committed == 135_259
+        era_sums = ma_mkt.groupby("era_bucket")["n_bars_1m_raw"].sum().to_dict()
+        assert int(era_sums["us_1992_1999"]) == 626_407_882
+        assert int(era_sums["us_2000_2023"]) >= 2_564_000_000
+        assert int(era_sums["cn_2006_2023"]) >= 618_000_000
+        assert 223_000 <= int(era_sums["crypto_pre2024"]) <= 223_200
+
     assert REPORT_PATH.is_file()
     report_txt = REPORT_PATH.read_text(encoding="utf-8")
     assert "3,932,326,404" in report_txt
     assert "626,407,882" in report_txt
-    assert sha256_file(manifest_path)[:16] in report_txt
+    if manifest is not None:
+        assert sha256_file(manifest_path)[:16] in report_txt
 
 
 @pytest.mark.parametrize(
@@ -1118,6 +1231,7 @@ def test_pretrain_feeder_all_five_families_and_on_demand_raw_stream(
         family_id=family_id,
         market=market,
         dtype=np.float64,
+        allow_eval_2021_2023=(mode == DataMode.MODE_A_PRE2024),
     )
     batches = list(feeder.iter_market_session_batches(batch_sessions=2048))
     assert len(batches) >= 1
@@ -1178,9 +1292,10 @@ def test_pretrain_feeder_all_five_families_and_on_demand_raw_stream(
     if family_id == "F1":
         tod_prof = feeder.load_lagged_tod_profile("2023-06-15", scope="per_asset")
         assert tod_prof is not None and tod_prof.shape == (390,)
-        cr_raw = Path(
-            "/home/gpic/.local/state/mars-titan/dataset_v11_crypto_24x7_pre2024"
-            "/CRYPTO/precios_multiresolucion/1m/sample_real_1m.parquet"
+        cr_raw = (
+            DEFAULT_STATE_ROOT
+            / "dataset_v11_crypto_24x7_pre2024"
+            / "CRYPTO/precios_multiresolucion/1m/sample_real_1m.parquet"
         )
         if cr_raw.is_file():
             cr_feeder = V15Intraday1mPretrainFeeder(
@@ -1189,6 +1304,7 @@ def test_pretrain_feeder_all_five_families_and_on_demand_raw_stream(
                 data_mode=DataMode.MODE_A_PRE2024,
                 family_id="F4",
                 market="CRYPTO",
+                allow_eval_2021_2023=True,
             )
             sess_out = cr_feeder.stream_raw_1m_session_causal(
                 cr_raw, ticker="BTCUSDT", session_date="2023-12-15"
@@ -1962,6 +2078,7 @@ def test_p1_8_strict_auditors_tod_clock_gate_and_enum_rejection(tmp_path: Path) 
         dataset_era="dataset_2000",
         data_mode=DataMode.MODE_A_PRE2024,
         market="US",
+        allow_eval_2021_2023=True,
     )
     assert f_tod.load_lagged_tod_profile("2023-06-15") is None  # blocked by profile_avail_ts_ns!
 
@@ -2067,6 +2184,7 @@ def test_p1_11_and_p2_1_missing_cols_fp32_overflow_and_exact_running_high(tmp_pa
         data_mode=DataMode.MODE_A_PRE2024,
         market="US",
         dtype=np.float32,
+        allow_eval_2021_2023=True,
     )
     with pytest.raises(KeyError, match="Missing 1 required"):
         list(f_miss.iter_market_session_batches())
@@ -2793,7 +2911,11 @@ def test_pass2c_p0_5_crypto_strict_lt_tod_clock_and_cross_archive_raw_feeder(
         eq_dir / "causal_tod_20d_profiles_fp32.parquet",
     )
     cr_f = V15Intraday1mPretrainFeeder(
-        tmp_path / "eq_tod", dataset_era="dataset_2000", data_mode="MODE_A", market="CRYPTO"
+        tmp_path / "eq_tod",
+        dataset_era="dataset_2000",
+        data_mode="MODE_A",
+        market="CRYPTO",
+        allow_eval_2021_2023=True,
     )
     assert cr_f.load_lagged_tod_profile("2023-12-10") is None  # equality strictly rejected!
 
@@ -2908,6 +3030,7 @@ def test_pass2c_p0_6_and_p0_7_shard_uid_refresh_and_listing_epoch_ingest(tmp_pat
         data_mode=DataMode.MODE_A_PRE2024,
         family_id="F2",
         market="US",
+        allow_eval_2021_2023=True,
     )
     batches = list(feeder.iter_per_asset_session_batches(batch_sessions=16))
     assert len(batches) == 1
@@ -3209,7 +3332,11 @@ def test_pass2c_p1_4_and_p1_6_sparse_open_cn_4h_clock_and_cross_year_raw(tmp_pat
         p23,
     )
     f_us = V15Intraday1mPretrainFeeder(
-        tmp_path / "empty_root", dataset_era="dataset_2000", data_mode="MODE_A", market="US"
+        tmp_path / "empty_root",
+        dataset_era="dataset_2000",
+        data_mode="MODE_A",
+        market="US",
+        allow_eval_2021_2023=True,
     )
     out_23 = f_us.stream_raw_1m_session_causal(p23, ticker="AAPL", session_date="2023-01-03")
     assert out_23.gap_fill_anchor_avail is True
@@ -3256,7 +3383,11 @@ def test_pass2c_p1_8_missing_clocks_mode_b_tod_and_foreign_mode_b_enum(tmp_path:
         tod_root / "modeA_pre2024" / "causal_tod_20d_profiles_fp32.parquet",
     )
     f_a = V15Intraday1mPretrainFeeder(
-        tod_root, dataset_era="dataset_2000", data_mode=DataMode.MODE_A_PRE2024, market="US"
+        tod_root,
+        dataset_era="dataset_2000",
+        data_mode=DataMode.MODE_A_PRE2024,
+        market="US",
+        allow_eval_2021_2023=True,
     )
     with pytest.raises(KeyError, match="profile_avail_ts_ns"):
         f_a.load_lagged_tod_profile("2023-06-15")
@@ -4205,7 +4336,11 @@ def test_pass3c_p1_1_p1_2_p1_3_gate_a_multi_epoch_strict_feeder_and_shard_gate(
         noep_cols[col] = pa.array([0.0], type=pa.float64())
     pq.write_table(pa.table(noep_cols), pa_noep / "us_2000_2023_rescued_fp32.parquet")
     f_noep = V15Intraday1mPretrainFeeder(
-        sh_noep, dataset_era="dataset_2000", data_mode=DataMode.MODE_A_PRE2024, market="US"
+        sh_noep,
+        dataset_era="dataset_2000",
+        data_mode=DataMode.MODE_A_PRE2024,
+        market="US",
+        allow_eval_2021_2023=True,
     )
     with pytest.raises(KeyError, match="listing_epoch_id"):
         list(f_noep.iter_per_asset_session_batches())
@@ -4736,12 +4871,14 @@ def test_pass4c_p0_3_gap_day_tod_no_retroactive_deletion(tmp_path: Path) -> None
         dataset_era="dataset_2000",
         data_mode=DataMode.MODE_A_PRE2024,
         market="US",
+        allow_eval_2021_2023=True,
     )
     f_fut = V15Intraday1mPretrainFeeder(
         tmp_path / "gap_fut",
         dataset_era="dataset_2000",
         data_mode=DataMode.MODE_A_PRE2024,
         market="US",
+        allow_eval_2021_2023=True,
     )
     p_pre = f_pre.load_lagged_tod_profile(gap_iso, scope="market_total")
     p_fut = f_fut.load_lagged_tod_profile(gap_iso, scope="market_total")
@@ -5905,3 +6042,164 @@ def test_pass5c_p2_2_extreme_volume_market_day_totals_stay_finite(tmp_path: Path
         assert math.isfinite(float(mr["total_dollar_vol"]))
         assert float(mr["total_volume"]) <= float(np.finfo(np.float64).max)
         assert float(mr["total_dollar_vol"]) <= float(np.finfo(np.float64).max)
+
+
+def test_v15_5_slice2_feeder_discovery_seal_and_portable_workspace_root(tmp_path: Path) -> None:
+    """V15.5 Slice-2: Default Mode-A feeder blocks Reserve (13149..14609) & EVAL (>18627)."""
+    import os
+
+    from mars_titan.v15.contracts.asset_uid import build_canonical_asset_descriptor
+    from mars_titan.v15.data_pipeline.intraday_1m_rescue import (
+        DEFAULT_WORKSPACE_ROOT,
+        DEV_END_EPOCH_DAY,
+        RESERVE_END_EPOCH_DAY,
+        RESERVE_START_EPOCH_DAY,
+    )
+
+    # 1. Portable DEFAULT_WORKSPACE_ROOT fallback (no stale ~/TITANS-IA when env unset)
+    if "MARS_TITAN_WORKSPACE_ROOT" not in os.environ:
+        assert "TITANS-IA" not in str(DEFAULT_WORKSPACE_ROOT)
+        assert (DEFAULT_WORKSPACE_ROOT / "pyproject.toml").is_file()
+
+    # 2. Constructor enforces max_allowed_day <= 18627 when allow_eval_2021_2023=False
+    with pytest.raises(SealViolationError, match="EVAL_2021_2023_FORBIDDEN"):
+        V15Intraday1mPretrainFeeder(
+            tmp_path, data_mode=DataMode.MODE_A_PRE2024, market="US", max_allowed_day=18628
+        )
+    with pytest.raises(SealViolationError, match="MODE_A_PRE2024"):
+        V15Intraday1mPretrainFeeder(
+            tmp_path,
+            data_mode=DataMode.MODE_A_PRE2024,
+            market="US",
+            allow_eval_2021_2023=True,
+            max_allowed_day=19723,
+        )
+
+    # 3. Synthetic tables spanning pre-reserve, Reserve (2006-2009), DEV (<=2020), EVAL (2021-2023)
+    root = tmp_path / "disc_seal"
+    ma_dir = root / "modeA_pre2024"
+    sh_dir = ma_dir / "per_asset_session_rescued"
+    sh_dir.mkdir(parents=True)
+
+    test_dates = [
+        "2005-12-30",  # legal pre-reserve
+        "2006-01-03",  # Reserve start
+        "2008-09-15",  # Reserve GFC
+        "2009-12-31",  # Reserve end
+        "2010-01-04",  # legal post-reserve
+        "2020-12-31",  # legal DEV end (18627)
+        "2021-01-04",  # EVAL start (18631)
+        "2023-06-15",  # EVAL
+    ]
+    test_days = [iso_to_epoch_day(d) for d in test_dates]
+    test_avails = [
+        int(dt.datetime.fromisoformat(f"{d}T21:00:00+00:00").timestamp()) * 1_000_000_000
+        for d in test_dates
+    ]
+
+    mkt_cols: dict[str, Any] = {
+        "market": pa.array(["US"] * len(test_dates)),
+        "session_date": pa.array(test_dates),
+        "session_epoch_day": pa.array(test_days, type=pa.int32()),
+        "avail_ts_ns": pa.array(test_avails, type=pa.int64()),
+        "era_tag": pa.array([int(EraTag.FRESH)] * len(test_dates), type=pa.int8()),
+        "intraday_1m_avail": pa.array([1] * len(test_dates), type=pa.int8()),
+        "absent_reason": pa.array([int(LabelAbsentReason.OK)] * len(test_dates), type=pa.int16()),
+    }
+    for col in PER_ASSET_SESSION_FEATURE_COLS:
+        mkt_cols[f"mean_{col}"] = pa.array([0.01] * len(test_dates), type=pa.float64())
+    pq.write_table(pa.table(mkt_cols), ma_dir / "market_session_1m_rescued_fp64.parquet")
+
+    desc = build_canonical_asset_descriptor(
+        market_id=1,
+        instrument_type=1,
+        canonical_symbol="AAPL",
+        exchange_code="XNAS",
+        listing_date_iso="1980-12-12",
+        listing_epoch_id=1,
+    )
+    sh_cols: dict[str, Any] = {
+        "asset_uid": pa.array([desc.asset_uid] * len(test_dates), type=pa.int64()),
+        "instrument_type": pa.array([1] * len(test_dates), type=pa.int16()),
+        "listing_epoch_id": pa.array([1] * len(test_dates), type=pa.int32()),
+        "ticker": pa.array(["AAPL"] * len(test_dates)),
+        "session_epoch_day": pa.array(test_days, type=pa.int32()),
+        "avail_ts_ns": pa.array(test_avails, type=pa.int64()),
+        "close_window_avail_ts_ns": pa.array(test_avails, type=pa.int64()),
+        "is_partial_session": pa.array([False] * len(test_dates)),
+    }
+    for col in PER_ASSET_SESSION_FEATURE_COLS:
+        sh_cols[col] = pa.array([0.02] * len(test_dates), type=pa.float64())
+    pq.write_table(pa.table(sh_cols), sh_dir / "us_2000_2023_rescued_fp32.parquet")
+
+    # TOD table with a Reserve-origin profile (2009-12-31 avail) effective on 2010-01-04
+    t_res_avail = (
+        int(dt.datetime.fromisoformat("2009-12-31T21:00:00+00:00").timestamp()) * 1_000_000_000
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "market": pa.array(["US", "US"]),
+                "effective_from_date": pa.array(["2009-12-31", "2010-01-04"]),
+                "profile_avail_ts_ns": pa.array([t_res_avail, t_res_avail], type=pa.int64()),
+                "rth_slot": pa.array([0, 0], type=pa.int16()),
+                "lagged_20d_mean_vol": pa.array([777.0, 888.0], type=pa.float32()),
+                "lagged_20d_per_asset_vol": pa.array([77.0, 88.0], type=pa.float32()),
+            }
+        ),
+        ma_dir / "causal_tod_20d_profiles_fp32.parquet",
+    )
+
+    f_disc = V15Intraday1mPretrainFeeder(
+        root, dataset_era="dataset_2000", data_mode=DataMode.MODE_A_PRE2024, market="US"
+    )
+    assert f_disc.allow_eval_2021_2023 is False
+    assert f_disc.forbid_reserve is True
+    assert f_disc.max_allowed_day == DEV_END_EPOCH_DAY == 18_627
+
+    expected_legal = ("2005-12-30", "2010-01-04", "2020-12-31")
+    mkt_batches = list(f_disc.iter_market_session_batches(batch_sessions=64))
+    assert len(mkt_batches) == 1
+    assert mkt_batches[0].session_dates == expected_legal
+
+    sh_batches = list(f_disc.iter_per_asset_session_batches(batch_sessions=64))
+    assert len(sh_batches) == 1
+    assert sh_batches[0].session_dates == expected_legal
+
+    # load_lagged_tod_profile blocks Reserve & EVAL and never leaks 2009-12-31 Reserve TOD!
+    with pytest.raises(SealViolationError, match="RESERVE_2006_2009_SEAL_VIOLATION"):
+        f_disc.load_lagged_tod_profile("2008-09-15")
+    with pytest.raises(SealViolationError, match="DISCOVERY_EVAL_SEAL_VIOLATION"):
+        f_disc.load_lagged_tod_profile("2021-01-04")
+    with pytest.raises(SealViolationError, match="DISCOVERY_EVAL_SEAL_VIOLATION"):
+        f_disc.load_lagged_tod_profile("2023-06-15")
+    assert f_disc.load_lagged_tod_profile("2010-01-04") is None
+
+    # stream_raw_1m_session_causal blocks Reserve & EVAL fail-closed before reading file
+    with pytest.raises(SealViolationError, match="RESERVE_2006_2009_SEAL_VIOLATION"):
+        f_disc.stream_raw_1m_session_causal(
+            Path("/nonexistent.parquet"), ticker="AAPL", session_date="2008-09-15"
+        )
+    with pytest.raises(SealViolationError, match="DISCOVERY_EVAL_SEAL_VIOLATION"):
+        f_disc.stream_raw_1m_session_causal(
+            Path("/nonexistent.parquet"), ticker="AAPL", session_date="2021-01-04"
+        )
+
+    # 4. Real on-disk Mode-A rescued table: default feeder yields 0 Reserve & 0 EVAL sessions!
+    real_mkt_pq = (
+        DEFAULT_RESCUE_OUT_ROOT / "modeA_pre2024" / "market_session_1m_rescued_fp64.parquet"
+    )
+    if real_mkt_pq.is_file():
+        for mkt_name in ("US", "CN"):
+            real_f = V15Intraday1mPretrainFeeder(
+                DEFAULT_RESCUE_OUT_ROOT,
+                dataset_era="dataset_2000",
+                data_mode=DataMode.MODE_A_PRE2024,
+                market=mkt_name,
+            )
+            all_days: list[int] = []
+            for b in real_f.iter_market_session_batches(batch_sessions=4096):
+                all_days.extend(iso_to_epoch_day(d) for d in b.session_dates)
+            assert len(all_days) > 0
+            assert max(all_days) <= DEV_END_EPOCH_DAY
+            assert not any(RESERVE_START_EPOCH_DAY <= d <= RESERVE_END_EPOCH_DAY for d in all_days)

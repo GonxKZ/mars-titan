@@ -3,11 +3,11 @@ name: Publicar Pages
 on:
   push:
     branches: [main]
-    paths: ['site/**', '.github/workflows/pages.yml']
+    paths: ['site/**', 'docs/research/memoria_investigacion_unificada_mars_titan.md', '.github/workflows/pages.yml']
   workflow_dispatch:
     inputs:
       data_sha:
-        description: Commit completo de la rama de datos públicos
+        description: Commit opcional de observatory-data (solo si se solicita explícitamente)
         required: false
         type: string
 
@@ -35,7 +35,25 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Resolver la versión de datos
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Verificar pruebas web y manifiesto SHA-256 antes de publicar
+        run: |
+          node --test site/tests/*.test.mjs
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          site = Path("site")
+          manifest = json.loads((site / "data" / "publish_manifest.json").read_text(encoding="utf-8"))
+          for entry in manifest["files"]:
+              target = site / entry["path"]
+              raw = target.read_bytes()
+              assert len(raw) == entry["bytes"], f"Size mismatch: {entry['path']}"
+              assert hashlib.sha256(raw).hexdigest() == entry["sha256"], f"SHA mismatch: {entry['path']}"
+          print(f"publish_manifest.json verified: {len(manifest['files'])} files")
+          PY
+      - name: Resolver overlay opcional de datos (solo si se indica data_sha explícito)
         id: data
         env:
           REQUESTED_SHA: ${{ inputs.data_sha }}
@@ -45,12 +63,6 @@ jobs:
             git fetch --no-tags origin refs/heads/observatory-data
             git merge-base --is-ancestor "$REQUESTED_SHA" FETCH_HEAD
             echo "sha=$REQUESTED_SHA" >> "$GITHUB_OUTPUT"
-          elif git ls-remote --exit-code origin refs/heads/observatory-data > /tmp/data-ref; then
-            read -r DATA_SHA DATA_REF < /tmp/data-ref
-            echo "sha=$DATA_SHA" >> "$GITHUB_OUTPUT"
-          else
-            RESULT=$?
-            if [ "$RESULT" -ne 2 ]; then exit "$RESULT"; fi
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.data.outputs.sha != ''
@@ -58,20 +70,20 @@ jobs:
           ref: ${{ steps.data.outputs.sha }}
           path: public-data
           persist-credentials: false
-      - name: Preparar solo los archivos públicos
+      - name: Preparar exclusivamente los archivos públicos autorizados
         run: |
           mkdir -p _site/data
           cp site/*.html site/*.css site/*.js site/*.mjs _site/
           cp -r site/vendor site/fonts _site/
+          cp site/data/observatory.json _site/data/
+          cp site/data/research_memories.json _site/data/
+          cp site/data/publish_manifest.json _site/data/
           if [ -d public-data ]; then
             cp public-data/observatory.json _site/data/
             if [ -d public-data/pages ]; then cp -r public-data/pages _site/data/; fi
             if [ -d public-data/windows ]; then cp -r public-data/windows _site/data/; fi
             if [ -d public-data/traces ]; then cp -r public-data/traces _site/data/; fi
-          else
-            cp site/data/observatory.json _site/data/
           fi
-          cp site/data/research_memories.json _site/data/
           jq -n --arg frontend "$GITHUB_SHA" --arg data "${{ steps.data.outputs.sha }}" --arg time "$(date -u +%FT%TZ)" '{frontend_sha: $frontend, data_sha: $data, packaged_at: $time}' > _site/data/deployment.json
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0

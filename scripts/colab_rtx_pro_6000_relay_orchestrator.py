@@ -1028,17 +1028,26 @@ def audit_node_artifact_completeness(run_dir: Path, *, market: str) -> dict[str,
                 counts["brutal_benchmark_json"] += 1
             elif n == f"locked_full_dataset_manifest_{market}.json":
                 counts["locked_dataset_manifest"] += 1
+    has_checkpoints = (
+        counts["best_model_pt"]
+        + counts["swa_model_pt"]
+        + counts["last_checkpoint_pt"]
+        + counts["other_pt"]
+    ) > 0
+    has_canonical_npz = counts["canonical_npz"] > 0
+    has_certification_json = counts["certification_json"] > 0
+    has_brutal_benchmark = counts["brutal_benchmark_json"] > 0
+    # C02 fail-closed fix: explicitly compute `"complete"` so 0-prediction / empty run dirs
+    # NEVER emit `artifact_complete_ok=True`!
+    complete = bool(has_checkpoints and has_canonical_npz and has_certification_json)
     return {
         "market": market,
         "counts": counts,
-        "has_checkpoints": (
-            counts["best_model_pt"]
-            + counts["swa_model_pt"]
-            + counts["last_checkpoint_pt"]
-            + counts["other_pt"]
-        )
-        > 0,
-        "has_brutal_benchmark": counts["brutal_benchmark_json"] > 0,
+        "has_checkpoints": has_checkpoints,
+        "has_canonical_npz": has_canonical_npz,
+        "has_certification_json": has_certification_json,
+        "has_brutal_benchmark": has_brutal_benchmark,
+        "complete": complete,
     }
 
 
@@ -1914,7 +1923,13 @@ class PeriodicAtomicSyncDaemon:
         self.sync_count: int = 0
         self.last_sync_report: dict[str, Any] = {}
 
-    def sync_once(self, *, verify_sha256: bool = False, tag: str = "periodic") -> dict[str, Any]:
+    def sync_once(
+        self,
+        *,
+        verify_sha256: bool = False,
+        tag: str = "periodic",
+        require_artifact_complete: bool = False,
+    ) -> dict[str, Any]:
         """Run one atomic sync cycle across run outputs, caches, and Optuna journal."""
         with self._sync_lock:
             t0 = time.monotonic()
@@ -1938,6 +1953,7 @@ class PeriodicAtomicSyncDaemon:
                 effective_market=self.effective_market,
             )
             verified_ok = True
+            art_complete = True
             mismatches: list[str] = []
             manifest_path = self.drive_run_dir / "export_manifest.json"
             manifest_sha = ""
@@ -1952,9 +1968,17 @@ class PeriodicAtomicSyncDaemon:
                     if self.effective_market in ("US", "CN")
                     else {}
                 )
-                art_complete = bool(art_audit.get("complete", True)) if art_audit else True
+                art_complete = (
+                    bool(art_audit.get("complete", False))
+                    if self.effective_market in ("US", "CN")
+                    else True
+                )
                 sha_verified_ok = bool(verified_ok)
-                verified_ok = bool(sha_verified_ok and art_complete)
+                verified_ok = (
+                    bool(sha_verified_ok and art_complete)
+                    if require_artifact_complete
+                    else sha_verified_ok
+                )
                 manifest_payload = {
                     "schema_version": "2.1.0",
                     "generated_utc": utc_now_iso(),
@@ -3923,8 +3947,14 @@ def run_relay_session(
             signal.signal(signal.SIGTERM, old_sigterm)
             signal.signal(signal.SIGINT, old_sigint)
 
-        # Final verified SHA-256 atomic sync BEFORE writing resume state & unassigning
-        final_sync_report = sync_daemon.sync_once(verify_sha256=True, tag="final")
+        # Final verified SHA-256 atomic sync BEFORE writing resume state & unassigning;
+        # enforce C02 artifact completeness on completed non-dry-run campaigns!
+        require_complete_final = (not bool(cfg.dry_run)) and (status == "completed")
+        final_sync_report = sync_daemon.sync_once(
+            verify_sha256=True,
+            tag="final",
+            require_artifact_complete=require_complete_final,
+        )
 
         resume_state: dict[str, Any] = {
             "schema_version": "2.0.0",

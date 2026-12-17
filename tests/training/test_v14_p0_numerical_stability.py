@@ -952,9 +952,9 @@ def test_p0_1_five_family_holdout_seal_and_cached_npz_validation(tmp_path: Path)
 
     good = {
         "market": "CN",
-        "train": [{"day_int": 19722}],
-        "val": [{"day_int": torch.tensor([19721, 19721], dtype=torch.int64)}],
-        "cal": [{"day_int": np.array([19720], dtype=np.int64)}],
+        "train": [{"day_int": 19719}],
+        "val": [{"day_int": torch.tensor([19720, 19720], dtype=torch.int64)}],
+        "cal": [{"day_int": np.array([19721], dtype=np.int64)}],
         "eval": [{"session_day": 19722}],
     }
     assert _assert_pre2024_and_fm8(good, "CN") == 19722
@@ -2145,9 +2145,9 @@ def test_pass3_delta1_delta2_p1_13_p2_1_p2_2() -> None:
     sess_none = {"day_int": None, "session_day": 19722}
     sp_none = {
         "market": "CN",
-        "train": [sess_none],
-        "val": [sess_none],
-        "cal": [sess_none],
+        "train": [{"day_int": None, "session_day": 19719}],
+        "val": [{"day_int": None, "session_day": 19720}],
+        "cal": [{"day_int": None, "session_day": 19721}],
         "eval": [sess_none],
     }
     assert _assert_pre2024_and_fm8(sp_none, "CN") == 19722
@@ -2670,13 +2670,13 @@ def test_v14_pass4_five_family_ckpt_rejection_and_v12_terminal_resume(tmp_path: 
     assert int(raw_ck["opt_steps_done"]) > 0
     assert base_res["epochs_run"] == 1
 
-    # 2. Verify EACH of the 4 corruption witnesses is strictly rejected on resume (NOT accepted!)
+    # 2. Verify EACH of the 4 corruption witnesses is strictly rejected fail-closed on resume!
     rel_run_sub = run_art_dir.relative_to(base_dir)
-    for corrupt_kind in (
-        "empty_opt_state",
-        "missing_fingerprint",
-        "missing_asam_state",
-        "missing_drop_gen_state",
+    for corrupt_kind, expected_msg in (
+        ("empty_opt_state", "empty state"),
+        ("missing_fingerprint", "stopping_policy_fingerprint"),
+        ("missing_asam_state", "Missing asam_state"),
+        ("missing_drop_gen_state", "Missing drop_gen_state"),
     ):
         c_dir = tmp_path / f"f1_{corrupt_kind}"
         c_run_dir = c_dir / rel_run_sub
@@ -2691,33 +2691,25 @@ def test_v14_pass4_five_family_ckpt_rejection_and_v12_terminal_resume(tmp_path: 
             ck_bad.pop("asam_state", None)
         elif corrupt_kind == "missing_drop_gen_state":
             ck_bad.pop("drop_gen_state", None)
-        torch.save(ck_bad, c_run_dir / "last_checkpoint.pt")
+        s6._atomic_torch_save_with_sha256(ck_bad, c_run_dir / "last_checkpoint.pt")
 
-        s6.run_super_champion_trial(
-            champion_id="F1_super_champ",
-            regime="CN_2013",
-            splits=splits,
-            bw_profile=bw_cpu,
-            device_str="cpu",
-            hidden_dim=16,
-            epochs=1,
-            seed=42,
-            enable_jepa_pretrain=False,
-            stop_mode="adaptive_learning",
-            min_epochs=1,
-            max_epochs=1,
-            asam_rho=0.05,
-            artifact_dir=c_dir,
-        )
-        ck_after = torch.load(
-            c_run_dir / "last_checkpoint.pt", map_location="cpu", weights_only=False
-        )
-        assert int(ck_after["opt_steps_done"]) < 50, (
-            f"Corrupted checkpoint ({corrupt_kind}) was wrongly accepted on resume!"
-        )
-        assert ck_after.get("asam_state") is not None
-        assert ck_after.get("drop_gen_state") is not None
-        assert ck_after.get("stopping_policy_fingerprint") == raw_ck["stopping_policy_fingerprint"]
+        with pytest.raises(RuntimeError, match=expected_msg):
+            s6.run_super_champion_trial(
+                champion_id="F1_super_champ",
+                regime="CN_2013",
+                splits=splits,
+                bw_profile=bw_cpu,
+                device_str="cpu",
+                hidden_dim=16,
+                epochs=1,
+                seed=42,
+                enable_jepa_pretrain=False,
+                stop_mode="adaptive_learning",
+                min_epochs=1,
+                max_epochs=1,
+                asam_rho=0.05,
+                artifact_dir=c_dir,
+            )
 
     # 3. P1-9: V12.5, V12.6, and V12.7 MUST NOT execute epoch 3 when resuming a stopped epoch-2
     # checkpoint with max_epochs=10, AND V12.5 clears stale `in_warmdown=True` on rung resume!
@@ -3182,29 +3174,26 @@ def test_pass5_five_family_partial_optimizer_state_rejected_before_commit(tmp_pa
     ck_bad["opt_steps_done"] = 77
     active_pid = ck_bad["optimizer_state_dict"]["param_groups"][0]["params"][0]
     ck_bad["optimizer_state_dict"]["state"] = {active_pid: {"step": torch.tensor(1.0)}}
-    torch.save(ck_bad, bad_run_dir / "last_checkpoint.pt")
+    s6._atomic_torch_save_with_sha256(ck_bad, bad_run_dir / "last_checkpoint.pt")
 
-    # MUST reject atomically and retrain cleanly from scratch (NO KeyError('exp_avg')!)
-    s6.run_super_champion_trial(
-        champion_id="F1_super_champ",
-        regime="CN_2013",
-        splits=splits,
-        bw_profile=bw_cpu,
-        device_str="cpu",
-        hidden_dim=16,
-        epochs=1,
-        seed=42,
-        enable_jepa_pretrain=False,
-        stop_mode="adaptive_learning",
-        min_epochs=1,
-        max_epochs=1,
-        asam_rho=0.05,
-        artifact_dir=bad_dir,
-    )
-    ck_after = torch.load(
-        bad_run_dir / "last_checkpoint.pt", map_location="cpu", weights_only=False
-    )
-    assert int(ck_after["opt_steps_done"]) < 50
+    # MUST reject atomically & fail closed (NO silent swallow, NO KeyError('exp_avg')!)
+    with pytest.raises(RuntimeError, match="Missing, shape-mismatched, or non-finite optimizer"):
+        s6.run_super_champion_trial(
+            champion_id="F1_super_champ",
+            regime="CN_2013",
+            splits=splits,
+            bw_profile=bw_cpu,
+            device_str="cpu",
+            hidden_dim=16,
+            epochs=1,
+            seed=42,
+            enable_jepa_pretrain=False,
+            stop_mode="adaptive_learning",
+            min_epochs=1,
+            max_epochs=1,
+            asam_rho=0.05,
+            artifact_dir=bad_dir,
+        )
 
 
 def test_pass5_hidden_rank_ulp_floor_preserves_signal_rejects_1ulp_jitter() -> None:
@@ -3470,27 +3459,26 @@ def test_pass5_current_fingerprint_ckpt_never_exempt_from_asam_drop_gen(tmp_path
         ck_forged["conv_ctrl_state"]["should_stop"] = should_stop_flag
         ck_forged.pop("asam_state", None)
         ck_forged.pop("drop_gen_state", None)
-        torch.save(ck_forged, c_run / "last_checkpoint.pt")
+        s6._atomic_torch_save_with_sha256(ck_forged, c_run / "last_checkpoint.pt")
 
-        s6.run_super_champion_trial(
-            champion_id="F1_super_champ",
-            regime="CN_2013",
-            splits=splits,
-            bw_profile=bw_cpu,
-            device_str="cpu",
-            hidden_dim=16,
-            epochs=1,
-            seed=42,
-            enable_jepa_pretrain=False,
-            stop_mode="adaptive_learning",
-            min_epochs=1,
-            max_epochs=1,
-            asam_rho=0.05,
-            reopen_false_erank_guard=True,
-            artifact_dir=c_dir,
-        )
-        ck_after = torch.load(c_run / "last_checkpoint.pt", map_location="cpu", weights_only=False)
-        assert int(ck_after["opt_steps_done"]) < 50
+        with pytest.raises(RuntimeError, match="Missing asam_state"):
+            s6.run_super_champion_trial(
+                champion_id="F1_super_champ",
+                regime="CN_2013",
+                splits=splits,
+                bw_profile=bw_cpu,
+                device_str="cpu",
+                hidden_dim=16,
+                epochs=1,
+                seed=42,
+                enable_jepa_pretrain=False,
+                stop_mode="adaptive_learning",
+                min_epochs=1,
+                max_epochs=1,
+                asam_rho=0.05,
+                reopen_false_erank_guard=True,
+                artifact_dir=c_dir,
+            )
 
 
 def test_pass5_stopping_policy_fingerprint_lossless_small_floats() -> None:
@@ -3846,7 +3834,7 @@ def test_pass5_five_family_resume_zero_gpu_clone_and_clean_frame(tmp_path: Path)
         overfit_gap_tol=0.025,
     )
     ckpt_p = tmp_path / "last_checkpoint.pt"
-    torch.save(
+    s6._atomic_torch_save_with_sha256(
         {
             "record_id": "rec_clean",
             "stopping_policy_fingerprint": cur_fp,
@@ -4244,8 +4232,8 @@ def test_pass6_resume_strict_should_stop_asam_empty_before_backup_and_fp64_1e40(
     ck_str.pop("asam_state")
     ck_str.pop("drop_gen_state")
     p1 = tmp_path / "ck_str_stop.pt"
-    torch.save(ck_str, p1)
-    assert (
+    s6._atomic_torch_save_with_sha256(ck_str, p1)
+    with pytest.raises(RuntimeError, match="stopping_policy_fingerprint"):
         s6._try_resume_five_family_checkpoint(
             last_ckpt_p=p1,
             record_id="rec_p6",
@@ -4261,16 +4249,14 @@ def test_pass6_resume_strict_should_stop_asam_empty_before_backup_and_fp64_1e40(
             drop_gen=dg,
             defaults=defaults,
         )
-        is None
-    )
     assert backup_calls == []
 
     # 2. `asam_state={}` MUST be rejected BEFORE Phase B backup allocation!
     ck_asam_empty = copy.deepcopy(valid_ck)
     ck_asam_empty["asam_state"] = {}
     p2 = tmp_path / "ck_asam_empty.pt"
-    torch.save(ck_asam_empty, p2)
-    assert (
+    s6._atomic_torch_save_with_sha256(ck_asam_empty, p2)
+    with pytest.raises(RuntimeError, match="PeriodicASAMController"):
         s6._try_resume_five_family_checkpoint(
             last_ckpt_p=p2,
             record_id="rec_p6",
@@ -4286,17 +4272,15 @@ def test_pass6_resume_strict_should_stop_asam_empty_before_backup_and_fp64_1e40(
             drop_gen=dg,
             defaults=defaults,
         )
-        is None
-    )
     assert backup_calls == []
 
     # 3. FP64 `1e40` tensor in `model_state_dict["weight"]` rejected BEFORE commit!
     ck_fp64 = copy.deepcopy(valid_ck)
     ck_fp64["model_state_dict"]["weight"] = torch.full(m.weight.shape, 1e40, dtype=torch.float64)
     p3 = tmp_path / "ck_fp64_1e40.pt"
-    torch.save(ck_fp64, p3)
+    s6._atomic_torch_save_with_sha256(ck_fp64, p3)
     w_before = m.weight.detach().clone()
-    assert (
+    with pytest.raises(RuntimeError, match="Fail-closed checkpoint load error"):
         s6._try_resume_five_family_checkpoint(
             last_ckpt_p=p3,
             record_id="rec_p6",
@@ -4312,8 +4296,6 @@ def test_pass6_resume_strict_should_stop_asam_empty_before_backup_and_fp64_1e40(
             drop_gen=dg,
             defaults=defaults,
         )
-        is None
-    )
     assert backup_calls == []
     assert torch.equal(m.weight.detach(), w_before)
 
@@ -5038,36 +5020,36 @@ def test_pass7_resume_complex128_memoryerror_rollback_fisher_fp64_and_v127_enome
         "wd_total_steps": 10,
     }
     p_cplx = tmp_path / "ck_cplx.pt"
-    torch.save(ck_cplx, p_cplx)
-    res_cplx = f5._try_resume_five_family_checkpoint(
-        last_ckpt_p=p_cplx,
-        record_id="rec_p7",
-        cur_policy_fp="fp_p7",
-        reopen_false_erank_guard=False,
-        eff_max_epochs=10,
-        model=m_res,
-        opt=opt_res,
-        conv_ctrl=ctrl_res,
-        soup=None,
-        weight_ema=None,
-        asam=None,
-        drop_gen=drop_gen,
-        defaults={
-            "best_val_ic": -1e9,
-            "best_val_score": -1e9,
-            "best_val_epoch": 0,
-            "opt_steps_done": 0,
-            "wd_step_cur": 0,
-            "wd_total_steps": 10,
-        },
-    )
-    assert res_cplx is None
+    f5._atomic_torch_save_with_sha256(ck_cplx, p_cplx)
+    with pytest.raises(RuntimeError, match="dtype family mismatch"):
+        f5._try_resume_five_family_checkpoint(
+            last_ckpt_p=p_cplx,
+            record_id="rec_p7",
+            cur_policy_fp="fp_p7",
+            reopen_false_erank_guard=False,
+            eff_max_epochs=10,
+            model=m_res,
+            opt=opt_res,
+            conv_ctrl=ctrl_res,
+            soup=None,
+            weight_ema=None,
+            asam=None,
+            drop_gen=drop_gen,
+            defaults={
+                "best_val_ic": -1e9,
+                "best_val_score": -1e9,
+                "best_val_epoch": 0,
+                "opt_steps_done": 0,
+                "wd_step_cur": 0,
+                "wd_total_steps": 10,
+            },
+        )
     assert torch.equal(m_res.weight, live_w_before)
 
     # Valid checkpoint whose `opt.load_state_dict` raises `MemoryError` mid-commit rolls back model!
     ck_oom = dict(ck_cplx, model_state_dict=good_msd)
     p_oom = tmp_path / "ck_oom.pt"
-    torch.save(ck_oom, p_oom)
+    f5._atomic_torch_save_with_sha256(ck_oom, p_oom)
     orig_load_opt = opt_res.load_state_dict
     first_call = {"flag": True}
 
@@ -5078,29 +5060,29 @@ def test_pass7_resume_complex128_memoryerror_rollback_fisher_fp64_and_v127_enome
         return orig_load_opt(sd)
 
     monkeypatch.setattr(opt_res, "load_state_dict", _boom_opt_load)
-    res_oom = f5._try_resume_five_family_checkpoint(
-        last_ckpt_p=p_oom,
-        record_id="rec_p7",
-        cur_policy_fp="fp_p7",
-        reopen_false_erank_guard=False,
-        eff_max_epochs=10,
-        model=m_res,
-        opt=opt_res,
-        conv_ctrl=ctrl_res,
-        soup=None,
-        weight_ema=None,
-        asam=None,
-        drop_gen=drop_gen,
-        defaults={
-            "best_val_ic": -1e9,
-            "best_val_score": -1e9,
-            "best_val_epoch": 0,
-            "opt_steps_done": 0,
-            "wd_step_cur": 0,
-            "wd_total_steps": 10,
-        },
-    )
-    assert res_oom is None
+    with pytest.raises(RuntimeError, match="synthetic OOM mid-commit"):
+        f5._try_resume_five_family_checkpoint(
+            last_ckpt_p=p_oom,
+            record_id="rec_p7",
+            cur_policy_fp="fp_p7",
+            reopen_false_erank_guard=False,
+            eff_max_epochs=10,
+            model=m_res,
+            opt=opt_res,
+            conv_ctrl=ctrl_res,
+            soup=None,
+            weight_ema=None,
+            asam=None,
+            drop_gen=drop_gen,
+            defaults={
+                "best_val_ic": -1e9,
+                "best_val_score": -1e9,
+                "best_val_epoch": 0,
+                "opt_steps_done": 0,
+                "wd_step_cur": 0,
+                "wd_total_steps": 10,
+            },
+        )
     assert torch.equal(m_res.weight, live_w_before)
 
     # 10c. V12.7 legacy `best.pt` load raising `OSError(errno.ENOMEM, ...)` propagates cleanly
@@ -5440,30 +5422,30 @@ def test_pass8_zero_step_resume_rejects_populated_best_sd_and_accepted_dtype_pro
         "wd_total_steps": 1,
     }
     p_z = tmp_path / "zero_step_best.pt"
-    torch.save(ck, p_z)
-    res = f5._try_resume_five_family_checkpoint(
-        last_ckpt_p=p_z,
-        record_id="rec_z",
-        cur_policy_fp="fp_z",
-        reopen_false_erank_guard=False,
-        eff_max_epochs=1,
-        model=m,
-        opt=opt,
-        conv_ctrl=ctrl,
-        soup=None,
-        weight_ema=None,
-        asam=None,
-        drop_gen=dg,
-        defaults={
-            "best_val_ic": -1e9,
-            "best_val_score": -1e9,
-            "best_val_epoch": 0,
-            "opt_steps_done": 0,
-            "wd_step_cur": 0,
-            "wd_total_steps": 1,
-        },
-    )
-    assert res is None
+    f5._atomic_torch_save_with_sha256(ck, p_z)
+    with pytest.raises(RuntimeError, match="best_sd"):
+        f5._try_resume_five_family_checkpoint(
+            last_ckpt_p=p_z,
+            record_id="rec_z",
+            cur_policy_fp="fp_z",
+            reopen_false_erank_guard=False,
+            eff_max_epochs=1,
+            model=m,
+            opt=opt,
+            conv_ctrl=ctrl,
+            soup=None,
+            weight_ema=None,
+            asam=None,
+            drop_gen=dg,
+            defaults={
+                "best_val_ic": -1e9,
+                "best_val_score": -1e9,
+                "best_val_epoch": 0,
+                "opt_steps_done": 0,
+                "wd_step_cur": 0,
+                "wd_total_steps": 1,
+            },
+        )
 
     # Item 6: Accepted step rebinding uint8(255) -> int64(256) preserves exact int64(256)!
     for mode in ("wrapped", "guarded", "asam"):
@@ -5662,33 +5644,33 @@ def test_pass8_ema_complex_nested_rollback_fisher_score_and_v127_stat_eio(
         "wd_total_steps": 10,
     }
     p_rb = tmp_path / "ck_rb.pt"
-    torch.save(ck_rb, p_rb)
+    f5._atomic_torch_save_with_sha256(ck_rb, p_rb)
     monkeypatch.setattr(
         opt_rb, "load_state_dict", lambda _sd: (_ for _ in ()).throw(MemoryError("double boom"))
     )
-    res_rb = f5._try_resume_five_family_checkpoint(
-        last_ckpt_p=p_rb,
-        record_id="rec_rb",
-        cur_policy_fp="fp_rb",
-        reopen_false_erank_guard=False,
-        eff_max_epochs=10,
-        model=m_rb,
-        opt=opt_rb,
-        conv_ctrl=ctrl_rb,
-        soup=soup_rb,
-        weight_ema=None,
-        asam=None,
-        drop_gen=dg_rb,
-        defaults={
-            "best_val_ic": -1e9,
-            "best_val_score": -1e9,
-            "best_val_epoch": 0,
-            "opt_steps_done": 0,
-            "wd_step_cur": 0,
-            "wd_total_steps": 10,
-        },
-    )
-    assert res_rb is None
+    with pytest.raises(RuntimeError, match="Atomic checkpoint rollback failed"):
+        f5._try_resume_five_family_checkpoint(
+            last_ckpt_p=p_rb,
+            record_id="rec_rb",
+            cur_policy_fp="fp_rb",
+            reopen_false_erank_guard=False,
+            eff_max_epochs=10,
+            model=m_rb,
+            opt=opt_rb,
+            conv_ctrl=ctrl_rb,
+            soup=soup_rb,
+            weight_ema=None,
+            asam=None,
+            drop_gen=dg_rb,
+            defaults={
+                "best_val_ic": -1e9,
+                "best_val_score": -1e9,
+                "best_val_epoch": 0,
+                "opt_steps_done": 0,
+                "wd_step_cur": 0,
+                "wd_total_steps": 10,
+            },
+        )
     assert soup_rb.num_snapshots == 0  # rolled back cleanly despite opt rollback MemoryError!
 
     # 10d. V12.7 legacy resume propagates `OSError(errno.EIO, ...)` from `os.stat(best.pt)`!

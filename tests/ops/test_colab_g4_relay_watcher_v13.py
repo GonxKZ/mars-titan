@@ -1567,9 +1567,12 @@ class VmDouble:
         return {"root": root, "boot": boot_dir, "work": root / "work"}
 
     def env(self, vm: dict[str, Path], **overrides: str) -> dict[str, str]:
-        env = {k: v for k, v in os.environ.items() if not k.startswith("V13_")}
+        stripped = {"MARS_TITAN_NATIVE_LIBRARY", "MARS_TITAN_EPISODIC_NATIVE"}
+        env = {
+            k: v for k, v in os.environ.items() if not k.startswith("V13_") and k not in stripped
+        }
         env.update(
-            PATH=f"{self.bin}:{Path(RCLONE_BIN).parent}:{env['PATH']}",
+            PATH=f"{self.bin}:{env['PATH']}:{Path(RCLONE_BIN).parent}",
             V13_BOOT_DIR=str(vm["boot"]),
             V13_WORK=str(vm["work"]),
             V13_TICK_S="0.2",

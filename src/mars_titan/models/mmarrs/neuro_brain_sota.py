@@ -360,6 +360,20 @@ def _lgn_dual_transform(
     return torch.cat([z_level, g_rank], dim=-1).to(dtype=raw.dtype)
 
 
+_FM8_COMPACT_SLOTS = 10
+
+
+def _build_fm8_lut10() -> torch.Tensor:
+    """Non-persistent 128->10 LUT mapping canonical FM-8 codes to slots 0..8 (9=invalid)."""
+    from .granular_heads import _FM8_CANONICAL_CODES, _FM8_NUM_BUCKETS
+
+    lut = torch.full((_FM8_NUM_BUCKETS,), _FM8_COMPACT_SLOTS - 1, dtype=torch.long)
+    for idx, code in enumerate(_FM8_CANONICAL_CODES):
+        if 0 <= int(code) < _FM8_NUM_BUCKETS and idx < _FM8_COMPACT_SLOTS - 1:
+            lut[int(code)] = idx
+    return lut
+
+
 class LateralInhibitionCompetition(nn.Module):
     """Normalización divisiva (Carandini & Heeger) + inhibición lateral cortical decorreladora."""
 
@@ -397,9 +411,13 @@ class LateralInhibitionCompetition(nn.Module):
         )
         self.skip_logit = nn.Parameter(torch.tensor(-2.2, dtype=torch.float32))
         self.register_buffer("eye_d", torch.eye(hidden_dim, dtype=torch.float32))
+        self.register_buffer("_fm8_lut10", _build_fm8_lut10(), persistent=False)
 
     def _inhibit_2d(
-        self, x: torch.Tensor
+        self,
+        x: torch.Tensor,
+        *,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         device, dtype = x.device, x.dtype
         calc_dtype = _stable_calc_dtype(dtype)
@@ -411,38 +429,133 @@ class LateralInhibitionCompetition(nn.Module):
         a_feat = F.softplus(self.alpha_feat_raw.to(device=device, dtype=calc_dtype))
         a_pop = F.softplus(self.alpha_pop_raw.to(device=device, dtype=calc_dtype))
         beta = 0.35 + 0.30 * torch.sigmoid(self.beta_logit.to(device=device, dtype=calc_dtype))
-
-        local_energy = xc.pow(2).mean(dim=-1, keepdim=True)  # [N, 1]
-        pop_energy = local_energy.mean(dim=0, keepdim=True)  # [1, 1] (equivariante!)
-        denom = (sigma2 + a_feat * local_energy + a_pop * pop_energy).pow(beta)
         gain = self.div_gain.to(device=device, dtype=calc_dtype).unsqueeze(0)
-        y_div = (xc * gain) / denom
-
-        # 2) Inhibición lateral cortical suave (resta modo común + entorno correlacionado)
         inh = torch.sigmoid(self.inh_logit.to(device=device, dtype=calc_dtype))
         s_strength = 0.95 * torch.sigmoid(self.surround_logit.to(device=device, dtype=calc_dtype))
-        mu_pop = y_div.mean(dim=0, keepdim=True)
-        y_c = y_div - mu_pop
-
-        if n_assets > 1:
-            # Matriz de correlación normalizada fuera de diagonal (estrictamente invariante en N)
-            y_std = y_c.std(dim=0, unbiased=False, keepdim=True).clamp_min(1e-4)
-            y_norm = y_c / y_std
-            corr = (y_norm.T @ y_norm) / float(n_assets)  # [D, D]
-            eye = self.eye_d.to(device=device, dtype=calc_dtype)
-            corr_off = corr * (1.0 - eye)
-            # Normalización por grado efectivo de competencia lateral para estabilidad garantizada
-            deg = corr_off.abs().sum(dim=0, keepdim=True).clamp_min(1.0)
-            surround = (y_norm @ (corr_off / deg)) * y_std
-            y_inh = y_div - inh * mu_pop - s_strength * surround
-        else:
-            # Con 1 solo activo, aplica inhibición lateral intra-vector (sin cancelar todo a 0)
-            feat_mean = y_div.mean(dim=-1, keepdim=True)
-            y_inh = y_div - (0.5 * inh) * feat_mean
-
         skip = 0.15 * torch.sigmoid(self.skip_logit.to(device=device, dtype=calc_dtype))
-        out_c = (1.0 - skip) * y_inh + skip * (xc / denom)
-        return out_c.to(dtype=dtype), denom.mean().to(dtype=dtype), y_div, out_c
+
+        if fm8_partition_ids is None or n_assets == 0:
+            local_energy = xc.pow(2).mean(dim=-1, keepdim=True)  # [N, 1]
+            pop_energy = local_energy.mean(dim=0, keepdim=True)  # [1, 1] (equivariante!)
+            denom = (sigma2 + a_feat * local_energy + a_pop * pop_energy).pow(beta)
+            y_div = (xc * gain) / denom
+
+            # 2) Inhibición lateral cortical suave (resta modo común + entorno correlacionado)
+            mu_pop = y_div.mean(dim=0, keepdim=True)
+            y_c = y_div - mu_pop
+
+            if n_assets > 1:
+                # Matriz de correlación normalizada fuera de diagonal (invariante en N)
+                y_std = y_c.std(dim=0, unbiased=False, keepdim=True).clamp_min(1e-4)
+                y_norm = y_c / y_std
+                corr = (y_norm.T @ y_norm) / float(n_assets)  # [D, D]
+                eye = self.eye_d.to(device=device, dtype=calc_dtype)
+                corr_off = corr * (1.0 - eye)
+                # Normalización por grado efectivo de competencia lateral (estabilidad)
+                deg = corr_off.abs().sum(dim=0, keepdim=True).clamp_min(1.0)
+                surround = (y_norm @ (corr_off / deg)) * y_std
+                y_inh = y_div - inh * mu_pop - s_strength * surround
+            else:
+                # Con 1 solo activo, aplica inhibición lateral intra-vector (sin cancelar todo a 0)
+                feat_mean = y_div.mean(dim=-1, keepdim=True)
+                y_inh = y_div - (0.5 * inh) * feat_mean
+
+            out_c = (1.0 - skip) * y_inh + skip * (xc / denom)
+            return out_c.to(dtype=dtype), denom.mean().to(dtype=dtype), y_div, out_c
+
+        # Zero-sync FM-8 isolated divisive norm + lateral inhibition (10-slot FP64 LUT, 0 syncs!)
+        from .granular_heads import _prepare_fm8_buckets
+
+        _, vp, p_safe = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+        single_p = vp.all() & (p_safe == p_safe[:1]).all()
+        vp_col = vp.unsqueeze(-1)
+        xc_valid = torch.where(vp_col & torch.isfinite(xc), xc, torch.zeros_like(xc))
+
+        # Double-where single-partition fast path (0-ULP with fm8_partition_ids=None, 0 NaN bleed!)
+        xs = torch.where(single_p, xc_valid, torch.zeros_like(xc_valid))
+        le_s = xs.pow(2).mean(dim=-1, keepdim=True)
+        pe_s = le_s.mean(dim=0, keepdim=True)
+        denom_s = (sigma2 + a_feat * le_s + a_pop * pe_s).pow(beta)
+        y_div_s = (xs * gain) / denom_s
+        mu_s = y_div_s.mean(dim=0, keepdim=True)
+        yc_s = y_div_s - mu_s
+        if n_assets > 1:
+            # 0-ULP .std() on single_p==True; non-constant ramp (0 NaN grad) on single_p==False
+            ramp_s = (
+                torch.arange(n_assets, device=device, dtype=calc_dtype)
+                .unsqueeze(-1)
+                .expand_as(yc_s)
+            )
+            yc_std_in = torch.where(single_p, yc_s, ramp_s)
+            y_std_s = yc_std_in.std(dim=0, unbiased=False, keepdim=True).clamp_min(1e-4)
+            y_norm_s = yc_s / y_std_s
+            corr_s = (y_norm_s.T @ y_norm_s) / float(n_assets)
+            eye_s = self.eye_d.to(device=device, dtype=calc_dtype)
+            corr_off_s = corr_s * (1.0 - eye_s)
+            deg_s = corr_off_s.abs().sum(dim=0, keepdim=True).clamp_min(1.0)
+            surround_s = (y_norm_s @ (corr_off_s / deg_s)) * y_std_s
+            y_inh_s = y_div_s - inh * mu_s - s_strength * surround_s
+        else:
+            y_inh_s = y_div_s - (0.5 * inh) * y_div_s.mean(dim=-1, keepdim=True)
+        out_s = (1.0 - skip) * y_inh_s + skip * (xs / denom_s)
+
+        # Multi-partition isolated FP64 10-slot path (O(10*D^2) = 1.31 MiB, 0 host syncs)
+        slot_raw = self._fm8_lut10.to(device=device)[p_safe]
+        slot = torch.where(vp, slot_raw, torch.full_like(slot_raw, _FM8_COMPACT_SLOTS - 1))
+        slot_cols = torch.arange(_FM8_COMPACT_SLOTS, device=device, dtype=slot.dtype).unsqueeze(0)
+        oh10 = (slot.unsqueeze(-1) == slot_cols).to(dtype=torch.float64) * vp.to(
+            dtype=torch.float64
+        ).unsqueeze(-1)  # [N, 10]
+        cnt_b = oh10.sum(dim=0).unsqueeze(-1)  # [10, 1]
+        cnt_safe = cnt_b.clamp_min(1.0)
+        xc64 = xc_valid.to(dtype=torch.float64)
+        le64 = xc64.pow(2).mean(dim=-1, keepdim=True)
+        pe_b = (oh10.T @ le64) / cnt_safe
+        pe_row = pe_b[slot]
+        s2_64 = sigma2.to(dtype=torch.float64)
+        af_64 = a_feat.to(dtype=torch.float64)
+        ap_64 = a_pop.to(dtype=torch.float64)
+        bt_64 = beta.to(dtype=torch.float64)
+        gn_64 = gain.to(dtype=torch.float64)
+        inh_64 = inh.to(dtype=torch.float64)
+        ss_64 = s_strength.to(dtype=torch.float64)
+        sk_64 = skip.to(dtype=torch.float64)
+
+        denom_m = (s2_64 + af_64 * le64 + ap_64 * pe_row).pow(bt_64)
+        y_div_m = torch.where(vp_col, (xc64 * gn_64) / denom_m, torch.zeros_like(xc64))
+        mu_b = (oh10.T @ y_div_m) / cnt_safe  # [10, D]
+        mu_row = mu_b[slot]
+        yc_m = torch.where(vp_col, y_div_m - mu_row, torch.zeros_like(y_div_m))
+        var_b = (oh10.T @ (yc_m * yc_m)) / cnt_safe  # [10, D]
+        # clamp_min(1e-8) BEFORE sqrt guarantees finite 0 grad on empty slots & zero-var features!
+        y_std_b = torch.sqrt(var_b.clamp_min(1e-8))
+        y_std_row = y_std_b[slot]
+        y_norm_m = torch.where(vp_col, yc_m / y_std_row, torch.zeros_like(yc_m))
+
+        y_by_b = oh10.T.unsqueeze(-1) * y_norm_m.unsqueeze(0)  # [10, N, D]
+        corr_b = torch.bmm(y_by_b.transpose(1, 2), y_by_b) / cnt_safe.view(_FM8_COMPACT_SLOTS, 1, 1)
+        eye64 = self.eye_d.to(device=device, dtype=torch.float64).unsqueeze(0)
+        corr_off_b = corr_b * (1.0 - eye64)
+        deg_b = corr_off_b.abs().sum(dim=1, keepdim=True).clamp_min(1.0)
+        w_corr_b = corr_off_b / deg_b  # [10, D, D]
+        surr_by_b = torch.bmm(y_by_b, w_corr_b)  # [10, N, D]
+        surround_m = (surr_by_b * oh10.T.unsqueeze(-1)).sum(dim=0) * y_std_row
+
+        cnt_row = cnt_b[slot]
+        y_inh_gt1 = y_div_m - inh_64 * mu_row - ss_64 * surround_m
+        y_inh_le1 = y_div_m - (0.5 * inh_64) * y_div_m.mean(dim=-1, keepdim=True)
+        y_inh_m = torch.where(cnt_row > 1.5, y_inh_gt1, y_inh_le1)
+        out_m = torch.where(
+            vp_col, (1.0 - sk_64) * y_inh_m + sk_64 * (xc64 / denom_m), torch.zeros_like(xc64)
+        ).to(dtype=calc_dtype)
+        y_div_out = torch.where(single_p, y_div_s, y_div_m.to(dtype=calc_dtype))
+        out_c = torch.where(single_p, out_s, out_m)
+        denom_m_mean = (
+            torch.where(vp_col, denom_m, torch.zeros_like(denom_m)).sum()
+            / vp.to(dtype=torch.float64).sum().clamp_min(1.0)
+        ).to(dtype=dtype)
+        denom_mean = torch.where(single_p, denom_s.mean().to(dtype=dtype), denom_m_mean)
+        return out_c.to(dtype=dtype), denom_mean, y_div_out, out_c
 
     def forward(
         self,
@@ -450,15 +563,21 @@ class LateralInhibitionCompetition(nn.Module):
         *,
         mask: torch.Tensor | None = None,
         return_diagnostics: bool | None = None,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Aplica normalización divisiva + inhibición lateral a `[N, D]` o `[N, A, D]`."""
         compute_corr = (
             (not self.training) if return_diagnostics is None else bool(return_diagnostics)
         )
         if x.ndim == 2:
-            out, denom_mean, _, _ = self._inhibit_2d(x)
+            out, denom_mean, _, _ = self._inhibit_2d(x, fm8_partition_ids=fm8_partition_ids)
             if compute_corr:
-                corr_in = _offdiag_abs_corr(x)
+                x_diag = (
+                    torch.where(torch.isfinite(x), x, torch.zeros_like(x))
+                    if fm8_partition_ids is not None
+                    else x
+                )
+                corr_in = _offdiag_abs_corr(x_diag)
                 corr_out = _offdiag_abs_corr(out)
             else:
                 zero_s = torch.zeros((), device=x.device, dtype=x.dtype)
@@ -646,32 +765,104 @@ class TurrigianoHomeostaticScaling(nn.Module):
         self.gain_max = float(gain_max)
         # kappa in (0, 0.5), init ~0.35 para amortiguar colapso/saturación en crisis
         self.kappa_logit = nn.Parameter(torch.tensor(0.85, dtype=torch.float32))
+        self.register_buffer("_fm8_lut10", _build_fm8_lut10(), persistent=False)
 
     def forward(
         self,
         x: torch.Tensor,
         rate_ema_prev: torch.Tensor | None = None,
+        *,
+        fm8_partition_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Escala `x [N, D]` con tasa causal `<= t-1` y devuelve `(out, next_rate_ema)`."""
         device, dtype = x.device, x.dtype
         calc_dtype = _stable_calc_dtype(dtype)
+        kappa = 0.5 * torch.sigmoid(self.kappa_logit.to(device=device, dtype=calc_dtype))
+
+        if fm8_partition_ids is None or x.shape[0] == 0:
+            if rate_ema_prev is None:
+                r_prev = torch.ones((self.hidden_dim,), device=device, dtype=calc_dtype)
+            else:
+                r_raw = rate_ema_prev.detach().to(device=device, dtype=calc_dtype)
+                if r_raw.ndim == 2:
+                    r_raw = r_raw[0]
+                r_prev = torch.where(
+                    torch.isfinite(r_raw), r_raw.clamp_min(1e-3), torch.ones_like(r_raw)
+                )
+            gain = torch.clamp(
+                (self.target_rate / r_prev).pow(kappa), min=self.gain_min, max=self.gain_max
+            )
+            out = (x.to(dtype=calc_dtype) * gain.unsqueeze(0)).to(dtype=dtype)
+
+            x_det = x.detach().to(dtype=calc_dtype)
+            x_fin = torch.where(torch.isfinite(x_det), x_det, torch.zeros_like(x_det))
+            cur_rms = torch.sqrt(x_fin.pow(2).mean(dim=0) + 1e-6)
+            next_rate_ema = (self.rate_decay * r_prev + (1.0 - self.rate_decay) * cur_rms).detach()
+            return out, next_rate_ema
+
+        # Zero-sync FM-8 isolated per-slot [10, D] homeostatic rate EMA (0-ULP on single_p!)
+        from .granular_heads import _prepare_fm8_buckets
+
+        n_assets = int(x.shape[0])
+        _, vp, p_safe = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+        single_p = vp.all() & (p_safe == p_safe[:1]).all()
+        vp_col = vp.unsqueeze(-1)
+        slot_raw = self._fm8_lut10.to(device=device)[p_safe]
+        slot = torch.where(vp, slot_raw, torch.full_like(slot_raw, _FM8_COMPACT_SLOTS - 1))
+
         if rate_ema_prev is None:
-            r_prev = torch.ones((self.hidden_dim,), device=device, dtype=calc_dtype)
+            r_prev_10 = torch.ones(
+                (_FM8_COMPACT_SLOTS, self.hidden_dim), device=device, dtype=calc_dtype
+            )
+            r_prev_1d = torch.ones((self.hidden_dim,), device=device, dtype=calc_dtype)
         else:
             r_raw = rate_ema_prev.detach().to(device=device, dtype=calc_dtype)
-            r_prev = torch.where(
+            r_safe = torch.where(
                 torch.isfinite(r_raw), r_raw.clamp_min(1e-3), torch.ones_like(r_raw)
             )
-        kappa = 0.5 * torch.sigmoid(self.kappa_logit.to(device=device, dtype=calc_dtype))
-        gain = torch.clamp(
-            (self.target_rate / r_prev).pow(kappa), min=self.gain_min, max=self.gain_max
-        )
-        out = (x.to(dtype=calc_dtype) * gain.unsqueeze(0)).to(dtype=dtype)
+            if r_safe.ndim == 2 and int(r_safe.shape[0]) == _FM8_COMPACT_SLOTS:
+                r_prev_10 = r_safe
+                r_prev_1d = r_safe.index_select(0, slot[:1]).squeeze(0)
+            else:
+                r_prev_1d = r_safe.reshape(-1)[: self.hidden_dim]
+                r_prev_10 = r_prev_1d.unsqueeze(0).expand(_FM8_COMPACT_SLOTS, -1)
 
-        x_det = x.detach().to(dtype=calc_dtype)
-        x_fin = torch.where(torch.isfinite(x_det), x_det, torch.zeros_like(x_det))
-        cur_rms = torch.sqrt(x_fin.pow(2).mean(dim=0) + 1e-6)
-        next_rate_ema = (self.rate_decay * r_prev + (1.0 - self.rate_decay) * cur_rms).detach()
+        gain_1d = torch.clamp(
+            (self.target_rate / r_prev_1d).pow(kappa), min=self.gain_min, max=self.gain_max
+        )
+        gain_10 = torch.clamp(
+            (self.target_rate / r_prev_10).pow(kappa), min=self.gain_min, max=self.gain_max
+        )
+        xc_valid = torch.where(
+            vp_col & torch.isfinite(x),
+            x.to(dtype=calc_dtype),
+            torch.zeros_like(x, dtype=calc_dtype),
+        )
+        xs = torch.where(single_p, xc_valid, torch.zeros_like(xc_valid))
+        out_s = (xs * gain_1d.unsqueeze(0)).to(dtype=dtype)
+        out_m = torch.where(vp_col, (xc_valid * gain_10[slot]).to(dtype=dtype), torch.zeros_like(x))
+        out = torch.where(single_p, out_s, out_m)
+
+        # Single-partition exact 0-ULP rate EMA + isolated per-slot [10, D] rate EMA
+        xs_det = xs.detach()
+        cur_rms_s = torch.sqrt(xs_det.pow(2).mean(dim=0) + 1e-6)
+        next_1d = self.rate_decay * r_prev_1d + (1.0 - self.rate_decay) * cur_rms_s
+        next_s_10 = next_1d.unsqueeze(0).expand(_FM8_COMPACT_SLOTS, -1)
+
+        slot_cols = torch.arange(_FM8_COMPACT_SLOTS, device=device, dtype=slot.dtype).unsqueeze(0)
+        oh10 = (slot.unsqueeze(-1) == slot_cols).to(dtype=torch.float64) * vp.to(
+            dtype=torch.float64
+        ).unsqueeze(-1)
+        cnt_b = oh10.sum(dim=0).unsqueeze(-1)  # [10, 1]
+        has_b = cnt_b > 0.5
+        mean_sq_b = (oh10.T @ xc_valid.detach().to(dtype=torch.float64).pow(2)) / cnt_b.clamp_min(
+            1.0
+        )
+        cur_rms_b = torch.sqrt(mean_sq_b + 1e-6).to(dtype=calc_dtype)
+        next_m_10 = torch.where(
+            has_b, self.rate_decay * r_prev_10 + (1.0 - self.rate_decay) * cur_rms_b, r_prev_10
+        )
+        next_rate_ema = torch.where(single_p, next_s_10, next_m_10).detach()
         return out, next_rate_ema
 
 
@@ -2040,12 +2231,18 @@ def _run_holographic_3l_zero_sync(
     *,
     regime_vec: torch.Tensor | None = None,
     rmt_loadings: torch.Tensor | None = None,
+    fm8_partition_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Ejecuta `HolographicBrain3L` completo (3 niveles) en GPU/BF16 con cero `.item()`."""
     n_assets, _, d_model = mod_tokens.shape
     device, dtype = mod_tokens.device, mod_tokens.dtype
     calc_dtype = _stable_calc_dtype(dtype)
     mask_bool = modality_mask.to(device=device) > 0.5
+    if fm8_partition_ids is not None and n_assets > 0:
+        from .granular_heads import _prepare_fm8_buckets
+
+        _, vp_hb, _ = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+        mask_bool = mask_bool & vp_hb.unsqueeze(-1)
     present_tokens = torch.where(mask_bool.unsqueeze(-1), mod_tokens, torch.zeros_like(mod_tokens))
 
     p_ab = torch.softmax(hb.membership_logits.to(device=device, dtype=calc_dtype), dim=-1).to(
@@ -2090,9 +2287,15 @@ def _run_holographic_3l_zero_sync(
         nodes = nodes + 0.25 * (gamma.unsqueeze(1) * hb.bridge_out(attn) + beta.unsqueeze(1))
 
     summary_in = nodes.mean(dim=1)
-    summary_l2, hg_ent = _run_hypergraph_zero_sync(
-        hb.hypergraph_l2, summary_in, rmt_loadings=rmt_loadings
-    )
+    if fm8_partition_ids is not None:
+        summary_l2, hg_d = hb.hypergraph_l2(
+            summary_in, rmt_loadings=rmt_loadings, fm8_partition_ids=fm8_partition_ids
+        )
+        hg_ent = hg_d["incidence_entropy"].to(dtype=dtype)
+    else:
+        summary_l2, hg_ent = _run_hypergraph_zero_sync(
+            hb.hypergraph_l2, summary_in, rmt_loadings=rmt_loadings
+        )
     l2_delta = summary_l2 - summary_in
 
     delta_nodes = nodes - init_nodes
@@ -2474,6 +2677,10 @@ class NeuroBrainConfig:
     # Interruptores Wave-3C opt-in (valores por defecto conservan 100% retrocompatibilidad)
     use_polar_alpha_head: bool = False
     norm_kind: str = "layernorm"
+    # Component 1B: Cancellation-free chord velocity + damped SO(2) state step (0-ULP OFF!)
+    use_f2_damped_so2_chord: bool = False
+    f2_so2_gamma_min: float = 1e-3
+    f2_so2_disable_rotation_rival: bool = False
     seed: int = 42
 
     def __post_init__(self) -> None:
@@ -2494,6 +2701,8 @@ class NeuroBrainConfig:
             )
         if not (0.0 < self.pt1_alpha_lo < 1.0) or not (0.0 < self.pt1_theta_max <= 1.0):
             raise ValueError("pt1_alpha_lo in (0,1) y pt1_theta_max in (0,1] son obligatorios")
+        if self.f2_so2_gamma_min <= 0.0:
+            raise ValueError("f2_so2_gamma_min debe ser estrictamente > 0.0")
         if tuple(sorted(self.quantile_levels)) != self.quantile_levels:
             raise ValueError("quantile_levels debe ser estrictamente creciente")
 
@@ -2505,6 +2714,207 @@ class NeuroBrainConfig:
         """Huella SHA-256 determinista del contrato completo."""
         payload = json.dumps(self.identity(), sort_keys=True, separators=(",", ":")).encode()
         return hashlib.sha256(payload).hexdigest()
+
+
+class DampedSO2ChordCell(nn.Module):
+    """Component 1B: Cancellation-free chord velocity + damped `SO(2)` rotational state step.
+
+    100% row-wise (automatically 0-ULP FM-8 isolated), strictly FP32/FP64, zero host syncs:
+      - `u_t = _fhrr_unitary_pair_norm(x0)` (`|c^2 + s^2 - 1| <= 8u`)
+      - `v_cos = -0.5 * ||u_t - u_{t-1}||^2 / dt`, `v_sin = det([u_{t-1}, u_t]) / dt`
+      - `h_t = exp(-gamma * dt) R(omega * dt) h_{t-1} + (-expm1(-gamma * dt)) u_t`
+        with `gamma = gamma_min + softplus(gamma_raw) >= gamma_min > 0`
+        (provably `||h_t||_2 <= max(||h_{t-1}||_2, 1.0)` for arbitrary horizon lengths,
+        and `omega = 0` when `disable_rotation_rival=True` for exact scalar-EMA falsification).
+    """
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        *,
+        gamma_min: float = 1e-3,
+        disable_rotation_rival: bool = False,
+    ) -> None:
+        super().__init__()
+        self.hidden_dim = int(hidden_dim)
+        self.n_pairs = self.hidden_dim // 2
+        self.gamma_min = float(gamma_min)
+        self.disable_rotation_rival = bool(disable_rotation_rival)
+
+        self.so2_gamma_raw = nn.Parameter(
+            torch.full((1, self.n_pairs), _inv_softplus(0.15), dtype=torch.float32)
+        )
+        self.so2_omega = nn.Parameter(
+            torch.linspace(-0.25, 0.25, self.n_pairs, dtype=torch.float32).unsqueeze(0)
+        )
+        self.chord_proj = nn.Linear(4 * self.n_pairs, self.hidden_dim)
+        nn.init.zeros_(self.chord_proj.weight)
+        nn.init.zeros_(self.chord_proj.bias)
+        self.out_gate = nn.Parameter(torch.full((), 0.25, dtype=torch.float32))
+
+    @staticmethod
+    def _align_prev_state(
+        prev_u: torch.Tensor | None,
+        prev_h: torch.Tensor | None,
+        prev_ids: torch.Tensor | None,
+        curr_ids: torch.Tensor | None,
+        u_t: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        n_assets = int(u_t.shape[0])
+        device, dtype = u_t.device, u_t.dtype
+        zeros_u = torch.zeros_like(u_t)
+        if prev_u is None or prev_h is None or n_assets == 0 or int(prev_u.shape[0]) == 0:
+            return (
+                u_t.detach(),
+                zeros_u,
+                torch.zeros((n_assets, 1), device=device, dtype=torch.bool),
+            )
+
+        pu = prev_u.detach().to(device=device, dtype=dtype)
+        ph = prev_h.detach().to(device=device, dtype=dtype)
+        int_dtypes = (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)
+        if (
+            isinstance(curr_ids, torch.Tensor)
+            and isinstance(prev_ids, torch.Tensor)
+            and curr_ids.ndim == 1
+            and prev_ids.ndim == 1
+            and curr_ids.dtype in int_dtypes
+            and prev_ids.dtype in int_dtypes
+            and int(curr_ids.shape[0]) >= n_assets
+            and int(prev_ids.shape[0]) == int(pu.shape[0])
+        ):
+            p_ids = prev_ids.detach().to(device=device, dtype=torch.int64)
+            c_ids = curr_ids[:n_assets].detach().to(device=device, dtype=torch.int64)
+            order_p = torch.argsort(p_ids, stable=True)
+            p_sorted = p_ids[order_p]
+            n_p = int(p_ids.shape[0])
+            pos = (torch.searchsorted(p_sorted, c_ids, right=True) - 1).clamp(0, n_p - 1)
+            matched = (p_sorted[pos] == c_ids) & (c_ids >= 0)
+            src_idx = order_p[pos]
+            m3 = matched.view(n_assets, 1, 1)
+            u_aligned = torch.where(m3, pu[src_idx], u_t.detach())
+            h_aligned = torch.where(m3, ph[src_idx], zeros_u)
+            return u_aligned, h_aligned, matched.view(n_assets, 1)
+
+        if int(pu.shape[0]) == n_assets and curr_ids is None and prev_ids is None:
+            return pu, ph, torch.ones((n_assets, 1), device=device, dtype=torch.bool)
+        return u_t.detach(), zeros_u, torch.zeros((n_assets, 1), device=device, dtype=torch.bool)
+
+    def forward(
+        self,
+        x0: torch.Tensor,
+        *,
+        prev_u: torch.Tensor | None = None,
+        prev_h: torch.Tensor | None = None,
+        prev_asset_ids: torch.Tensor | None = None,
+        asset_ids: torch.Tensor | None = None,
+        dt_days: torch.Tensor | float | None = None,
+        valid_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
+        _stable_calc_dtype(x0.dtype)
+        n_assets = int(x0.shape[0])
+        device, orig_dtype = x0.device, x0.dtype
+        if self.n_pairs == 0 or n_assets == 0:
+            empty_p = torch.zeros((n_assets, self.n_pairs, 2), device=device, dtype=orig_dtype)
+            empty_v = torch.zeros((n_assets, self.n_pairs), device=device, dtype=orig_dtype)
+            return (
+                x0,
+                empty_p,
+                empty_p,
+                dict(u_t=empty_p, h_next=empty_p, v_cos=empty_v, v_sin=empty_v),
+            )
+
+        x_even = x0[..., : 2 * self.n_pairs]
+        if valid_mask is not None:
+            x_even = torch.where(
+                valid_mask.unsqueeze(-1) & torch.isfinite(x_even), x_even, torch.zeros_like(x_even)
+            )
+        else:
+            x_even = torch.where(torch.isfinite(x_even), x_even, torch.zeros_like(x_even))
+
+        u_t = _fhrr_unitary_pair_norm(x_even)  # [N, P, 2], |c^2 + s^2 - 1| <= 8u
+        u_prev, h_prev, has_prev = self._align_prev_state(
+            prev_u, prev_h, prev_asset_ids, asset_ids, u_t
+        )
+        if valid_mask is not None:
+            has_prev = has_prev & valid_mask.unsqueeze(-1)
+
+        if dt_days is None:
+            dt64 = torch.ones((n_assets, 1), device=device, dtype=torch.float64)
+        elif isinstance(dt_days, torch.Tensor):
+            dt_t = dt_days.detach().to(device=device, dtype=torch.float64)
+            if dt_t.ndim == 0 or dt_t.numel() == 1:
+                dt_t = dt_t.reshape(1, 1).expand(n_assets, 1)
+            elif dt_t.ndim == 1:
+                dt_t = dt_t[:n_assets].view(n_assets, 1)
+            else:
+                dt_t = dt_t[:n_assets, :1]
+            dt64 = torch.where(torch.isfinite(dt_t), dt_t, torch.ones_like(dt_t)).clamp(0.25, 10.0)
+        else:
+            dt_v = float(dt_days)
+            if not math.isfinite(dt_v):
+                dt_v = 1.0
+            dt64 = torch.full(
+                (n_assets, 1), max(0.25, min(10.0, dt_v)), device=device, dtype=torch.float64
+            )
+
+        # Cancellation-free chord velocity in FP64
+        # Sanitize u_p64 & h_p64 BEFORE diff_u/h_rot to kill 0*NaN backward poison (#313)
+        has_prev3 = has_prev.unsqueeze(-1)
+        u_t64 = u_t.to(dtype=torch.float64)
+        u_p64 = u_prev.to(dtype=torch.float64)
+        u_p64 = torch.where(has_prev3 & torch.isfinite(u_p64), u_p64, torch.zeros_like(u_p64))
+        diff_u = u_t64 - u_p64
+        v_cos64 = -0.5 * (diff_u * diff_u).sum(dim=-1) / dt64
+        v_sin64 = (u_p64[..., 0] * u_t64[..., 1] - u_p64[..., 1] * u_t64[..., 0]) / dt64
+        v_cos64 = torch.where(has_prev, v_cos64, torch.zeros_like(v_cos64))
+        v_sin64 = torch.where(has_prev, v_sin64, torch.zeros_like(v_sin64))
+
+        # Strictly bounded damped SO(2) state transition (exact -expm1(-g*dt) small-dt drive)
+        gamma64 = self.gamma_min + F.softplus(
+            self.so2_gamma_raw.to(device=device, dtype=torch.float64)
+        )
+        g_dt = (gamma64 * dt64).clamp(1e-6, 40.0)
+        decay = torch.exp(-g_dt)
+        drive = -torch.expm1(-g_dt)
+        h_p64 = h_prev.to(dtype=torch.float64)
+        h_p64 = torch.where(has_prev3 & torch.isfinite(h_p64), h_p64, torch.zeros_like(h_p64))
+        if self.disable_rotation_rival:
+            h_rot = h_p64
+        else:
+            phi = (self.so2_omega.to(device=device, dtype=torch.float64) * dt64).clamp(
+                -math.pi, math.pi
+            )
+            c_p = torch.cos(phi)
+            s_p = torch.sin(phi)
+            h_rot = torch.stack(
+                [
+                    c_p * h_p64[..., 0] - s_p * h_p64[..., 1],
+                    s_p * h_p64[..., 0] + c_p * h_p64[..., 1],
+                ],
+                dim=-1,
+            )
+        h_next64 = decay.unsqueeze(-1) * h_rot + drive.unsqueeze(-1) * u_t64
+        if valid_mask is not None:
+            vm3 = valid_mask.view(n_assets, 1, 1)
+            h_next64 = torch.where(vm3, h_next64, torch.zeros_like(h_next64))
+            u_t = torch.where(vm3, u_t, torch.zeros_like(u_t))
+
+        feats = torch.cat(
+            [h_next64.reshape(n_assets, 2 * self.n_pairs), v_cos64, v_sin64], dim=-1
+        ).to(dtype=orig_dtype)
+        delta = self.out_gate.to(device=device, dtype=orig_dtype) * self.chord_proj(feats)
+        if valid_mask is not None:
+            delta = torch.where(valid_mask.unsqueeze(-1), delta, torch.zeros_like(delta))
+        x_out = x0 + delta
+        h_next = h_next64.to(dtype=orig_dtype)
+        diag = dict(
+            u_t=u_t,
+            h_next=h_next,
+            v_cos=v_cos64.to(dtype=orig_dtype),
+            v_sin=v_sin64.to(dtype=orig_dtype),
+        )
+        return x_out, u_t, h_next, diag
 
 
 class StandaloneHolographicBrainModel(nn.Module):
@@ -2630,6 +3040,15 @@ class StandaloneHolographicBrainModel(nn.Module):
             if config.use_polar_alpha_head
             else None
         )
+        self.damped_so2_chord: DampedSO2ChordCell | None = (
+            DampedSO2ChordCell(
+                d,
+                gamma_min=config.f2_so2_gamma_min,
+                disable_rotation_rival=config.f2_so2_disable_rotation_rival,
+            )
+            if config.use_f2_damped_so2_chord
+            else None
+        )
         # V15 F2 sphere-manifold tagging: block Euclidean shrink_and_perturb / Euclidean soup
         self._v15_f2_sphere_family = True
         for _p in self.holographic_3l.parameters():
@@ -2666,6 +3085,11 @@ class StandaloneHolographicBrainModel(nn.Module):
             mask_bool = torch.where(is_tri, m_i >= 0, m_i > 0)
         else:
             mask_bool = mask.to(device=device) > 0.5
+        if fm8_partition_ids is not None and n_assets > 0:
+            from .granular_heads import _prepare_fm8_buckets
+
+            _, vp_m, _ = _prepare_fm8_buckets(fm8_partition_ids, n_assets, device)
+            mask_bool = mask_bool & vp_m.unsqueeze(-1)
         mask_t = mask_bool.to(dtype=dtype)
 
         # Aislar entradas crudas ausentes O no-finitas con torch.where (seguro ante NaN/Inf!)
@@ -2918,46 +3342,117 @@ class StandaloneHolographicBrainModel(nn.Module):
         device, dtype = mod_tokens.device, mod_tokens.dtype
         c = self.config
 
+        vp_f2: torch.Tensor | None = None
+        vp_f2_col: torch.Tensor | None = None
+        p_safe_f2: torch.Tensor | None = None
+        single_p_f2: torch.Tensor | None = None
+        if v15_fm8_ids is not None and n_assets > 0:
+            from .granular_heads import _FM8_NUM_BUCKETS, _prepare_fm8_buckets
+
+            _, vp_f2, p_safe_f2 = _prepare_fm8_buckets(v15_fm8_ids, n_assets, device)
+            vp_f2_col = vp_f2.unsqueeze(-1)
+            single_p_f2 = vp_f2.all() & (p_safe_f2 == p_safe_f2[:1]).all()
+
         phys_raw = batch.get("physics_v4")
         if phys_raw is None:
             phys_raw = torch.zeros((n_assets, c.physics_dim), device=device, dtype=dtype)
         phys_t = phys_raw.to(device=device, dtype=dtype)
+        if vp_f2_col is not None:
+            phys_t = torch.where(
+                vp_f2_col & torch.isfinite(phys_t), phys_t, torch.zeros_like(phys_t)
+            )
         phys_in = (
-            _lgn_dual_transform(phys_t, fm8_partition_ids=v15_fm8_ids)
+            _lgn_dual_transform(
+                phys_t,
+                present_row_mask=vp_f2,
+                fm8_partition_ids=v15_fm8_ids,
+            )
             if c.use_lgn_dual_input
             else phys_t
         )
         phys_emb = self.enc_physics(phys_in)
+        if vp_f2_col is not None:
+            phys_emb = torch.where(vp_f2_col, phys_emb, torch.zeros_like(phys_emb))
 
         ctx = batch.get("high_snr_context")
         if ctx is None:
             ctx = torch.zeros((n_assets, c.context_dim), device=device, dtype=dtype)
         else:
-            ctx = torch.nan_to_num(
-                ctx.to(device=device, dtype=dtype), nan=0.0, posinf=0.0, neginf=0.0
-            )
+            ctx_raw = ctx.to(device=device, dtype=dtype)
+            if vp_f2_col is not None:
+                ctx = torch.where(
+                    vp_f2_col & torch.isfinite(ctx_raw), ctx_raw, torch.zeros_like(ctx_raw)
+                )
+            else:
+                ctx = torch.nan_to_num(ctx_raw, nan=0.0, posinf=0.0, neginf=0.0)
 
+        rv_single_1d: torch.Tensor | None = None
         regime_vec = batch.get("regime_vec")
         if regime_vec is None:
-            regime_vec = ctx.mean(dim=0)
+            if (
+                vp_f2 is not None
+                and vp_f2_col is not None
+                and p_safe_f2 is not None
+                and single_p_f2 is not None
+            ):
+                # Leak 1 fix: zero-sync FM-8 isolated FP64 per-partition regime_vec (0-ULP single_p)
+                ctx_s = torch.where(single_p_f2, ctx, torch.zeros_like(ctx))
+                rv_single_1d = ctx_s.mean(dim=0)
+                rv_single = rv_single_1d.unsqueeze(0).expand(n_assets, -1)
+                c_dim = int(ctx.shape[-1])
+                cnt_b = torch.zeros((_FM8_NUM_BUCKETS, 1), device=device, dtype=torch.float64)
+                cnt_b.scatter_add_(
+                    0, p_safe_f2.unsqueeze(-1), vp_f2.to(dtype=torch.float64).unsqueeze(-1)
+                )
+                sum_b = torch.zeros((_FM8_NUM_BUCKETS, c_dim), device=device, dtype=torch.float64)
+                sum_b.scatter_add_(
+                    0,
+                    p_safe_f2.unsqueeze(-1).expand(n_assets, c_dim),
+                    ctx.to(dtype=torch.float64),
+                )
+                rv_multi = torch.where(
+                    vp_f2_col,
+                    (sum_b / cnt_b.clamp_min(1.0))[p_safe_f2].to(dtype=dtype),
+                    torch.zeros_like(ctx),
+                )
+                regime_vec = torch.where(single_p_f2, rv_single, rv_multi)
+            else:
+                regime_vec = ctx.mean(dim=0)
         else:
-            regime_vec = torch.nan_to_num(
-                regime_vec.to(device=device, dtype=dtype), nan=0.0, posinf=0.0, neginf=0.0
-            )
+            rv_raw = regime_vec.to(device=device, dtype=dtype)
+            if vp_f2_col is not None and rv_raw.ndim == 2 and int(rv_raw.shape[0]) == n_assets:
+                regime_vec = torch.where(
+                    vp_f2_col & torch.isfinite(rv_raw), rv_raw, torch.zeros_like(rv_raw)
+                )
+            else:
+                regime_vec = torch.nan_to_num(rv_raw, nan=0.0, posinf=0.0, neginf=0.0)
 
         rmt_loadings = batch.get("rmt_loadings")
+        if vp_f2_col is not None and isinstance(rmt_loadings, torch.Tensor):
+            rmt_t = rmt_loadings.to(device=device, dtype=dtype)
+            if rmt_t.ndim == 2 and int(rmt_t.shape[0]) == n_assets:
+                rmt_loadings = torch.where(
+                    vp_f2_col & torch.isfinite(rmt_t), rmt_t, torch.zeros_like(rmt_t)
+                )
         exposures = batch.get("exposures")
+        if vp_f2_col is not None and isinstance(exposures, torch.Tensor):
+            exp_t = exposures.to(device=device, dtype=dtype)
+            if exp_t.ndim == 2 and int(exp_t.shape[0]) == n_assets:
+                exposures = torch.where(
+                    vp_f2_col & torch.isfinite(exp_t), exp_t, torch.zeros_like(exp_t)
+                )
         horizon_mask = batch.get("horizon_mask")
         asset_ids = batch.get("asset_ids")
         modality_age = batch.get("modality_age")
 
-        # 1) Cerebro Holográfico 3 Niveles (zero-sync)
+        # 1) Cerebro Holográfico 3 Niveles (zero-sync; Leak 2 FM-8 isolated hypergraph_l2!)
         mod_tokens, holo_l2_ent = _run_holographic_3l_zero_sync(
             self.holographic_3l,
             mod_tokens,
             mod_mask,
             regime_vec=regime_vec,
             rmt_loadings=rmt_loadings,
+            fm8_partition_ids=v15_fm8_ids,
         )
         mod_mask_bool = mod_mask > 0.5
         denom = mod_mask.sum(dim=1, keepdim=True).clamp_min(1.0)
@@ -2968,28 +3463,43 @@ class StandaloneHolographicBrainModel(nn.Module):
             / denom
         )
         x0 = self.fusion_norm(self.fusion_proj(torch.cat([mod_pooled, phys_emb], dim=-1)))
+        if vp_f2_col is not None:
+            x0 = torch.where(vp_f2_col, x0, torch.zeros_like(x0))
 
         # 2) Coincidencia dendrítica basal × apical (Larkum)
         dend_diag: dict[str, torch.Tensor] = {}
         if self.dendritic is not None:
             x0, dend_diag = self.dendritic(x0, ctx)
+            if vp_f2_col is not None:
+                x0 = torch.where(vp_f2_col, x0, torch.zeros_like(x0))
 
-        # 3) Normalización divisiva + inhibición lateral cortical (diagnósticos Gram solo en eval!)
+        # 3) Normalización divisiva + inhibición lateral cortical (Leak 3 FM-8 isolated!)
         lat_diag: dict[str, torch.Tensor] = {}
         if self.lateral_inhibition is not None:
-            x0, lat_diag = self.lateral_inhibition(x0, return_diagnostics=not self.training)
+            x0, lat_diag = self.lateral_inhibition(
+                x0,
+                return_diagnostics=not self.training,
+                fm8_partition_ids=v15_fm8_ids,
+            )
 
-        # 3b) Escalado homeostático sináptico de Turrigiano causal t-1 (v2, 0 mutación en fwd!)
+        # 3b) Escalado homeostático sináptico de Turrigiano causal t-1 (Leak 4 FM-8 isolated!)
         if self.homeostatic_scaling is not None:
             prev_homeo = st.get("homeo_rate_ema")
             prev_homeo_t = prev_homeo if isinstance(prev_homeo, torch.Tensor) else None
-            x0, next_homeo_ema = self.homeostatic_scaling(x0, prev_homeo_t)
+            x0, next_homeo_ema = self.homeostatic_scaling(
+                x0, prev_homeo_t, fm8_partition_ids=v15_fm8_ids
+            )
             st["homeo_rate_ema"] = next_homeo_ema
 
         # 4) Recuperación asociativa HRR-Modern-Hopfield (zero-sync; FHRR unitario 0-FFT en v2!)
         ood_energy = torch.zeros(n_assets, device=device, dtype=dtype)
         if self.hrr_hopfield is not None:
-            reg_key = self.regime_proj(regime_vec)
+            if rv_single_1d is not None and single_p_f2 is not None:
+                reg_key_s = self.regime_proj(rv_single_1d).unsqueeze(0).expand(n_assets, -1)
+                reg_key_m = self.regime_proj(regime_vec)
+                reg_key = torch.where(single_p_f2, reg_key_s, reg_key_m)
+            else:
+                reg_key = self.regime_proj(regime_vec)
             retrieved, ood_energy = _run_hrr_lookup_zero_sync(
                 self.hrr_hopfield,
                 x0,
@@ -3008,6 +3518,26 @@ class StandaloneHolographicBrainModel(nn.Module):
         replay_diag: dict[str, torch.Tensor] = {}
         if self.replay_memory is not None:
             x0, replay_diag = self.replay_memory(x0)
+
+        # Component 1B: Toggleable cancellation-free chord velocity + damped SO(2) state step
+        so2_chord_diag: dict[str, torch.Tensor] = {}
+        if self.damped_so2_chord is not None:
+            prev_u_t = st.get("f2_so2_u_prev")
+            prev_h_t = st.get("f2_so2_h_prev")
+            prev_ids_t = st.get("f2_so2_asset_ids")
+            x0, next_u_t, next_h_t, so2_chord_diag = self.damped_so2_chord(
+                x0,
+                prev_u=prev_u_t if isinstance(prev_u_t, torch.Tensor) else None,
+                prev_h=prev_h_t if isinstance(prev_h_t, torch.Tensor) else None,
+                prev_asset_ids=prev_ids_t if isinstance(prev_ids_t, torch.Tensor) else None,
+                asset_ids=asset_ids if isinstance(asset_ids, torch.Tensor) else None,
+                dt_days=batch.get("session_dt_days"),
+                valid_mask=vp_f2,
+            )
+            st["f2_so2_u_prev"] = next_u_t.detach()
+            st["f2_so2_h_prev"] = next_h_t.detach()
+            if isinstance(asset_ids, torch.Tensor):
+                st["f2_so2_asset_ids"] = asset_ids.detach()
 
         # V15 opt-in intra-F2 pairwise SO(2) phase coupling + optional B8 factor bridge
         v15_diag: dict[str, object] | None = None
@@ -3058,7 +3588,9 @@ class StandaloneHolographicBrainModel(nn.Module):
         if v15_fm8_ids is not None:
             from .model import _FM8BoundHeadProxy
 
-            head_eff: nn.Module = _FM8BoundHeadProxy(self.head, v15_fm8_ids)
+            head_eff: nn.Module = _FM8BoundHeadProxy(
+                self.head, v15_fm8_ids, single_part_legacy_parity=True
+            )
         else:
             head_eff = self.head
         h = x0
@@ -3120,7 +3652,16 @@ class StandaloneHolographicBrainModel(nn.Module):
             pc_errors.append(pc_err.norm(dim=-1).mean())
             if self.active_inference_pi is not None:
                 raw_err = pc_err.detach().to(dtype=calc_dtype) * pi_inv_det
-                pc_sq_err_list.append(raw_err.pow(2).mean(dim=0))
+                if vp_f2_col is not None and vp_f2 is not None:
+                    raw_err_m = torch.where(
+                        vp_f2_col & torch.isfinite(raw_err), raw_err, torch.zeros_like(raw_err)
+                    )
+                    pc_sq_err_list.append(
+                        raw_err_m.pow(2).sum(dim=0)
+                        / vp_f2.to(dtype=calc_dtype).sum().clamp_min(1.0)
+                    )
+                else:
+                    pc_sq_err_list.append(raw_err.pow(2).mean(dim=0))
 
             pred_cand = head_eff(h_cand, exposures=exposures)
             e_cand = self._structural_energy(
@@ -3206,11 +3747,17 @@ class StandaloneHolographicBrainModel(nn.Module):
             cycle_outputs = polar_cycles
 
         final_pred = cycle_outputs[-1]
-        if pc_sq_err_list:
+        if v15_fm8_ids is not None:
+            st["last_fm8_partition_ids"] = v15_fm8_ids.detach()
+        elif pc_sq_err_list:
             st["last_pc_sq_err"] = torch.stack(pc_sq_err_list, dim=0).mean(dim=0).detach()
 
         # Actualizar banco placebo cross-session DESPUÉS del forward (estrictamente causal <= t)
-        if self.moe_bridges is not None and c.moe_mode == "shuffled_context":
+        if (
+            self.moe_bridges is not None
+            and c.moe_mode == "shuffled_context"
+            and v15_fm8_ids is None
+        ):
             bank_cap = 32
             if placebo_bank is None or placebo_filled is None or placebo_ptr is None:
                 next_bank = torch.zeros((bank_cap, c.context_dim), device=device, dtype=dtype)
@@ -3309,6 +3856,8 @@ class StandaloneHolographicBrainModel(nn.Module):
                 "alpha_cal_for_pplus",
             ):
                 out[p_key] = final_pred[p_key]
+        if so2_chord_diag:
+            diagnostics["damped_so2_chord"] = so2_chord_diag
         if v15_diag is not None:
             out["v15_coupling"] = v15_diag
         return out
@@ -3358,6 +3907,8 @@ class StandaloneHolographicBrainModel(nn.Module):
             if ks_on:
                 v15_lr_t = lr_t
                 v15_all_frozen_t = frz_t.all() if frz_t.ndim > 0 else frz_t
+        if isinstance(st.get("last_fm8_partition_ids"), torch.Tensor):
+            v15_fm8_isolated = True
         last_h = st.get("last_h")
         if last_h is None:
             return st
@@ -3425,8 +3976,12 @@ class StandaloneHolographicBrainModel(nn.Module):
             asset_rpe_score = y1_safe.abs() * 50.0 + rpe_vec.abs() + ic_val.abs()
 
         # 1) Consolidación de 3 factores con alineación canónica `asset_ids` bajo PT1
-        #    (respetando freno TTT de KillSwitch V15 cuando está activo!)
-        if self.three_factor_plasticity is not None and st.get("plasticity_state") is not None:
+        #    (omitida bajo FM-8 cross-market; respetando freno TTT de KillSwitch V15!)
+        if (
+            self.three_factor_plasticity is not None
+            and st.get("plasticity_state") is not None
+            and not v15_fm8_isolated
+        ):
             prev_plast = st["plasticity_state"]
             eff_rpe = rpe_vec
             eff_ic = ic_val
@@ -3518,11 +4073,14 @@ class StandaloneHolographicBrainModel(nn.Module):
         ):
             reg_vec = st.get("last_regime_vec")
             proj_dtype = self.regime_proj.weight.dtype
-            reg_key = (
-                self.regime_proj(reg_vec.to(device=device, dtype=proj_dtype))
-                if reg_vec is not None
-                else None
-            )
+            if isinstance(reg_vec, torch.Tensor):
+                rv_m = reg_vec.to(device=device, dtype=proj_dtype)
+                if rv_m.ndim == 2 and int(rv_m.shape[0]) > 0:
+                    rv_same = (rv_m == rv_m[:1]).all()
+                    rv_m = torch.where(rv_same, rv_m[0], rv_m.mean(dim=0))
+                reg_key = self.regime_proj(rv_m)
+            else:
+                reg_key = None
             x0_mem = x0_aligned.to(device=device, dtype=proj_dtype)
             val_mem = x0_mem * (
                 1.0 + torch.tanh(y1_aligned.to(dtype=proj_dtype).unsqueeze(-1) * 20.0)

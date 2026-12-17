@@ -424,6 +424,7 @@ class WhitenedOrthoAlphaHead(nn.Module):
         gamma_init: float = 0.15,
         norm_kind: str = "rmsnorm",
         vol_equivariant_quantiles: bool = True,
+        legacy_double_sqrt_vol_env: bool = False,
     ) -> None:
         super().__init__()
         if hidden_dim < 4:
@@ -448,6 +449,7 @@ class WhitenedOrthoAlphaHead(nn.Module):
         self.ns_iters = max(1, int(ns_iters))
         self.norm_kind = str(norm_kind)
         self.vol_equivariant_quantiles = bool(vol_equivariant_quantiles)
+        self.legacy_double_sqrt_vol_env = bool(legacy_double_sqrt_vol_env)
         self.neutralize_alpha_in_forward = False
 
         # 1) Strictly intra-session O(N*R*D) whitened orthogonal landmark projector
@@ -800,10 +802,18 @@ class WhitenedOrthoAlphaHead(nn.Module):
 
             if self.vol_equivariant_quantiles:
                 inv_ln2 = 1.0 / math.log(2.0)
-                vol_env = (0.5 * vol_pred + 0.5 * vol_pred.detach()).unsqueeze(-1) * (
-                    self._horizon_sqrt.to(device=device, dtype=calc_dt)
-                    / self._horizon_sqrt[0, 0, 0].to(device=device, dtype=calc_dt)
-                )
+                base_vol_env = (0.5 * vol_pred + 0.5 * vol_pred.detach()).unsqueeze(-1)
+                if self.legacy_double_sqrt_vol_env:
+                    # Legacy replay mode for pre-P0-4 multi-horizon checkpoints ONLY
+                    vol_env = base_vol_env * (
+                        self._horizon_sqrt.to(device=device, dtype=calc_dt)
+                        / self._horizon_sqrt[0, 0, 0].to(device=device, dtype=calc_dt)
+                    )
+                else:
+                    # P0-4 fix: vol_pred[:, h] is ALREADY supervised at horizon-h scale
+                    # (sigma_h = sigma_1 * sqrt(h)) by MMARRSMultiTaskLoss -> never multiply
+                    # by sqrt(h / h_0) a second time! (0-ULP identical at h_idx=0 / h=1.)
+                    vol_env = base_vol_env
                 g_lo = self._gauss_gaps_lo.to(device=device, dtype=calc_dt)
                 g_hi = self._gauss_gaps_hi.to(device=device, dtype=calc_dt)
                 d_lo = vol_env * g_lo * (0.35 + 0.65 * F.softplus(raw_lo) * inv_ln2) + 1e-4

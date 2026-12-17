@@ -1584,6 +1584,82 @@ if _HAS_TRITON:
                 mask=need_fb & (dst_slot < R),
             )
 
+    _DK_F64_BITS_INF = tl.constexpr(0x7FF0000000000000)
+    _DK_F64_BITS_NAN = tl.constexpr(0x7FF8000000000000)
+    _DK_SQRT2 = tl.constexpr(0x3FF6A09E667F3BCD)
+    _DK_LN2_HI = tl.constexpr(0x3FE62E42FEFA3800)
+    _DK_LN2_LO = tl.constexpr(0x3D2EF35793C76730)
+    _DK_EXPM1_THRESH = tl.constexpr(0x3FD0000000000000)
+    _DK_INV_6 = tl.constexpr(0x3FC5555555555555)
+    _DK_INV_24 = tl.constexpr(0x3FA5555555555555)
+    _DK_INV_120 = tl.constexpr(0x3F81111111111111)
+    _DK_INV_720 = tl.constexpr(0x3F56C16C16C16C17)
+    _DK_INV_5040 = tl.constexpr(0x3F2A01A01A01A01A)
+    _DK_INV_40320 = tl.constexpr(0x3EFA01A01A01A01A)
+    _DK_INV_362880 = tl.constexpr(0x3EC71DE3A556C734)
+    _DK_INV_3628800 = tl.constexpr(0x3E927E4FB7789F5C)
+    _DK_INV_39916800 = tl.constexpr(0x3E5AE64567F544E4)
+    _DK_INV_479001600 = tl.constexpr(0x3E21EED8EFF8D898)
+
+    @triton.jit
+    def _dk_f64_bits(bits: tl.constexpr):
+        return tl.full([], bits, dtype=tl.int64).to(tl.float64, bitcast=True)
+
+    @triton.jit
+    def _dec_expm1_rn_f64(x):
+        """Pure-IEEE FP64 expm1(x): deg-12 Taylor on |x|<0.25 + FP64 exp (0 .ftz/.approx)."""
+        is_nan = x != x
+        small = (~is_nan) & (tl.abs(x) < _dk_f64_bits(_DK_EXPM1_THRESH))
+        xs = tl.where(small, x, 0.0)
+        poly = _dk_f64_bits(_DK_INV_479001600)
+        poly = poly * xs + _dk_f64_bits(_DK_INV_39916800)
+        poly = poly * xs + _dk_f64_bits(_DK_INV_3628800)
+        poly = poly * xs + _dk_f64_bits(_DK_INV_362880)
+        poly = poly * xs + _dk_f64_bits(_DK_INV_40320)
+        poly = poly * xs + _dk_f64_bits(_DK_INV_5040)
+        poly = poly * xs + _dk_f64_bits(_DK_INV_720)
+        poly = poly * xs + _dk_f64_bits(_DK_INV_120)
+        poly = poly * xs + _dk_f64_bits(_DK_INV_24)
+        poly = poly * xs + _dk_f64_bits(_DK_INV_6)
+        poly = poly * xs + 0.5
+        poly = poly * xs + 1.0
+        t_val = xs * poly
+        xl = tl.where(small | is_nan, 0.0, x)
+        big_val = libdevice.exp(xl) - 1.0
+        return tl.where(is_nan, x, tl.where(small, t_val, big_val))
+
+    @triton.jit
+    def _dec_log_rn_f64(x):
+        """Pure-IEEE FP64 log(x) via Cody-Waite reduction (0 PTX .ftz, 0 .approx)."""
+        inf64 = _dk_f64_bits(_DK_F64_BITS_INF)
+        nan64 = _dk_f64_bits(_DK_F64_BITS_NAN)
+        is_nan = (x != x) | (x < 0.0)
+        is_zero = x == 0.0
+        is_inf = x == inf64
+        x_safe = tl.where((~is_nan) & (~is_zero) & (~is_inf), x, 1.0)
+        bits = x_safe.to(tl.int64, bitcast=True)
+        exp_raw = ((bits >> 52) & 0x7FF) - 1023
+        mant = ((bits & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000).to(tl.float64, bitcast=True)
+        hi = mant > _dk_f64_bits(_DK_SQRT2)
+        m = tl.where(hi, mant * 0.5, mant)
+        e = tl.where(hi, exp_raw + 1, exp_raw).to(tl.float64)
+        t = (m - 1.0) / (m + 1.0)
+        s = t * t
+        one = tl.full([], 1.0, dtype=tl.float64)
+        p = one / tl.full([], 21.0, dtype=tl.float64)
+        p = p * s + one / tl.full([], 19.0, dtype=tl.float64)
+        p = p * s + one / tl.full([], 17.0, dtype=tl.float64)
+        p = p * s + one / tl.full([], 15.0, dtype=tl.float64)
+        p = p * s + one / tl.full([], 13.0, dtype=tl.float64)
+        p = p * s + one / tl.full([], 11.0, dtype=tl.float64)
+        p = p * s + one / tl.full([], 9.0, dtype=tl.float64)
+        p = p * s + one / tl.full([], 7.0, dtype=tl.float64)
+        p = p * s + one / tl.full([], 5.0, dtype=tl.float64)
+        p = p * s + one / tl.full([], 3.0, dtype=tl.float64)
+        p = p * s + one
+        log_v = (e * _dk_f64_bits(_DK_LN2_HI)) + ((e * _dk_f64_bits(_DK_LN2_LO)) + 2.0 * t * p)
+        return tl.where(is_nan, nan64, tl.where(is_zero, -inf64, tl.where(is_inf, inf64, log_v)))
+
     # -----------------------------------------------------------------------
     # Cold Exact FP64 Indirect Fallback Kernels (0-sync persistent exit when fb_cnt == 0!)
     # -----------------------------------------------------------------------
@@ -1650,7 +1726,7 @@ if _HAS_TRITON:
             q_c = tl.where(
                 q_raw != q_raw, nan64, tl.minimum(tl.maximum(q_raw, -clamp_f64), clamp_f64)
             )
-            x_surv = libdevice.expm1(q_c)
+            x_surv = _dec_expm1_rn_f64(q_c)
             x_ruin = rec_raw - 1.0
 
             atoms = tl.where(
@@ -1709,7 +1785,7 @@ if _HAS_TRITON:
                 l_s = -y_raw + c0_f64
                 exceed = l_s >= v_s
                 ex_term = tl.where(exceed, (l_s - v_s) / (alpha_f64 * e_s), 0.0)
-                fz0_raw = ex_term + (v_s / e_s) + libdevice.log(e_s) - 1.0
+                fz0_raw = ex_term + (v_s / e_s) + _dec_log_rn_f64(e_s) - 1.0
                 fz0_val = tl.where(row_nan | (fz0_raw != fz0_raw), nan64, tl.maximum(fz0_raw, 0.0))
                 total = tl.where(row_nan, nan64, crps + fz0_w_f64 * fz0_val)
             else:
@@ -1794,7 +1870,7 @@ if _HAS_TRITON:
             p_in_range = (p_raw > 0.0) & (p_raw < 1.0)
             q_c = tl.minimum(tl.maximum(q_raw, -clamp_f64), clamp_f64)
             q_in_range = (q_raw > -clamp_f64) & (q_raw < clamp_f64)
-            x_surv = libdevice.expm1(q_c)
+            x_surv = _dec_expm1_rn_f64(q_c)
             x_ruin = rec_raw - 1.0
 
             atoms = tl.where(
@@ -1866,7 +1942,7 @@ if _HAS_TRITON:
                 exceed = l_s >= v_s
 
                 ex_term = tl.where(exceed, (l_s - v_s) / (alpha_f64 * e_s), 0.0)
-                fz0_raw = ex_term + (v_s / e_s) + libdevice.log(e_s) - 1.0
+                fz0_raw = ex_term + (v_s / e_s) + _dec_log_rn_f64(e_s) - 1.0
                 fz0_pos = fz0_raw > 0.0
 
                 ind_over_a = tl.where(exceed, 1.0 / alpha_f64, 0.0)
@@ -2946,6 +3022,7 @@ def _launch_crps_fwd_hybrid(
         HAS_MASK=has_mask,
         USE_FZ0=use_fz0,
         WRITE_LO=write_lo,
+        enable_reflect_ftz=False,
     )
     # Zero-sync CUDA-Graph-safe indirect persistent fallback (~3 us no-op when fb_cnt == 0!)
     fb_grid = (min(triton.cdiv(n_rows, 8), 256),)
@@ -2968,6 +3045,7 @@ def _launch_crps_fwd_hybrid(
         BLOCK_R=8,
         num_warps=4,
         num_stages=2,
+        enable_reflect_ftz=False,
     )
     return out, out_lo, fb_cnt
 
@@ -3083,6 +3161,7 @@ class _FusedCRPSMixFZ0Fn(torch.autograd.Function):
                 OMEGA_TOT_LO=tot_lo,
                 HAS_MASK=ctx.has_mask,
                 USE_FZ0=use_fz0,
+                enable_reflect_ftz=False,
             )
             fb_grid = (min(triton.cdiv(n_rows, 8), 256),)
             _crps_mix_fz0_bwd_fp64_fallback_kernel[fb_grid](
@@ -3105,6 +3184,7 @@ class _FusedCRPSMixFZ0Fn(torch.autograd.Function):
                 BLOCK_R=8,
                 num_warps=4,
                 num_stages=2,
+                enable_reflect_ftz=False,
             )
 
         return (
@@ -3213,6 +3293,7 @@ class _FusedBoxNeutralKKTFn(torch.autograd.Function):
                     BLOCK_N=block_n,
                     num_warps=num_warps,
                     num_stages=2,
+                    enable_reflect_ftz=False,
                 )
             else:
                 # Zero-spill L1-resident chunked solver for N in (1024, 4096]
@@ -3239,6 +3320,7 @@ class _FusedBoxNeutralKKTFn(torch.autograd.Function):
                     BLOCK_C=_KKT_CHUNK_SIZE,
                     num_warps=8,
                     num_stages=2,
+                    enable_reflect_ftz=False,
                 )
             if need_validate and out_err_flag is None:
                 bits = int(err_flag.item())
@@ -3279,6 +3361,7 @@ class _FusedBoxNeutralKKTFn(torch.autograd.Function):
                 BLOCK_N=ctx.block_n,
                 num_warps=ctx.num_warps,
                 num_stages=2,
+                enable_reflect_ftz=False,
             )
 
         return (

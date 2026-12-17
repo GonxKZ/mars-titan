@@ -877,6 +877,7 @@ class _FastParetoGridEvaluator:
         market: str,
         is_crypto: np.ndarray | None = None,
         investable: np.ndarray | None = None,
+        limit_locked_open: np.ndarray | None = None,
     ) -> None:
         from mars_titan.evaluation import online_aggregator as oa
         from mars_titan.evaluation.granular_evaluator import (
@@ -945,6 +946,50 @@ class _FastParetoGridEvaluator:
         self.inv_slices: list[np.ndarray | None] = [
             inv_all[lo:hi] if inv_all is not None else None for lo, hi in bounds
         ]
+        # Strictly causal CN limit-lock mask matching granular_evaluator.py:1929-1946 & 2050-2054
+        # (never peeks at forward return `self.y[t]`; shared by Python & C++17 batch paths).
+        base_locked_flat: np.ndarray | None = None
+        if self.market == "CN":
+            if limit_locked_open is not None:
+                ll_c = np.asarray(limit_locked_open, dtype=bool).reshape(-1)
+                if ll_c.shape[0] != self.n_rows:
+                    raise ValueError(
+                        f"limit_locked_open length {ll_c.shape[0]} != n_rows {self.n_rows}"
+                    )
+                base_locked_flat = ll_c.copy()
+            else:
+                base_locked_flat = np.zeros(self.n_rows, dtype=bool)
+                if n_unique > 0:
+                    prev_y_code = np.zeros(n_unique, dtype=np.float64)
+                    prev_y_present = np.zeros(n_unique, dtype=bool)
+                    for lo, hi in bounds:
+                        if hi <= lo:
+                            continue
+                        codes_s = aid_codes[lo:hi]
+                        y_s = self.y[lo:hi]
+                        pv = np.where(prev_y_present[codes_s], prev_y_code[codes_s], 0.0)
+                        base_locked_flat[lo:hi] = np.isfinite(pv) & (np.abs(pv) >= lock_thr)
+                        prev_y_present[:] = False
+                        if unique_per_sess:
+                            fin_m = np.isfinite(y_s)
+                            prev_y_code[codes_s[fin_m]] = y_s[fin_m]
+                            prev_y_present[codes_s[fin_m]] = True
+                        else:
+                            for c_i, y_i in zip(codes_s.tolist(), y_s.tolist(), strict=True):
+                                if math.isfinite(y_i):
+                                    prev_y_code[c_i] = y_i
+                                    prev_y_present[c_i] = True
+                else:
+                    prev_y_seg: np.ndarray | None = None
+                    for lo, hi in bounds:
+                        if hi <= lo:
+                            continue
+                        y_s = self.y[lo:hi]
+                        if prev_y_seg is not None and len(prev_y_seg) == len(y_s):
+                            base_locked_flat[lo:hi] = np.isfinite(prev_y_seg) & (
+                                np.abs(prev_y_seg) >= lock_thr
+                            )
+                        prev_y_seg = y_s
         self.has_per_asset_costs = ic_all is not None
         if ic_all is not None:
             sp_all = np.where(ic_all, cr_spread, self.spread_rate)
@@ -954,7 +999,7 @@ class _FastParetoGridEvaluator:
             self._st_flat: np.ndarray | None = st_all
             self._eta_vol_flat = eta_all * self.vol_all
             self._locked_flat: np.ndarray | None = (
-                ((np.abs(self.y) >= lock_thr) & (~ic_all)) if self.market == "CN" else None
+                (base_locked_flat & (~ic_all)) if base_locked_flat is not None else None
             )
             self.spread_slices: list[np.ndarray | float] = [sp_all[lo:hi] for lo, hi in bounds]
             self.stamp_slices: list[np.ndarray | float] = [st_all[lo:hi] for lo, hi in bounds]
@@ -970,7 +1015,7 @@ class _FastParetoGridEvaluator:
             self._sp_flat = None
             self._st_flat = None
             self._eta_vol_flat = self.impact_eta * self.vol_all
-            self._locked_flat = (np.abs(self.y) >= lock_thr) if self.market == "CN" else None
+            self._locked_flat = base_locked_flat
             self.spread_slices = [self.spread_rate for _ in bounds]
             self.stamp_slices = [self.stamp_rate for _ in bounds]
             self.eta_vol_slices = [self._eta_vol_flat[lo:hi] for lo, hi in bounds]

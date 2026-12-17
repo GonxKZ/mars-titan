@@ -145,9 +145,8 @@ def select_keep_asset_index_macro_features(
     asset_features: torch.Tensor,
 ) -> torch.Tensor:
     """Extrae el subconjunto ortogonal KEEP (`[..., 7]`) sin copias H2D ni host-syncs."""
-    return torch.stack(
-        [asset_features[..., i] for i in KEEP_ASSET_INDEX_MACRO_INDICES], dim=-1
-    )
+    return torch.stack([asset_features[..., i] for i in KEEP_ASSET_INDEX_MACRO_INDICES], dim=-1)
+
 
 # Orden exacto de los 140 indicadores PIT reales en `encoded-history-v3.1/configuration.json`
 # (idéntico en US y CN; bloque 420 = [values:140, observed:140, log_age:140])
@@ -428,12 +427,8 @@ def _get_macro_v31_static_tensors(
     key = (device, compute_dtype)
     cached = _MACRO_V31_STATIC_CACHE.get(key)
     if cached is None:
-        sign_mat = torch.as_tensor(
-            _MACRO_PILLAR_SIGN_MATRIX_NP, dtype=compute_dtype, device=device
-        )
-        mask_mat = torch.as_tensor(
-            _MACRO_PILLAR_ABS_MASK_NP, dtype=compute_dtype, device=device
-        )
+        sign_mat = torch.as_tensor(_MACRO_PILLAR_SIGN_MATRIX_NP, dtype=compute_dtype, device=device)
+        mask_mat = torch.as_tensor(_MACRO_PILLAR_ABS_MASK_NP, dtype=compute_dtype, device=device)
         anchor1 = torch.as_tensor(_ANCHOR_V31_PC1_NP, dtype=torch.float64, device=device)
         anchor2 = torch.as_tensor(_ANCHOR_V31_PC2_NP, dtype=torch.float64, device=device)
         cached = (sign_mat, mask_mat, anchor1, anchor2)
@@ -711,9 +706,7 @@ def _compute_pit_macro_composites(
     staleness_scale: float,
     device: torch.device,
     compute_dtype: torch.dtype,
-) -> tuple[
-    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
-]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Calcula `(pc1, pc2, disp_21, stress, macro_sess_ok, asset_mask_tn)` PIT y 0-sync."""
     z_t = torch.zeros((t_len,), dtype=compute_dtype, device=device)
     f_t = torch.zeros((t_len,), dtype=torch.bool, device=device)
@@ -764,15 +757,9 @@ def _compute_pit_macro_composites(
             )
         elif m_raw.ndim == 2 and m_raw.shape[0] == t_len:
             k_m = m_raw.shape[1]
-            is_feat_mask = (
-                mac_t.ndim == 2
-                and k_m != n_assets
-                and k_m in (d_m, n_ind_eff)
-            )
+            is_feat_mask = mac_t.ndim == 2 and k_m != n_assets and k_m in (d_m, n_ind_eff)
             if is_feat_mask:
-                feat_mask_tm = (
-                    m_raw[:, :140] if (use_v31 and d_m == 420 and k_m == 420) else m_raw
-                )
+                feat_mask_tm = m_raw[:, :140] if (use_v31 and d_m == 420 and k_m == 420) else m_raw
                 sess_mask = feat_mask_tm.any(dim=1)
                 asset_mask_tn = sess_mask.unsqueeze(1).expand(t_len, n_assets)
             elif k_m in (1, n_assets):
@@ -792,12 +779,7 @@ def _compute_pit_macro_composites(
 
     if use_v31 and d_m == 420:
         vals, obs, lage = torch.split(mac_2d, 140, dim=1)  # [T, 140] cada uno
-        valid_tm = (
-            torch.isfinite(vals)
-            & torch.isfinite(obs)
-            & (obs > 0.5)
-            & sess_mask.unsqueeze(1)
-        )
+        valid_tm = torch.isfinite(vals) & torch.isfinite(obs) & (obs > 0.5) & sess_mask.unsqueeze(1)
         if feat_mask_tm is not None:
             valid_tm = valid_tm & feat_mask_tm
         lage_safe = torch.where(valid_tm & torch.isfinite(lage), lage, 0.0).clamp(0.0, 10.0)
@@ -1649,11 +1631,15 @@ def audit_market_indices_macro_value(
         and torch.isfinite(asset_feat).all()
         and torch.isfinite(fac_ret).all()
     )
-    within_bounds = bool(
-        float(mkt_reg.abs().max()) <= LIMIT + 1e-5
-        and float(asset_feat.abs().max()) <= LIMIT + 1e-5
-        and float(fac_ret.abs().max()) <= LIMIT + 1e-5
-    ) if (t_len > 0 and n_assets > 0) else True
+    within_bounds = (
+        bool(
+            float(mkt_reg.abs().max()) <= LIMIT + 1e-5
+            and float(asset_feat.abs().max()) <= LIMIT + 1e-5
+            and float(fac_ret.abs().max()) <= LIMIT + 1e-5
+        )
+        if (t_len > 0 and n_assets > 0)
+        else True
+    )
 
     # 1) Calidad transversal de los 11 rasgos `[T, N, 11]` + HAC Newey-West t-stat
     base_rep = causal_feature_quality_audit(

@@ -200,13 +200,13 @@ from mars_titan.data.multimodal_gap_filler_v8_sota import load_master_multimodal
 
 bundle = load_master_multimodal_v8_bundle(master_v8_dir, market="US")
 # Verified fail-closed: FM-8 market match, max_epoch_day < 19723, gates_passed == True
-charts_mm = bundle["charts_v8"]                     # memmap float32 [T, N, 16] (0% missing!)
-fund_mm = bundle["fundamentals_v8"]                 # memmap float32 [T, N, 12]
-news_mm = bundle["news_v8"]                         # memmap float32 [T, N, 8]
-macro_mm = bundle["macro_v8_regime"]                # memmap float32 [T, 44]
-obs_masks = bundle["modality_observed_masks"]       # memmap uint8   [T, N, 5] (honest real masks!)
-fund_age = bundle["fundamental_staleness_days"]     # memmap float32 [T, N]    (-1.0 if proxy-only)
-v8_sha256 = bundle["dataset_sha256"]                # immutable cryptographic contract
+charts_mm = bundle["charts_v8"]  # memmap float32 [T, N, 16] (0% missing!)
+fund_mm = bundle["fundamentals_v8"]  # memmap float32 [T, N, 12]
+news_mm = bundle["news_v8"]  # memmap float32 [T, N, 8]
+macro_mm = bundle["macro_v8_regime"]  # memmap float32 [T, 44]
+obs_masks = bundle["modality_observed_masks"]  # memmap uint8   [T, N, 5] (honest real masks!)
+fund_age = bundle["fundamental_staleness_days"]  # memmap float32 [T, N]    (-1.0 if proxy-only)
+v8_sha256 = bundle["dataset_sha256"]  # immutable cryptographic contract
 ```
 
 ---

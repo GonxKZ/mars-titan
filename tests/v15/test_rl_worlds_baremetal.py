@@ -7094,3 +7094,211 @@ def test_prop_pass12b_rl_invariants(
     sa_gt64 = float(torch.where(m_gt64, c_gt64, torch.zeros_like(c_gt64)).sum())
     assert float(g_gt64[0]) == pytest.approx(2.0 * min(sa_gt64, 0.654 - sa_gt64), abs=1e-12)
     assert float(g_gt64[0]) >= 0.654 * (1.0 - 5e-4)
+
+
+def test_native_ubsan_i64min_and_1926_zero_init_book_parity(
+    native_bridge: V15NativeWorldSimBridge,
+) -> None:
+    """0-bit C++20==Python regressions for NATIVE-P0-UBSAN-01 & NATIVE-P1-1926-01."""
+    # 1. NATIVE-P0-UBSAN-01: INT64_MIN qty_micro / ow_trans / ow_perm / funding_rate_ppb
+    # MUST return V15_SIM_INVALID_ARGUMENT in both engines with zero signed-negation UB!
+    acc = AccountStateV3Py(cash_femto=1_000 * FEMTO_SCALE, nav_femto=1_000 * FEMTO_SCALE)
+    cfg = StepConfigV3Py(
+        decision_ts_ns=100,
+        open_ts_ns=200,
+        close_ts_ns=300,
+        enforce_margin_and_bankruptcy=1,
+        margin_mode=2,
+        max_leverage_x=2,
+    )
+    bar = BarInputV3Py(
+        open_px_i64=100 * PRICE_TICK_SCALE,
+        close_px_i64=100 * PRICE_TICK_SCALE,
+        bar_tradability_bits=TRAD_BITS_DEFAULT_OPEN,
+    )
+    for bad_asset, bad_bar in (
+        (
+            AssetStateV3Py(
+                asset_uid=192601,
+                market_id=V15_MARKET_US_EQ,
+                qty_micro=I64_MIN,
+                last_valid_mark_px_i64=100 * PRICE_TICK_SCALE,
+            ),
+            bar,
+        ),
+        (
+            AssetStateV3Py(asset_uid=192602, market_id=V15_MARKET_US_EQ, ow_trans_q32=I64_MIN),
+            bar,
+        ),
+        (
+            AssetStateV3Py(asset_uid=192603, market_id=V15_MARKET_US_EQ, ow_perm_q32=I64_MIN),
+            bar,
+        ),
+        (
+            AssetStateV3Py(asset_uid=192604, market_id=V15_MARKET_US_EQ),
+            BarInputV3Py(
+                open_px_i64=100 * PRICE_TICK_SCALE,
+                close_px_i64=100 * PRICE_TICK_SCALE,
+                funding_rate_ppb=I64_MIN,
+                bar_tradability_bits=TRAD_BITS_DEFAULT_OPEN,
+            ),
+        ),
+    ):
+        assert step_world_v3_py(cfg, [bad_asset], [bad_bar], acc)[0] == V15_SIM_INVALID_ARGUMENT
+        assert (
+            native_bridge.step_world_v3(cfg, [bad_asset], [bad_bar], acc)[0]
+            == V15_SIM_INVALID_ARGUMENT
+        )
+
+    # 2. NATIVE-P1-1926-01: Zero-initialized FlatBookL2Py with populated quotes MUST succeed on
+    # pre-1970 (1926-01-04) negative timestamps, stamp has_committed_ts=1, then reject backdate!
+    ts_1926_open = -16068 * 86_400_000_000_000
+    bk_py = FlatBookL2Py(last_ts_ns=0, has_committed_ts=0)
+    bk_py.bid_px_i64[0] = 49 * PRICE_TICK_SCALE
+    bk_py.bid_qty_i64[0] = 500 * QTY_MICRO_SCALE
+    bk_py.ask_px_i64[0] = 50 * PRICE_TICK_SCALE
+    bk_py.ask_qty_i64[0] = 500 * QTY_MICRO_SCALE
+    bk_cc = bk_py.clone()
+
+    a_1926 = AssetStateV3Py(asset_uid=192605, market_id=V15_MARKET_US_EQ)
+    acc_1926 = AccountStateV3Py(cash_femto=100_000 * FEMTO_SCALE, nav_femto=100_000 * FEMTO_SCALE)
+    cfg_1926 = StepConfigV3Py(
+        decision_ts_ns=ts_1926_open - 1000,
+        open_ts_ns=ts_1926_open,
+        close_ts_ns=ts_1926_open + 1000,
+        enforce_margin_and_bankruptcy=1,
+        margin_mode=1,
+        max_leverage_x=1,
+    )
+    b_1926 = BarInputV3Py(
+        open_px_i64=50 * PRICE_TICK_SCALE,
+        close_px_i64=50 * PRICE_TICK_SCALE,
+        target_delta_qty_micro=10 * QTY_MICRO_SCALE,
+        bar_tradability_bits=TRAD_BITS_DEFAULT_OPEN,
+        has_book_l2=1,
+    )
+    books_py = [bk_py]
+    books_cc = [bk_cc]
+    st_py, na_py, nacc_py, tr_py = step_world_v3_py(
+        cfg_1926, [a_1926], [b_1926], acc_1926, books_py
+    )
+    st_cc, na_cc, nacc_cc, tr_cc, _ = native_bridge.step_world_v3(
+        cfg_1926, [a_1926], [b_1926], acc_1926, books_cc
+    )
+    assert st_py == st_cc == V15_SIM_OK
+    assert tr_py[0].exec_qty_micro == tr_cc[0].exec_qty_micro == 10 * QTY_MICRO_SCALE
+    assert na_py == na_cc and nacc_py == nacc_cc
+    assert (
+        books_py[0] == books_cc[0]
+        and books_cc[0].has_committed_ts == 1
+        and books_cc[0].last_ts_ns == ts_1926_open
+    )
+
+    # Backdated query at ts_1926_open - 1 MUST fail closed now that book is committed!
+    q_py = book_query_and_deplete_level_py(
+        books_py[0], 1, 50 * PRICE_TICK_SCALE, 500 * QTY_MICRO_SCALE, ts_1926_open - 1, Q32_ONE, 10
+    )
+    q_cc = native_bridge.book_query_and_deplete(
+        books_cc[0], 1, 50 * PRICE_TICK_SCALE, 500 * QTY_MICRO_SCALE, ts_1926_open - 1, Q32_ONE, 10
+    )
+    assert q_py[0] == q_cc[0] == V15_SIM_INVALID_ARGUMENT
+
+
+def test_static_p1_03_uid_scoped_0700_build_dir_and_pre_cdll_security(
+    tmp_path: Path,
+    native_bridge: V15NativeWorldSimBridge,
+) -> None:
+    """[STATIC-P1-03]: UID-scoped 0o700 build dir & fail-closed pre-CDLL/cache security checks."""
+    import hashlib
+    import os
+    import stat
+    import tempfile
+
+    from mars_titan.v15.rl_worlds.exact_math_py import (
+        DEFAULT_NATIVE_BUILD_DIR,
+        _repo_root,
+        build_v15_native_library,
+    )
+
+    uid = os.getuid()
+    expected_default = Path(tempfile.gettempdir()) / f"v15_native_build_uid_{uid}"
+    assert DEFAULT_NATIVE_BUILD_DIR == expected_default
+    assert (os.lstat(DEFAULT_NATIVE_BUILD_DIR).st_mode & 0o777) == 0o700
+    assert os.lstat(DEFAULT_NATIVE_BUILD_DIR).st_uid == uid
+
+    # Compute exact cached .so name to reproduce #1869 squatting attack vectors.
+    root = _repo_root()
+    hdr_bytes = (root / "native" / "include" / "v15_exact_math.hpp").read_bytes()
+    src_bytes = (root / "native" / "src" / "v15_world_sim_core.cpp").read_bytes()
+    src_hash = hashlib.sha256(hdr_bytes + src_bytes + b"o3_fpco").hexdigest()
+    so_name = f"libv15_world_sim_core_{src_hash[:16]}.so"
+
+    # 1. Pre-planted non-ELF squatted payload MUST be rejected before reuse and before CDLL!
+    d_nonelf = tmp_path / "nonelf_dir"
+    os.mkdir(d_nonelf, 0o700)
+    os.chmod(d_nonelf, 0o700)
+    bad_nonelf = d_nonelf / so_name
+    bad_nonelf.write_bytes(b"NOT_EVEN_AN_ELF_BINARY_SQUATTED_BY_OTHER_USER")
+    os.chmod(bad_nonelf, 0o700)
+    with pytest.raises(PermissionError, match="non-ELF"):
+        build_v15_native_library(build_dir=d_nonelf, force_rebuild=False)
+    with pytest.raises(PermissionError, match="non-ELF"):
+        V15NativeWorldSimBridge(so_path=bad_nonelf)
+
+    # 2. World-writable / group-writable .so (even with valid ELF bytes!) MUST fail closed!
+    d_ww_so = tmp_path / "ww_so_dir"
+    os.mkdir(d_ww_so, 0o700)
+    os.chmod(d_ww_so, 0o700)
+    real_elf_bytes = native_bridge.so_path.read_bytes()
+    ww_so = d_ww_so / so_name
+    ww_so.write_bytes(real_elf_bytes)
+    os.chmod(ww_so, 0o666)
+    with pytest.raises(PermissionError, match="group/world-writable"):
+        build_v15_native_library(build_dir=d_ww_so, force_rebuild=False)
+    with pytest.raises(PermissionError, match="group/world-writable"):
+        V15NativeWorldSimBridge(so_path=ww_so)
+
+    # 3. Symlink .so (valid target AND dangling) MUST fail closed!
+    d_sym_so = tmp_path / "sym_so_dir"
+    os.mkdir(d_sym_so, 0o700)
+    os.chmod(d_sym_so, 0o700)
+    sym_so = d_sym_so / so_name
+    os.symlink(native_bridge.so_path, sym_so)
+    with pytest.raises(PermissionError, match="symlink shared library"):
+        build_v15_native_library(build_dir=d_sym_so, force_rebuild=False)
+    with pytest.raises(PermissionError, match="symlink shared library"):
+        V15NativeWorldSimBridge(so_path=sym_so)
+
+    d_dang = tmp_path / "dangling_sym_dir"
+    os.mkdir(d_dang, 0o700)
+    os.chmod(d_dang, 0o700)
+    os.symlink(tmp_path / "nonexistent.so", d_dang / so_name)
+    with pytest.raises(PermissionError, match="symlink shared library"):
+        build_v15_native_library(build_dir=d_dang, force_rebuild=False)
+
+    # 4. World-writable build_dir & symlink build_dir MUST fail closed!
+    d_ww_dir = tmp_path / "world_writable_dir"
+    os.mkdir(d_ww_dir, 0o777)
+    os.chmod(d_ww_dir, 0o777)
+    with pytest.raises(PermissionError, match="group/world-writable"):
+        build_v15_native_library(build_dir=d_ww_dir, force_rebuild=False)
+
+    d_sym_target = tmp_path / "sym_target_dir"
+    os.mkdir(d_sym_target, 0o700)
+    os.chmod(d_sym_target, 0o700)
+    d_sym_dir = tmp_path / "symlink_build_dir"
+    os.symlink(d_sym_target, d_sym_dir)
+    with pytest.raises(PermissionError, match="symlink native build directory"):
+        build_v15_native_library(build_dir=d_sym_dir, force_rebuild=False)
+
+    # 5. Valid 0o700 dir + owner-only ELF .so passes cache reuse and CDLL cleanly!
+    d_good = tmp_path / "good_private_dir"
+    os.mkdir(d_good, 0o700)
+    os.chmod(d_good, 0o700)
+    good_so = d_good / so_name
+    good_so.write_bytes(real_elf_bytes)
+    os.chmod(good_so, 0o700)
+    assert build_v15_native_library(build_dir=d_good, force_rebuild=False) == good_so
+    assert stat.S_ISREG(os.lstat(good_so).st_mode)
+    ok_bridge = V15NativeWorldSimBridge(so_path=good_so)
+    assert ok_bridge.exp_neg_q32(0) == Q32_ONE

@@ -127,12 +127,13 @@ class RMTSpilloverHypergraph(nn.Module):
             return torch.zeros_like(h), dict(incidence_entropy=z0)
         single_p = vp.all() & (p_safe == p_safe[:1]).all()
         vp_col = vp.unsqueeze(-1)
-        h = torch.where(vp_col, h, torch.zeros_like(h))
-        logits = (self.node_norm(h) @ self.edge_queries.T) * scale
+        h = torch.where(vp_col & torch.isfinite(h), h, torch.zeros_like(h))
+        logits = (self.node_norm(h) @ self.edge_queries.to(dtype=h.dtype).T) * scale
         if rmt_loadings is not None and rmt_loadings.shape[-1] == self.rmt_dim:
+            rmt_t = rmt_loadings.to(device=h.device, dtype=h.dtype)
             rmt_clean = torch.where(
-                vp_col,
-                rmt_loadings.to(device=h.device, dtype=h.dtype),
+                vp_col & torch.isfinite(rmt_t),
+                rmt_t,
                 torch.zeros((n_assets, self.rmt_dim), device=h.device, dtype=h.dtype),
             )
             logits = logits + self.rmt_proj(rmt_clean)
@@ -142,16 +143,19 @@ class RMTSpilloverHypergraph(nn.Module):
         d_hid = int(h.shape[1])
         out_s = self.out_scale.to(dtype=h.dtype)
 
-        # Single-partition clean fast-path (bit-exact with fm8_partition_ids=None, 0 host syncs!)
-        edge_deg_s = inc.sum(dim=0, keepdim=True).clamp_min(1e-6)
-        inc_norm_s = inc / edge_deg_s
-        h_single = h
+        # Single-partition clean fast-path with double-where pre-masking BEFORE h_single
+        # (bit-exact 0-ULP on single_p==True; kills 0*NaN & cross-part bwd bleed, 0 syncs)
+        h_s_in = torch.where(single_p, h, torch.zeros_like(h))
+        inc_s_in = torch.where(single_p, inc, torch.zeros_like(inc))
+        edge_deg_s = inc_s_in.sum(dim=0, keepdim=True).clamp_min(1e-6)
+        inc_norm_s = inc_s_in / edge_deg_s
+        h_single = h_s_in
         for _ in range(self.n_rounds):
             v_s = F.silu(self.msg_in(self.node_norm(h_single)))
             edge_state_s = inc_norm_s.T @ v_s
-            node_msg_s = self.msg_out(inc @ edge_state_s)
+            node_msg_s = self.msg_out(inc_s_in @ edge_state_s)
             h_single = h_single + out_s * node_msg_s
-        ent_single = -(inc * torch.log(inc.clamp_min(1e-8))).sum(dim=-1).mean()
+        ent_single = -(inc_s_in * torch.log(inc_s_in.clamp_min(1e-8))).sum(dim=-1).mean()
 
         deg_b = torch.zeros(
             (_FM8_NUM_BUCKETS, k_edges), device=h.device, dtype=torch.float64
@@ -174,7 +178,7 @@ class RMTSpilloverHypergraph(nn.Module):
             node_msg = self.msg_out(msg_in)
             h = torch.where(vp_col, h + out_s * node_msg, torch.zeros_like(h))
 
-        ent_row = -(inc_raw * torch.log(inc_raw.clamp_min(1e-8))).sum(dim=-1)
+        ent_row = -(inc * torch.log(inc.clamp_min(1e-8))).sum(dim=-1)
         valid_cnt = vp.to(dtype=h.dtype).sum().clamp_min(1.0)
         ent = torch.where(vp, ent_row, torch.zeros_like(ent_row)).sum() / valid_cnt
         h_out = torch.where(single_p, h_single, h)
@@ -251,10 +255,11 @@ class HRRModernHopfieldMemory(nn.Module):
             u_re, u_im, scale, rad_n, nonzero = ctx.saved_tensors  # type: ignore[attr-defined]
             gr64 = g_re.to(dtype=torch.float64)
             gi64 = g_im.to(dtype=torch.float64)
-            dot = u_re * gr64 + u_im * gi64
-            r64 = (scale * rad_n).clamp_min(1e-300)
-            dr = torch.where(nonzero, (gr64 - dot * u_re) / r64, torch.zeros_like(gr64))
-            di = torch.where(nonzero, (gi64 - dot * u_im) / r64, torch.zeros_like(gi64))
+            # AUDIT-10: perpendicular tangent projection (I - u u^T = u_perp u_perp^T) avoids
+            # radial cancellation (e.g. x=2^-90, y=2^-120) and separate /rad_n /scale avoids clamp.
+            tan = u_re * gi64 - u_im * gr64
+            dr = torch.where(nonzero, (-u_im * tan / rad_n) / scale, torch.zeros_like(gr64))
+            di = torch.where(nonzero, (u_re * tan / rad_n) / scale, torch.zeros_like(gi64))
             tan_max = float(2.0**126)
             if ctx.re_dtype == torch.float32:  # type: ignore[attr-defined]
                 dr = dr.clamp(-tan_max, tan_max)
@@ -352,6 +357,23 @@ class HRRModernHopfieldMemory(nn.Module):
             out64 = out_even
         return out64.to(dtype=bound.dtype)
 
+    @staticmethod
+    def _safe_l2_normalize_fp64(t: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+        """Scale-invariant FP64 L2 normalization safe for FP32 `3e38` AND FP64 `1e200+` (#385)."""
+        if t.shape[-1] == 0:
+            return t.to(dtype=out_dtype)
+        t64 = t.to(dtype=torch.float64)
+        m = t64.detach().abs().amax(dim=-1, keepdim=True)
+        nz = m > 0.0
+        m_safe = torch.where(nz, m, torch.ones_like(m))
+        t_scaled = torch.where(nz, t64 / m_safe, torch.zeros_like(t64))
+        sq_sum = (t_scaled * t_scaled).sum(dim=-1, keepdim=True)
+        norm_s = torch.sqrt(torch.where(nz, sq_sum, torch.ones_like(m)))
+        eps_scaled = (1e-6 / m_safe.clamp_min(1e-300)).clamp_max(1e300)
+        denom = torch.where(nz, torch.maximum(norm_s, eps_scaled), torch.ones_like(m))
+        out64 = torch.where(nz, t_scaled / denom, torch.zeros_like(t64))
+        return out64.to(dtype=out_dtype)
+
     def _encode_key(
         self,
         query: torch.Tensor,
@@ -370,22 +392,21 @@ class HRRModernHopfieldMemory(nn.Module):
                     f"STRICT_FP32_POLICY_VIOLATION (#1934): HRRModernHopfieldMemory._encode_key "
                     f"rejects forbidden {_kname} dtype {_kt.dtype} (only float32/float64 allowed)"
                 )
-        k = F.normalize(query, dim=-1, eps=1e-6)
+        # AUDIT-12 + #385: scale-invariant FP64 key/role normalization so extreme magnitudes
+        # (FP32 3e38 AND FP64 1e200+) never overflow ||q||_2^2 to +Inf or collapse to zero.
+        out_dtype = query.dtype
+        k = self._safe_l2_normalize_fp64(query, out_dtype)
         if regime_key is not None:
-            rk = F.normalize(
-                regime_key.to(device=query.device, dtype=query.dtype), dim=-1, eps=1e-6
-            )
+            rk = self._safe_l2_normalize_fp64(regime_key.to(device=query.device), out_dtype)
             if rk.ndim == 1:
                 rk = rk.unsqueeze(0).expand_as(k)
             k = self.circular_bind(k, rk)
         if sector_key is not None:
-            sk = F.normalize(
-                sector_key.to(device=query.device, dtype=query.dtype), dim=-1, eps=1e-6
-            )
+            sk = self._safe_l2_normalize_fp64(sector_key.to(device=query.device), out_dtype)
             if sk.ndim == 1:
                 sk = sk.unsqueeze(0).expand_as(k)
             k = self.circular_bind(k, sk)
-        return F.normalize(k, dim=-1, eps=1e-6)
+        return self._safe_l2_normalize_fp64(k, out_dtype)
 
     def _compress_session_prototypes(
         self,
@@ -778,10 +799,14 @@ class HolographicBrain3L(nn.Module):
         # --- NIVEL 3: Tálamo de Régimen FiLM modulando el puente ---
         nodes = torch.cat([h_areas, h_slots], dim=1)  # [N, A+S, D]
         init_nodes = nodes
+        # AUDIT-09 + #385: compute row-validity mask unconditionally so both FiLM and L2 hypergraph
+        # strictly isolate all-absent rows (zeroing rmt_loadings bleed and 0 * NaN VJP).
+        row_valid_hb = mask_bool.any(dim=-1, keepdim=True)
         if regime_vec is not None:
             rv = regime_vec.to(device=mod_tokens.device, dtype=mod_tokens.dtype)
             if rv.ndim == 1:
                 rv = rv.unsqueeze(0).expand(n_assets, -1)
+            rv = torch.where(row_valid_hb, rv, torch.zeros_like(rv))
             film = self.thalamus_film(rv)  # [N, 2D]
             gamma, beta = film.chunk(2, dim=-1)
             gamma = 1.0 + 0.5 * torch.tanh(gamma)
@@ -802,8 +827,14 @@ class HolographicBrain3L(nn.Module):
 
         # --- NIVEL 2: Intercambio transversal entre activos vía Hipergrafo RMT ---
         summary_in = nodes.mean(dim=1)  # [N, D]
+        fm8_for_l2: torch.Tensor | None = None
+        if fm8_partition_ids is not None:
+            fm8_dev = fm8_partition_ids.to(device=mod_tokens.device)
+            fm8_for_l2 = torch.where(
+                row_valid_hb.squeeze(-1), fm8_dev, torch.full_like(fm8_dev, -1)
+            )
         summary_l2, hg_diag = self.hypergraph_l2(
-            summary_in, rmt_loadings=rmt_loadings, fm8_partition_ids=fm8_partition_ids
+            summary_in, rmt_loadings=rmt_loadings, fm8_partition_ids=fm8_for_l2
         )
         l2_delta = summary_l2 - summary_in
 

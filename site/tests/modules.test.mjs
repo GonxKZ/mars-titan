@@ -119,6 +119,22 @@ test("M4 deja los huecos como huecos y no reduce series cortas", () => {
   assert.equal(nearestIndex(new Float64Array(), 1), -1);
 });
 
+test("H06: M4 preserva huecos internos entre mínimo y máximo en la misma cubeta sin tender puentes", () => {
+  const vals = [0, Number.NaN, -5, Number.NaN, 5, Number.NaN, 0];
+  const x = Float64Array.from({ length: 40 }, (_, i) => i);
+  const y = Float32Array.from({ length: 40 }, (_, i) => (i < vals.length ? vals[i] : 0));
+  // 2 columnas sobre 40 puntos: [0..19] caen todos en la columna 0 -> los 7 valores iniciales comparten cubeta.
+  const indices = m4Indices(x, y, 0, 39, 2);
+  const [, picked] = pick(x, [y], indices);
+  const idxLow = picked.indexOf(-5);
+  const idxHigh = picked.indexOf(5);
+  assert.ok(idxLow >= 0 && idxHigh > idxLow, "debe retener tanto el mínimo (-5) como el máximo (5)");
+  assert.ok(
+    picked.slice(idxLow + 1, idxHigh).includes(null),
+    "debe existir un hueco null entre -5 y 5 para no dibujar un puente falso sobre NaN"
+  );
+});
+
 function bundleBytes() {
   const x = new Float64Array([1, 2, 3, 4]);
   const y = new Float32Array([0.5, Number.NaN, 0.25, 0.125]);
@@ -263,6 +279,21 @@ test("las curvas se alinean por época, dejan huecos y ocultan fases reservadas"
   assert.equal(facets[0].points, 5);
   assert.deepEqual(crossSection(facets[0].lines, 0), { n: 2, min: 3, max: 4, median: 3.5 });
   assert.equal(crossSection(facets[0].lines.map(line => ({ y: [null] })), 0), null);
+});
+
+test("H05: curveFacets registra minPositive separado de low para escalas logarítmicas con ceros", () => {
+  const runs = [
+    run({ run_id: "z1", history: history([0, 1, 100]) }),
+    run({ run_id: "z2", model_id: "zero_only", history: history([0, 0, -1]) }),
+  ];
+  const facets = curveFacets(runs);
+  const f1 = facets.find(f => f.model === "gru");
+  const f2 = facets.find(f => f.model === "zero_only");
+  assert.equal(f1.low, 0);
+  assert.equal(f1.minPositive, 1);
+  assert.equal(f1.high, 100);
+  assert.equal(f2.low, -1);
+  assert.equal(f2.minPositive, null);
 });
 
 test("la mediana y los cuartiles entre ejecuciones exigen un mínimo de curvas", () => {

@@ -3693,7 +3693,22 @@ def test_pass4_p2_env_optout_sm121_zero_warmup_and_adaptive_cooldown_ckpt(
         )
         > 0
     ]
-    assert active_bema_steps and min(active_bema_steps) == 2 and max(active_bema_steps) == 2
+    wd_start = int(rec_ad["warmdown_started_epoch"])
+    ep_run = int(rec_ad["epochs_run"])
+    eff_bptt = max(1, int(t5f.resolve_champion_spec("F1_super_champ", "US_2013", "US").bptt_steps))
+    steps_per_ep = max(1, math.ceil(len(splits_ad["train"]) / eff_bptt))
+    expected_bema_steps = (ep_run - wd_start) * steps_per_ep
+    assert expected_bema_steps > 0
+    assert int(ck_obj["opt_steps_done"]) == ep_run * steps_per_ep
+    assert int(ck_obj["wd_step_cur"]) == expected_bema_steps
+    if rec_ad["stop_reason"] == "converged_after_wsd_warmdown":
+        assert int(ck_obj["wd_total_steps"]) == 2 * steps_per_ep
+        assert expected_bema_steps == int(ck_obj["wd_total_steps"])
+    assert (
+        active_bema_steps
+        and min(active_bema_steps) == expected_bema_steps
+        and max(active_bema_steps) == expected_bema_steps
+    )
 
 
 @given(

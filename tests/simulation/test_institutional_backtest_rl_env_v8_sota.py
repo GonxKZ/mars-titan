@@ -180,9 +180,7 @@ def test_cn_hard_t_plus_1_sellable_inventory_lock_mathematically_enforced() -> N
     assert torch.allclose(state_t1.weights, w_zero, atol=1e-6)
     assert float(info_sell_t1["t_plus_1_blocked_vol"].max()) == 0.0
     # Asymmetric 10 bps sell stamp duty on executed sell turnover
-    assert torch.allclose(
-        info_sell_t1["c_stamp"], w_buy_mtm.sum(dim=-1) * 10e-4, atol=1e-6
-    )
+    assert torch.allclose(info_sell_t1["c_stamp"], w_buy_mtm.sum(dim=-1) * 10e-4, atol=1e-6)
 
 
 def test_cn_board_aware_price_limits_and_trading_halt_reopen_gap() -> None:

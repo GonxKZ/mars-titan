@@ -46,6 +46,9 @@ from mars_titan.v15.contracts.types import (
 from .exact_math_py import (
     FEMTO_SCALE,
     TRAD_BITS_DEFAULT_OPEN,
+    V15_MARGIN_CRYPTO_PERP,
+    V15_OW_IMPACT_LEGACY_SQRT,
+    V15_OW_IMPACT_LINEAR_GATHERAL,
     V15_SIM_ARITH_OVERFLOW,
     V15_SIM_COUNTER_EXHAUSTED,
     V15_SIM_INVALID_ARGUMENT,
@@ -333,6 +336,16 @@ def _validate_stepper_config(cfg: WorldStepperConfig, label: str) -> None:
         f"{label}.ow_lambda_perm_q32",
     )
     _check_u8_flag(cfg.strict_depl_overflow, f"{label}.strict_depl_overflow")
+    _check_u8_flag(cfg.enforce_margin_and_bankruptcy, f"{label}.enforce_margin_and_bankruptcy")
+    mm = _require_strict_int(cfg.margin_mode, f"{label}.margin_mode")
+    if not (0 <= mm <= V15_MARGIN_CRYPTO_PERP):
+        raise ValueError(f"{label}.margin_mode must be in 0..4, got {mm}")
+    ml = _require_strict_int(cfg.max_leverage_x, f"{label}.max_leverage_x")
+    if not (0 <= ml <= 125):
+        raise ValueError(f"{label}.max_leverage_x must be in 0..125, got {ml}")
+    om = _require_strict_int(cfg.ow_impact_mode, f"{label}.ow_impact_mode")
+    if om not in (V15_OW_IMPACT_LEGACY_SQRT, V15_OW_IMPACT_LINEAR_GATHERAL):
+        raise ValueError(f"{label}.ow_impact_mode must be in {{0, 1}}, got {om}")
 
 
 def _coerce_ieee_float64_array(
@@ -1089,6 +1102,10 @@ class WorldStepperV3SoA:
                     acc.cfg_strict_depl_overflow,
                     f"initial_accounts[{w_idx}].cfg_strict_depl_overflow",
                 )
+                _check_u8_flag(
+                    acc.cfg_ow_impact_mode,
+                    f"initial_accounts[{w_idx}].cfg_ow_impact_mode",
+                )
                 self._reconcile_opening_account(
                     per_world_assets[w_idx], acc, per_world_marks[w_idx], explicit_acc=True
                 )
@@ -1201,6 +1218,20 @@ class WorldStepperV3SoA:
                         if exp_cfg is not None
                         else WorldStepperConfig().pnl_horizons
                     ),
+                    enforce_margin_and_bankruptcy=bool(
+                        _check_u8_flag(
+                            acc.cfg_enforce_margin_and_bankruptcy,
+                            f"initial_accounts[{w_idx}].cfg_enforce_margin_and_bankruptcy",
+                        )
+                    ),
+                    margin_mode=int(acc.margin_mode),
+                    max_leverage_x=int(acc.max_leverage_x),
+                    ow_impact_mode=int(
+                        _check_u8_flag(
+                            acc.cfg_ow_impact_mode,
+                            f"initial_accounts[{w_idx}].cfg_ow_impact_mode",
+                        )
+                    ),
                 )
                 if exp_cfg is not None:
                     mismatches = []
@@ -1212,10 +1243,14 @@ class WorldStepperV3SoA:
                         "ow_lambda_trans_q32",
                         "ow_lambda_perm_q32",
                         "strict_depl_overflow",
+                        "enforce_margin_and_bankruptcy",
+                        "margin_mode",
+                        "max_leverage_x",
+                        "ow_impact_mode",
                     ):
                         lhs = getattr(exp_cfg, fname)
                         rhs = getattr(committed_cfg, fname)
-                        if fname == "strict_depl_overflow":
+                        if fname in ("strict_depl_overflow", "enforce_margin_and_bankruptcy"):
                             lhs = bool(lhs)
                         if lhs != rhs:
                             mismatches.append(f"{fname}: config={lhs!r} != committed={rhs!r}")
@@ -1226,6 +1261,16 @@ class WorldStepperV3SoA:
                         )
                 resolved_configs.append(committed_cfg)
             elif exp_cfg is not None:
+                if (
+                    initial_accounts is not None
+                    and acc.cfg_ow_impact_mode != 0
+                    and int(exp_cfg.ow_impact_mode) != int(acc.cfg_ow_impact_mode)
+                ):
+                    raise ValueError(
+                        f"4B-P1-2 uncommitted initial_accounts[{w_idx}].cfg_ow_impact_mode="
+                        f"{acc.cfg_ow_impact_mode} mismatches "
+                        f"config.ow_impact_mode={exp_cfg.ow_impact_mode}"
+                    )
                 resolved_configs.append(
                     WorldStepperConfig(
                         world_seed=int(exp_cfg.world_seed),
@@ -1237,11 +1282,31 @@ class WorldStepperV3SoA:
                         strict_depl_overflow=bool(exp_cfg.strict_depl_overflow),
                         backend="cpp",
                         pnl_horizons=tuple(exp_cfg.pnl_horizons),
+                        enforce_margin_and_bankruptcy=bool(exp_cfg.enforce_margin_and_bankruptcy),
+                        margin_mode=int(exp_cfg.margin_mode),
+                        max_leverage_x=int(exp_cfg.max_leverage_x),
+                        ow_impact_mode=int(exp_cfg.ow_impact_mode),
                     )
                 )
             else:
-                resolved_configs.append(WorldStepperConfig(env_id=w_idx, backend="cpp"))
+                resolved_configs.append(
+                    WorldStepperConfig(
+                        env_id=w_idx,
+                        backend="cpp",
+                        ow_impact_mode=int(acc.cfg_ow_impact_mode),
+                    )
+                )
         self.configs: list[WorldStepperConfig] = resolved_configs
+
+        # Thread Phase 1 packed margin/bankruptcy flags through V15AccountStateV3 into C++20 SoA!
+        for acc, cfg_w in zip(per_world_accounts, resolved_configs, strict=True):
+            if acc.has_committed_avail_ts == 0:
+                acc.cfg_enforce_margin_and_bankruptcy = (
+                    1 if cfg_w.enforce_margin_and_bankruptcy else 0
+                )
+                acc.margin_mode = int(cfg_w.margin_mode)
+                acc.max_leverage_x = int(cfg_w.max_leverage_x)
+                acc.cfg_ow_impact_mode = int(cfg_w.ow_impact_mode)
 
         self.initial_assets = per_world_assets
         self.initial_accounts = per_world_accounts
@@ -1284,6 +1349,10 @@ class WorldStepperV3SoA:
                 strict_depl_overflow=bool(cfg_w.strict_depl_overflow),
                 backend="python",
                 pnl_horizons=tuple(cfg_w.pnl_horizons),
+                enforce_margin_and_bankruptcy=bool(cfg_w.enforce_margin_and_bankruptcy),
+                margin_mode=int(cfg_w.margin_mode),
+                max_leverage_x=int(cfg_w.max_leverage_x),
+                ow_impact_mode=int(cfg_w.ow_impact_mode),
             )
             acc_w = self.initial_accounts[w_idx]
             bks = self.initial_books[w_idx] if self.initial_books is not None else None

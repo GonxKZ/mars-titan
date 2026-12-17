@@ -554,12 +554,8 @@ def _compute_causal_residual_targets_torch(
         c_prev_t = torch.full_like(c_t, float("nan"))
         if t_len > 1:
             c_prev_t[1:] = c_t[:-1]
-        ok_raw_t = (
-            torch.isfinite(c_prev_t) & torch.isfinite(c_t) & (c_prev_t > 0.0) & (c_t > 0.0)
-        )
-        r_raw_t = torch.where(
-            ok_raw_t, (c_t / torch.where(ok_raw_t, c_prev_t, 1.0)) - 1.0, nan_t
-        )
+        ok_raw_t = torch.isfinite(c_prev_t) & torch.isfinite(c_t) & (c_prev_t > 0.0) & (c_t > 0.0)
+        r_raw_t = torch.where(ok_raw_t, (c_t / torch.where(ok_raw_t, c_prev_t, 1.0)) - 1.0, nan_t)
         tr_t = torch.from_numpy(np.ascontiguousarray(tr_m)).to(dev)
         entry_tr_t = torch.zeros_like(tr_t)
         if t_len > 1:

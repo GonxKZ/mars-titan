@@ -8432,3 +8432,81 @@ def test_pass9b_p1_2_module_spoofing_and_dict_frame_introspection_blocked() -> N
     )
     assert abs(r1.opponent_net_return - r2.opponent_net_return) == 0.0
     assert r1.opponent_net_return > 0.0
+
+
+def test_static_p1_03_multiagent_native_build_uid_scoped_0o700_and_blocks_squatting(
+    tmp_path: Path,
+) -> None:
+    """[STATIC-P1-03]: UID-scoped 0o700 build dir + lstat/ELF verification before ctypes.CDLL."""
+    import hashlib
+    import os
+    import stat
+
+    from mars_titan.v15.tier_b.multiagent_selfplay_env import (
+        DEFAULT_MA_BUILD_DIR,
+        V15MultiAgentNativeBridge,
+        _repo_root,
+        build_v15_multiagent_library,
+    )
+
+    assert DEFAULT_MA_BUILD_DIR.name == f"v15_native_build_uid_{os.getuid()}"
+
+    # 1. Fresh build into private directory enforces 0o700 permissions and loads cleanly
+    priv_dir = tmp_path / "priv_ma_build"
+    so_ok = build_v15_multiagent_library(build_dir=priv_dir, sanitize_ubsan=False)
+    assert (os.lstat(priv_dir).st_mode & 0o777) == 0o700
+    assert (os.lstat(so_ok).st_mode & 0o777) == 0o700
+    bridge = V15MultiAgentNativeBridge(so_path=so_ok)
+    assert bridge.so_path == so_ok
+
+    # 2. World-writable build directory rejected fail-closed
+    world_dir = tmp_path / "world_writable_dir"
+    world_dir.mkdir()
+    os.chmod(world_dir, 0o777)
+    try:
+        with pytest.raises(PermissionError, match="group/world-writable"):
+            build_v15_multiagent_library(build_dir=world_dir, sanitize_ubsan=False)
+    finally:
+        os.chmod(world_dir, 0o700)
+
+    # 3. Symlink build directory rejected fail-closed
+    sym_dir = tmp_path / "sym_build_dir"
+    sym_dir.symlink_to(priv_dir)
+    with pytest.raises(PermissionError, match="symlink"):
+        build_v15_multiagent_library(build_dir=sym_dir, sanitize_ubsan=False)
+
+    # 4. Pre-planted non-ELF squatted .so rejected BEFORE reuse AND BEFORE ctypes.CDLL!
+    squat_dir = tmp_path / "squat_dir"
+    squat_dir.mkdir(mode=0o700)
+    os.chmod(squat_dir, 0o700)
+    root = _repo_root()
+    inc_dir = root / "native" / "include"
+    src_hash = hashlib.sha256(
+        (inc_dir / "v15_exact_math.hpp").read_bytes()
+        + (inc_dir / "v15_multiagent_sim.hpp").read_bytes()
+        + (root / "native" / "src" / "v15_multiagent_sim.cpp").read_bytes()
+        + b"o3_omp_fpcontract_off_v2"
+    ).hexdigest()
+    planted_so = squat_dir / f"libv15_multiagent_sim_{src_hash[:16]}.so"
+    planted_so.write_bytes(b"NOT_EVEN_AN_ELF_BINARY_SQUATTED")
+    os.chmod(planted_so, 0o700)
+    with pytest.raises(PermissionError, match="non-ELF"):
+        build_v15_multiagent_library(build_dir=squat_dir, force_rebuild=False)
+    with pytest.raises(PermissionError, match="non-ELF"):
+        V15MultiAgentNativeBridge(so_path=planted_so)
+
+    # 5. Symlink .so & world-writable .so rejected fail-closed prior to dlopen
+    sym_so = squat_dir / "symlinked.so"
+    sym_so.symlink_to(so_ok)
+    with pytest.raises(PermissionError, match="symlink"):
+        V15MultiAgentNativeBridge(so_path=sym_so)
+
+    ww_so = squat_dir / "world_writable.so"
+    ww_so.write_bytes(so_ok.read_bytes())
+    os.chmod(ww_so, 0o666)
+    try:
+        assert (os.lstat(ww_so).st_mode & stat.S_IWOTH) != 0
+        with pytest.raises(PermissionError, match="group/world-writable"):
+            V15MultiAgentNativeBridge(so_path=ww_so)
+    finally:
+        os.chmod(ww_so, 0o700)

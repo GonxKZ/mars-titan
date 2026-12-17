@@ -825,8 +825,7 @@ def _build_default_catalog() -> dict[str, ModelVariantSpec]:
             "matched_control",
             "Neuro-Brain lesion ablation removing ThreeFactorDopaminePlasticity.",
             "nb_bare_holographic_3l",
-            "mars_titan.models.mmarrs.neuro_brain_sota:build_neuro_brain_ablation"
-            "[no_three_factor]",
+            "mars_titan.models.mmarrs.neuro_brain_sota:build_neuro_brain_ablation[no_three_factor]",
             max_loops=DEFAULT_MAX_LOOPS,
             config_overrides={"ablation": "no_three_factor"},
             tags=("neuro_brain", "lesion", "control"),

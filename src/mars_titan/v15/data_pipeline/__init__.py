@@ -244,4 +244,17 @@ __all__ = [
     "validate_columns",
     "welford_mean_var_1d",
     "yang_zhang_k",
+    "wave5e_ds1_ds2_purifier_and_v15b_builder",
 ]
+
+_LAZY_SUBMODULES: frozenset[str] = frozenset({"wave5e_ds1_ds2_purifier_and_v15b_builder"})
+
+
+def __getattr__(name: str) -> object:
+    if name in _LAZY_SUBMODULES:
+        import importlib
+
+        mod = importlib.import_module(f"mars_titan.v15.data_pipeline.{name}")
+        globals()[name] = mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

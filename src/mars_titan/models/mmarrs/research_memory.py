@@ -126,11 +126,7 @@ def _is_gain_gate_certified(rec: ExperimentRecord) -> bool:
     if rec.verdict != "KEEP" or not rec.gain_gate_passed:
         return False
     gv = rec.gain_verdict
-    return (
-        isinstance(gv, Mapping)
-        and gv.get("verdict") == "PASS"
-        and gv.get("promoted") is True
-    )
+    return isinstance(gv, Mapping) and gv.get("verdict") == "PASS" and gv.get("promoted") is True
 
 
 def canonical_experiment_fingerprint(**fields: Any) -> str:
@@ -216,9 +212,7 @@ class ExperimentRecord:
         if not self.timestamp_utc or not self.timestamp_utc.strip():
             raise ValueError("timestamp_utc no puede estar vacío")
         if self.family not in RESEARCH_FAMILIES:
-            raise ValueError(
-                f"family inválida {self.family!r}; válidas: {RESEARCH_FAMILIES}"
-            )
+            raise ValueError(f"family inválida {self.family!r}; válidas: {RESEARCH_FAMILIES}")
         if not self.variation or not self.variation.strip():
             raise ValueError("variation no puede estar vacía")
         if self.market not in MARKETS:
@@ -228,9 +222,7 @@ class ExperimentRecord:
         if not self.hypothesis or not self.hypothesis.strip():
             raise ValueError("hypothesis no puede estar vacía")
         if self.verdict not in EXPERIMENT_VERDICTS:
-            raise ValueError(
-                f"verdict inválido {self.verdict!r}; válidos: {EXPERIMENT_VERDICTS}"
-            )
+            raise ValueError(f"verdict inválido {self.verdict!r}; válidos: {EXPERIMENT_VERDICTS}")
         if not self.fingerprint_sha256 or not self.fingerprint_sha256.strip():
             raise ValueError("fingerprint_sha256 no puede estar vacío")
         if not isinstance(self.metrics_6d, dict):
@@ -791,8 +783,7 @@ class ResearchMemoryLedger:
             f"(`KEEP={counts_verdict['KEEP']}`, `REJECT={counts_verdict['REJECT']}`, "
             f"`INVESTIGATE={counts_verdict['INVESTIGATE']}`, "
             f"`BUG_CAUGHT={counts_verdict['BUG_CAUGHT']}`)",
-            "- **By Family:** "
-            + ", ".join(f"`{f}={counts_family[f]}`" for f in RESEARCH_FAMILIES),
+            "- **By Family:** " + ", ".join(f"`{f}={counts_family[f]}`" for f in RESEARCH_FAMILIES),
             "",
             "## Verified Gains Leaderboard",
             "",

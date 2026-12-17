@@ -568,12 +568,8 @@ def test_rl_verification_auditor_catches_all_reward_hacking_pathologies() -> Non
             net_returns_3x=net1 - 0.0004,
             gross_returns=net1 + 0.0002,
             turnover=turnover,
-            constraint_violations=(
-                violations if violations is not None else torch.zeros(T)
-            ),
-            epistemic_uncertainty=(
-                epi_unc if epi_unc is not None else torch.linspace(0.1, 1.5, T)
-            ),
+            constraint_violations=(violations if violations is not None else torch.zeros(T)),
+            epistemic_uncertainty=(epi_unc if epi_unc is not None else torch.linspace(0.1, 1.5, T)),
             rewards=net1 * 100.0,
         )
 

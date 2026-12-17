@@ -209,7 +209,16 @@ def test_clean_boot_subprocess_import_mutates_zero_knobs() -> None:
 def test_triton_ast_zero_narrowed_literals_and_all_ieee_tl_dot() -> None:
     """Verify S1-P2-14 (0 narrowed float literals in ``@triton.jit``) & 44+/44+ IEEE ``tl.dot``."""
     files = sorted(KERNELS_DIR.glob("triton_v15_*.py"))
-    assert len(files) == 5
+    expected_names = (
+        "triton_v15_blackwell_hotpath.py",
+        "triton_v15_decision_kernels.py",
+        "triton_v15_fe_and_targets.py",
+        "triton_v15_geometry_kernels.py",
+        "triton_v15_ssa_kernels.py",
+        "triton_v15_wave3_kernels.py",
+        "triton_v15_wave3c_fp32.py",
+    )
+    assert tuple(p.name for p in files) == expected_names
     narrowed: list[str] = []
     dot_total = 0
     dot_non_ieee: list[str] = []

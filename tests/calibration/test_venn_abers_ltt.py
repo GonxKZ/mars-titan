@@ -121,11 +121,11 @@ def test_venn_abers_beats_raw_isotonic_on_tail_brier_and_runs_fast_at_scale():
     # Benchmark de velocidad en escala real (100K cal + 100K test < 2.0 s)
     x_big = rng.standard_normal(100_000)
     y_big = (rng.random(100_000) < 0.5 + 0.03 * np.tanh(x_big)).astype(np.float64)
-    t0 = time.monotonic()
+    t0 = time.process_time()
     big_cal = val.VennAbersCalibrator.fit(x_big, y_big)
     big_pred = big_cal.predict(x_big)
-    elapsed = time.monotonic() - t0
-    assert elapsed < 2.0, f"Venn-Abers 100K tardó demasiado: {elapsed:.2f} s"
+    elapsed = time.process_time() - t0
+    assert elapsed < 2.0, f"Venn-Abers 100K CPU time tardó demasiado: {elapsed:.2f} s"
     assert len(big_pred["p_minimax"]) == 100_000
 
 

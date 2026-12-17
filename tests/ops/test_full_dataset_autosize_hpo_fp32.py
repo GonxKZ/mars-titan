@@ -709,8 +709,7 @@ def test_redteam_661_p0_1_micro_hpo_perturbation_vram_ckpt_d3_memmap_and_purge_e
         )
         param_opt_gb = (16.0 * params_c) / float(1024**3)
         act_raw = (
-            4213.0 * float(d_val) * 4.0 * (180.0 + 3.5 * 16.0) * 4.0
-            + 4213.0 * p_dim * 16.0 * 4.0
+            4213.0 * float(d_val) * 4.0 * (180.0 + 3.5 * 16.0) * 4.0 + 4213.0 * p_dim * 16.0 * 4.0
         ) / float(1024**3)
         assert v_off == round((2.2 + act_raw + param_opt_gb) * 1.25, 2)
         assert v_on == round((2.2 + act_raw * 0.547 + param_opt_gb) * 1.25, 2)
@@ -1034,9 +1033,7 @@ def test_wave8a_master_v8_fail_closed_d3_fusion_sha_binding_and_wave8bd_flags(
     assert ns_on.master_v8_dir == tmp_path / "v8"
     assert ns_on.enable_consciousness is True
     assert ns_on.enable_riemannian_gauge is True
-    ns_off = mod.parse_args(
-        ["--no-enable-consciousness", "--no-enable-riemannian-gauge"]
-    )
+    ns_off = mod.parse_args(["--no-enable-consciousness", "--no-enable-riemannian-gauge"])
     assert ns_off.enable_consciousness is False
     assert ns_off.enable_riemannian_gauge is False
 
@@ -1069,9 +1066,7 @@ def test_wave8a_master_v8_fail_closed_d3_fusion_sha_binding_and_wave8bd_flags(
     with pytest.raises(FileNotFoundError):
         mod._load_and_verify_master_v8_meta(tmp_path / "missing_v8", market="US")
     # Missing market key -> FM-8 ValueError
-    man_us.write_text(
-        json.dumps({"max_epoch_day": 19720, "gates_passed": True}), encoding="utf-8"
-    )
+    man_us.write_text(json.dumps({"max_epoch_day": 19720, "gates_passed": True}), encoding="utf-8")
     with pytest.raises(ValueError, match="FM-8"):
         mod._load_and_verify_master_v8_meta(v8_meta_root, market="US")
     # Missing / bool / >= 19723 max_epoch_day & 2024+ max_date -> HOLD-OUT SEAL VIOLATION
@@ -1180,9 +1175,7 @@ def test_wave8a_master_v8_fail_closed_d3_fusion_sha_binding_and_wave8bd_flags(
             "universe_index": "universe_index_US.npz",
         },
     }
-    (v8_dir / "master_v8_manifest_US.json").write_text(
-        json.dumps(v8_man_payload), encoding="utf-8"
-    )
+    (v8_dir / "master_v8_manifest_US.json").write_text(json.dumps(v8_man_payload), encoding="utf-8")
 
     # Full bundle check via _load_and_verify_master_v8_meta -> load_master_multimodal_v8_bundle
     v8_verified = mod._load_and_verify_master_v8_meta(tmp_path / "master_v8_full", market="US")
@@ -1627,6 +1620,3 @@ def test_wave11_unbiased_full_dataset_scaling_calibrator_v10_continuo_and_gates(
     assert cal_crypto["market"] == "CRYPTO"
     assert cal_crypto["champion_id"] == "MARS_TITAN_OMNI_5FAM_APEX"
     assert cal_crypto["recommended_vram_guard"]["est_total_vram_gb"] <= 84.0
-
-
-

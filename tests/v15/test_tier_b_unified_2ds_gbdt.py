@@ -8540,8 +8540,7 @@ def test_b9_opt_in_enrichment_disabled_bit_exact_and_fail_closed_guards() -> Non
 
 def test_b9_opt_in_enrichment_live_bundle_fm8_prefix_perm_padding_and_ds1_ds2_parity() -> None:
     """Opt-in B9 live Mode A hook preserves FP32, FM-8, prefix, permutation, padding & DS1/DS2."""
-    from pathlib import Path
-
+    from mars_titan.v15.contracts.paths import resolve_sublayer_root
     from mars_titan.v15.contracts.types import ERA_ABSENT, PADDING_ASSET_UID
     from mars_titan.v15.tier_b.high_density_public_sources import (
         HIGH_DENSITY_FEATURE_NAMES,
@@ -8549,7 +8548,7 @@ def test_b9_opt_in_enrichment_live_bundle_fm8_prefix_perm_padding_and_ds1_ds2_pa
         HighDensitySourceBundle,
     )
 
-    state_root = Path("/home/gpic/.local/state/mars-titan/v15_high_density_sources")
+    state_root = resolve_sublayer_root("v15_high_density_sources")
     assert (state_root / "modeA_pre2024").is_dir(), f"Expected frozen B9 store at {state_root}"
     bundle = HighDensitySourceBundle.load_from_root(
         state_root,
@@ -8947,10 +8946,9 @@ def test_cross_seam_unified_2dataset_tape_to_tier_a_dataset_era_adapter_unified_
 
 def test_carbon_xseam_p0_5_real_mode_a_parquets_epoch_zero_and_pre_1926_macro() -> None:
     """CARBON-XSEAM-P0-5: Real Mode A 1970-01-01Z (0 ns) & pre-1926 macro PIT vintages."""
-    from pathlib import Path
-
     import pyarrow.parquet as pq
 
+    from mars_titan.v15.contracts.paths import resolve_sublayer_root
     from mars_titan.v15.tier_b.unified_2dataset_tape import (
         EARLIEST_PRE_1926_TS_NS,
         PADDING_TS_NS,
@@ -8960,7 +8958,7 @@ def test_carbon_xseam_p0_5_real_mode_a_parquets_epoch_zero_and_pre_1926_macro() 
     assert PADDING_TS_NS == INT64_MIN + 1
 
     # 1. Verify ALL 7 real Mode A macro Parquets with legitimate 0 ns (1970-01-01T00:00:00Z)!
-    mode_a_root = Path("/home/gpic/.local/state/mars-titan/v15_clean_data_layer/modeA_pre2024")
+    mode_a_root = resolve_sublayer_root("v15_clean_data_layer") / "modeA_pre2024"
     parquet_specs = [
         ("macro_shiller/shiller_ie_data_pit4m.parquet", ("period_end_ts_ns", "avail_market_ts_ns")),
         ("macro_fred/CPIAUCSL.parquet", ("obs_ts_ns",)),

@@ -59,11 +59,13 @@ from torch.nn import functional as F
 try:
     import triton
     import triton.language as tl
+    from triton.language.extra import libdevice as _dca_libdevice
 
     _HAS_TRITON = True
 except Exception:  # pragma: no cover
     triton = None
     tl = None
+    _dca_libdevice = None
     _HAS_TRITON = False
 
 __all__ = [
@@ -153,6 +155,13 @@ def states_to_telescoping_deltas(
 if _HAS_TRITON:  # pragma: no cover
 
     @triton.jit
+    def _dca_sqrt_rn(x, ACC_DTYPE: tl.constexpr):
+        if ACC_DTYPE == tl.float64:
+            return _dca_libdevice.sqrt(x)
+        else:
+            return tl.sqrt_rn(x)
+
+    @triton.jit
     def _dca_depth_mix_fwd_kernel(
         g_ptr,
         b_ptr,
@@ -190,7 +199,7 @@ if _HAS_TRITON:  # pragma: no cover
         one = tl.full([], 1.0, ACC_DTYPE)
         eps_t = tl.full([], eps, ACC_DTYPE)
         inv_d = one / d_model.to(ACC_DTYPE)
-        inv_sqrt_d = one / tl.sqrt(d_model.to(ACC_DTYPE))
+        inv_sqrt_d = one / _dca_sqrt_rn(d_model.to(ACC_DTYPE), ACC_DTYPE)
         cap_t = tl.full([], max_weight, ACC_DTYPE)
 
         if HAS_DYN:
@@ -226,7 +235,7 @@ if _HAS_TRITON:  # pragma: no cover
 
             if HAS_DYN:
                 mean_sq = tl.sum(g_clean * g_clean, axis=0) * inv_d
-                inv_rms = one / tl.sqrt(mean_sq + eps_t)
+                inv_rms = one / _dca_sqrt_rn(mean_sq + eps_t, ACC_DTYPE)
                 dot_wg = tl.sum(g_clean * w_vec, axis=0)
                 score = dot_wg * (inv_rms * inv_sqrt_d)
                 tl.store(inv_rms_ptr + lvl * stride_sl + pid_n * stride_sn, inv_rms)
@@ -302,7 +311,7 @@ if _HAS_TRITON:  # pragma: no cover
         zero = tl.full([], 0.0, ACC_DTYPE)
         one = tl.full([], 1.0, ACC_DTYPE)
         inv_d = one / d_model.to(ACC_DTYPE)
-        inv_sqrt_d = one / tl.sqrt(d_model.to(ACC_DTYPE))
+        inv_sqrt_d = one / _dca_sqrt_rn(d_model.to(ACC_DTYPE), ACC_DTYPE)
         cap_t = tl.full([], max_weight, ACC_DTYPE)
         g_out_dtype = grad_g_ptr.dtype.element_ty
 
@@ -510,6 +519,7 @@ def _dca_depth_mix_fwd_op(
             ACC_DTYPE=tl_acc,
             num_warps=num_warps,
             num_stages=2,
+            enable_reflect_ftz=False,
         )
         return out, inv_rms_buf, score_buf
 
@@ -685,6 +695,7 @@ def _dca_depth_mix_bwd_op(
             ACC_DTYPE=tl_acc,
             num_warps=num_warps,
             num_stages=2,
+            enable_reflect_ftz=False,
         )
 
         if need_b:
@@ -4085,7 +4096,7 @@ def _attach_dca_f4(
                     step_stack = [anchor_x, prev_tool_msg, h - anchor_x - prev_tool_msg]
                 else:
                     step_stack = [anchor_x, h - anchor_x]
-                h_step_in = dca_mod.inter_step_grn(step_stack)
+                h_step_in = dca_mod.inter_step_grn(step_stack, tip_anchor=h)
                 if not isinstance(h_step_in, torch.Tensor):
                     raise RuntimeError("Invariant violation: h_step_in must be a Tensor")
             else:
@@ -4328,7 +4339,7 @@ def _attach_dca_f4(
                     readout_deltas.append(step_hiddens[s_i] - step_hiddens[s_i - 1])
                 readout_deltas.append(h_acc - step_hiddens[-2])
 
-        h_acc_routed = dca_mod.readout_grn(readout_deltas)
+        h_acc_routed = dca_mod.readout_grn(readout_deltas, tip_anchor=h_acc)
         if not isinstance(h_acc_routed, torch.Tensor):
             raise RuntimeError("Invariant violation: h_acc_routed must be a Tensor")
 

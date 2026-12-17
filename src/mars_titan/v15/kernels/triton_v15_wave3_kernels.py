@@ -747,11 +747,82 @@ if _HAS_TRITON:
         )
 
     @triton.jit
+    def _w3_exp_rn_f32(x):
+        """Strict IEEE-754 FP32 exp(x): Cody-Waite (<=2.74 ULP exhaustive 2^32 max, 0 .ftz)."""
+        x_f32 = x.to(tl.float32)
+        xc = tl.where(x_f32 == x_f32, tl.minimum(tl.maximum(x_f32, -104.0), 89.0), x_f32)
+        kf = libdevice.rint(libdevice.mul_rn(xc, 1.4426950216293335))
+        f = libdevice.fma_rn(kf, -0.693145751953125, xc)
+        f = libdevice.fma_rn(kf, -1.428606765330187e-06, f)
+        p = libdevice.fma_rn(0.0013888889225199819, f, 0.008333333767950535)
+        p = libdevice.fma_rn(p, f, 0.0416666679084301)
+        p = libdevice.fma_rn(p, f, 0.1666666716337204)
+        p = libdevice.fma_rn(p, f, 0.5)
+        p = libdevice.fma_rn(p, f, 1.0)
+        p = libdevice.fma_rn(p, f, 1.0)
+        ki = tl.where(kf == kf, kf, 0.0).to(tl.int32)
+        k1 = ki >> 1
+        s1 = ((k1 + 127) << 23).to(tl.float32, bitcast=True)
+        s2 = (((ki - k1) + 127) << 23).to(tl.float32, bitcast=True)
+        return libdevice.mul_rn(libdevice.mul_rn(p, s1), s2)
+
+    @triton.jit
+    def _w3_log1p_unit_f64(u):
+        """Strict IEEE-754 FP64 log1p(u) for u in [0, 1] (<=1.11e-16 err, 0 .ftz/.approx)."""
+        ln2_64 = tl.full([], 0x3FE62E42FEFA39EF, dtype=tl.int64).to(tl.float64, bitcast=True)
+        hi = u > 0.5
+        w = tl.where(hi, 0.5 * (u - 1.0), u)
+        t = w / (2.0 + w)
+        s = t * t
+        p = 1.0 / 23.0
+        p = p * s + 1.0 / 21.0
+        p = p * s + 1.0 / 19.0
+        p = p * s + 1.0 / 17.0
+        p = p * s + 1.0 / 15.0
+        p = p * s + 1.0 / 13.0
+        p = p * s + 1.0 / 11.0
+        p = p * s + 1.0 / 9.0
+        p = p * s + 1.0 / 7.0
+        p = p * s + 1.0 / 5.0
+        p = p * s + 1.0 / 3.0
+        p = p * s + 1.0
+        res = (2.0 * t) * p + tl.where(hi, ln2_64, 0.0)
+        return tl.where(u == u, res, u)
+
+    @triton.jit
+    def _w3_tanh_rn_f32(x):
+        """Strict IEEE-754 FP32 tanh(x) (0 PTX .ftz, 0 PTX .approx, preserves subnormals)."""
+        x_f32 = x.to(tl.float32)
+        ax = tl.abs(x_f32)
+        e2 = _w3_exp_rn_f32(libdevice.mul_rn(-2.0, tl.minimum(ax, 10.0)))
+        t = libdevice.div_rn(libdevice.add_rn(1.0, -e2), libdevice.add_rn(1.0, e2))
+        t = tl.where(ax >= 9.010913848876953, 1.0, t)
+        t_sm = libdevice.fma_rn(
+            libdevice.mul_rn(ax, libdevice.mul_rn(ax, ax)), -0.3333333432674408, ax
+        )
+        t = tl.where(ax < 0.0009765625, t_sm, t)
+        res = tl.where(x_f32 < 0.0, -t, t)
+        return tl.where(x_f32 == x_f32, res, x_f32)
+
+    @triton.jit
+    def _w3_tanh_f64(x):
+        """Strict IEEE-754 FP64 tanh(x) via libdevice.exp(f64) + div.rn.f64 (0 .ftz/.approx)."""
+        ax = tl.abs(x)
+        e2 = libdevice.exp(-2.0 * tl.minimum(ax, 20.0))
+        t = (1.0 - e2) / (1.0 + e2)
+        t = tl.where(ax >= 20.0, 1.0, t)
+        ax2 = ax * ax
+        t_sm = ax * (1.0 - ax2 * (1.0 / 3.0 - (2.0 / 15.0) * ax2))
+        t = tl.where(ax < 0.0001220703125, t_sm, t)
+        res = tl.where(x < 0.0, -t, t)
+        return tl.where(x == x, res, x)
+
+    @triton.jit
     def _w3_sigmoid_safe_f32(z):
         """Overflow-safe IEEE FP32 sigmoid returning exact 0.0 for large negative z."""
         pos = z >= 0.0
-        ez_neg = libdevice.exp(tl.where(pos, -z, 0.0))
-        ez_pos = libdevice.exp(tl.where(pos, 0.0, z))
+        ez_neg = _w3_exp_rn_f32(tl.where(pos, -z, 0.0))
+        ez_pos = _w3_exp_rn_f32(tl.where(pos, 0.0, z))
         return tl.where(pos, 1.0 / (1.0 + ez_neg), ez_pos / (1.0 + ez_pos))
 
     @triton.jit
@@ -767,7 +838,7 @@ if _HAS_TRITON:
         res = tl.where(
             ma == _W3_F32_POS_INF,
             _W3_F32_POS_INF,
-            ma * libdevice.sqrt(sa * sa + sb * sb),
+            ma * libdevice.sqrt_rn(sa * sa + sb * sb),
         )
         return tl.where(is_nan, a + b, res)
 
@@ -919,7 +990,7 @@ if _HAS_TRITON:
             pos_z = active & (z_cur > 0.0)
             neg_z = active & (z_cur < 0.0)
             az = tl.abs(z_cur)
-            e_neg = libdevice.exp(-az)
+            e_neg = _w3_exp_rn_f32(-az)
             inv_1pe = 1.0 / (1.0 + e_neg)
             tail_s = e_neg * inv_1pe
             w_diff = tl.sum(tl.where(pos_z, w, 0.0) - tl.where(neg_z, w, 0.0), axis=0)
@@ -955,14 +1026,22 @@ if _HAS_TRITON:
             m_neg = tl.max(log_w_neg, axis=0)
             s_pos = tl.maximum(
                 tl.sum(
-                    tl.where(pos_f, libdevice.exp(tl.where(pos_f, log_w_pos - m_pos, -100.0)), 0.0),
+                    tl.where(
+                        pos_f,
+                        _w3_exp_rn_f32(tl.where(pos_f, log_w_pos - m_pos, -100.0)),
+                        0.0,
+                    ),
                     0,
                 ),
                 1.0,
             )
             s_neg = tl.maximum(
                 tl.sum(
-                    tl.where(neg_f, libdevice.exp(tl.where(neg_f, log_w_neg - m_neg, -100.0)), 0.0),
+                    tl.where(
+                        neg_f,
+                        _w3_exp_rn_f32(tl.where(neg_f, log_w_neg - m_neg, -100.0)),
+                        0.0,
+                    ),
                     0,
                 ),
                 1.0,
@@ -977,23 +1056,23 @@ if _HAS_TRITON:
         log_c = _W3_F32_LOG_C1 if BLOCK_SIZE_ARG == 1 else _W3_F32_LOG_C2
         log_s_m = log_c + 0.5 * t_star
         log_s_clamped = tl.minimum(tl.maximum(log_s_m, -170.0), 170.0)
-        half_exp = libdevice.exp(0.5 * log_s_clamped)
+        half_exp = _w3_exp_rn_f32(0.5 * log_s_clamped)
         inv_half = 1.0 / half_exp
-        sqrt_w = libdevice.sqrt(w)
+        sqrt_w = libdevice.sqrt_rn(w)
 
         if HAS_ERA:
-            alpha_era = libdevice.sqrt(B.to(tl.float32) / (w_sum + 1.0))
+            alpha_era = libdevice.sqrt_rn(B.to(tl.float32) / (w_sum + 1.0))
         else:
             alpha_era = 1.0
 
         th = tl.load(theta_ptr).to(tl.float32)
-        g_rad = 1.0 + 0.5 * libdevice.tanh(th) * libdevice.tanh(0.5 * log_s_m)
+        g_rad = 1.0 + 0.5 * _w3_tanh_rn_f32(th) * _w3_tanh_rn_f32(0.5 * log_s_m)
         gam = tl.load(gamma_ptr + offs_b, mask=b_mask, other=0.0).to(tl.float32)
         scale_out = tl.where(has_obs, gam * alpha_era * g_rad, 0.0)
 
         if BLOCK_SIZE_ARG == 1:
             x_tilde0 = (sqrt_w * (x0 * inv_half)) * inv_half
-            hyp = libdevice.hypot(KAPPA_C_F32, tl.abs(x_tilde0))
+            hyp = _w3_hypot_f32(KAPPA_C_F32, tl.abs(x_tilde0))
             u0 = tl.where(
                 hyp == _W3_F32_POS_INF,
                 tl.where(x0 >= 0.0, KAPPA_C_F32, -KAPPA_C_F32),
@@ -1005,9 +1084,9 @@ if _HAS_TRITON:
         else:
             x_tilde0 = (sqrt_w * (x0 * inv_half)) * inv_half
             x_tilde1 = (sqrt_w * (x1 * inv_half)) * inv_half
-            r_blk = libdevice.hypot(x_tilde0, x_tilde1)
-            hyp = libdevice.hypot(KAPPA_C_F32, r_blk)
-            r_dir = tl.maximum(libdevice.sqrt(s0 * s0 + s1 * s1), _W3_F32_MIN_SCALE)
+            r_blk = _w3_hypot_f32(x_tilde0, x_tilde1)
+            hyp = _w3_hypot_f32(KAPPA_C_F32, r_blk)
+            r_dir = tl.maximum(libdevice.sqrt_rn(s0 * s0 + s1 * s1), _W3_F32_MIN_SCALE)
             dir0 = tl.where(x0 >= 0.0, s0, -s0) / r_dir
             dir1 = tl.where(x1 >= 0.0, s1, -s1) / r_dir
             u0 = tl.where(
@@ -1057,8 +1136,8 @@ if _HAS_TRITON:
 
         gam = tl.load(gamma_ptr + offs_b, mask=b_mask, other=0.0).to(tl.float32)
         th = tl.load(theta_ptr).to(tl.float32)
-        tanh_th = libdevice.tanh(th)
-        e_m2th = libdevice.exp(-2.0 * tl.abs(th))
+        tanh_th = _w3_tanh_rn_f32(th)
+        e_m2th = _w3_exp_rn_f32(-2.0 * tl.abs(th))
         inv_1p_th = 1.0 / (1.0 + e_m2th)
         sech2_th = 4.0 * e_m2th * inv_1p_th * inv_1p_th
         log_c = _W3_F32_LOG_C1 if BLOCK_SIZE_ARG == 1 else _W3_F32_LOG_C2
@@ -1095,17 +1174,17 @@ if _HAS_TRITON:
             t_star = tl.load(t_star_ptr + row).to(tl.float32)
             log_s_m = log_c + 0.5 * t_star
             log_s_clamped = tl.minimum(tl.maximum(log_s_m, -170.0), 170.0)
-            half_exp = libdevice.exp(0.5 * log_s_clamped)
+            half_exp = _w3_exp_rn_f32(0.5 * log_s_clamped)
             inv_half = 1.0 / half_exp
-            sqrt_w = libdevice.sqrt(w)
+            sqrt_w = libdevice.sqrt_rn(w)
 
             if HAS_ERA:
-                alpha_era = libdevice.sqrt(B.to(tl.float32) / (w_sum + 1.0))
+                alpha_era = libdevice.sqrt_rn(B.to(tl.float32) / (w_sum + 1.0))
             else:
                 alpha_era = 1.0
 
-            tanh_h = libdevice.tanh(0.5 * log_s_m)
-            e_m2h = libdevice.exp(-tl.abs(log_s_m))
+            tanh_h = _w3_tanh_rn_f32(0.5 * log_s_m)
+            e_m2h = _w3_exp_rn_f32(-tl.abs(log_s_m))
             inv_1p_h = 1.0 / (1.0 + e_m2h)
             sech2_h = 4.0 * e_m2h * inv_1p_h * inv_1p_h
             g_rad = 1.0 + 0.5 * tanh_th * tanh_h
@@ -1131,7 +1210,7 @@ if _HAS_TRITON:
                 ell = tl.where(active, 2.0 * libdevice.log(m_k) + libdevice.log(denom_s), 0.0)
 
                 x_tilde0 = (sqrt_w * (x0 * inv_half)) * inv_half
-                hyp = libdevice.hypot(KAPPA_C_F32, tl.abs(x_tilde0))
+                hyp = _w3_hypot_f32(KAPPA_C_F32, tl.abs(x_tilde0))
                 is_inf_h = hyp == _W3_F32_POS_INF
                 cos_k = tl.where(is_inf_h, 0.0, KAPPA_C_F32 / hyp)
                 u0 = tl.where(
@@ -1162,13 +1241,13 @@ if _HAS_TRITON:
                 # Exact max-shifted log-space softmax IFT backward (0 underflow cliff, W4-BUG-15)
                 z_star = ell - t_star
                 az = tl.abs(z_star)
-                log_dp = -az - 2.0 * libdevice.log1p(libdevice.exp(-az))
+                log_dp = -az - 2.0 * libdevice.log1p(_w3_exp_rn_f32(-az))
                 pos_w = active & has_obs & (w > 0.0)
                 log_w = tl.where(pos_w, libdevice.log(tl.where(pos_w, w, 1.0)), _W3_F32_NEG_INF)
                 log_a = tl.where(pos_w, log_w + log_dp, _W3_F32_NEG_INF)
                 max_log_a = tl.where(has_obs, tl.max(log_a, axis=0), 0.0)
                 a_shifted = tl.where(
-                    pos_w, libdevice.exp(tl.where(pos_w, log_a - max_log_a, -100.0)), 0.0
+                    pos_w, _w3_exp_rn_f32(tl.where(pos_w, log_a - max_log_a, -100.0)), 0.0
                 )
                 a_sum = tl.maximum(tl.sum(a_shifted, axis=0), 1.0)
                 dell = tl.where(pos_w, dt_star * (a_shifted / a_sum), 0.0)
@@ -1212,11 +1291,11 @@ if _HAS_TRITON:
 
                 x_tilde0 = (sqrt_w * (x0 * inv_half)) * inv_half
                 x_tilde1 = (sqrt_w * (x1 * inv_half)) * inv_half
-                r_blk = libdevice.hypot(x_tilde0, x_tilde1)
-                hyp = libdevice.hypot(KAPPA_C_F32, r_blk)
+                r_blk = _w3_hypot_f32(x_tilde0, x_tilde1)
+                hyp = _w3_hypot_f32(KAPPA_C_F32, r_blk)
                 is_inf_h = hyp == _W3_F32_POS_INF
                 cos_k = tl.where(is_inf_h, 0.0, KAPPA_C_F32 / hyp)
-                r_dir = tl.maximum(libdevice.sqrt(s0 * s0 + s1 * s1), _W3_F32_MIN_SCALE)
+                r_dir = tl.maximum(libdevice.sqrt_rn(s0 * s0 + s1 * s1), _W3_F32_MIN_SCALE)
                 dir0 = tl.where(x0 >= 0.0, s0, -s0) / r_dir
                 dir1 = tl.where(x1 >= 0.0, s1, -s1) / r_dir
                 u0 = tl.where(is_inf_h, dir0 * KAPPA_C_F32, (x_tilde0 / hyp) * KAPPA_C_F32)
@@ -1264,13 +1343,13 @@ if _HAS_TRITON:
                 # Exact max-shifted log-space softmax IFT backward (0 underflow cliff, W4-BUG-15)
                 z_star = ell - t_star
                 az = tl.abs(z_star)
-                log_dp = -az - 2.0 * libdevice.log1p(libdevice.exp(-az))
+                log_dp = -az - 2.0 * libdevice.log1p(_w3_exp_rn_f32(-az))
                 pos_w = active & has_obs & (w > 0.0)
                 log_w = tl.where(pos_w, libdevice.log(tl.where(pos_w, w, 1.0)), _W3_F32_NEG_INF)
                 log_a = tl.where(pos_w, log_w + log_dp, _W3_F32_NEG_INF)
                 max_log_a = tl.where(has_obs, tl.max(log_a, axis=0), 0.0)
                 a_shifted = tl.where(
-                    pos_w, libdevice.exp(tl.where(pos_w, log_a - max_log_a, -100.0)), 0.0
+                    pos_w, _w3_exp_rn_f32(tl.where(pos_w, log_a - max_log_a, -100.0)), 0.0
                 )
                 a_sum = tl.maximum(tl.sum(a_shifted, axis=0), 1.0)
                 dell = tl.where(pos_w, dt_star * (a_shifted / a_sum), 0.0)
@@ -1481,7 +1560,7 @@ if _HAS_TRITON:
                 pos_z = active & (z_cur > 0.0)
                 neg_z = active & (z_cur < 0.0)
                 az = tl.abs(z_cur)
-                e_neg = libdevice.exp(-az)
+                e_neg = _w3_exp_rn_f32(-az)
                 inv_1pe = 1.0 / (1.0 + e_neg)
                 tail_s = e_neg * inv_1pe
                 w_diff = w_diff + tl.sum(tl.where(pos_z, w, 0.0) - tl.where(neg_z, w, 0.0), axis=0)
@@ -1660,10 +1739,10 @@ if _HAS_TRITON:
                     neg_f, libdevice.log(tl.where(neg_f, w, 1.0)) + ell, _W3_F32_NEG_INF
                 )
                 s_pos = s_pos + tl.sum(
-                    tl.where(pos_f, libdevice.exp(tl.where(pos_f, lw_p - m_pos, -100.0)), 0.0), 0
+                    tl.where(pos_f, _w3_exp_rn_f32(tl.where(pos_f, lw_p - m_pos, -100.0)), 0.0), 0
                 )
                 s_neg = s_neg + tl.sum(
-                    tl.where(neg_f, libdevice.exp(tl.where(neg_f, lw_n - m_neg, -100.0)), 0.0), 0
+                    tl.where(neg_f, _w3_exp_rn_f32(tl.where(neg_f, lw_n - m_neg, -100.0)), 0.0), 0
                 )
 
             t_cur = 0.5 * (
@@ -1678,10 +1757,10 @@ if _HAS_TRITON:
         log_c = _W3_F32_LOG_C1 if BLOCK_SIZE_ARG == 1 else _W3_F32_LOG_C2
         log_s_m = log_c + 0.5 * t_star
         log_s_clamped = tl.minimum(tl.maximum(log_s_m, -170.0), 170.0)
-        inv_half = 1.0 / libdevice.exp(0.5 * log_s_clamped)
-        alpha_era = libdevice.sqrt(B.to(tl.float32) / (w_sum + 1.0)) if HAS_ERA else 1.0
+        inv_half = 1.0 / _w3_exp_rn_f32(0.5 * log_s_clamped)
+        alpha_era = libdevice.sqrt_rn(B.to(tl.float32) / (w_sum + 1.0)) if HAS_ERA else 1.0
         th = tl.load(theta_ptr).to(tl.float32)
-        g_rad = 1.0 + 0.5 * libdevice.tanh(th) * libdevice.tanh(0.5 * log_s_m)
+        g_rad = 1.0 + 0.5 * _w3_tanh_rn_f32(th) * _w3_tanh_rn_f32(0.5 * log_s_m)
 
         # Pass 3: normalize & write output tiles
         for b_start in range(0, b_i64, TILE_B):
@@ -1710,7 +1789,7 @@ if _HAS_TRITON:
                 w = tl.where(b_mask, 1.0, 0.0)
                 active = b_mask
 
-            sqrt_w = libdevice.sqrt(w)
+            sqrt_w = libdevice.sqrt_rn(w)
             gam = tl.load(gamma_ptr + offs_b, mask=b_mask, other=0.0).to(tl.float32)
             scale_out = tl.where(has_obs, gam * alpha_era * g_rad, 0.0)
 
@@ -1721,7 +1800,7 @@ if _HAS_TRITON:
                     0.0,
                 )
                 x_tilde0 = (sqrt_w * (x0 * inv_half)) * inv_half
-                hyp = libdevice.hypot(KAPPA_C_F32, tl.abs(x_tilde0))
+                hyp = _w3_hypot_f32(KAPPA_C_F32, tl.abs(x_tilde0))
                 u0 = tl.where(
                     hyp == _W3_F32_POS_INF,
                     tl.where(x0 >= 0.0, KAPPA_C_F32, -KAPPA_C_F32),
@@ -1751,9 +1830,9 @@ if _HAS_TRITON:
                 s1 = a1 / m_k
                 x_tilde0 = (sqrt_w * (x0 * inv_half)) * inv_half
                 x_tilde1 = (sqrt_w * (x1 * inv_half)) * inv_half
-                r_blk = libdevice.hypot(x_tilde0, x_tilde1)
-                hyp = libdevice.hypot(KAPPA_C_F32, r_blk)
-                r_dir = tl.maximum(libdevice.sqrt(s0 * s0 + s1 * s1), _W3_F32_MIN_SCALE)
+                r_blk = _w3_hypot_f32(x_tilde0, x_tilde1)
+                hyp = _w3_hypot_f32(KAPPA_C_F32, r_blk)
+                r_dir = tl.maximum(libdevice.sqrt_rn(s0 * s0 + s1 * s1), _W3_F32_MIN_SCALE)
                 dir0 = tl.where(x0 >= 0.0, s0, -s0) / r_dir
                 dir1 = tl.where(x1 >= 0.0, s1, -s1) / r_dir
                 u0 = tl.where(
@@ -1800,8 +1879,8 @@ if _HAS_TRITON:
         lane_b = tl.arange(0, TILE_B).to(tl.int64)
 
         th = tl.load(theta_ptr).to(tl.float32)
-        tanh_th = libdevice.tanh(th)
-        e_m2th = libdevice.exp(-2.0 * tl.abs(th))
+        tanh_th = _w3_tanh_rn_f32(th)
+        e_m2th = _w3_exp_rn_f32(-2.0 * tl.abs(th))
         inv_1p_th = 1.0 / (1.0 + e_m2th)
         sech2_th = 4.0 * e_m2th * inv_1p_th * inv_1p_th
         log_c = _W3_F32_LOG_C1 if BLOCK_SIZE_ARG == 1 else _W3_F32_LOG_C2
@@ -1839,10 +1918,10 @@ if _HAS_TRITON:
             t_star = tl.load(t_star_ptr + row).to(tl.float32)
             log_s_m = log_c + 0.5 * t_star
             log_s_clamped = tl.minimum(tl.maximum(log_s_m, -170.0), 170.0)
-            inv_half = 1.0 / libdevice.exp(0.5 * log_s_clamped)
-            alpha_era = libdevice.sqrt(B.to(tl.float32) / (w_sum + 1.0)) if HAS_ERA else 1.0
-            tanh_h = libdevice.tanh(0.5 * log_s_m)
-            e_m2h = libdevice.exp(-tl.abs(log_s_m))
+            inv_half = 1.0 / _w3_exp_rn_f32(0.5 * log_s_clamped)
+            alpha_era = libdevice.sqrt_rn(B.to(tl.float32) / (w_sum + 1.0)) if HAS_ERA else 1.0
+            tanh_h = _w3_tanh_rn_f32(0.5 * log_s_m)
+            e_m2h = _w3_exp_rn_f32(-tl.abs(log_s_m))
             inv_1p_h = 1.0 / (1.0 + e_m2h)
             sech2_h = 4.0 * e_m2h * inv_1p_h * inv_1p_h
             g_rad = 1.0 + 0.5 * tanh_th * tanh_h
@@ -1879,7 +1958,7 @@ if _HAS_TRITON:
                     w = tl.where(b_mask, 1.0, 0.0)
                     active = b_mask
 
-                sqrt_w = libdevice.sqrt(w)
+                sqrt_w = libdevice.sqrt_rn(w)
                 gam = tl.load(gamma_ptr + offs_b, mask=b_mask, other=0.0).to(tl.float32)
                 scale_u = tl.where(has_obs, gam * alpha_era * g_rad, 0.0)
 
@@ -1961,7 +2040,7 @@ if _HAS_TRITON:
                     hyp = _w3_hypot_f32(KAPPA_C_F32, r_blk)
                     is_inf_h = hyp == _W3_F32_POS_INF
                     cos_k = tl.where(is_inf_h, 0.0, KAPPA_C_F32 / hyp)
-                    r_dir = tl.maximum(libdevice.sqrt(s0 * s0 + s1 * s1), _W3_F32_MIN_SCALE)
+                    r_dir = tl.maximum(libdevice.sqrt_rn(s0 * s0 + s1 * s1), _W3_F32_MIN_SCALE)
                     dir0 = tl.where(x0 >= 0.0, s0, -s0) / r_dir
                     dir1 = tl.where(x1 >= 0.0, s1, -s1) / r_dir
                     u0 = tl.where(is_inf_h, dir0 * KAPPA_C_F32, (x_tilde0 / hyp) * KAPPA_C_F32)
@@ -1990,7 +2069,7 @@ if _HAS_TRITON:
 
                 z_star = ell - t_star
                 az = tl.abs(z_star)
-                log_dp = -az - 2.0 * libdevice.log1p(libdevice.exp(-az))
+                log_dp = -az - 2.0 * libdevice.log1p(_w3_exp_rn_f32(-az))
                 pos_w = active & has_obs & (w > 0.0)
                 log_w = tl.where(pos_w, libdevice.log(tl.where(pos_w, w, 1.0)), _W3_F32_NEG_INF)
                 log_a = tl.where(pos_w, log_w + log_dp, _W3_F32_NEG_INF)
@@ -2071,12 +2150,12 @@ if _HAS_TRITON:
 
                 z_star = ell - t_star
                 az = tl.abs(z_star)
-                log_dp = -az - 2.0 * libdevice.log1p(libdevice.exp(-az))
+                log_dp = -az - 2.0 * libdevice.log1p(_w3_exp_rn_f32(-az))
                 pos_w = active & has_obs & (w > 0.0)
                 log_w = tl.where(pos_w, libdevice.log(tl.where(pos_w, w, 1.0)), _W3_F32_NEG_INF)
                 log_a = tl.where(pos_w, log_w + log_dp, _W3_F32_NEG_INF)
                 a_shifted = tl.where(
-                    pos_w, libdevice.exp(tl.where(pos_w, log_a - max_log_a, -100.0)), 0.0
+                    pos_w, _w3_exp_rn_f32(tl.where(pos_w, log_a - max_log_a, -100.0)), 0.0
                 )
                 a_sum = a_sum + tl.sum(a_shifted, axis=0)
 
@@ -2109,7 +2188,7 @@ if _HAS_TRITON:
                     w = tl.where(b_mask, 1.0, 0.0)
                     active = b_mask
 
-                sqrt_w = libdevice.sqrt(w)
+                sqrt_w = libdevice.sqrt_rn(w)
                 gam = tl.load(gamma_ptr + offs_b, mask=b_mask, other=0.0).to(tl.float32)
                 scale_u = tl.where(has_obs, gam * alpha_era * g_rad, 0.0)
 
@@ -2143,12 +2222,12 @@ if _HAS_TRITON:
 
                     z_star = ell - t_star
                     az = tl.abs(z_star)
-                    log_dp = -az - 2.0 * libdevice.log1p(libdevice.exp(-az))
+                    log_dp = -az - 2.0 * libdevice.log1p(_w3_exp_rn_f32(-az))
                     pos_w = active & has_obs & (w > 0.0)
                     log_w = tl.where(pos_w, libdevice.log(tl.where(pos_w, w, 1.0)), _W3_F32_NEG_INF)
                     log_a = tl.where(pos_w, log_w + log_dp, _W3_F32_NEG_INF)
                     a_shifted = tl.where(
-                        pos_w, libdevice.exp(tl.where(pos_w, log_a - max_log_a, -100.0)), 0.0
+                        pos_w, _w3_exp_rn_f32(tl.where(pos_w, log_a - max_log_a, -100.0)), 0.0
                     )
                     dell = tl.where(pos_w, dt_star * (a_shifted / a_sum), 0.0)
 
@@ -2194,7 +2273,7 @@ if _HAS_TRITON:
                     hyp = _w3_hypot_f32(KAPPA_C_F32, r_blk)
                     is_inf_h = hyp == _W3_F32_POS_INF
                     cos_k = tl.where(is_inf_h, 0.0, KAPPA_C_F32 / hyp)
-                    r_dir = tl.maximum(libdevice.sqrt(s0 * s0 + s1 * s1), _W3_F32_MIN_SCALE)
+                    r_dir = tl.maximum(libdevice.sqrt_rn(s0 * s0 + s1 * s1), _W3_F32_MIN_SCALE)
                     dir0 = tl.where(x0 >= 0.0, s0, -s0) / r_dir
                     dir1 = tl.where(x1 >= 0.0, s1, -s1) / r_dir
                     du0 = dy0 * scale_u
@@ -2215,12 +2294,12 @@ if _HAS_TRITON:
 
                     z_star = ell - t_star
                     az = tl.abs(z_star)
-                    log_dp = -az - 2.0 * libdevice.log1p(libdevice.exp(-az))
+                    log_dp = -az - 2.0 * libdevice.log1p(_w3_exp_rn_f32(-az))
                     pos_w = active & has_obs & (w > 0.0)
                     log_w = tl.where(pos_w, libdevice.log(tl.where(pos_w, w, 1.0)), _W3_F32_NEG_INF)
                     log_a = tl.where(pos_w, log_w + log_dp, _W3_F32_NEG_INF)
                     a_shifted = tl.where(
-                        pos_w, libdevice.exp(tl.where(pos_w, log_a - max_log_a, -100.0)), 0.0
+                        pos_w, _w3_exp_rn_f32(tl.where(pos_w, log_a - max_log_a, -100.0)), 0.0
                     )
                     dell = tl.where(pos_w, dt_star * (a_shifted / a_sum), 0.0)
 
@@ -2268,7 +2347,7 @@ if _HAS_TRITON:
         g_s = g / m
         u_s = u / m
         tau_s = tau / m
-        r_s = libdevice.sqrt(g_s * g_s + u_s * u_s + tau_s * tau_s)
+        r_s = libdevice.sqrt_rn(g_s * g_s + u_s * u_s + tau_s * tau_s)
         sig = _w3_sigmoid_safe_f32(g)
         silu_s = tl.where(sig > 0.0, g_s * sig, 0.0)
         y = (tau * silu_s) * (u / r_s)
@@ -2309,7 +2388,7 @@ if _HAS_TRITON:
         g_s = g / m
         u_s = u / m
         tau_s = tau / m
-        inv_r_s = 1.0 / libdevice.sqrt(g_s * g_s + u_s * u_s + tau_s * tau_s)
+        inv_r_s = 1.0 / libdevice.sqrt_rn(g_s * g_s + u_s * u_s + tau_s * tau_s)
         g_hat = g_s * inv_r_s
         u_hat = u_s * inv_r_s
         tau_hat = tau_s * inv_r_s
@@ -2384,13 +2463,13 @@ if _HAS_TRITON:
         n3_64 = tl.full([], _W3_F64_BITS_GH_N3, dtype=tl.int64).to(tl.float64, bitcast=True)
 
         th_g64 = tl.load(theta_gate_ptr).to(tl.float64)
-        g_gate64 = libdevice.tanh(th_g64)
+        g_gate64 = _w3_tanh_f64(th_g64)
         rom64 = tl.load(raw_om_ptr + offs_p, mask=p_mask, other=0.0).to(tl.float64)
         rsig64 = tl.load(raw_sig_ptr + offs_p, mask=p_mask, other=0.0).to(tl.float64)
 
-        om_p64 = half_pi64 * libdevice.tanh(rom64)
+        om_p64 = half_pi64 * _w3_tanh_f64(rom64)
         # Overflow-safe FP64 softplus: max(x, 0) + log1p(exp(-|x|))
-        sp64 = tl.maximum(rsig64, 0.0) + libdevice.log1p(libdevice.exp(-tl.abs(rsig64)))
+        sp64 = tl.maximum(rsig64, 0.0) + _w3_log1p_unit_f64(libdevice.exp(-tl.abs(rsig64)))
         cap64 = tl.maximum(c045_64 * tl.abs(om_p64), sig_cap64)
         sig_p64 = tl.minimum(sp64, cap64)
 
@@ -2524,12 +2603,12 @@ if _HAS_TRITON:
         n3_64 = tl.full([], _W3_F64_BITS_GH_N3, dtype=tl.int64).to(tl.float64, bitcast=True)
 
         th_g64 = tl.load(theta_gate_ptr).to(tl.float64)
-        g_gate64 = libdevice.tanh(th_g64)
+        g_gate64 = _w3_tanh_f64(th_g64)
         rom64 = tl.load(raw_om_ptr + offs_p, mask=p_mask, other=0.0).to(tl.float64)
         rsig64 = tl.load(raw_sig_ptr + offs_p, mask=p_mask, other=0.0).to(tl.float64)
 
-        om_p64 = half_pi64 * libdevice.tanh(rom64)
-        sp64 = tl.maximum(rsig64, 0.0) + libdevice.log1p(libdevice.exp(-tl.abs(rsig64)))
+        om_p64 = half_pi64 * _w3_tanh_f64(rom64)
+        sp64 = tl.maximum(rsig64, 0.0) + _w3_log1p_unit_f64(libdevice.exp(-tl.abs(rsig64)))
         cap64 = tl.maximum(c045_64 * tl.abs(om_p64), sig_cap64)
         sig_p64 = tl.minimum(sp64, cap64)
 
@@ -2688,13 +2767,13 @@ if _HAS_TRITON:
         n3 = tl.full([], _W3_F64_BITS_GH_N3, dtype=tl.int64).to(tl.float64, bitcast=True)
 
         th64 = tl.load(theta_gate_ptr).to(tl.float64)
-        g_gate = libdevice.tanh(th64)
+        g_gate = _w3_tanh_f64(th64)
         rom64 = tl.load(raw_om_ptr + offs_p, mask=p_mask, other=0.0).to(tl.float64)
         rsig64 = tl.load(raw_sig_ptr + offs_p, mask=p_mask, other=0.0).to(tl.float64)
 
-        tanh_rom = libdevice.tanh(rom64)
+        tanh_rom = _w3_tanh_f64(rom64)
         om_p = half_pi64 * tanh_rom
-        sp = tl.maximum(rsig64, 0.0) + libdevice.log1p(libdevice.exp(-tl.abs(rsig64)))
+        sp = tl.maximum(rsig64, 0.0) + _w3_log1p_unit_f64(libdevice.exp(-tl.abs(rsig64)))
         cap_raw = c045_64 * tl.abs(om_p)
         cap_v = tl.maximum(cap_raw, sig_cap64)
         sig_p = tl.minimum(sp, cap_v)
@@ -4171,6 +4250,7 @@ class _TritonHSRNormFn(torch.autograd.Function):
                     BLOCK_B=block_b,
                     num_warps=cfg.num_warps,
                     num_stages=cfg.num_stages,
+                    enable_reflect_ftz=False,
                 )
             else:
                 _hsr_norm_fwd_tiled_kernel[(m_rows,)](
@@ -4194,6 +4274,7 @@ class _TritonHSRNormFn(torch.autograd.Function):
                     TILE_B=tiled_b,
                     num_warps=4 if block_size == 2 else 8,
                     num_stages=1,
+                    enable_reflect_ftz=False,
                 )
             if strict_check and err_buf is not None:
                 _strict_flag_check(
@@ -4293,6 +4374,7 @@ class _TritonHSRNormFn(torch.autograd.Function):
                     BLOCK_B=cfg.block_n,
                     num_warps=cfg.num_warps,
                     num_stages=cfg.num_stages,
+                    enable_reflect_ftz=False,
                 )
             else:
                 _hsr_norm_bwd_tiled_kernel[(n_groups,)](
@@ -4318,6 +4400,7 @@ class _TritonHSRNormFn(torch.autograd.Function):
                     TILE_B=tiled_b,
                     num_warps=8,
                     num_stages=1,
+                    enable_reflect_ftz=False,
                 )
 
         dx = dx_2d.reshape(*lead, d_model) if ctx.needs_input_grad[0] else None
@@ -4370,6 +4453,7 @@ class _TritonConicGLUFn(torch.autograd.Function):
                 BLOCK_N=block_n,
                 num_warps=cfg.num_warps,
                 num_stages=cfg.num_stages,
+                enable_reflect_ftz=False,
             )
 
         ctx.save_for_backward(
@@ -4422,6 +4506,7 @@ class _TritonConicGLUFn(torch.autograd.Function):
                 BLOCK_N=block_n,
                 num_warps=cfg.num_warps,
                 num_stages=cfg.num_stages,
+                enable_reflect_ftz=False,
             )
 
         if need_dtau:
@@ -4507,6 +4592,7 @@ class _TritonBMDCRoPECoreFn(torch.autograd.Function):
                 BLOCK_P=block_p,
                 num_warps=cfg.num_warps,
                 num_stages=cfg.num_stages,
+                enable_reflect_ftz=False,
             )
 
         ctx.save_for_backward(
@@ -4587,6 +4673,7 @@ class _TritonBMDCRoPECoreFn(torch.autograd.Function):
                 BLOCK_P=block_p,
                 num_warps=cfg.num_warps,
                 num_stages=cfg.num_stages,
+                enable_reflect_ftz=False,
             )
 
         du = du_3d.reshape(*lead, n_scales, 2) if ctx.needs_input_grad[0] else None
@@ -4652,6 +4739,7 @@ class _TritonBMDCRoPECoreFn(torch.autograd.Function):
                     BLOCK_P=ep_p,
                     num_warps=2,
                     num_stages=1,
+                    enable_reflect_ftz=False,
                 )
                 draw_om = draw_om_buf if need_om else None
                 draw_sig = draw_sig_buf if need_sig else None
@@ -4710,6 +4798,7 @@ class _TritonISOmHCMixS4Fn(torch.autograd.Function):
                 BLOCK_D=block_d,
                 num_warps=cfg.num_warps,
                 num_stages=cfg.num_stages,
+                enable_reflect_ftz=False,
             )
 
         empty_f = torch.empty((0,), device=streams.device, dtype=torch.float32)
@@ -4777,6 +4866,7 @@ class _TritonISOmHCMixS4Fn(torch.autograd.Function):
                 BLOCK_D=block_d,
                 num_warps=cfg.num_warps,
                 num_stages=cfg.num_stages,
+                enable_reflect_ftz=False,
             )
 
         dx = dx_3d.reshape(*lead, 4, d_dim) if ctx.needs_input_grad[0] else None
@@ -4819,6 +4909,7 @@ class _TritonISOmHCMixS4Fn(torch.autograd.Function):
                         NEED_DRHO=need_drho,
                         num_warps=1,
                         num_stages=1,
+                        enable_reflect_ftz=False,
                     )
                     d_skew = dskew_buf if need_dskew else None
                     d_rho = drho_buf.reshape(rho_shape) if need_drho else None
@@ -4873,6 +4964,7 @@ class _TritonISOmHCMixGeneralFn(torch.autograd.Function):
                     BLOCK_K=block_k,
                     num_warps=cfg.num_warps,
                     num_stages=cfg.num_stages,
+                    enable_reflect_ftz=False,
                 )
             else:
                 block_d = cfg.block_n
@@ -4889,6 +4981,7 @@ class _TritonISOmHCMixGeneralFn(torch.autograd.Function):
                     BLOCK_D=block_d,
                     num_warps=cfg.num_warps,
                     num_stages=cfg.num_stages,
+                    enable_reflect_ftz=False,
                 )
 
         ctx.save_for_backward(x_3d, h_c)
@@ -4932,6 +5025,7 @@ class _TritonISOmHCMixGeneralFn(torch.autograd.Function):
                         BLOCK_K=block_k,
                         num_warps=cfg.num_warps,
                         num_stages=cfg.num_stages,
+                        enable_reflect_ftz=False,
                     )
                 else:
                     block_d = cfg.block_n
@@ -4948,6 +5042,7 @@ class _TritonISOmHCMixGeneralFn(torch.autograd.Function):
                         BLOCK_D=block_d,
                         num_warps=cfg.num_warps,
                         num_stages=cfg.num_stages,
+                        enable_reflect_ftz=False,
                     )
             dx = dx_3d.reshape(*lead, n_streams, d_dim)
 
@@ -4976,6 +5071,7 @@ class _TritonISOmHCMixGeneralFn(torch.autograd.Function):
                     BLOCK_D=block_d,
                     num_warps=4,
                     num_stages=2,
+                    enable_reflect_ftz=False,
                 )
                 dh = dh_part.sum(dim=0, dtype=torch.float64).to(dtype=torch.float32)
             else:
@@ -5079,6 +5175,7 @@ class _TritonCKSMoEGateFn(torch.autograd.Function):
                 BLOCK_E=block_e,
                 num_warps=cfg.num_warps,
                 num_stages=cfg.num_stages,
+                enable_reflect_ftz=False,
             )
             if strict_check and err_buf is not None:
                 _strict_flag_check(
@@ -5218,6 +5315,7 @@ class _TritonCKSMoEGateFn(torch.autograd.Function):
                 BLOCK_E=block_e,
                 num_warps=cfg.num_warps,
                 num_stages=cfg.num_stages,
+                enable_reflect_ftz=False,
             )
 
         ds = ds_2d.reshape(*lead, n_experts) if ctx.needs_input_grad[0] else None
@@ -6897,6 +6995,7 @@ def _triton_fp64_safe_rmsnorm_fwd_raw(
         TILE_D=cfg.block_n,
         num_warps=cfg.num_warps,
         num_stages=cfg.num_stages,
+        enable_reflect_ftz=False,
     )
     return out_flat.view(orig_shape), x_c, w_c, r_hi, r_lo, nsq_hi, nsq_lo, row_flags
 
@@ -6949,6 +7048,7 @@ def _triton_fp64_safe_rmsnorm_bwd_raw(
             TILE_D=cfg.block_n,
             num_warps=cfg.num_warps,
             num_stages=cfg.num_stages,
+            enable_reflect_ftz=False,
         )
         grad_x = dx_flat.view(x_shape)
     if need_dw:
@@ -6968,6 +7068,7 @@ def _triton_fp64_safe_rmsnorm_bwd_raw(
             TILE_D=cfg.block_k,
             num_warps=cfg.num_warps,
             num_stages=cfg.num_stages,
+            enable_reflect_ftz=False,
         )
         grad_w = dw_out if w_device == dev else dw_out.to(device=w_device)
     return grad_x, grad_w

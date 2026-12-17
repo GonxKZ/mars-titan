@@ -670,6 +670,7 @@ def fused_pt1_huber_gate_update(
                 BLOCK_D=block_d,
                 num_warps=num_warps,
                 num_stages=2,
+                enable_reflect_ftz=False,
             )
         return out_s.reshape(orig_shape), out_m.reshape(orig_shape)
 

@@ -73,12 +73,7 @@ from mars_titan.models.mmarrs.riemannian_gauge_alpha_sota import (
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GAUGE_SRC = (
-    REPO_ROOT
-    / "src"
-    / "mars_titan"
-    / "models"
-    / "mmarrs"
-    / "riemannian_gauge_alpha_sota.py"
+    REPO_ROOT / "src" / "mars_titan" / "models" / "mmarrs" / "riemannian_gauge_alpha_sota.py"
 )
 
 
@@ -489,9 +484,10 @@ def test_info_geom_utility_loss_fm8_us_vs_cn_gross_floor_and_noise_deadzone() ->
         out_us_good["loss"].backward()
 
     # 1. FM-8: CN friction hurdle strictly higher than US (15 bps vs 5 bps base)
-    assert float(out_cn_good["friction_hurdle"].detach().mean()) > float(
-        out_us_good["friction_hurdle"].detach().mean()
-    ) + 9e-4
+    assert (
+        float(out_cn_good["friction_hurdle"].detach().mean())
+        > float(out_us_good["friction_hurdle"].detach().mean()) + 9e-4
+    )
     # 2. Hard gross_floor >= 0.65 (anti-cash-hiding!) and dollar-neutral sum(w) ~ 0
     assert float(out_us_good["portfolio_gross"].detach()) >= 0.65 - 1e-5
     assert float(out_cn_good["portfolio_gross"].detach()) >= 0.65 - 1e-5
@@ -633,9 +629,7 @@ def test_edge_immunity_n0_n1_nan_inf_and_n6000_on_scaling() -> None:
     y_6k = torch.randn(6000, 6) * 0.01
     with torch.no_grad(), ZeroSyncAndCuSolverDispatchGuard(raise_on_hit=True):
         out_6k_0 = op(h_6k, target_returns=y_6k, update_traces=True)
-        op.step_matured(
-            out_6k_0["h_gauge"], y_6k, matured_preds=out_6k_0["delta_alpha"]
-        )
+        op.step_matured(out_6k_0["h_gauge"], y_6k, matured_preds=out_6k_0["delta_alpha"])
         out_6k_1 = op(h_6k, target_returns=y_6k, update_traces=True)
     assert out_6k_1["h_transported"].shape == (6000, 32)
     assert torch.isfinite(out_6k_1["h_transported"]).all()
@@ -937,4 +931,3 @@ def test_wrapper_delegates_all_lifecycle_methods_on_f5() -> None:
     assert float((ot1["gauge_aux_loss"] - ot2["gauge_aux_loss"]).abs()) > 0.0
     for key in ("pred_return", "alpha", "quantiles", "final_hidden", "gauge_invariant_frac"):
         assert float((ot1[key] - ot2[key]).abs().max()) == 0.0, f"Target leak into {key}"
-

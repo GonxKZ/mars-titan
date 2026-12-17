@@ -512,9 +512,7 @@ def _source(data):
     markets = np.asarray(data["markets"])
     prediction_at = np.asarray(data["prediction_at"])
     lookup = {(m, t): rows for m, t, rows in _cohorts(markets, prediction_at)}
-    return dict(
-        lookup=lookup, assets=np.asarray(data["assets"]), target=np.asarray(data["target"])
-    )
+    return dict(lookup=lookup, assets=np.asarray(data["assets"]), target=np.asarray(data["target"]))
 
 
 def replay(

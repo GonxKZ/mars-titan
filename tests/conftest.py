@@ -6,6 +6,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+from hypothesis import HealthCheck
+from hypothesis import settings as _hypothesis_settings
 
 from mars_titan.training.learning_hold import (
     HOLD_ENV,
@@ -26,6 +28,15 @@ from tests.suite_support import (
     strict_skip,
 )
 from tests.suite_support import python_shebang as _python_shebang
+
+# Avoid spurious Hypothesis 200 ms per-example deadline/too_slow flakes under pytest-xdist
+# CPU contention and first-call PyTorch CPU dispatcher warmup without reducing max_examples.
+_hypothesis_settings.register_profile(
+    "mars_titan",
+    deadline=None,
+    suppress_health_check=[HealthCheck.too_slow],
+)
+_hypothesis_settings.load_profile("mars_titan")
 
 UNGUARDED_FIT_REASON = (
     f"Ajusta parámetros sin pasar por un punto de entrada protegido y rige el bloqueo de "

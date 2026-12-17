@@ -1551,6 +1551,17 @@ class DatasetEraAdapterConfig:
             )
 
 
+def _cpu_row_exact_linear(layer: nn.Linear, x: Tensor) -> Tensor:
+    """Row-independent CPU linear projection (`0-ULP` across batch `M`; `0` CUDA cost)."""
+    if x.device.type != "cpu" or x.numel() == 0:
+        return layer(x)
+    w = layer.weight
+    if int(x.numel()) * int(w.shape[0]) <= 2_097_152:
+        y = (x.unsqueeze(-2) * w).sum(dim=-1)
+        return y + layer.bias if layer.bias is not None else y
+    return layer(x)
+
+
 class DatasetEraAdapter(nn.Module):
     """Typed ingestion validator & additive-first ``[ERA_ABSENT]=-1`` residual modulator.
 
@@ -2473,7 +2484,7 @@ class DatasetEraAdapter(nn.Module):
         ctx_norm = (ctx_64 / rms) * self.pre_norm_weight.to(device=dev, dtype=torch.float64)
         ctx_fp32 = ctx_norm.to(dtype=torch.float32)
 
-        delta = self.w_out(ctx_fp32).to(dtype=orig_dtype)
+        delta = _cpu_row_exact_linear(self.w_out, ctx_fp32).to(dtype=orig_dtype)
         # Strictly zero residual on padding rows (enforce boolean 0/1 mask!)
         valid_f = (
             batch.valid_mask.to(device=dev, dtype=torch.bool).to(dtype=orig_dtype).unsqueeze(-1)

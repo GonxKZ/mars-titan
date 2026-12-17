@@ -2756,6 +2756,121 @@ void test_w2_sim_obs_and_world_sentinels() {
     ++g_tests_passed;
 }
 
+void test_native_ubsan_1926_regressions() {
+    constexpr int64_t I64_MIN_V = std::numeric_limits<int64_t>::min();
+    // 1. NATIVE-P0-UBSAN-01: INT64_MIN qty_micro / ow_trans / ow_perm / funding_rate_ppb
+    // must fail closed with V15_SIM_INVALID_ARGUMENT (0 signed-negation UB in bankruptcy/step!).
+    {
+        V15AccountStateV3 acc{};
+        acc.cash_femto =
+            V15I128Wire::from_i128(static_cast<i128>(1'000LL) * FEMTO_SCALE);
+        acc.nav_femto = acc.cash_femto;
+        V15StepConfigV3 cfg{};
+        cfg.n_assets = 1U;
+        cfg.decision_ts_ns = 100LL;
+        cfg.open_ts_ns = 200LL;
+        cfg.close_ts_ns = 300LL;
+        cfg.enforce_margin_and_bankruptcy = 1U;
+        cfg.margin_mode = V15_MARGIN_REG_T;
+        cfg.max_leverage_x = 2U;
+        V15BarInputV3 b{};
+        b.open_px_i64 = 100LL * PRICE_TICK_SCALE;
+        b.close_px_i64 = 100LL * PRICE_TICK_SCALE;
+        b.bar_tradability_bits = TRAD_BITS_DEFAULT_OPEN;
+        V15AssetStateV3 na{};
+        V15AccountStateV3 nacc{};
+        V15TradeOutputV3 tr{};
+
+        // 1a. INT64_MIN qty_micro (previously triggered UBSan signed negation in absorb_bankruptcy)
+        V15AssetStateV3 a_qty{};
+        a_qty.asset_uid = 0x192601LL;
+        a_qty.market_id = V15_MARKET_US_EQ;
+        a_qty.lot_size_micro = QTY_MICRO_SCALE;
+        a_qty.tradability_bits = TRAD_BITS_DEFAULT_OPEN;
+        a_qty.qty_micro = I64_MIN_V;
+        a_qty.last_valid_mark_px_i64 = 100LL * PRICE_TICK_SCALE;
+        require(v15_step_world_v3(&cfg, &a_qty, &b, &acc, nullptr, &na, &nacc, &tr) ==
+                    V15_SIM_INVALID_ARGUMENT,
+                "NATIVE-P0-UBSAN-01: INT64_MIN qty_micro rejected fail-closed");
+
+        // 1b. INT64_MIN ow_trans_q32 / ow_perm_q32 / funding_rate_ppb
+        V15AssetStateV3 a_ow{};
+        a_ow.asset_uid = 0x192602LL;
+        a_ow.market_id = V15_MARKET_US_EQ;
+        a_ow.lot_size_micro = QTY_MICRO_SCALE;
+        a_ow.tradability_bits = TRAD_BITS_DEFAULT_OPEN;
+        a_ow.ow_trans_q32 = I64_MIN_V;
+        require(v15_step_world_v3(&cfg, &a_ow, &b, &acc, nullptr, &na, &nacc, &tr) ==
+                    V15_SIM_INVALID_ARGUMENT,
+                "NATIVE-P0-UBSAN-01: INT64_MIN ow_trans_q32 rejected fail-closed");
+
+        a_ow.ow_trans_q32 = 0LL;
+        a_ow.ow_perm_q32 = I64_MIN_V;
+        require(v15_step_world_v3(&cfg, &a_ow, &b, &acc, nullptr, &na, &nacc, &tr) ==
+                    V15_SIM_INVALID_ARGUMENT,
+                "NATIVE-P0-UBSAN-01: INT64_MIN ow_perm_q32 rejected fail-closed");
+
+        a_ow.ow_perm_q32 = 0LL;
+        V15BarInputV3 b_fund = b;
+        b_fund.funding_rate_ppb = I64_MIN_V;
+        require(v15_step_world_v3(&cfg, &a_ow, &b_fund, &acc, nullptr, &na, &nacc, &tr) ==
+                    V15_SIM_INVALID_ARGUMENT,
+                "NATIVE-P0-UBSAN-01: INT64_MIN funding_rate_ppb rejected fail-closed");
+    }
+
+    // 2. NATIVE-P1-1926-01: Zero-initialized V15FlatBookL2 with populated L2 quotes MUST succeed
+    // on pre-1970 (1926-01-04) negative timestamps, stamp has_committed_ts=1, then reject backdate!
+    {
+        constexpr int64_t TS_1926_OPEN = -16068LL * 86'400'000'000'000LL;
+        V15FlatBookL2 bk{};  // Zero-initialized: has_committed_ts==0, last_ts_ns==0
+        bk.bid_px_i64[0] = 49LL * PRICE_TICK_SCALE;
+        bk.bid_qty_i64[0] = 500LL * QTY_MICRO_SCALE;
+        bk.ask_px_i64[0] = 50LL * PRICE_TICK_SCALE;
+        bk.ask_qty_i64[0] = 500LL * QTY_MICRO_SCALE;
+        V15AssetStateV3 a{};
+        a.asset_uid = 0x192603LL;
+        a.market_id = V15_MARKET_US_EQ;
+        a.lot_size_micro = QTY_MICRO_SCALE;
+        a.tradability_bits = TRAD_BITS_DEFAULT_OPEN;
+        V15AccountStateV3 acc{};
+        acc.cash_femto =
+            V15I128Wire::from_i128(static_cast<i128>(100'000LL) * FEMTO_SCALE);
+        acc.nav_femto = acc.cash_femto;
+        V15StepConfigV3 cfg{};
+        cfg.n_assets = 1U;
+        cfg.decision_ts_ns = TS_1926_OPEN - 1000LL;
+        cfg.open_ts_ns = TS_1926_OPEN;
+        cfg.close_ts_ns = TS_1926_OPEN + 1000LL;
+        cfg.enforce_margin_and_bankruptcy = 1U;
+        cfg.margin_mode = V15_MARGIN_CASH;
+        cfg.max_leverage_x = 1U;
+        V15BarInputV3 b{};
+        b.open_px_i64 = 50LL * PRICE_TICK_SCALE;
+        b.close_px_i64 = 50LL * PRICE_TICK_SCALE;
+        b.target_delta_qty_micro = 10LL * QTY_MICRO_SCALE;
+        b.bar_tradability_bits = TRAD_BITS_DEFAULT_OPEN;
+        b.has_book_l2 = 1U;
+        V15AssetStateV3 na{};
+        V15AccountStateV3 nacc{};
+        V15TradeOutputV3 tr{};
+        require(v15_step_world_v3(&cfg, &a, &b, &acc, &bk, &na, &nacc, &tr) == V15_SIM_OK,
+                "NATIVE-P1-1926-01: zero-init L2 book with quotes executes at 1926-01-04");
+        require(tr.exec_qty_micro == 10LL * QTY_MICRO_SCALE && bk.has_committed_ts == 1U &&
+                    bk.last_ts_ns == TS_1926_OPEN,
+                "NATIVE-P1-1926-01: 1926 L2 fill commits has_committed_ts=1 and last_ts_ns");
+        // Backdated query at TS_1926_OPEN - 1 MUST fail closed now that book is committed!
+        int64_t ve = 0, ded = 0;
+        require(v15_book_query_and_deplete(&bk, 1U, 50LL * PRICE_TICK_SCALE,
+                                           500LL * QTY_MICRO_SCALE, TS_1926_OPEN - 1LL, Q32_ONE,
+                                           10LL * QTY_MICRO_SCALE, 0U, &ve, &ded) ==
+                    V15_SIM_INVALID_ARGUMENT,
+                "NATIVE-P1-1926-01: backdated 1926 timestamp rejected after commit");
+    }
+
+    std::cout << "[PASS] NATIVE-P0-UBSAN-01 & NATIVE-P1-1926-01 regressions\n";
+    ++g_tests_passed;
+}
+
 } // namespace
 
 int main() {
@@ -2779,6 +2894,7 @@ int main() {
     test_pass10b_rl_counterexamples();
     test_pass11b_rl_counterexamples();
     test_w2_sim_obs_and_world_sentinels();
+    test_native_ubsan_1926_regressions();
     std::cout << "ALL " << g_tests_passed << " C++20 V15 BARE-METAL SUITES PASSED!\n";
     return 0;
 }

@@ -589,6 +589,7 @@ class MMARRSTitan(nn.Module):
                     placebo_mode=config.cf_placebo_mode,
                     use_fused_blackwell_kernels=config.use_fused_blackwell_kernels,
                     norm_kind=nk,
+                    use_f3_stress_abstention=config.use_f3_stress_abstention,
                 )
             else:
                 n_loops = config.max_loops if config.use_double_loop else 1
@@ -862,6 +863,12 @@ class MMARRSTitan(nn.Module):
                 clean = torch.where(valid_mask, clean, torch.zeros_like(clean))
         if preserve_nonfinite:
             keep_nf2 = ((~is_fin) & row_m) if row_m is not None else (~is_fin)
+            if fm8_partition_ids is not None and vp_row is not None and ps_row is not None:
+                # Under multi-partition FM-8 (single_p==False), sanitize non-finite rows so
+                # partition-1 NaN never causes 0*NaN backward bleed into enc_prices weights;
+                # single-partition sessions preserve NaN for SessionHealthGate (0 host syncs!).
+                _sp_nf = vp_row.all() & (ps_row == ps_row[:1]).all()
+                keep_nf2 = keep_nf2 & _sp_nf
             clean = torch.where(keep_nf2, x, clean)
         return clean
 
@@ -1135,6 +1142,26 @@ class MMARRSTitan(nn.Module):
 
         rmt_loadings = batch.get("rmt_loadings")
         exposures = batch.get("exposures")
+        if vp_sess is not None and n_assets > 0:
+            vp_s_col = vp_sess.unsqueeze(-1)
+            if (
+                isinstance(rmt_loadings, torch.Tensor)
+                and rmt_loadings.ndim == 2
+                and int(rmt_loadings.shape[0]) == n_assets
+            ):
+                rmt_t = rmt_loadings.to(device=device, dtype=dtype)
+                rmt_loadings = torch.where(
+                    vp_s_col & torch.isfinite(rmt_t), rmt_t, torch.zeros_like(rmt_t)
+                )
+            if (
+                isinstance(exposures, torch.Tensor)
+                and exposures.ndim == 2
+                and int(exposures.shape[0]) == n_assets
+            ):
+                exp_t = exposures.to(device=device, dtype=dtype)
+                exposures = torch.where(
+                    vp_s_col & torch.isfinite(exp_t), exp_t, torch.zeros_like(exp_t)
+                )
         ne_signal = batch.get("ne_signal")
         if ne_signal is None and isinstance(st.get("last_ne_signal"), torch.Tensor):
             ne_signal = st["last_ne_signal"]  # type: ignore[assignment]
@@ -1292,6 +1319,8 @@ class MMARRSTitan(nn.Module):
         ponder_kl_loss: torch.Tensor | None = None
         weighted_ponder_loss: torch.Tensor | None = None
         cf_fragility_loss: torch.Tensor | None = None
+        abstain_gate: torch.Tensor | None = None
+        stress_features: torch.Tensor | None = None
         tool_aux_loss: torch.Tensor | None = None
         v15_diag: dict[str, object] | None = None
         if self.cognitive_core is not None:
@@ -1498,6 +1527,12 @@ class MMARRSTitan(nn.Module):
                 raw_cf_l = loop_out.get("cf_fragility_loss")
                 if isinstance(raw_cf_l, torch.Tensor):
                     cf_fragility_loss = raw_cf_l
+                raw_ag = loop_out.get("abstain_gate")
+                if isinstance(raw_ag, torch.Tensor):
+                    abstain_gate = raw_ag
+                raw_sf = loop_out.get("stress_features")
+                if isinstance(raw_sf, torch.Tensor):
+                    stress_features = raw_sf
             else:
                 x0_loop = x0
                 if v15_active:
@@ -1725,6 +1760,10 @@ class MMARRSTitan(nn.Module):
             out["weighted_ponder_loss"] = weighted_ponder_loss
         if cf_fragility_loss is not None:
             out["cf_fragility_loss"] = cf_fragility_loss
+        if abstain_gate is not None:
+            out["abstain_gate"] = abstain_gate
+        if stress_features is not None:
+            out["stress_features"] = stress_features
         if tool_aux_loss is not None:
             out["tool_aux_loss"] = tool_aux_loss
         if v15_diag is not None:

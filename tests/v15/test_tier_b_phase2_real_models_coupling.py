@@ -3789,9 +3789,16 @@ def test_pass3_slice_a_p0_r1_p1_r2_r3_and_p2_r5_r6_r7() -> None:
     assert_v15_strict_fp32_runtime()
 
     # P1-P2A-R3: CompactQuantToolAdapter Tool 3 non-zero tool_out_proj US(N=4) vs US+Crypto(N=8)
-    qta = CompactQuantToolAdapter(hidden_dim=16, context_dim=8).eval()
+    rng_snap = torch.random.get_rng_state()
+    torch.manual_seed(24052)
+    try:
+        qta = CompactQuantToolAdapter(hidden_dim=16, context_dim=8).eval()
+    finally:
+        torch.random.set_rng_state(rng_snap)
     with torch.no_grad():
-        qta.tool_out_proj.weight.copy_(torch.randn_like(qta.tool_out_proj.weight) * 0.2)
+        qta.tool_out_proj.weight.copy_(
+            torch.randn(qta.tool_out_proj.weight.shape, generator=g, dtype=torch.float32) * 0.2
+        )
     h_us = torch.randn((4, 16), generator=g, dtype=torch.float32)
     c_us = torch.randn((4, 8), generator=g, dtype=torch.float32)
     wp_us = torch.randn((4,), generator=g, dtype=torch.float32) * 0.05

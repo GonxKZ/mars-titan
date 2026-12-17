@@ -296,12 +296,18 @@ export function createSpringMeter(element, { mode = "scaleX", preset = SPRING_PR
  * Captura posiciones previas antes de una mutación DOM y asienta suavemente los nodos
  * que se desplazaron usando únicamente `transform: translate3d(...)`.
  */
+// Clave estable de continuidad espacial: `data-flip-key`, luego `id` y, como último recurso,
+// la propia referencia del nodo. Así el FLIP sobrevive a `replaceChildren` con nodos nuevos.
+export function flipKeyOf(el) {
+  return el?.dataset?.flipKey || el?.id || el;
+}
+
 export function captureFlipRects(elements) {
   const rects = new Map();
   for (const el of elements ?? []) {
     if (!el || typeof el.getBoundingClientRect !== "function") continue;
     const rect = el.getBoundingClientRect();
-    if (rect.width > 0 || rect.height > 0) rects.set(el, rect);
+    if (rect.width > 0 || rect.height > 0) rects.set(flipKeyOf(el), rect);
   }
   return rects;
 }
@@ -309,13 +315,14 @@ export function captureFlipRects(elements) {
 export function playFlipSpring(beforeRects, elements, {
   preset = SPRING_PRESETS.fluid,
   maxElements = 24,
+  env = {},
 } = {}) {
   if (!beforeRects || !beforeRects.size || prefersReducedMotion()) return [];
   const drivers = [];
   let count = 0;
   for (const el of elements ?? []) {
     if (count >= maxElements) break;
-    const before = beforeRects.get(el);
+    const before = beforeRects.get(flipKeyOf(el));
     if (!before || typeof el.getBoundingClientRect !== "function") continue;
     const after = el.getBoundingClientRect();
     const dx = before.left - after.left;
@@ -324,7 +331,7 @@ export function playFlipSpring(beforeRects, elements, {
     count++;
     const driver = new SpringDriver([dx, dy], ([x, y]) => {
       el.style.transform = `translate3d(${x.toFixed(2)}px, ${y.toFixed(2)}px, 0)`;
-    }, preset);
+    }, preset, env);
     driver.setTarget([0, 0], {
       onRest: () => {
         el.style.transform = "";
@@ -350,7 +357,7 @@ export function createMagneticScrubber({
   onCommit = null,
 }) {
   if (!trackEl || !thumbEl || !Array.isArray(milestones) || !milestones.length) {
-    return { setIndex() {}, destroy() {} };
+    return { setIndex() {}, isDragging: () => false, destroy() {} };
   }
 
   let activeIndex = Math.max(0, Math.min(milestones.length - 1, initialIndex));
@@ -550,6 +557,7 @@ export function createMagneticScrubber({
     setIndex,
     measure,
     getIndex: () => activeIndex,
+    isDragging: () => dragging,
     destroy() {
       driver.stop();
       ro?.disconnect();

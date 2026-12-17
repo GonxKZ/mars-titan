@@ -813,6 +813,7 @@ inline void pareto_soa9_tile_scalar(size_t lo, size_t hi, size_t stride,
 
 inline void pareto_soa9_tile_simd(size_t lo, size_t hi, size_t stride,
                                   const double* q_in, double* q_out, bool fixed_q50) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__AVX512F__) || defined(__AVX2__)
     const double* in0 = q_in + 0U * stride;
     const double* in1 = q_in + 1U * stride;
     const double* in2 = q_in + 2U * stride;
@@ -832,6 +833,7 @@ inline void pareto_soa9_tile_simd(size_t lo, size_t hi, size_t stride,
     double* out6 = q_out + 6U * stride;
     double* out7 = q_out + 7U * stride;
     double* out8 = q_out + 8U * stride;
+#endif
 
     size_t i = lo;
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -902,9 +904,19 @@ inline void pareto_soa9_tile_simd(size_t lo, size_t hi, size_t stride,
         v = _mm512_mask_mov_pd(v, is_ninf, v_n025);
         return _mm512_add_pd(v, v_zero);
     };
-    auto cs8 = [](__m512d& a, __m512d& b) noexcept {
-        const __m512d mn = _mm512_min_pd(a, b);
-        const __m512d mx = _mm512_max_pd(a, b);
+    // GCC-12 <avx512fintrin.h> defines _mm512_{min,max}_pd via _mm512_undefined_pd(),
+    // which triggers -Werror=maybe-uninitialized under -O3 -march=native.
+    // All-ones masked _mm512_mask_{min,max}_pd(a, 0xFFU, a, b) passes initialized `a`
+    // as merge-src and lowers to identical unmasked EVEX vminpd/vmaxpd.
+    auto min8 = [](__m512d a, __m512d b) noexcept -> __m512d {
+        return _mm512_mask_min_pd(a, static_cast<__mmask8>(0xFFU), a, b);
+    };
+    auto max8 = [](__m512d a, __m512d b) noexcept -> __m512d {
+        return _mm512_mask_max_pd(a, static_cast<__mmask8>(0xFFU), a, b);
+    };
+    auto cs8 = [&](__m512d& a, __m512d& b) noexcept {
+        const __m512d mn = min8(a, b);
+        const __m512d mx = max8(a, b);
         a = mn;
         b = mx;
     };
@@ -919,10 +931,10 @@ inline void pareto_soa9_tile_simd(size_t lo, size_t hi, size_t stride,
         __m512d q7 = san8(_mm512_loadu_pd(in7 + i));
         __m512d q8 = san8(_mm512_loadu_pd(in8 + i));
         if (fixed_q50) {
-            q0 = _mm512_min_pd(q0, q4); q1 = _mm512_min_pd(q1, q4);
-            q2 = _mm512_min_pd(q2, q4); q3 = _mm512_min_pd(q3, q4);
-            q5 = _mm512_max_pd(q5, q4); q6 = _mm512_max_pd(q6, q4);
-            q7 = _mm512_max_pd(q7, q4); q8 = _mm512_max_pd(q8, q4);
+            q0 = min8(q0, q4); q1 = min8(q1, q4);
+            q2 = min8(q2, q4); q3 = min8(q3, q4);
+            q5 = max8(q5, q4); q6 = max8(q6, q4);
+            q7 = max8(q7, q4); q8 = max8(q8, q4);
             cs8(q0, q1); cs8(q2, q3); cs8(q0, q2); cs8(q1, q3); cs8(q1, q2);
             cs8(q5, q6); cs8(q7, q8); cs8(q5, q7); cs8(q6, q8); cs8(q6, q7);
         } else {

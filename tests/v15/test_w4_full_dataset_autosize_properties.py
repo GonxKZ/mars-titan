@@ -763,9 +763,14 @@ def test_bug5_metrics45_sizer_uses_canonical_d_base_64_lr_and_wd() -> None:
     """`V15EffectiveInfoAutoSizer` plans match canonical `d_base=64` verifier LR (0 divergence)."""
     sizer = m45.V15EffectiveInfoAutoSizer()
     eff = _make_eff_info(1.25e6, market="US", nominal_n=10_370)
+    # G05 Blackwell-only contract: Hopper h100_sm90 MUST fail closed!
+    with pytest.raises(ValueError, match="UNSUPPORTED_HOPPER_HARDWARE"):
+        sizer.size_family_v15_fullstack(
+            "F1", eff, hardware="h100_sm90", n_assets_peak=10_370, phys_dim=365
+        )
     for fid in CANONICAL_FIVE_FAMILIES:
         plan = sizer.size_family_v15_fullstack(
-            fid, eff, hardware="h100_sm90", n_assets_peak=10_370, phys_dim=365
+            fid, eff, hardware="b200_sm100", n_assets_peak=10_370, phys_dim=365
         )
         ref = m45.compute_unified_v15_mup_completep_transfer(
             family_id=fid,
@@ -1537,8 +1542,12 @@ def test_prop_fullstack_autosizer_joint_monotonicity_and_cooldown_ordering(
 
 
 def test_full_dataset_ds1_ds2_all_5_families_across_gb10_h100_dual_rtx6000_cpu_only() -> None:
-    """End-to-end full DS1/DS2 plans across F1..F5 on GB10, H100, and 2x RTX PRO 6000 (0 CUDA)."""
+    """End-to-end DS1/DS2 plans across F1..F5 on Blackwell-only targets (GB10/5050/B200/2x6000)."""
     sizer = m45.V15EffectiveInfoAutoSizer()
+    with pytest.raises(ValueError, match="UNSUPPORTED_HOPPER_HARDWARE"):
+        m45.get_hardware_profile("h100_sm90")
+    hw_5050 = m45.get_hardware_profile("rtx_5050_sm120")
+    assert hw_5050.vram_gb == pytest.approx(8.0) and hw_5050.sms == 20
     hw_targets = (
         m45.build_unified_gb10_hardware_profile(
             host_total_bytes=int(round(121.69 * GIB_BYTES)),
@@ -1546,7 +1555,8 @@ def test_full_dataset_ds1_ds2_all_5_families_across_gb10_h100_dual_rtx6000_cpu_o
             gpu_total_bytes=int(round(121.69 * GIB_BYTES)),
             max_total_system_gib=DEFAULT_MAX_UNIFIED_SYSTEM_GIB,
         ),
-        m45.get_hardware_profile("h100_sm90"),
+        m45.get_hardware_profile("1x_rtx_pro_6000_96g"),
+        m45.get_hardware_profile("b200_sm100"),
         m45.get_hardware_profile("2x_rtx_pro_6000"),
     )
     ds1_eff = _make_eff_info(1.25e6, market="US", nominal_n=10_370)

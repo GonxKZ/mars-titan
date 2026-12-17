@@ -592,11 +592,17 @@ def test_cuda_bk_zscore_clip_unit_row_and_unit_col_regression(shape: tuple[int, 
 
 
 def test_native_cmakelists_declares_blackwell_sm120_and_sm121_arches() -> None:
-    """`native/CMakeLists.txt` explicitly declares `89-real;90-real;120-real;121-real` SASS."""
+    """`native/CMakeLists.txt` declares Blackwell-only `100-real;120-real;121-real` strict FP32."""
     cmake_path = _REPO_ROOT / "native" / "CMakeLists.txt"
     text = cmake_path.read_text(encoding="utf-8")
-    assert 'set(CMAKE_CUDA_ARCHITECTURES "89-real;90-real;120-real;121-real"' in text
-    assert 'MATCHES "^(native|all|all-major)$"' in text
+    code = "\n".join(ln.split("#", 1)[0] for ln in text.splitlines())
+    assert 'set(CMAKE_CUDA_ARCHITECTURES "100-real;120-real;121-real"' in code
+    assert "90-real" not in code
+    assert "89-real" not in code
+    assert "--ftz=false" in code
+    assert "--prec-div=true" in code
+    assert "--prec-sqrt=true" in code
+    assert 'MATCHES "^(native|all|all-major)$"' in code
 
 
 def test_h100_sm90_hopper_profile_dispatch_and_zscore_splits(

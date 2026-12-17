@@ -19,8 +19,8 @@ import torch
 
 from mars_titan.data.storage import atomic_json, sha256
 
-# Un núcleo de anchura 128 con el universo completo de EE. UU. guarda más de 512 MiB de estado.
-MAX_STATE_BYTES = 2 * 1024**3
+# Presupuesto máximo por estado serializado (32 GiB: modelos FP32 500M–1B+ con optimizador).
+MAX_STATE_BYTES = 32 * 1024**3
 
 
 def _json(path):

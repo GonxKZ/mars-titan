@@ -427,9 +427,22 @@ class _OmniContinuumMemoryBank(nn.Module):
         self.mem_step_traces.zero_()
 
     def _clip_frob(self, w: Tensor) -> Tensor:
-        frob = torch.sqrt(w.square().sum().clamp_min(1e-12))
-        scale = (self.w_max / frob.clamp_min(self.w_max)).clamp_max(1.0)
-        return w * scale
+        if w.numel() == 0:
+            return w
+        w64 = w.to(dtype=torch.float64)
+        w_max = float(self.w_max)
+        # Scale-invariant FP64 Frobenius clipping (AUDIT-32): prevents FP32/FP64 squaring
+        # overflow on extreme finite weights (e.g. 2**70 -> 1.0, never 0.0), avoids sqrt(0)
+        # VJP NaN, preserves 0-ULP identity when ||w||_F <= w_max, and performs 0 host syncs.
+        m = w64.detach().abs().amax()
+        pos = m > 0.0
+        m_safe = torch.where(pos, m, 1.0)
+        u = w64 / m_safe
+        norm_u = torch.sqrt(torch.where(pos, u.square().sum(), 1.0))
+        frob = torch.where(pos, m * norm_u, 0.0)
+        exceed = pos & ((m > w_max) | (frob > w_max))
+        clipped = (u / norm_u) * w_max
+        return torch.where(exceed, clipped, w64).to(dtype=w.dtype)
 
     def forward(
         self,

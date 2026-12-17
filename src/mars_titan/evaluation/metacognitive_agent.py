@@ -407,6 +407,7 @@ def _project_box_neutral_fwd_op(
             BLOCK_N=block_n,
             ACC_DTYPE=tl_acc,
             num_warps=num_warps,
+            enable_reflect_ftz=False,
         )
         return out, act_out
 
@@ -586,6 +587,7 @@ def _diff_portfolio_fista_fwd_op(
                 BLOCK_N=block_n,
                 ACC_DTYPE=tl_acc,
                 num_warps=num_warps,
+                enable_reflect_ftz=False,
             )
             w_cur, w_next = w_next, w_cur
             y_cur, y_next = y_next, y_cur
@@ -714,6 +716,7 @@ def _diff_portfolio_fista_bwd_op(
                 BLOCK_N=block_n,
                 ACC_DTYPE=tl_acc,
                 num_warps=num_warps,
+                enable_reflect_ftz=False,
             )
             gw, gw_out = gw_out, gw
             gy_base, gy_out = gy_out, gy_base
@@ -866,6 +869,7 @@ def _project_dollar_neutral_box_l1_torch(
             float(gross_limit),
             BLOCK_N=block_n,
             num_warps=num_warps,
+            enable_reflect_ftz=False,
         )
         return out
 

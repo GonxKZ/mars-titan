@@ -481,12 +481,13 @@ def test_prop_8_pre2024_seal_universal_cutoff_19723(day_val: int, repr_kind: str
         d_obj = [day_val]
         expect_ok = day_val < 19723
 
+    base = min(day_val, 19720) - 10
     splits = {
         "market": "US",
-        "train": [{"day_int": d_obj}],
-        "val": [{"day_int": 19000}],
-        "cal": [{"day_int": 19100}],
-        "eval": [{"day_int": 19200}],
+        "train": [{"day_int": base - 30}],
+        "val": [{"day_int": base - 20}],
+        "cal": [{"day_int": base - 10}],
+        "eval": [{"day_int": d_obj}],
     }
     if expect_ok:
         max_d = _assert_pre2024_and_fm8(splits, "US")

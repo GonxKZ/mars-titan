@@ -135,9 +135,7 @@ def _guard_output_not_inside_sources(
     if ".local/state/mars-titan" in out_posix:
         raise ValueError(f"Forbidden write inside read-only state tree: {out_res}")
     if "master_multimodal_dataset_v8" in out_res.parts:
-        raise ValueError(
-            f"Forbidden overwrite of frozen Master v8.0 baseline directory: {out_res}"
-        )
+        raise ValueError(f"Forbidden overwrite of frozen Master v8.0 baseline directory: {out_res}")
     for src in source_dirs:
         if src is None:
             continue
@@ -216,9 +214,7 @@ def _verify_npz_panel_alignment(
     if require_tickers and "tickers" in npz_dict:
         tks = [str(x) for x in npz_dict["tickers"].tolist()]
         if len(tks) != n_a or tks != list(tickers):
-            raise ValueError(
-                f"{name}: tickers alignment mismatch (len={len(tks)} vs N={n_a})"
-            )
+            raise ValueError(f"{name}: tickers alignment mismatch (len={len(tks)} vs N={n_a})")
 
 
 def _load_full_panel_readonly(
@@ -617,9 +613,7 @@ def _build_synthetic_bundle_v9(
     dates_d.reverse()
     session_dates = [d.isoformat() for d in dates_d]
     epochs = np.asarray([(d - _EPOCH_ORIGIN).days for d in dates_d], dtype=np.int32)
-    tickers = [
-        f"SYN{j:03d}" if market == "US" else f"60{j:04d}.SS" for j in range(n_assets)
-    ]
+    tickers = [f"SYN{j:03d}" if market == "US" else f"60{j:04d}.SS" for j in range(n_assets)]
 
     r_on = rng.normal(0.0, 0.006, size=(n_sessions, n_assets))
     r_id = rng.normal(0.0002, 0.011, size=(n_sessions, n_assets))
@@ -891,15 +885,9 @@ def _build_synthetic_bundle_v9(
         "kf_ap_rmw": _hs("kf_ap_rmw", rng.normal(0.0, 0.005, size=n_all), tz="ASIA"),
         "kf_ap_cma": _hs("kf_ap_cma", rng.normal(0.0, 0.005, size=n_all), tz="ASIA"),
         "kf_ap_mom": _hs("kf_ap_mom", rng.normal(0.0, 0.008, size=n_all), tz="ASIA"),
-        "yf_gold": _hs(
-            "yf_gold", 1800.0 * np.exp(np.cumsum(rng.normal(0.0, 0.008, size=n_all)))
-        ),
-        "yf_copper": _hs(
-            "yf_copper", 3.5 * np.exp(np.cumsum(rng.normal(0.0, 0.012, size=n_all)))
-        ),
-        "fred_wti": _hs(
-            "fred_wti", 70.0 * np.exp(np.cumsum(rng.normal(0.0, 0.018, size=n_all)))
-        ),
+        "yf_gold": _hs("yf_gold", 1800.0 * np.exp(np.cumsum(rng.normal(0.0, 0.008, size=n_all)))),
+        "yf_copper": _hs("yf_copper", 3.5 * np.exp(np.cumsum(rng.normal(0.0, 0.012, size=n_all)))),
+        "fred_wti": _hs("fred_wti", 70.0 * np.exp(np.cumsum(rng.normal(0.0, 0.018, size=n_all)))),
         "fred_dexchus": _hs(
             "fred_dexchus", 6.8 * np.exp(np.cumsum(rng.normal(0.0, 0.003, size=n_all)))
         ),
@@ -1016,9 +1004,7 @@ def _build_synthetic_bundle_v9(
     ):
         harvested[ind_k] = _hs(ind_k, rng.normal(0.0003, 0.012, size=n_all))
     for k in range(6):
-        harvested[f"kf_ind49_g{k}"] = _hs(
-            f"kf_ind49_g{k}", rng.normal(0.0003, 0.012, size=n_all)
-        )
+        harvested[f"kf_ind49_g{k}"] = _hs(f"kf_ind49_g{k}", rng.normal(0.0003, 0.012, size=n_all))
 
     # Synthetic Wave-9 PIT + Daily caches (stationary, strictly pre-2024, orthogonal!)
     v9_caches: dict[str, dict[str, np.ndarray] | None] = {}
@@ -1253,10 +1239,7 @@ def _slice_npz_dict(
         if arr.ndim == 3 and arr.shape[0] == t_orig and arr.shape[1] == n_orig and sl_n is not None:
             out[k] = np.ascontiguousarray(arr[sl_t, sl_n])
         elif (
-            arr.ndim == 2
-            and arr.shape[0] == t_orig
-            and arr.shape[1] == n_orig
-            and sl_n is not None
+            arr.ndim == 2 and arr.shape[0] == t_orig and arr.shape[1] == n_orig and sl_n is not None
         ):
             out[k] = np.ascontiguousarray(arr[sl_t, sl_n])
         elif arr.ndim == 2 and arr.shape[0] == t_orig:
@@ -1323,9 +1306,7 @@ def _run_v9_causality_and_online_probes(
     ex_f_w = {
         k: np.ascontiguousarray(v[sl_t, sl_n]) for k, v in panel["existing_fund_summary"].items()
     }
-    caches_w = {
-        k: _slice_npz_dict(v, sl_t, sl_n, t_tot, n_tot) for k, v in v9_caches.items()
-    }
+    caches_w = {k: _slice_npz_dict(v, sl_t, sl_n, t_tot, n_tot) for k, v in v9_caches.items()}
 
     t_cut = max(40, t_win // 2)
     cut_epoch = int(epochs_w[t_cut])
@@ -1484,9 +1465,7 @@ def _run_v9_causality_and_online_probes(
             n_sealed_2024_dropped=hs.n_sealed_2024_dropped,
             from_cache=hs.from_cache,
         )
-    caches_m = {
-        k: _mutate_npz_future(v, t_cut, cut_epoch, t_win) for k, v in caches_w.items()
-    }
+    caches_m = {k: _mutate_npz_future(v, t_cut, cut_epoch, t_win) for k, v in caches_w.items()}
 
     reg_m, ch_m, fd_m, nw_m, d9r_m, d9a_m = _compute_all(
         dates_w, epochs_w, o_m, h_m, l_m, c_m, v_m, rn_m, rnm_w, ex_f_m, harv_m, caches_m

@@ -260,9 +260,7 @@ def _detect_shifted_asset_id_remap(
         cry_rows_meta = 0
 
     has_crypto_in_store = (
-        bool(meta.get("crypto_unified_merged", False))
-        or cry_rows_meta > 0
-        or n_cry_meta > 0
+        bool(meta.get("crypto_unified_merged", False)) or cry_rows_meta > 0 or n_cry_meta > 0
     )
     if not has_crypto_in_store:
         store_dir = modern_man_p.parent
@@ -1872,9 +1870,7 @@ class BlockAugmenter:
                         "such as offset=4 on a 5-slot grid, P0-2)"
                     )
                 lo_cry = (
-                    self._n_equity_tickers_known
-                    if self._n_equity_tickers_known is not None
-                    else 0
+                    self._n_equity_tickers_known if self._n_equity_tickers_known is not None else 0
                 )
                 bad = (cry_ids < lo_cry) | (cry_ids >= self._n_grid_assets)
                 if bool(bad.any()):

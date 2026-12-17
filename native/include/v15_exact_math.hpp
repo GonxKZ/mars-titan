@@ -119,7 +119,28 @@ enum V15ExecReason : uint32_t {
     V15_EXEC_PARTIAL_CAP = 9,
     V15_EXEC_SIDE_FORBIDDEN = 10,
     V15_EXEC_NOT_SHORTABLE = 11,
+    V15_EXEC_INSUFFICIENT_BUYING_POWER = 12,
+    V15_EXEC_BANKRUPT_HALT = 13,
+    V15_EXEC_MARGIN_LIQUIDATION = 14,
 };
+
+// Margin & buying-power enforcement modes (packed into existing 1-byte ABI slots)
+enum V15MarginMode : uint8_t {
+    V15_MARGIN_AUTO = 0,         // Market default: CN=cash(1x), US=Reg-T(2x), Crypto=perp(10x)
+    V15_MARGIN_CASH = 1,         // Cash-only 1x (cash_femto >= 0, no shorting/borrowing)
+    V15_MARGIN_REG_T = 2,        // US Reg-T (50% init, 25% long / 30% short maint)
+    V15_MARGIN_PORTFOLIO = 3,    // US Portfolio Margin (15% net + 10% hedged init & maint, 6x default)
+    V15_MARGIN_CRYPTO_PERP = 4,  // Crypto perp isolated (gross/max_lev init, tiered MMR + 0.5% liq fee)
+};
+
+// Versioned Obizhaeva-Wang impact kernel mode (P0-1 Gatheral 2010 No-Dynamic-Arbitrage repair)
+enum V15OwImpactMode : uint8_t {
+    V15_OW_IMPACT_LEGACY_SQRT = 0,     // Legacy concave sqrt(|q|/ADV) replay (0-bit frozen baseline)
+    V15_OW_IMPACT_LINEAR_GATHERAL = 1, // Gatheral (2010) arbitrage-free linear (q/ADV) permanent+transient
+};
+
+inline constexpr uint64_t DEFAULT_MARGIN_DEBIT_DAILY_PPB = 150'000ULL;  // 1.5 bps/day (~5.4% ACT/360)
+inline constexpr uint64_t CRYPTO_LIQ_FEE_PPB = 5'000'000ULL;            // 0.5% liquidation fee
 
 // ---------------------------------------------------------------------------
 // Portable 128-bit Wire Struct for C ABI / Python ctypes (Naturally 8-byte aligned)
@@ -1560,6 +1581,7 @@ inline void native_soa9_tile_scalar(std::size_t lo, std::size_t hi, std::size_t 
 
 inline void native_soa9_tile_simd(std::size_t lo, std::size_t hi, std::size_t stride,
                                   const double *q_in, double *q_out, bool fixed_q50) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__AVX512F__) || defined(__AVX2__)
     const double *in0 = q_in + 0U * stride;
     const double *in1 = q_in + 1U * stride;
     const double *in2 = q_in + 2U * stride;
@@ -1579,6 +1601,7 @@ inline void native_soa9_tile_simd(std::size_t lo, std::size_t hi, std::size_t st
     double *out6 = q_out + 6U * stride;
     double *out7 = q_out + 7U * stride;
     double *out8 = q_out + 8U * stride;
+#endif
 
     std::size_t i = lo;
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -1683,9 +1706,17 @@ inline void native_soa9_tile_simd(std::size_t lo, std::size_t hi, std::size_t st
         v = _mm512_mask_mov_pd(v, is_ninf, v_n025);
         return _mm512_add_pd(v, v_zero);
     };
-    auto cswap8 = [](__m512d &a, __m512d &b) noexcept {
-        const __m512d mn = _mm512_min_pd(a, b);
-        const __m512d mx = _mm512_max_pd(a, b);
+    // Avoid GCC-12 <avx512fintrin.h> _mm512_undefined_pd() (-Werror=maybe-uninitialized, PR 105593);
+    // mask=0xFF lowers to identical unmasked EVEX vminpd/vmaxpd %zmm,%zmm,%zmm.
+    auto min8 = [](__m512d a, __m512d b) noexcept -> __m512d {
+        return _mm512_mask_min_pd(a, static_cast<__mmask8>(0xFFU), a, b);
+    };
+    auto max8 = [](__m512d a, __m512d b) noexcept -> __m512d {
+        return _mm512_mask_max_pd(a, static_cast<__mmask8>(0xFFU), a, b);
+    };
+    auto cswap8 = [&](__m512d &a, __m512d &b) noexcept {
+        const __m512d mn = min8(a, b);
+        const __m512d mx = max8(a, b);
         a = mn;
         b = mx;
     };
@@ -1700,14 +1731,14 @@ inline void native_soa9_tile_simd(std::size_t lo, std::size_t hi, std::size_t st
         __m512d q7 = sanitize8(_mm512_loadu_pd(in7 + i));
         __m512d q8 = sanitize8(_mm512_loadu_pd(in8 + i));
         if (fixed_q50) {
-            q0 = _mm512_min_pd(q0, q4);
-            q1 = _mm512_min_pd(q1, q4);
-            q2 = _mm512_min_pd(q2, q4);
-            q3 = _mm512_min_pd(q3, q4);
-            q5 = _mm512_max_pd(q5, q4);
-            q6 = _mm512_max_pd(q6, q4);
-            q7 = _mm512_max_pd(q7, q4);
-            q8 = _mm512_max_pd(q8, q4);
+            q0 = min8(q0, q4);
+            q1 = min8(q1, q4);
+            q2 = min8(q2, q4);
+            q3 = min8(q3, q4);
+            q5 = max8(q5, q4);
+            q6 = max8(q6, q4);
+            q7 = max8(q7, q4);
+            q8 = max8(q8, q4);
             cswap8(q0, q1);
             cswap8(q2, q3);
             cswap8(q0, q2);
@@ -1994,9 +2025,140 @@ inline int64_t decay_i64_with_exp_neg(int64_t val, uint64_t x_q32) noexcept {
     return decay_i64_with_mult(val, exp_neg_q32(x_q32));
 }
 
-// 4B-P1-1 + 5B-P1-1: Detect fresh uninitialized L2 book (has_committed_ts==0 AND either INT64_MIN
-// sentinel or zero-initialized empty book) so negative pre-1970 timestamps work while a committed
-// zero-fill at Unix epoch t=0 rejects subsequent backdated t=-1 ns fail-closed!
+// Conservative toward-zero (truncating) decay for Gatheral mode-1 transient impact:
+// ensures |I_{t^-}^T| <= delta * |I_{t-1}^T| with zero sticky-quantization freeze.
+inline int64_t decay_i64_trunc_with_exp_neg(int64_t val, uint64_t x_q32) noexcept {
+    if (val == 0 || x_q32 == 0ULL) {
+        return val;
+    }
+    const uint64_t mult = exp_neg_q32(x_q32);
+    if (mult == Q32_ONE) {
+        return val;
+    }
+    if (mult == 0ULL) {
+        return 0;
+    }
+    const bool neg = val < 0;
+    const u128 mag = static_cast<u128>(abs_i64_to_u64(val));
+    const u128 scaled = (mag * static_cast<u128>(mult)) >> 32U;
+    return neg ? -static_cast<int64_t>(scaled) : static_cast<int64_t>(scaled);
+}
+
+// Exact fused 256-bit division: (a * b * c) / (adv_micro * 2^32) -> (q_floor, rem, den).
+// Eliminates all intermediate Q32.32 rounding amplification (a, b, c, adv < 2^63 => num < 2^189).
+inline bool mul3_div_u256_q32(uint64_t a, uint64_t b, uint64_t c, uint64_t adv_micro,
+                              u128 &q_floor_out, u128 &rem_out, u128 &den_out) noexcept {
+    if (adv_micro == 0ULL) {
+        return false;
+    }
+    if (a == 0ULL || b == 0ULL || c == 0ULL) {
+        q_floor_out = 0;
+        rem_out = 0;
+        den_out = static_cast<u128>(adv_micro) << 32U;
+        return true;
+    }
+    const u128 ab = static_cast<u128>(a) * static_cast<u128>(b);
+    const uint64_t ab_lo = static_cast<uint64_t>(ab);
+    const uint64_t ab_hi = static_cast<uint64_t>(ab >> 64U);
+    const u128 p0 = static_cast<u128>(ab_lo) * static_cast<u128>(c);
+    const u128 p1 = static_cast<u128>(ab_hi) * static_cast<u128>(c) + (p0 >> 64U);
+    const UInt256 num{{static_cast<uint64_t>(p0), static_cast<uint64_t>(p1),
+                       static_cast<uint64_t>(p1 >> 64U), 0ULL}};
+    const u128 den = static_cast<u128>(adv_micro) << 32U;
+    UInt256 q256 = UInt256::zero();
+    u128 rem = 0;
+    if (!divmod_u256_u128(num, den, q256, rem) || !q256.fits_u128()) {
+        return false;
+    }
+    q_floor_out = q256.low_u128();
+    rem_out = rem;
+    den_out = den;
+    return true;
+}
+
+// Monotone non-decreasing signed Q32.32 linear impact potential g(Q) = sign(Q) * rne(|Q|*sig*lam / (ADV*2^32)).
+inline bool signed_linear_ow_rne_u256(int64_t signed_qty, uint64_t sigma_q32, uint64_t lam_q32,
+                                      uint64_t adv_micro, i128 &out) noexcept {
+    if (signed_qty == 0LL || sigma_q32 == 0ULL || lam_q32 == 0ULL || adv_micro == 0ULL) {
+        out = 0;
+        return true;
+    }
+    u128 q_mag = 0;
+    u128 rem = 0;
+    u128 den = 0;
+    if (!mul3_div_u256_q32(abs_i64_to_u64(signed_qty), sigma_q32, lam_q32, adv_micro, q_mag, rem,
+                           den)) {
+        return false;
+    }
+    const u128 diff = den - rem;
+    if (rem > diff || (rem == diff && ((q_mag & u128{1}) != 0))) {
+        if (q_mag == U128_MAX) {
+            return false;
+        }
+        q_mag += u128{1};
+    }
+    if (signed_qty > 0LL) {
+        if (q_mag > static_cast<u128>(I128_MAX)) {
+            return false;
+        }
+        out = static_cast<i128>(q_mag);
+    } else {
+        const u128 neg_lim = static_cast<u128>(I128_MAX) + u128{1};
+        if (q_mag > neg_lim) {
+            return false;
+        }
+        out = (q_mag == neg_lim) ? I128_MIN : -static_cast<i128>(q_mag);
+    }
+    return true;
+}
+
+// Adverse directional Q32.32 shift rounding for Gatheral mode-1 execution price:
+// desired > 0 (buy) -> ceil(prod / 2^32); desired < 0 (sell) -> floor(prod / 2^32).
+inline bool adverse_shr32_i128(i128 prod, int64_t desired, i128 &out) noexcept {
+    if (desired == 0LL) {
+        out = round_ties_even_shr_i128(prod, 32U);
+        return true;
+    }
+    constexpr u128 MASK32 = (u128{1} << 32U) - u128{1};
+    const bool neg = prod < 0;
+    const u128 mag = abs_i128_to_u128(prod);
+    u128 q = mag >> 32U;
+    const u128 rem = mag & MASK32;
+    if (desired > 0LL) {
+        // Ceiling toward +inf
+        if (!neg) {
+            if (rem != 0) {
+                q += u128{1};
+            }
+            if (q > static_cast<u128>(I128_MAX)) {
+                return false;
+            }
+            out = static_cast<i128>(q);
+        } else {
+            out = -static_cast<i128>(q);
+        }
+    } else {
+        // Floor toward -inf
+        if (!neg) {
+            out = static_cast<i128>(q);
+        } else {
+            if (rem != 0) {
+                q += u128{1};
+            }
+            const u128 neg_lim = static_cast<u128>(I128_MAX) + u128{1};
+            if (q > neg_lim) {
+                return false;
+            }
+            out = (q == neg_lim) ? I128_MIN : -static_cast<i128>(q);
+        }
+    }
+    return true;
+}
+
+// 4B-P1-1 + 5B-P1-1 + NATIVE-P1-1926-01: Detect fresh uncommitted L2 book (has_committed_ts==0 AND
+// either INT64_MIN sentinel or zero-initialized timestamp/seq/OW/depletion state; static initial
+// bid/ask quote levels carry no timestamp) so pre-1970 (1926+) timestamps work while a committed
+// zero-fill at Unix epoch t=0 (has_committed_ts==1) still rejects backdated t=-1 ns fail-closed!
 inline bool book_is_unset_ts(const V15FlatBookL2 &book) noexcept {
     if (book.has_committed_ts != 0U) {
         return false;
@@ -2008,12 +2170,6 @@ inline bool book_is_unset_ts(const V15FlatBookL2 &book) noexcept {
         book.ow_perm_q32 != 0LL || book.overflow_shadow_depl_i64[0] != 0LL ||
         book.overflow_shadow_depl_i64[1] != 0LL) {
         return false;
-    }
-    for (uint32_t lv = 0U; lv < BOOK_MAX_LEVELS; ++lv) {
-        if (book.bid_px_i64[lv] != 0LL || book.bid_qty_i64[lv] != 0LL ||
-            book.ask_px_i64[lv] != 0LL || book.ask_qty_i64[lv] != 0LL) {
-            return false;
-        }
     }
     for (uint32_t s = 0U; s < DEPL_TABLE_SLOTS; ++s) {
         if (book.depl_key[s] != 0ULL || book.depl_qty_i64[s] != 0LL) {
@@ -2429,7 +2585,8 @@ struct V15BarInputV3 {
     uint8_t has_book_l2;             // 1 = walk corresponding V15FlatBookL2
     uint8_t has_contra_depth_at_limit; // 1 = price touches band with executable contra-side depth
     uint8_t allow_relist;            // 1 = explicit new listing epoch transition
-    uint8_t reserved[5];
+    uint8_t ssr_low_flags;           // 0=unset, 1=intraday low <= 0.9*prev_close, 2=intraday low > 0.9*prev_close
+    uint8_t reserved[4];
 };
 static_assert(sizeof(V15BarInputV3) == 152);
 static_assert(alignof(V15BarInputV3) == 8);
@@ -2455,11 +2612,33 @@ struct V15AccountStateV3 {
     uint64_t cfg_ow_lambda_perm_q32;    // Committed V15WorldConfig OW permanent coeff (P1-1)
     uint32_t cfg_world_seed;            // Committed V15WorldConfig world seed (P1-1)
     uint32_t cfg_env_id;                // Committed V15WorldConfig env_id (P1-1)
-    uint8_t cfg_strict_depl_overflow;   // Committed V15WorldConfig strict_depl_overflow (P1-1)
-    uint8_t has_committed_avail_ts;     // 1 = reject next step with decision_ts_ns < last_committed_avail_ts_ns
-    uint8_t reserved[6];
+    uint8_t cfg_strict_depl_overflow;          // Committed V15WorldConfig strict_depl_overflow (P1-1)
+    uint8_t has_committed_avail_ts;            // 1 = reject next step with decision_ts_ns < last_committed_avail_ts_ns
+    uint8_t cfg_enforce_margin_and_bankruptcy; // 0=legacy golden ABI, 1=strict Phase 1 margin/bankruptcy/SSR/funding
+    uint8_t margin_mode;                       // Committed V15MarginMode (0..4)
+    uint8_t max_leverage_x;                    // Committed max leverage override (0=mode default, 1..125)
+    uint8_t is_bankrupt;                       // 1 = absorbing ruin state (nav=0 forever, orders halted)
+    uint8_t margin_call_active;                // 1 = maintenance margin breach / forced liquidation triggered
+    uint8_t cfg_ow_impact_mode;                // Committed V15OwImpactMode (0=legacy sqrt, 1=linear Gatheral)
 };
 static_assert(sizeof(V15AccountStateV3) == 160);
+static_assert(offsetof(V15AccountStateV3, cfg_enforce_margin_and_bankruptcy) == 154);
+static_assert(offsetof(V15AccountStateV3, is_bankrupt) == 157);
+static_assert(offsetof(V15AccountStateV3, margin_call_active) == 158);
+static_assert(offsetof(V15AccountStateV3, cfg_ow_impact_mode) == 159);
+
+// Companion 128-bit accounting breakdown wire struct (naturally 8-byte aligned, preserves 160B V15AccountStateV3)
+struct V15AccountExtV3 {
+    V15I128Wire funding_pnl_femto;             // Signed cumulative perp funding (+paid / -received)
+    V15I128Wire borrow_fees_femto;             // Cumulative short borrow fees (>=0)
+    V15I128Wire margin_interest_femto;         // Cumulative margin debit interest (>=0)
+    V15I128Wire div_cash_femto;                // Cumulative net dividend accrual (long ex-div - short PIL)
+    V15I128Wire realized_ruin_writeoff_femto;  // Cumulative absorbing bankruptcy deficit write-off (>=0)
+};
+static_assert(sizeof(V15AccountExtV3) == 80);
+static_assert(alignof(V15AccountExtV3) == 8);
+static_assert(std::is_standard_layout_v<V15AccountExtV3>);
+static_assert(std::is_trivially_copyable_v<V15AccountExtV3>);
 static_assert(alignof(V15AccountStateV3) == 8);
 static_assert(offsetof(V15AccountStateV3, last_committed_avail_ts_ns) == 96);
 static_assert(offsetof(V15AccountStateV3, next_philox_step_idx) == 104);
@@ -2494,13 +2673,18 @@ struct V15StepConfigV3 {
     uint64_t rho_refill_q32;         // LOB depletion refill rate per sec (Q32.32)
     uint64_t ow_lambda_trans_q32;    // OW transient impact coefficient (Q32.32)
     uint64_t ow_lambda_perm_q32;     // OW permanent impact coefficient (Q32.32)
-    uint8_t strict_depl_overflow;    // 1 = fail-closed on level-33 overflow; 0 = overflow bucket
-    uint8_t reserved[7];
+    uint8_t strict_depl_overflow;          // 1 = fail-closed on level-33 overflow; 0 = overflow bucket
+    uint8_t enforce_margin_and_bankruptcy; // 0 = legacy ABI, 1 = strict margin/bankruptcy/SSR/funding
+    uint8_t margin_mode;                   // V15MarginMode (0..4)
+    uint8_t max_leverage_x;                // 0 = mode default, else 1..125
+    uint8_t ow_impact_mode;                // V15OwImpactMode (0=legacy sqrt, 1=linear Gatheral)
+    uint8_t reserved[3];
 };
 using V15WorldConfig = V15StepConfigV3;
 static_assert(sizeof(V15StepConfigV3) == 80);
 static_assert(alignof(V15StepConfigV3) == 8);
 static_assert(offsetof(V15StepConfigV3, strict_depl_overflow) == 72);
+static_assert(offsetof(V15StepConfigV3, ow_impact_mode) == 76);
 static_assert(std::is_standard_layout_v<V15StepConfigV3>);
 static_assert(std::is_trivially_copyable_v<V15StepConfigV3>);
 
@@ -2714,6 +2898,18 @@ int32_t v15_step_world_v3(const mars_titan::v15::V15StepConfigV3 *cfg,
                           mars_titan::v15::V15AssetStateV3 *next_assets,
                           mars_titan::v15::V15AccountStateV3 *next_account,
                           mars_titan::v15::V15TradeOutputV3 *trades);
+
+int32_t v15_step_world_v3_ex(const mars_titan::v15::V15StepConfigV3 *cfg,
+                             const mars_titan::v15::V15AssetStateV3 *prev_assets,
+                             const mars_titan::v15::V15BarInputV3 *bars,
+                             const int64_t *bar_low_px_i64,
+                             const mars_titan::v15::V15AccountStateV3 *prev_account,
+                             const mars_titan::v15::V15AccountExtV3 *prev_ext,
+                             mars_titan::v15::V15FlatBookL2 *books,
+                             mars_titan::v15::V15AssetStateV3 *next_assets,
+                             mars_titan::v15::V15AccountStateV3 *next_account,
+                             mars_titan::v15::V15AccountExtV3 *next_ext,
+                             mars_titan::v15::V15TradeOutputV3 *trades);
 
 int32_t mt_simulation_step_v3(const mars_titan::v15::V15StepConfigV3 *cfg,
                               const mars_titan::v15::V15AssetStateV3 *prev_assets,

@@ -1610,25 +1610,38 @@ class MetacognitiveHallucinationVeto(nn.Module):
             p_unit = p_fin / p_scale
             pred_shaped_unit = torch.where(fin, p_unit * attenuation, torch.zeros_like(p_unit))
 
-            raw_w = torch.where(fin, pred_shaped_unit / v_s, torch.zeros_like(pred_shaped_unit))
-            mean_w = (raw_w * fin_f).sum(dim=-1, keepdim=True) / n_safe
-            raw_w = torch.where(fin, raw_w - mean_w, torch.zeros_like(raw_w))
-            l1_raw = raw_w.abs().sum(dim=-1, keepdim=True)
+            # Demean & normalize in FP64 with a scale-relative zero-dispersion floor so
+            # constant cross-sections never amplify 1-ULP FP32 sum/N rounding noise into
+            # a spurious non-neutral 100% long-only portfolio.
+            fin_f64 = fin.to(torch.float64)
+            n_safe64 = fin_f64.sum(dim=-1, keepdim=True).clamp(min=1.0)
+            v64 = v_s.to(torch.float64)
+            raw0_64 = torch.where(
+                fin, pred_shaped_unit.to(torch.float64) / v64, torch.zeros_like(v64)
+            )
+            raw_abs_sum64 = raw0_64.abs().sum(dim=-1, keepdim=True)
+            mean_w64 = raw0_64.sum(dim=-1, keepdim=True) / n_safe64
+            raw_w64 = torch.where(fin, raw0_64 - mean_w64, torch.zeros_like(raw0_64))
+            l1_raw64 = raw_w64.abs().sum(dim=-1, keepdim=True)
+            tol_raw64 = torch.maximum(torch.full_like(l1_raw64, 1e-10), 1e-5 * raw_abs_sum64)
 
             # Fallback to unattenuated finite spread if attenuation flattened spread
-            fb_w = torch.where(fin, p_unit / v_s, torch.zeros_like(p_unit))
-            mean_fb = (fb_w * fin_f).sum(dim=-1, keepdim=True) / n_safe
-            fb_w = torch.where(fin, fb_w - mean_fb, torch.zeros_like(fb_w))
-            l1_fb = fb_w.abs().sum(dim=-1, keepdim=True)
+            fb0_64 = torch.where(fin, p_unit.to(torch.float64) / v64, torch.zeros_like(v64))
+            fb_abs_sum64 = fb0_64.abs().sum(dim=-1, keepdim=True)
+            mean_fb64 = fb0_64.sum(dim=-1, keepdim=True) / n_safe64
+            fb_w64 = torch.where(fin, fb0_64 - mean_fb64, torch.zeros_like(fb0_64))
+            l1_fb64 = fb_w64.abs().sum(dim=-1, keepdim=True)
+            tol_fb64 = torch.maximum(torch.full_like(l1_fb64, 1e-10), 1e-5 * fb_abs_sum64)
 
-            use_prim = (n_fin >= 2.0) & (l1_raw > 1e-10)
-            use_fb = (~use_prim) & (n_fin >= 2.0) & (l1_fb > 1e-10)
-            w_prim = raw_w * (target_gross / l1_raw.clamp(min=1e-10))
-            w_fb = fb_w * (target_gross / l1_fb.clamp(min=1e-10))
+            tg64 = target_gross.to(torch.float64)
+            use_prim = (n_fin >= 2.0) & (l1_raw64 > tol_raw64)
+            use_fb = (~use_prim) & (n_fin >= 2.0) & (l1_fb64 > tol_fb64)
+            w_prim = (raw_w64 * (tg64 / l1_raw64.clamp(min=1e-10))).to(dtype)
+            w_fb = (fb_w64 * (tg64 / l1_fb64.clamp(min=1e-10))).to(dtype)
             weights = torch.where(
                 use_prim,
                 w_prim,
-                torch.where(use_fb, w_fb, torch.zeros_like(raw_w)),
+                torch.where(use_fb, w_fb, torch.zeros_like(p_s)),
             )
             gross_exp = weights.abs().sum(dim=-1)  # [B]
 

@@ -4216,10 +4216,10 @@ class GradientWeightObserver:
                     self._prev_params[name] = param.detach().clone()
 
                 g_imp_zero = 0
-                has_grad = param.grad is not None
-                if has_grad:
-                    assert param.grad is not None
-                    g_vals, g_imp_zero = _dense_values_and_implicit_zeros(param.grad)
+                grad = param.grad
+                has_grad = grad is not None
+                if grad is not None:
+                    g_vals, g_imp_zero = _dense_values_and_implicit_zeros(grad)
                     g_vals64 = g_vals.to(dtype=torch.float64)
                     g_v_el = g_vals64.numel()
                     if n_el > 0:

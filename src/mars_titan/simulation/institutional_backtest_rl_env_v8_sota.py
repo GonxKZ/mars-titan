@@ -741,10 +741,11 @@ def _box_sum_project_exact(
         mu_mid = 0.5 * (mu_lo + mu_hi)
         w_mid = torch.where(act, torch.clamp(v_det - mu_mid, lo_det, hi_det), zero)
         f_mid = w_mid.sum(dim=-1, keepdim=True)
-        # f(mu) is non-increasing in mu: if f_mid > tgt, need larger mu -> move mu_lo up
+        # f(mu) is non-increasing in mu: if f_mid > tgt, move mu_lo up; lock exact hits
+        exact_hit = f_mid == tgt_det
         go_up = f_mid > tgt_det
-        mu_lo = torch.where(go_up, mu_mid, mu_lo)
-        mu_hi = torch.where(go_up, mu_hi, mu_mid)
+        mu_lo = torch.where(exact_hit | go_up, mu_mid, mu_lo)
+        mu_hi = torch.where(exact_hit | (~go_up), mu_mid, mu_hi)
 
     mu_star = 0.5 * (mu_lo + mu_hi)
 
@@ -922,9 +923,7 @@ class InstitutionalMarketRules:
         _require_strict_bool("cn_t_plus_1_lock", self.cn_t_plus_1_lock)
         _require_strict_bool("trading_halt_freeze", self.trading_halt_freeze)
         if not (0.0 <= float(self.carryover_decay) <= 1.0):
-            raise ValueError(
-                f"carryover_decay must be in [0, 1]; got {self.carryover_decay}"
-            )
+            raise ValueError(f"carryover_decay must be in [0, 1]; got {self.carryover_decay}")
         if not (0.0 <= float(self.us_delisting_recovery_rate) <= 1.0):
             raise ValueError(
                 "us_delisting_recovery_rate must be in [0, 1]; "
@@ -932,15 +931,12 @@ class InstitutionalMarketRules:
             )
         if not isinstance(self.cn_board_limits, (tuple, list)) or len(self.cn_board_limits) < 3:
             raise ValueError(
-                "cn_board_limits must be a tuple/list of length >= 3; "
-                f"got {self.cn_board_limits!r}"
+                f"cn_board_limits must be a tuple/list of length >= 3; got {self.cn_board_limits!r}"
             )
         for idx_b, b_val in enumerate(self.cn_board_limits):
             fb = _require_finite(f"cn_board_limits[{idx_b}]", b_val)
             if fb <= 0.0:
-                raise ValueError(
-                    f"cn_board_limits[{idx_b}] must be finite positive; got {b_val!r}"
-                )
+                raise ValueError(f"cn_board_limits[{idx_b}] must be finite positive; got {b_val!r}")
         if not (0.0 <= float(self.vwap_blend) <= 1.0):
             raise ValueError(f"vwap_blend must be in [0, 1]; got {self.vwap_blend}")
         if not (0.0 <= float(self.hard_gross_floor_min) <= 1.0):
@@ -1146,6 +1142,12 @@ class InstitutionalSafeProjector(nn.Module):
                 else:
                     raw_pos = torch.clamp(wf_raw_clean, zero, cap).sum(dim=-1, keepdim=True)
                     g_tgt = torch.clamp(raw_pos, g_lo, g_hi)
+                floor_ulp_margin = 4.0 * float(torch.finfo(calc_dt).eps)
+                g_tgt = torch.where(
+                    (g_lo > 0.0) & (g_tgt < g_lo + floor_ulp_margin),
+                    torch.minimum(g_lo + floor_ulp_margin, g_hi),
+                    g_tgt,
+                )
                 # Tiny tie-breaker defeats flat/zero input without altering non-zero ranking
                 tie = self._deterministic_tiebreak(wf_clean, act_f).abs() * 1e-6
                 score = wf_clean + tie
@@ -1226,12 +1228,18 @@ class InstitutionalSafeProjector(nn.Module):
                 g_hi = torch.minimum(torch.full_like(max_feas_ls, g_lim), max_feas_ls)
 
                 # Desired gross target (clipped to [g_lo, g_hi])
+                floor_ulp_margin = 4.0 * float(torch.finfo(calc_dt).eps)
                 if tg is not None:
                     g_tgt = torch.clamp(tg, g_lo, g_hi)
                     need_split_proj = valid_ls
                 else:
                     g_tgt = torch.clamp(g_dn, g_lo, g_hi)
-                    need_split_proj = valid_ls & (g_dn < g_lo - 1e-6)
+                    need_split_proj = valid_ls & (g_lo > 0.0) & (g_dn < g_lo + floor_ulp_margin)
+                g_tgt = torch.where(
+                    (g_lo > 0.0) & (g_tgt < g_lo + floor_ulp_margin),
+                    torch.minimum(g_lo + floor_ulp_margin, g_hi),
+                    g_tgt,
+                )
 
                 # Scale down if g_dn exceeds g_hi (preserves exact neutrality & box bounds!)
                 scale_down = torch.clamp(g_hi / g_dn.clamp_min(1e-8), max=1.0)
@@ -1644,9 +1652,7 @@ class ExecutionState:
             hedge_weight=self.hedge_weight.clone(),
             attainable_gross_cap=self.attainable_gross_cap.clone(),
             attainable_asset_cap=(
-                self.attainable_asset_cap.clone()
-                if self.attainable_asset_cap is not None
-                else None
+                self.attainable_asset_cap.clone() if self.attainable_asset_cap is not None else None
             ),
         )
 
@@ -1797,9 +1803,9 @@ class ExecutionMicrostructureEngine(nn.Module):
                 )
             w_abs_fp64 = _sanitize(state.weights.to(dtype=torch.float64)).abs()
             if n_assets > 0:
-                raw_m_fp64 = (
-                    _sanitize(asset_mask.to(device=dev, dtype=torch.float64)) > 0.5
-                ).to(dtype=torch.float64)
+                raw_m_fp64 = (_sanitize(asset_mask.to(device=dev, dtype=torch.float64)) > 0.5).to(
+                    dtype=torch.float64
+                )
                 delist_fp64 = (
                     _sanitize(state.delisted_permanently.to(dtype=torch.float64)) > 0.5
                 ).to(dtype=torch.float64)
@@ -1808,8 +1814,7 @@ class ExecutionMicrostructureEngine(nn.Module):
                 held_sum_fp64 = torch.zeros(bsz, device=dev, dtype=torch.float64)
             if bool((raw_scalar_fp64 > held_sum_fp64 + 1e-6).any()):
                 raise ValueError(
-                    "attainable_asset_cap required when attainable_gross_cap exceeds "
-                    "held exposure"
+                    "attainable_asset_cap required when attainable_gross_cap exceeds held exposure"
                 )
 
         if n_assets == 0:
@@ -3373,9 +3378,7 @@ def _validate_auditor_tol(cfg: AntiRewardHackingConfig) -> None:
     if not allow_abstention:
         eff_floor = max(float(cfg.gross_floor), HARD_GROSS_FLOOR_MIN)
         # 9B-P0-2: Bound tol strictly below realized requirement at the 0.5*eff_floor cutoff!
-        min_ratio = min(
-            float(cfg.min_realized_gross_ratio), float(cfg.min_post_ramp_gross_ratio)
-        )
+        min_ratio = min(float(cfg.min_realized_gross_ratio), float(cfg.min_post_ramp_gross_ratio))
         min_real_at_cutoff = min_ratio * 0.5 * eff_floor
         if tol_f >= eff_floor or tol_f >= min_real_at_cutoff:
             raise ValueError(
@@ -3648,8 +3651,8 @@ class InstitutionalAntiRewardHackingAuditor:
                     f"Anti-cash-hiding violation: auditor tol={self.cfg.tol} >= "
                     f"effective cutoff realized floor ({min_real_cutoff})"
                 )
-        proj_gross64 = trace.get("projected_gross_exposure", gross_exp64).detach().to(
-            dtype=torch.float64
+        proj_gross64 = (
+            trace.get("projected_gross_exposure", gross_exp64).detach().to(dtype=torch.float64)
         )
         proj_shape_ok = core_shape_ok and tuple(proj_gross64.shape) == ref_shape
         min_proj_gross = float(proj_gross64.amin()) if proj_gross64.numel() > 0 else 0.0
@@ -3671,9 +3674,7 @@ class InstitutionalAntiRewardHackingAuditor:
             att_g64 = torch.full(
                 ref_shape, effective_gross_floor, device=gross_exp64.device, dtype=torch.float64
             )
-        phys_g64 = (
-            phys_gross.detach().to(dtype=torch.float64) if phys_gross is not None else None
-        )
+        phys_g64 = phys_gross.detach().to(dtype=torch.float64) if phys_gross is not None else None
         throttled_v = trace.get("pacing_throttled_vol")
         mean_throttled_vol = (
             float(throttled_v.detach().float().mean())

@@ -19,9 +19,54 @@ from .state import (
     require_payload,
 )
 
+_RMS_BILINEAR_EPS: float = 1e-12
+_RMS_BILINEAR_SEED_XOR: int = 0x517CC1B727220A95
+
+
+def build_causal_bimac_mask(
+    persistent_tokens: int,
+    segment_length: int,
+    *,
+    device: torch.device,
+) -> Tensor:
+    """Exact Block-Causal Interleaved MAC mask A_BiMAC over packed [P, h, S].
+
+    In PyTorch MultiheadAttention boolean mask semantics, ``True`` blocks attention
+    and ``False`` allows attention. Over ``[P (n_p), h (L), S (L)]``:
+      - ``P -> P``: causal lower-triangular (``triu(1)`` blocked); ``P -> h, S`` blocked.
+      - ``h -> P``: allowed; ``h -> h``: causal (``triu(1)`` blocked); ``h -> S`` blocked.
+      - ``S -> P``: allowed; ``S -> h``: strictly causal ``h[0..tau]`` (``triu(1)`` blocked
+        so ``S[tau]`` NEVER sees ``h[tau+1..L-1]``!); ``S -> S``: causal (``triu(1)`` blocked).
+    """
+    n_p = int(persistent_tokens)
+    length = int(segment_length)
+    total = n_p + 2 * length
+    mask = torch.ones((total, total), dtype=torch.bool, device=device)
+    if n_p > 0:
+        mask[:n_p, :n_p] = torch.ones((n_p, n_p), dtype=torch.bool, device=device).triu(1)
+    h_start = n_p
+    h_end = n_p + length
+    s_start = h_end
+    triu_l = torch.ones((length, length), dtype=torch.bool, device=device).triu(1)
+    if n_p > 0:
+        mask[h_start:h_end, :n_p] = False
+        mask[s_start:total, :n_p] = False
+    mask[h_start:h_end, h_start:h_end] = triu_l
+    mask[s_start:total, h_start:h_end] = triu_l
+    mask[s_start:total, s_start:total] = triu_l
+    return mask
+
+
+def _smooth_rms_normalize(x: Tensor, eps: float = _RMS_BILINEAR_EPS) -> Tensor:
+    """Overflow-proof C^infty RMS normalization exact across subnormals (1e-25) to 1e30+."""
+    scale = x.abs().amax(dim=-1, keepdim=True).detach().clamp_min(1.0)
+    x_s = x / scale
+    inv_rms = torch.rsqrt(x_s.pow(2).mean(dim=-1, keepdim=True) + eps / (scale * scale))
+    return x_s * inv_rms
+
 
 class TitansMAC(nn.Module):
-    """Atiende [P, h, S] y escribe únicamente las posiciones correspondientes a S."""
+    """Atiende [P, h, S] con máscara Block-Causal A_BiMAC y fusión RMS-bilineal acotada."""
 
     def __init__(
         self,
@@ -32,10 +77,15 @@ class TitansMAC(nn.Module):
         post_sdpa_gate: str = "off",
         differential_use_group_rmsnorm: bool = False,
         differential_lambda_init: float = 0.0,
+        legacy_mac_v1: bool = False,
     ) -> None:
         super().__init__()
         if not isinstance(config, MACConfig):
             raise ValueError("Se necesita MACConfig")
+        if not isinstance(legacy_mac_v1, bool):
+            raise ValueError(
+                f"legacy_mac_v1 debe ser bool, recibido {type(legacy_mac_v1).__name__}"
+            )
         if post_sdpa_gate not in ("off", "head_scalar", "elementwise"):
             raise ValueError(
                 f"post_sdpa_gate inválido {post_sdpa_gate!r}; "
@@ -43,6 +93,7 @@ class TitansMAC(nn.Module):
             )
         self.config = config
         self.post_sdpa_gate = str(post_sdpa_gate)
+        self.legacy_mac_v1 = bool(legacy_mac_v1)
         self.memory = NeuralMemory(config.memory, dtype=dtype)
         dim = config.memory.dim
         with torch.device("cpu"), torch.random.fork_rng(devices=[]):
@@ -83,6 +134,31 @@ class TitansMAC(nn.Module):
             nn.init.zeros_(self.sdpa_gate_proj.weight)
         else:
             self.sdpa_gate_proj = None
+        # Causal-BiMAC spectral-bounded sign-preserving RMS-bilinear memory fusion (#1970/#1983).
+        # Instantiated with a derived isolated seed only when memory is enabled and legacy OFF.
+        # Bottleneck r = min(64, max(4, dim // 4)) stays O(D) memory (~6 MiB at D=8192!).
+        if not self.legacy_mac_v1 and config.memory_mode != "disabled":
+            fusion_hidden = min(64, max(4, dim // 4))
+            fusion_seed = (
+                int(config.parameter_seed) ^ _RMS_BILINEAR_SEED_XOR
+            ) & 0x7FFF_FFFF_FFFF_FFFF
+            with torch.device("cpu"), torch.random.fork_rng(devices=[]):
+                torch.random.default_generator.manual_seed(fusion_seed)
+                self.rms_bilinear_w1: nn.Linear | None = nn.Linear(
+                    2 * dim, fusion_hidden, bias=True, dtype=dtype
+                )
+                self.rms_bilinear_w2: nn.Linear | None = nn.Linear(
+                    fusion_hidden, dim, bias=True, dtype=dtype
+                )
+                # Bounded spectral gain gamma_eff = 0.5 * tanh(gamma) in (-0.5, +0.5);
+                # initialized at atanh(0.5) so gamma_eff == 0.25 (non-zero for gradcheck!).
+                self.rms_bilinear_gamma: nn.Parameter | None = nn.Parameter(
+                    torch.full((), 0.5493061443340549, dtype=dtype)
+                )
+        else:
+            self.rms_bilinear_w1 = None
+            self.rms_bilinear_w2 = None
+            self.rms_bilinear_gamma = None
         self.to(device=device)
 
     def initial_state(
@@ -212,9 +288,14 @@ class TitansMAC(nn.Module):
             else:
                 packed = segment
             check_finite(packed, "La entrada de atención")
-            mask = torch.ones(
-                packed_length, packed_length, dtype=torch.bool, device=segment.device
-            ).triu(1)
+            if enabled and not self.legacy_mac_v1:
+                mask = build_causal_bimac_mask(
+                    self.config.persistent_tokens, length, device=segment.device
+                )
+            else:
+                mask = torch.ones(
+                    packed_length, packed_length, dtype=torch.bool, device=segment.device
+                ).triu(1)
             if self.config.attention_layout == "sequence_contiguous_v1":
                 # MultiheadAttention transpone antes de QKV. Hacer contigua esa vista evita
                 # que matmul elija mm o bmm según requires_grad en la proyección sin sesgo.
@@ -278,7 +359,25 @@ class TitansMAC(nn.Module):
                 next_memory = copy_state(state.memory, differentiable=eff_diff)
             output = observed[:, -1]
             if enabled:
-                output = output * self.memory.read(output.unsqueeze(1), next_memory).squeeze(1)
+                mem_read = self.memory.read(output.unsqueeze(1), next_memory).squeeze(1)
+                if self.legacy_mac_v1:
+                    output = output * mem_read
+                else:
+                    if (
+                        self.rms_bilinear_w1 is None
+                        or self.rms_bilinear_w2 is None
+                        or self.rms_bilinear_gamma is None
+                    ):
+                        raise RuntimeError("Fusión RMS-bilineal no inicializada en TitansMAC")
+                    o_rms = _smooth_rms_normalize(output)
+                    m_rms = _smooth_rms_normalize(mem_read)
+                    gate = torch.sigmoid(
+                        self.rms_bilinear_w2(
+                            F.silu(self.rms_bilinear_w1(torch.cat((o_rms, m_rms), dim=-1)))
+                        )
+                    )
+                    gamma_eff = 0.5 * torch.tanh(self.rms_bilinear_gamma)
+                    output = o_rms * (1.0 + gamma_eff * (gate * torch.tanh(m_rms)))
             else:
                 output = output.clone()
                 # Sin memoria no se calculan consultas y la ventana conserva su valor.
@@ -310,7 +409,11 @@ class TitansMAC(nn.Module):
         return output, MACState(next_memory, state.config_id, windows)
 
     def get_extra_state(self) -> dict:
-        return {"configuration": self.config.identity(), "dtype": str(self.persistent.dtype)}
+        return {
+            "configuration": self.config.identity(),
+            "dtype": str(self.persistent.dtype),
+            "legacy_mac_v1": self.legacy_mac_v1,
+        }
 
     def set_extra_state(self, state: object) -> None:
         require_identity(state, self.get_extra_state())

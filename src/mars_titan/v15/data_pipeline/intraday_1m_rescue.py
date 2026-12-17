@@ -77,6 +77,10 @@ from mars_titan.v15.contracts.asset_uid import (
     build_equity_asset_descriptor,
     discover_binance_um_perp_only_symbols,
 )
+from mars_titan.v15.contracts.paths import (
+    resolve_state_root,
+    resolve_sublayer_root,
+)
 from mars_titan.v15.contracts.types import (
     EARLIEST_VALID_TS_NS,
     ERA_ABSENT,
@@ -184,6 +188,12 @@ def _normalize_dataset_era(value: Any) -> Any:
 
 SEAL_DATE_ISO: str = "2024-01-01"
 SEAL_EPOCH_DAY: int = 19_723  # 2024-01-01 days since 1970-01-01
+DEV_END_DATE_ISO: str = "2020-12-31"
+DEV_END_EPOCH_DAY: int = 18_627  # 2020-12-31 days since 1970-01-01 (Discovery DEV seal)
+RESERVE_START_DATE_ISO: str = "2006-01-01"
+RESERVE_END_DATE_ISO: str = "2009-12-31"
+RESERVE_START_EPOCH_DAY: int = 13_149  # 2006-01-01 days since 1970-01-01
+RESERVE_END_EPOCH_DAY: int = 14_609  # 2009-12-31 days since 1970-01-01
 US_1M_START_DATE_ISO: str = "1992-01-02"
 CN_1M_START_DATE_ISO: str = "2006-01-04"
 CRYPTO_1M_START_DATE_ISO: str = "2017-01-01"
@@ -197,13 +207,14 @@ _HALF_PI: float = 0.5 * math.pi  # (E[|Z|])^-2 = pi/2 for Bipower Variation
 _PK_INV_DENOM: float = 1.0 / (4.0 * math.log(2.0))
 _GK_COEFF: float = 2.0 * math.log(2.0) - 1.0
 
-DEFAULT_STATE_ROOT: Path = Path(
-    os.environ.get("MARS_TITAN_STATE_ROOT", str(Path.home() / ".local" / "state" / "mars-titan"))
-)
+DEFAULT_STATE_ROOT: Path = Path(os.environ.get("MARS_TITAN_STATE_ROOT", str(resolve_state_root())))
+_DEFAULT_REPO_ROOT: Path = Path(__file__).resolve().parents[4]
 DEFAULT_WORKSPACE_ROOT: Path = Path(
-    os.environ.get("MARS_TITAN_WORKSPACE_ROOT", str(Path.home() / "TITANS-IA"))
+    os.environ.get("MARS_TITAN_WORKSPACE_ROOT", str(_DEFAULT_REPO_ROOT))
 )
-DEFAULT_RESCUE_OUT_ROOT: Path = DEFAULT_STATE_ROOT / "v15_clean_data_layer" / "intraday_1m_rescued"
+DEFAULT_RESCUE_OUT_ROOT: Path = (
+    resolve_sublayer_root("v15_clean_data_layer") / "intraday_1m_rescued"
+)
 
 # Hard disk-protection invariants (live DGX campaign shares /)
 HARD_MAX_WRITTEN_BYTES: int = 450 * 1024 * 1024  # strict < 450 MiB ceiling
@@ -1053,8 +1064,7 @@ def filter_mode_a_boundary_bars(
 # ---------------------------------------------------------------------------
 
 DEFAULT_MASTER_UID_MAP_PATH: Path = (
-    DEFAULT_STATE_ROOT
-    / "v15_clean_data_layer"
+    resolve_sublayer_root("v15_clean_data_layer")
     / "full_dataset_overlays"
     / "asset_uid_master_map.parquet"
 )
@@ -2911,6 +2921,7 @@ def compute_single_asset_lagged_tod_profile(
     min_obs: int = 3,
     enforce_mode_a_seal: bool = False,
     min_date_inclusive: str | None = None,
+    forbid_reserve: bool = False,
 ) -> tuple[np.ndarray | None, float | None]:
     """Shared strictly causal single-asset lagged TOD & accepted prior-close resolver.
 
@@ -2951,6 +2962,14 @@ def compute_single_asset_lagged_tod_profile(
         if mn_d is not None and mn_d >= max_date_cutoff:
             continue
         if min_date_inclusive is not None and mx_d is not None and mx_d < min_date_inclusive:
+            continue
+        if (
+            forbid_reserve
+            and mn_d is not None
+            and mx_d is not None
+            and mn_d >= RESERVE_START_DATE_ISO
+            and mx_d <= RESERVE_END_DATE_ISO
+        ):
             continue
         cand_paths.append(rp)
 
@@ -2998,6 +3017,11 @@ def compute_single_asset_lagged_tod_profile(
         m_dt = df_p["_sd_norm"] < max_date_cutoff
         if min_date_inclusive is not None:
             m_dt &= df_p["_sd_norm"] >= min_date_inclusive
+        if forbid_reserve:
+            m_dt &= ~(
+                (df_p["_sd_norm"] >= RESERVE_START_DATE_ISO)
+                & (df_p["_sd_norm"] <= RESERVE_END_DATE_ISO)
+            )
         df_p = df_p.loc[m_dt]
         if df_p.empty:
             continue
@@ -6823,6 +6847,9 @@ class V15Intraday1mPretrainFeeder:
         family_id: str = "F1",
         market: str = "US",
         dtype: np.dtype[Any] | type = np.float64,
+        allow_eval_2021_2023: bool = False,
+        forbid_reserve: bool = True,
+        max_allowed_day: int | None = None,
     ) -> None:
         self.rescued_root = Path(rescued_root)
         self.dataset_era = _normalize_dataset_era(dataset_era)
@@ -6842,6 +6869,40 @@ class V15Intraday1mPretrainFeeder:
         dt_norm = np.dtype(dtype)
         if dt_norm not in (np.dtype(np.float32), np.dtype(np.float64)):
             raise TypeError(f"Strict IEEE FP32/FP64 policy (U01): got dtype={dt_norm}")
+        if not isinstance(allow_eval_2021_2023, bool):
+            raise TypeError(
+                f"allow_eval_2021_2023 must be bool; got {type(allow_eval_2021_2023).__name__}"
+            )
+        if not isinstance(forbid_reserve, bool):
+            raise TypeError(f"forbid_reserve must be bool; got {type(forbid_reserve).__name__}")
+        if max_allowed_day is not None and (
+            isinstance(max_allowed_day, bool) or not isinstance(max_allowed_day, (int, np.integer))
+        ):
+            raise TypeError(
+                f"max_allowed_day must be int | None; got {type(max_allowed_day).__name__}"
+            )
+
+        self.allow_eval_2021_2023: bool = allow_eval_2021_2023
+        self.forbid_reserve: bool = forbid_reserve
+        if self.data_mode == DataMode.MODE_A_PRE2024:
+            eff_cap = (SEAL_EPOCH_DAY - 1) if self.allow_eval_2021_2023 else DEV_END_EPOCH_DAY
+            if max_allowed_day is not None:
+                req_max = int(max_allowed_day)
+                if req_max >= SEAL_EPOCH_DAY:
+                    raise SealViolationError(
+                        f"MODE_A_PRE2024 max_allowed_day={req_max} >= "
+                        f"SEAL_EPOCH_DAY ({SEAL_EPOCH_DAY})"
+                    )
+                if not self.allow_eval_2021_2023 and req_max > DEV_END_EPOCH_DAY:
+                    raise SealViolationError(
+                        f"EVAL_2021_2023_FORBIDDEN: max_allowed_day={req_max} > "
+                        f"DEV_END_EPOCH_DAY ({DEV_END_EPOCH_DAY}) with allow_eval_2021_2023=False"
+                    )
+                eff_cap = min(eff_cap, req_max)
+            self.max_allowed_day: int | None = eff_cap
+        else:
+            self.max_allowed_day = None if max_allowed_day is None else int(max_allowed_day)
+
         self.dtype = dt_norm
         self.mode_dir = (
             self.rescued_root / "modeA_pre2024"
@@ -6849,6 +6910,44 @@ class V15Intraday1mPretrainFeeder:
             else self.rescued_root / "modeB_live_t0"
         )
         self._tod_cache: dict[tuple[str, str], dict[str, tuple[int, np.ndarray]]] = {}
+
+    def _assert_mode_a_day_allowed(self, session_epoch_day: int, label: str) -> None:
+        """Fail closed on Mode-B, EVAL (>18627 by default), or Reserve (13149..14609) days."""
+        if self.data_mode != DataMode.MODE_A_PRE2024:
+            return
+        ep = int(session_epoch_day)
+        if ep >= SEAL_EPOCH_DAY:
+            raise SealViolationError(
+                f"MODE_A_PRE2024 seal violation in {label}: "
+                f"session_epoch_day={ep} >= {SEAL_EPOCH_DAY}"
+            )
+        if self.max_allowed_day is not None and ep > self.max_allowed_day:
+            raise SealViolationError(
+                f"DISCOVERY_EVAL_SEAL_VIOLATION in {label}: "
+                f"session_epoch_day={ep} ({epoch_day_to_iso(ep)}) > "
+                f"max_allowed_day={self.max_allowed_day} "
+                f"(allow_eval_2021_2023={self.allow_eval_2021_2023})"
+            )
+        if self.forbid_reserve and RESERVE_START_EPOCH_DAY <= ep <= RESERVE_END_EPOCH_DAY:
+            raise SealViolationError(
+                f"RESERVE_2006_2009_SEAL_VIOLATION in {label}: "
+                f"session_epoch_day={ep} ({epoch_day_to_iso(ep)}) in sealed Reserve "
+                f"[{RESERVE_START_EPOCH_DAY}..{RESERVE_END_EPOCH_DAY}]"
+            )
+
+    def _filter_mode_a_session_df(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Enforce Discovery max_allowed_day (<=18627) & Reserve exclusion on Mode-A frames."""
+        if self.data_mode != DataMode.MODE_A_PRE2024 or df.empty:
+            return df
+        ep = df["session_epoch_day"].to_numpy(dtype=np.int64)
+        keep = np.ones(ep.shape[0], dtype=np.bool_)
+        if self.max_allowed_day is not None:
+            keep &= ep <= self.max_allowed_day
+        if self.forbid_reserve:
+            keep &= ~((ep >= RESERVE_START_EPOCH_DAY) & (ep <= RESERVE_END_EPOCH_DAY))
+        if bool(np.all(keep)):
+            return df
+        return df.loc[keep].reset_index(drop=True)
 
     def _check_seal(self, ts_arr: np.ndarray, label: str) -> None:
         if ts_arr.size > 0 and bool(np.any(ts_arr < EARLIEST_VALID_TS_NS)):
@@ -6896,10 +6995,11 @@ class V15Intraday1mPretrainFeeder:
             raise ValueError(
                 f"Unsupported TOD scope {scope!r}; expected 'per_asset'|'market_total'"
             )
+        s_day = iso_to_epoch_day(session_date)
+        self._assert_mode_a_day_allowed(s_day, "load_lagged_tod_profile")
         tod_path = self._resolve_tod_parquet()
         if tod_path is None:
             return None
-        s_day = iso_to_epoch_day(session_date)
         sess_open_ns = session_open_ts_ns(self.market, s_day)
         cache_key = (self.market, scope)
         if cache_key not in self._tod_cache:
@@ -6951,12 +7051,30 @@ class V15Intraday1mPretrainFeeder:
         )
         # Pass 3C P1-7: Enforce strict per-slot clock bounds (NEVER date max, so a mixed-clock
         # Mode B profile can NEVER admit a pre-seal sibling slot!).
+        res_start_ns = RESERVE_START_EPOCH_DAY * _NS_PER_DAY
+        res_end_excl_ns = (RESERVE_END_EPOCH_DAY + 1) * _NS_PER_DAY
+        max_avail_excl_ns = (
+            (self.max_allowed_day + 1) * _NS_PER_DAY
+            if (self.data_mode == DataMode.MODE_A_PRE2024 and self.max_allowed_day is not None)
+            else SEAL_CUTOFF_TS_NS
+        )
         cand_dates = sorted((d for d in by_date if d <= session_date), reverse=True)
         for d in cand_dates:
+            if self.data_mode == DataMode.MODE_A_PRE2024:
+                d_day = iso_to_epoch_day(d)
+                if self.max_allowed_day is not None and d_day > self.max_allowed_day:
+                    continue
+                if (
+                    self.forbid_reserve
+                    and RESERVE_START_EPOCH_DAY <= d_day <= RESERVE_END_EPOCH_DAY
+                ):
+                    continue
             av_arr, sl_arr, v_arr = by_date[d]
             ok_slot = (av_arr < sess_open_ns) & (sl_arr >= 0) & (sl_arr < n_slots)
             if self.data_mode == DataMode.MODE_A_PRE2024:
-                ok_slot &= av_arr < SEAL_CUTOFF_TS_NS
+                ok_slot &= (av_arr < SEAL_CUTOFF_TS_NS) & (av_arr < max_avail_excl_ns)
+                if self.forbid_reserve:
+                    ok_slot &= ~((av_arr >= res_start_ns) & (av_arr < res_end_excl_ns))
             elif self.data_mode == DataMode.MODE_B_LIVE_T0:
                 ok_slot &= av_arr >= SEAL_CUTOFF_TS_NS
             if bool(np.any(ok_slot)):
@@ -6984,6 +7102,7 @@ class V15Intraday1mPretrainFeeder:
         )
         if self._era_str == "dataset_2000" and self.data_mode == DataMode.MODE_A_PRE2024:
             df = df.loc[df["session_date"] >= "2000-01-01"].reset_index(drop=True)
+        df = self._filter_mode_a_session_df(df)
         if not include_era_absent:
             df = df.loc[df["intraday_1m_avail"] == 1].reset_index(drop=True)
         if df.empty:
@@ -7097,6 +7216,20 @@ class V15Intraday1mPretrainFeeder:
         _ = batch_rows  # kept for signature backwards compatibility
         asset_dir = self.mode_dir / "per_asset_session_rescued"
         if not asset_dir.is_dir():
+            if (
+                self.rescued_root.name == "intraday_1m_rescued"
+                and len(self.rescued_root.parents) >= 2
+                and self.rescued_root.parent.name == "v15_clean_data_layer"
+            ):
+                sealed_extra_dir = (
+                    self.rescued_root.parents[1]
+                    / "intraday_1m_extra"
+                    / self.mode_dir.name
+                    / "per_asset_session_rescued"
+                )
+                if sealed_extra_dir.is_dir():
+                    asset_dir = sealed_extra_dir
+        if not asset_dir.is_dir():
             return
 
         mkt_prefix = self.market.lower() + "_"
@@ -7140,8 +7273,9 @@ class V15Intraday1mPretrainFeeder:
             if self._era_str == "dataset_2000" and self.data_mode == DataMode.MODE_A_PRE2024:
                 day_2000 = iso_to_epoch_day("2000-01-01")
                 df = df.loc[df["session_epoch_day"] >= day_2000].reset_index(drop=True)
-                if df.empty:
-                    continue
+            df = self._filter_mode_a_session_df(df)
+            if df.empty:
+                continue
 
             uniq_days = np.sort(df["session_epoch_day"].unique().astype(np.int32))
             for d_start in range(0, uniq_days.shape[0], step_t):
@@ -7439,6 +7573,10 @@ class V15Intraday1mPretrainFeeder:
             raise SealViolationError(
                 f"MODE_A_PRE2024 forbids streaming session_date={session_date} >= {SEAL_DATE_ISO}"
             )
+        if enforce_seal:
+            self._assert_mode_a_day_allowed(
+                iso_to_epoch_day(session_date), "stream_raw_1m_session_causal"
+            )
         if self.data_mode == DataMode.MODE_B_LIVE_T0 and session_date < SEAL_DATE_ISO:
             raise SealViolationError(
                 f"MODE_B_LIVE_T0 forbids streaming session_date={session_date} < {SEAL_DATE_ISO}"
@@ -7542,6 +7680,7 @@ class V15Intraday1mPretrainFeeder:
                 session_date=session_date,
                 enforce_mode_a_seal=enforce_seal,
                 min_date_inclusive=min_date_inc,
+                forbid_reserve=(enforce_seal and self.forbid_reserve),
             )
             if eff_prev_close is None and auto_prev_close is not None:
                 eff_prev_close = auto_prev_close
@@ -7922,10 +8061,16 @@ __all__ = [
     "DEFAULT_RESCUE_OUT_ROOT",
     "DEFAULT_STATE_ROOT",
     "DEFAULT_WORKSPACE_ROOT",
+    "DEV_END_DATE_ISO",
+    "DEV_END_EPOCH_DAY",
     "HARD_MAX_WRITTEN_BYTES",
     "MARKET_CHECKPOINT_SLOTS",
     "MIN_ROOT_FREE_BYTES",
     "PER_ASSET_SESSION_FEATURE_COLS",
+    "RESERVE_END_DATE_ISO",
+    "RESERVE_END_EPOCH_DAY",
+    "RESERVE_START_DATE_ISO",
+    "RESERVE_START_EPOCH_DAY",
     "SEAL_DATE_ISO",
     "SEAL_EPOCH_DAY",
     "SOFT_CAP_WRITTEN_BYTES",
