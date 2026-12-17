@@ -3194,7 +3194,7 @@ def _build_family_model(
                             cur_day=int(cur_day),
                             n_loops_override=l2_passes_override or self.l2_passes,
                         )
-                        h_cur = (h_cur + 0.1 * h_f5_o) * act_3d
+                        h_cur = (h_cur + 0.35 * h_f5_o) * act_3d
                         epistemic_std = ep_f5
                         w6_aux = aux_f5
                         if "ratio_l0_loss" in aux_f5 and isinstance(
@@ -9558,11 +9558,13 @@ def run_hyperexhaustive_stress(cfg: StressConfig) -> dict[str, Any]:
     if tel_jsonl.exists():
         tel_jsonl.unlink()
 
-    os_snap_start = _os_resource_snapshot()
     repo_root = _detect_repo_root(cfg.repo_root)
     rt = _load_runtime(repo_root, load_wave6=True)
     device, hw = _setup_device(rt, cfg)
     is_cuda = device.type == "cuda"
+    if is_cuda:
+        _ = rt["torch"].zeros((1,), dtype=rt["torch"].float32, device=device)
+        rt["torch"].cuda.synchronize(device)
 
     # Verify upstream SHA-256 pins fail-closed (or w4c + non-wave4c pins in pre-Commit-#8 mode)
     pin_receipt = _verify_upstream_pins_guarded(rt, repo_root, strict_full=cfg.verify_upstream_pins)
@@ -9578,6 +9580,9 @@ def run_hyperexhaustive_stress(cfg: StressConfig) -> dict[str, Any]:
     nvml_t = NVML1HzTelemetry(rt["w3c"], out_dir / "nvml_1hz.jsonl", enabled=is_cuda)
     smi.start()
     nvml_t.start()
+    # Capture initialized OS FD/SHM baseline AFTER CUDA driver + NVML + telemetry startup
+    # so static /dev/nvidia* handles never pollute runtime leak delta (`fd_delta_run <= 32`).
+    os_snap_start = _os_resource_snapshot()
 
     train_datasets = cfg.effective_train_datasets()
     stage3_by_dataset: dict[str, Any] = {}
