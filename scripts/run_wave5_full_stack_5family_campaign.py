@@ -5409,8 +5409,8 @@ def run_single_family_full_stack(
             enabled=True,
             family=family,
             cal_end_day=cal_end_gov,
-            patience=2,
-            min_checks_before_stop=1,
+            patience=3 if (cfg.auto_stop_plateau and cfg.max_epochs_per_phase >= 10) else 2,
+            min_checks_before_stop=2 if (cfg.auto_stop_plateau and cfg.max_epochs_per_phase >= 10) else 1,
         )
     )
     n_ep = cfg.max_epochs_per_phase if cfg.epochs == "auto" else int(cfg.epochs)
@@ -5420,8 +5420,16 @@ def run_single_family_full_stack(
     for p_e in ema_model.parameters():
         p_e.requires_grad_(False)
     bs = max(1, cfg.batch_sessions)
+    p1_curve: list[dict[str, Any]] = []
+    p1_best_val = float("inf")
+    p1_best_ep = -1
+    p1_no_imp = 0
+    p1_stopped_early = False
+    p1_best_model_sd: dict[str, Any] | None = None
+    p1_best_ema_sd: dict[str, Any] | None = None
+    p1_cal_idxs = list(range(0, max(1, min(s_ca - 1, 32))))
     model.train()
-    for _ in range(n_ep):
+    for ep_p1 in range(n_ep):
         for b0 in range(0, max(1, s_tr - 1), bs):
             b1 = min(max(1, s_tr - 1), b0 + bs)
             opt.zero_grad()
@@ -5458,6 +5466,66 @@ def run_single_family_full_stack(
                         be.mul_(0.996).add_(bm, alpha=0.004)
                     else:
                         be.copy_(bm)
+        if cfg.auto_stop_plateau:
+            eval_ctx_p1 = (
+                opt.eval_context() if hasattr(opt, "eval_context") else contextlib.nullcontext()
+            )
+            model.eval()
+            with eval_ctx_p1, torch.no_grad():
+                v_p1 = float(
+                    _compute_jepa_multihorizon_loss(
+                        torch,
+                        model,
+                        ema_model,
+                        bundle,
+                        "cal",
+                        mh_cal,
+                        p1_cal_idxs,
+                        cfg.l2_passes,
+                        dev,
+                        cfg.seed,
+                        protocol_mode=cfg.protocol_mode,
+                        aux_weight=float(fam_prof.w_sigreg_3k),
+                    )
+                    .detach()
+                    .cpu()
+                    .item()
+                )
+            model.train()
+            p1_tol = max(1e-4, 1e-4 * abs(p1_best_val)) if math.isfinite(p1_best_val) else 0.0
+            improved_p1 = bool(math.isfinite(v_p1) and (v_p1 < p1_best_val - p1_tol))
+            if improved_p1:
+                p1_best_val = v_p1
+                p1_best_ep = ep_p1
+                p1_no_imp = 0
+                p1_best_model_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                p1_best_ema_sd = {k: v.detach().cpu().clone() for k, v in ema_model.state_dict().items()}
+            else:
+                p1_no_imp += 1
+            p1_curve.append(
+                {
+                    "epoch": ep_p1,
+                    "cal_jepa_loss": v_p1,
+                    "improved": improved_p1,
+                    "no_imp_streak": p1_no_imp,
+                }
+            )
+            if ep_p1 >= 2 and p1_no_imp >= 3:
+                p1_stopped_early = True
+                break
+    if cfg.auto_stop_plateau and p1_best_model_sd is not None and p1_best_ema_sd is not None:
+        model.load_state_dict({k: v.to(dev) for k, v in p1_best_model_sd.items()})
+        ema_model.load_state_dict({k: v.to(dev) for k, v in p1_best_ema_sd.items()})
+    p1_plateau_rec = {
+        "enabled": bool(cfg.auto_stop_plateau),
+        "max_epochs": int(n_ep),
+        "epochs_run": len(p1_curve) if p1_curve else int(n_ep),
+        "best_cal_epoch": int(p1_best_ep),
+        "best_cal_jepa_loss": float(p1_best_val) if math.isfinite(p1_best_val) else None,
+        "stopped_early": bool(p1_stopped_early),
+        "best_cal_restored": bool(cfg.auto_stop_plateau and p1_best_model_sd is not None),
+        "cal_curve": p1_curve,
+    }
 
     opt.eval_params_()
     ev_bs = cfg.eval_batch_size
@@ -5711,7 +5779,13 @@ def run_single_family_full_stack(
     )
     ewc_lam = 1e-3 * float(fam_prof.phase3_ewc_lambda_mult)
     # [P2-BUG-4]: Iterate ALL TRAIN mini-batches (not just first n_sp_b=8 sessions!)
-    for _ in range(n_ep):
+    p3_curve: list[dict[str, Any]] = []
+    p3_best_val = float("inf")
+    p3_best_ep = -1
+    p3_no_imp = 0
+    p3_stopped_early = False
+    p3_best_sd: dict[str, Any] | None = None
+    for ep_p3 in range(n_ep):
         for b0 in range(0, s_tr, bs):
             b1 = min(s_tr, b0 + bs)
             opt.zero_grad()
@@ -5743,6 +5817,53 @@ def run_single_family_full_stack(
                     spec_l = spec_l + ewc_lam * (p_m - g_ref).pow(2).mean()
             spec_l.backward()
             opt.step()
+        if cfg.auto_stop_plateau:
+            eval_ctx_p3 = (
+                opt.eval_context() if hasattr(opt, "eval_context") else contextlib.nullcontext()
+            )
+            with eval_ctx_p3:
+                evc_p3 = _eval_split(
+                    rt, model, bundle, "cal", l2_star, dev, f5_bank=f5_bank, eval_batch_size=ev_bs
+                )
+                cmse_p3, ccrps_p3, cr2_p3 = _compute_masked_cal_diagnostics(
+                    np, evc_p3["mu"], y_cal, v_cal
+                )
+            model.train()
+            v_p3 = float(np.mean(ccrps_p3))
+            p3_tol = max(1e-5, 1e-4 * abs(p3_best_val)) if math.isfinite(p3_best_val) else 0.0
+            improved_p3 = bool(math.isfinite(v_p3) and (v_p3 < p3_best_val - p3_tol))
+            if improved_p3:
+                p3_best_val = v_p3
+                p3_best_ep = ep_p3
+                p3_no_imp = 0
+                p3_best_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            else:
+                p3_no_imp += 1
+            p3_curve.append(
+                {
+                    "epoch": ep_p3,
+                    "cal_crps": v_p3,
+                    "cal_mse": float(np.mean(cmse_p3)),
+                    "cal_r2": float(cr2_p3),
+                    "improved": improved_p3,
+                    "no_imp_streak": p3_no_imp,
+                }
+            )
+            if ep_p3 >= 2 and p3_no_imp >= 3:
+                p3_stopped_early = True
+                break
+    if cfg.auto_stop_plateau and p3_best_sd is not None:
+        model.load_state_dict({k: v.to(dev) for k, v in p3_best_sd.items()})
+    p3_plateau_rec = {
+        "enabled": bool(cfg.auto_stop_plateau),
+        "max_epochs": int(n_ep),
+        "epochs_run": len(p3_curve) if p3_curve else int(n_ep),
+        "best_cal_epoch": int(p3_best_ep),
+        "best_cal_crps": float(p3_best_val) if math.isfinite(p3_best_val) else None,
+        "stopped_early": bool(p3_stopped_early),
+        "best_cal_restored": bool(cfg.auto_stop_plateau and p3_best_sd is not None),
+        "cal_curve": p3_curve,
+    }
     opt.eval_params_()
     spec_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
@@ -5984,6 +6105,8 @@ def run_single_family_full_stack(
         "fracdiff_d_star_train": float(d_star),
         "optimizer_role_routing": routing_rec,
         "oplora_bases_bound_count": int(oplora_bound_count),
+        "phase1_plateau_receipt": p1_plateau_rec,
+        "phase3_plateau_receipt": p3_plateau_rec,
         "governor_best_cal_rollback": gov_rollback,
         "wise_ft_gate_rollback": wise_ft_rec,
         "sota54_cert_report": sota54_rep,

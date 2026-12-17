@@ -1006,6 +1006,7 @@ class ActiveCSRZeroCopyConfig5D:
     strict_mode_a: bool = True
     verify_mmap_alignment_64b: bool = True
     protocol_mode: str | None = None
+    verify_payload_sha256: bool = True
 
     def __post_init__(self) -> None:
         self.validate()
@@ -1324,7 +1325,7 @@ class ActiveCSRZeroCopyStreamer5D:
         self._protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5D
         self._ledger: ActiveCSRByteLedger5D | None = None
 
-        slab = V15BMmapSlab(self.slab_path, verify_payload_sha256=True)
+        slab = V15BMmapSlab(self.slab_path, verify_payload_sha256=bool(self.config.verify_payload_sha256))
         try:
             if slab.provenance.storage_layout != "active_csr":
                 raise Wave5DContractError(
