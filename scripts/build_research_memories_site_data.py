@@ -910,6 +910,17 @@ def build_milestones(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "memoria_unificada",
             r"Capítulo 14",
         ),
+        (
+            "v15-prod-blackwell-cap15",
+            "Prod Blackwell · Cap 15",
+            "2026-12-17",
+            (
+                "Integracion JEPA+Tronco, parada por meseta 3-fases (100 ep) "
+                "y cosecha real 2x RTX PRO 6000 + RTX 5050 (7.464 muestras, 0 ECC)"
+            ),
+            "memoria_unificada",
+            r"Capítulo 15",
+        ),
     )
     milestones: list[dict[str, Any]] = []
     for idx, (m_id, label, date, note, doc_id, pattern) in enumerate(specs):
