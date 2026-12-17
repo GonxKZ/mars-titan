@@ -1325,7 +1325,7 @@ class ActiveCSRZeroCopyStreamer5D:
         self._protocol_mode: str = PROTOCOL_MODE_RESERVE_SEALED_5D
         self._ledger: ActiveCSRByteLedger5D | None = None
 
-        slab = V15BMmapSlab(self.slab_path, verify_payload_sha256=bool(self.config.verify_payload_sha256))
+        slab = V15BMmapSlab(self.slab_path, verify_payload_sha256=bool(self.cfg.verify_payload_sha256))
         try:
             if slab.provenance.storage_layout != "active_csr":
                 raise Wave5DContractError(
