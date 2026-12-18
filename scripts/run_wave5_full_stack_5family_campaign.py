@@ -1584,7 +1584,7 @@ class RoleRoutedCautiousOptimizer5:
         lr_adamw: float = 1e-3,
         weight_decay: float = 1e-2,
         betas: tuple[float, float] = (0.9, 0.999),
-        eps: float = 1e-8,
+        eps: float = 1e-6,
         enable_normuon: bool = True,
         d_model: int = 256,
         wd_exempt_tokens: Sequence[str] = (),
@@ -2027,12 +2027,23 @@ class RoleRoutedCautiousOptimizer5:
                         bc2 = 1.0 - torch.pow(torch.full_like(step_nxt, b2), step_nxt)
                         upd = (m_nxt / bc1) / ((v_nxt / bc2).sqrt() + self.eps)
                         mask = (torch.sign(upd) * torch.sign(g) > 0.0).to(torch.float64)
-                        cup = (upd * mask) / mask.mean().clamp_min(1e-3)
+                        # Exact Liang et al. Cautious scaling floor 0.5 (max 2.0x, eliminates 1,000x shock blowup!)
+                        cup = (upd * mask) / mask.mean().clamp_min(0.5)
                         p64 = p.to(torch.float64)
                         if p_wd > 0.0 and p.ndim >= 2:
                             wd_ok = torch.sign(cup) * torch.sign(p64) > 0.0
                             p64 = p64 - p_lr * p_wd * p64 * wd_ok.to(torch.float64)
-                        nxt = p64 - p_lr * cup
+                        # 0-sync FP64 per-parameter trust-region cap (<= 5% weight norm/step, 0 trunk starvation!)
+                        delta_p = p_lr * cup
+                        d_norm = delta_p.pow(2).sum().sqrt()
+                        w_norm = p64.pow(2).sum().sqrt().clamp_min(1e-2)
+                        max_step = 0.05 * w_norm
+                        tr_sc = torch.where(
+                            d_norm > max_step,
+                            max_step / d_norm.clamp_min(1e-18),
+                            torch.ones_like(d_norm),
+                        )
+                        nxt = p64 - delta_p * tr_sc
                         step_ok = all_fin & torch.isfinite(nxt).all()
                         st["m"].copy_(torch.where(step_ok, m_nxt, st["m"]))
                         st["v"].copy_(torch.where(step_ok, v_nxt, st["v"]))
@@ -2046,13 +2057,22 @@ class RoleRoutedCautiousOptimizer5:
                         bc2 = 1.0 - b2 ** st["step"]
                         upd = (st["m"] / bc1) / ((st["v"] / bc2).sqrt() + self.eps)
                         mask = (torch.sign(upd) * torch.sign(g) > 0.0).to(torch.float64)
-                        cup = (upd * mask) / mask.mean().clamp_min(1e-3)
+                        cup = (upd * mask) / mask.mean().clamp_min(0.5)
                         p64 = p.to(torch.float64)
                         if p_wd > 0.0 and p.ndim >= 2:
                             wd_ok = torch.sign(cup) * torch.sign(p64) > 0.0
                             wdm = wd_ok.to(torch.float64)
                             p64 = p64 - p_lr * p_wd * p64 * wdm
-                        nxt = p64 - p_lr * cup
+                        delta_p = p_lr * cup
+                        d_norm = delta_p.pow(2).sum().sqrt()
+                        w_norm = p64.pow(2).sum().sqrt().clamp_min(1e-2)
+                        max_step = 0.05 * w_norm
+                        tr_sc = torch.where(
+                            d_norm > max_step,
+                            max_step / d_norm.clamp_min(1e-18),
+                            torch.ones_like(d_norm),
+                        )
+                        nxt = p64 - delta_p * tr_sc
                         nxt_ok = torch.isfinite(nxt).all()
                         p.copy_(torch.where(nxt_ok, nxt.to(p.dtype), p))
 

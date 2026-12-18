@@ -431,3 +431,57 @@ def test_08_property_and_edge_cases_all_30_domains() -> None:
     assert math.isfinite(sc_const["10_regression"]["adjusted_r2"])
 
 
+def test_09_cautious_adamw_bounded_trust_region_and_eps() -> None:
+    """Verify RoleRoutedCautiousOptimizer5 cures 1,000x Cautious shock blowup (floor 0.5),
+    40M eps=1e-8 variance amplification (eps=1e-6), and bounds per-tensor u2w <= 5%."""
+    import importlib.util
+    import sys
+
+    spec = importlib.util.spec_from_file_location(
+        "run_w5_camp_opt_test",
+        str(Path(obs4.__file__).resolve().parents[3] / "scripts" / "run_wave5_full_stack_5family_campaign.py"),
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+
+    torch.manual_seed(909)
+    head_p = nn.Parameter(torch.randn(16, 4, dtype=torch.float32) * 0.05)
+    sparse_p = nn.Parameter(torch.randn(32, dtype=torch.float32) * 0.1)
+    opt = mod.RoleRoutedCautiousOptimizer5(
+        [("readout_trigeo_dist.weight", head_p), ("w3m_engram_memory.bias", sparse_p)],
+        lr_matrix=2e-3,
+        lr_adamw=0.5,  # Deliberately huge LR to stress trust-region cap
+        weight_decay=0.0,
+        enable_normuon=False,
+    )
+    assert opt.eps == pytest.approx(1e-6)
+
+    # Step 1: establish positive momentum
+    head_p.grad = torch.ones_like(head_p) * 10.0
+    sparse_p.grad = torch.zeros_like(sparse_p)
+    w0 = head_p.detach().clone()
+    opt.step()
+    dw1 = float((head_p.detach() - w0).pow(2).sum().sqrt().item())
+    w0_n = max(1e-2, float(w0.pow(2).sum().sqrt().item()))
+    assert dw1 / w0_n <= 0.050001, f"Per-tensor trust-region cap violated: {dw1 / w0_n}"
+
+    # Step 2: 95% regime sign-flip shock (only 3/64 entries agree -> mask.mean() ~ 0.047)
+    g_shock = -torch.ones_like(head_p) * 10.0
+    g_shock[0, :3] = 10.0
+    head_p.grad = g_shock
+    sparse_p.grad = torch.zeros_like(sparse_p)
+    w1 = head_p.detach().clone()
+    opt.step()
+    dw2 = float((head_p.detach() - w1).pow(2).sum().sqrt().item())
+    w1_n = max(1e-2, float(w1.pow(2).sum().sqrt().item()))
+    assert dw2 / w1_n <= 0.050001, f"Shock step exploded beyond 5% trust cap: {dw2 / w1_n}"
+
+    stats = opt.get_optimizer_moment_stats()
+    assert stats["adam_variance_adaptation_mean"] <= 1.01e6, (
+        f"Dormant variance adaptation still exploded: {stats['adam_variance_adaptation_mean']}"
+    )
+
+
+
