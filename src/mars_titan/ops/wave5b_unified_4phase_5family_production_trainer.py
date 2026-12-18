@@ -2586,8 +2586,13 @@ class StandaloneFamilyBackbone5B(nn.Module):
         obs_mask = obs_1d.view(view_sh).expand_as(tool_signals)
         proxy_mask = prx_1d.view(view_sh).expand_as(tool_signals)
         # 3. 14-D causal path log-signature summary (level-1 dx + signed Levy-area cross-terms)
-        c3 = x_work[..., : min(3, d_in)]
-        dc3 = dx[..., : min(3, d_in)]
+        # W10 [P0-1]: For P=114 v2 multimodal schema, route core (ret=4, vol=3, hl=1) instead of (0,1,2)!
+        if d_in == 114:
+            c3 = torch.stack((x_work[..., 4], x_work[..., 3], x_work[..., 1]), dim=-1)
+            dc3 = torch.stack((dx[..., 4], dx[..., 3], dx[..., 1]), dim=-1)
+        else:
+            c3 = x_work[..., : min(3, d_in)]
+            dc3 = dx[..., : min(3, d_in)]
         if int(c3.shape[-1]) < 3:
             pad_n = 3 - int(c3.shape[-1])
             z_pad = torch.zeros((*x_work.shape[:-1], pad_n), dtype=dt, device=dev)
@@ -3408,6 +3413,7 @@ class StandaloneFamilyBackbone5B(nn.Module):
         dtau_vol: Tensor | None = None,
         col_group_id: Tensor | None = None,
         cur_day: int | None = None,
+        cur_days: Sequence[int] | None = None,
     ) -> dict[str, Tensor]:
         """Full forward pass; when `enabled=False` and `fallback_mu` given, returns `0-ULP` copy."""
         x_in = validate_strict_fp_torch_5b(x, "x")
@@ -3464,6 +3470,7 @@ class StandaloneFamilyBackbone5B(nn.Module):
             dtau_vol=dtau_vol,
             col_group_id=col_group_id,
             cur_day=cur_day,
+            cur_days=cur_days,
         )
         mu, sig, epist = self.predict_from_latent(h, sigma_causal=sigma_causal)
         return {"h": h, "mu": mu, "sigma_pred": sig, "epistemic_std": epist}
@@ -3835,40 +3842,157 @@ class ClassicalRidgeBaseline5B:
         self._sig_const: float = 0.02
 
     def fit(self, x_train: np.ndarray, y_train: np.ndarray) -> None:
-        x64 = validate_strict_fp_numpy_5b(x_train, "x_train", ndim=2).astype(
-            np.float64,
-            copy=False,
-        )
-        y64 = validate_strict_fp_numpy_5b(y_train, "y_train", ndim=1).astype(
-            np.float64,
-            copy=False,
-        )
-        if x64.shape[0] != y64.shape[0] or x64.shape[0] < 2:
+        x_in = validate_strict_fp_numpy_5b(x_train, "x_train", ndim=2)
+        y_in = validate_strict_fp_numpy_5b(y_train, "y_train", ndim=1)
+        n_rows, d_f = int(x_in.shape[0]), int(x_in.shape[1])
+        if n_rows != int(y_in.shape[0]) or n_rows < 2:
             raise Wave5BContractError("Invalid Ridge fit shapes")
-        mu_x = np.mean(x64, axis=0)
-        sd_x = np.std(x64, axis=0)
+        if n_rows <= 100_000:
+            x64 = x_in.astype(np.float64, copy=False)
+            y64 = y_in.astype(np.float64, copy=False)
+            mu_x = np.mean(x64, axis=0)
+            sd_x = np.std(x64, axis=0)
+            sd_x = np.where(sd_x > 1e-12, sd_x, 1.0)
+            z = np.clip((x64 - mu_x[None, :]) / sd_x[None, :], -5.0, 5.0)
+            xa = np.column_stack([np.ones(z.shape[0], dtype=np.float64), z])
+            pen = np.full(xa.shape[1], self.lam, dtype=np.float64)
+            pen[0] = 1e-8
+            a_mat = xa.T @ xa + np.diag(pen)
+            self._w = np.linalg.solve(a_mat, xa.T @ y64)
+            self._mu_x = mu_x
+            self._sd_x = sd_x
+            resid = y64 - xa @ self._w
+            self._sig_const = max(float(np.std(resid)), 1e-4)
+            return
+        # W9.5 Streaming two-pass FP64 normal equations (<0.3 GB RAM for 16M+ rows, 0 cancellation!)
+        cs = 65_536
+        sum_x = np.zeros((d_f,), dtype=np.float64)
+        for i0 in range(0, n_rows, cs):
+            sum_x += np.asarray(x_in[i0 : i0 + cs], dtype=np.float64).sum(axis=0)
+        mu_x = sum_x / float(n_rows)
+        ssq_x = np.zeros((d_f,), dtype=np.float64)
+        for i0 in range(0, n_rows, cs):
+            dx = np.asarray(x_in[i0 : i0 + cs], dtype=np.float64) - mu_x[None, :]
+            ssq_x += (dx * dx).sum(axis=0)
+        sd_x = np.sqrt(np.maximum(0.0, ssq_x / float(n_rows)))
         sd_x = np.where(sd_x > 1e-12, sd_x, 1.0)
-        z = np.clip((x64 - mu_x[None, :]) / sd_x[None, :], -5.0, 5.0)
-        xa = np.column_stack([np.ones(z.shape[0], dtype=np.float64), z])
-        pen = np.full(xa.shape[1], self.lam, dtype=np.float64)
+        a_mat = np.zeros((d_f + 1, d_f + 1), dtype=np.float64)
+        b_vec = np.zeros((d_f + 1,), dtype=np.float64)
+        for i0 in range(0, n_rows, cs):
+            xc = np.asarray(x_in[i0 : i0 + cs], dtype=np.float64)
+            yc = np.asarray(y_in[i0 : i0 + cs], dtype=np.float64)
+            z = np.clip((xc - mu_x[None, :]) / sd_x[None, :], -5.0, 5.0)
+            xa = np.column_stack([np.ones(z.shape[0], dtype=np.float64), z])
+            a_mat += xa.T @ xa
+            b_vec += xa.T @ yc
+        pen = np.full(d_f + 1, self.lam, dtype=np.float64)
         pen[0] = 1e-8
-        a_mat = xa.T @ xa + np.diag(pen)
-        self._w = np.linalg.solve(a_mat, xa.T @ y64)
+        w = np.linalg.solve(a_mat + np.diag(pen), b_vec)
+        sum_r = 0.0
+        for i0 in range(0, n_rows, cs):
+            xc = np.asarray(x_in[i0 : i0 + cs], dtype=np.float64)
+            yc = np.asarray(y_in[i0 : i0 + cs], dtype=np.float64)
+            z = np.clip((xc - mu_x[None, :]) / sd_x[None, :], -5.0, 5.0)
+            sum_r += float(np.sum(yc - (w[0] + z @ w[1:])))
+        mu_r = sum_r / float(n_rows)
+        ssq_r = 0.0
+        for i0 in range(0, n_rows, cs):
+            xc = np.asarray(x_in[i0 : i0 + cs], dtype=np.float64)
+            yc = np.asarray(y_in[i0 : i0 + cs], dtype=np.float64)
+            z = np.clip((xc - mu_x[None, :]) / sd_x[None, :], -5.0, 5.0)
+            dr = (yc - (w[0] + z @ w[1:])) - mu_r
+            ssq_r += float(np.sum(dr * dr))
+        self._w = w
         self._mu_x = mu_x
         self._sd_x = sd_x
-        resid = y64 - xa @ self._w
-        self._sig_const = max(float(np.std(resid)), 1e-4)
+        self._sig_const = max(float(np.sqrt(max(0.0, ssq_r / float(n_rows)))), 1e-4)
+
+    def fit_masked_3d(self, x_3d: np.ndarray, y_2d: np.ndarray, valid_2d: np.ndarray) -> None:
+        """Streaming chunked FP64 Ridge fit directly on `[S, N, D]` without materializing `x[valid]`."""
+        x_in = validate_strict_fp_numpy_5b(x_3d, "x_3d", ndim=3)
+        y_in = validate_strict_fp_numpy_5b(y_2d, "y_2d", ndim=2)
+        s_len, n_a, d_f = (int(v) for v in x_in.shape)
+        vm = np.asarray(valid_2d, dtype=bool) & np.isfinite(y_in)
+        if tuple(y_in.shape) != (s_len, n_a) or tuple(vm.shape) != (s_len, n_a):
+            raise Wave5BContractError("Invalid fit_masked_3d shapes")
+        n_rows = int(np.sum(vm))
+        if n_rows < 2:
+            raise Wave5BContractError("Invalid Ridge fit shapes")
+        s_chunk = max(1, min(s_len, 65_536 // max(1, n_a)))
+        sum_x = np.zeros((d_f,), dtype=np.float64)
+        for s0 in range(0, s_len, s_chunk):
+            s1 = min(s_len, s0 + s_chunk)
+            mc = vm[s0:s1]
+            if bool(np.any(mc)):
+                sum_x += np.asarray(x_3d[s0:s1][mc], dtype=np.float64).sum(axis=0)
+        mu_x = sum_x / float(n_rows)
+        ssq_x = np.zeros((d_f,), dtype=np.float64)
+        for s0 in range(0, s_len, s_chunk):
+            s1 = min(s_len, s0 + s_chunk)
+            mc = vm[s0:s1]
+            if bool(np.any(mc)):
+                dx = np.asarray(x_3d[s0:s1][mc], dtype=np.float64) - mu_x[None, :]
+                ssq_x += (dx * dx).sum(axis=0)
+        sd_x = np.sqrt(np.maximum(0.0, ssq_x / float(n_rows)))
+        sd_x = np.where(sd_x > 1e-12, sd_x, 1.0)
+        a_mat = np.zeros((d_f + 1, d_f + 1), dtype=np.float64)
+        b_vec = np.zeros((d_f + 1,), dtype=np.float64)
+        for s0 in range(0, s_len, s_chunk):
+            s1 = min(s_len, s0 + s_chunk)
+            mc = vm[s0:s1]
+            if bool(np.any(mc)):
+                xc = np.asarray(x_3d[s0:s1][mc], dtype=np.float64)
+                yc = np.asarray(y_2d[s0:s1][mc], dtype=np.float64)
+                z = np.clip((xc - mu_x[None, :]) / sd_x[None, :], -5.0, 5.0)
+                xa = np.column_stack([np.ones(z.shape[0], dtype=np.float64), z])
+                a_mat += xa.T @ xa
+                b_vec += xa.T @ yc
+        pen = np.full(d_f + 1, self.lam, dtype=np.float64)
+        pen[0] = 1e-8
+        w = np.linalg.solve(a_mat + np.diag(pen), b_vec)
+        sum_r = 0.0
+        for s0 in range(0, s_len, s_chunk):
+            s1 = min(s_len, s0 + s_chunk)
+            mc = vm[s0:s1]
+            if bool(np.any(mc)):
+                xc = np.asarray(x_3d[s0:s1][mc], dtype=np.float64)
+                yc = np.asarray(y_2d[s0:s1][mc], dtype=np.float64)
+                z = np.clip((xc - mu_x[None, :]) / sd_x[None, :], -5.0, 5.0)
+                sum_r += float(np.sum(yc - (w[0] + z @ w[1:])))
+        mu_r = sum_r / float(n_rows)
+        ssq_r = 0.0
+        for s0 in range(0, s_len, s_chunk):
+            s1 = min(s_len, s0 + s_chunk)
+            mc = vm[s0:s1]
+            if bool(np.any(mc)):
+                xc = np.asarray(x_3d[s0:s1][mc], dtype=np.float64)
+                yc = np.asarray(y_2d[s0:s1][mc], dtype=np.float64)
+                z = np.clip((xc - mu_x[None, :]) / sd_x[None, :], -5.0, 5.0)
+                dr = (yc - (w[0] + z @ w[1:])) - mu_r
+                ssq_r += float(np.sum(dr * dr))
+        self._w = w
+        self._mu_x = mu_x
+        self._sd_x = sd_x
+        self._sig_const = max(float(np.sqrt(max(0.0, ssq_r / float(n_rows)))), 1e-4)
 
     def predict(self, x_eval: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         if self._w is None or self._mu_x is None or self._sd_x is None:
             raise Wave5BContractError("ClassicalRidgeBaseline5B is not fitted")
-        x64 = validate_strict_fp_numpy_5b(x_eval, "x_eval", ndim=2).astype(
-            np.float64,
-            copy=False,
-        )
-        z = np.clip((x64 - self._mu_x[None, :]) / self._sd_x[None, :], -5.0, 5.0)
-        xa = np.column_stack([np.ones(z.shape[0], dtype=np.float64), z])
-        mu = xa @ self._w
+        x_in = validate_strict_fp_numpy_5b(x_eval, "x_eval", ndim=2)
+        n_rows = int(x_in.shape[0])
+        if n_rows <= 100_000:
+            x64 = x_in.astype(np.float64, copy=False)
+            z = np.clip((x64 - self._mu_x[None, :]) / self._sd_x[None, :], -5.0, 5.0)
+            xa = np.column_stack([np.ones(z.shape[0], dtype=np.float64), z])
+            mu = xa @ self._w
+            sig = np.full(mu.shape, self._sig_const, dtype=np.float64)
+            return mu, sig
+        cs = 65_536
+        mu = np.empty((n_rows,), dtype=np.float64)
+        for i0 in range(0, n_rows, cs):
+            xc = np.asarray(x_in[i0 : i0 + cs], dtype=np.float64)
+            z = np.clip((xc - self._mu_x[None, :]) / self._sd_x[None, :], -5.0, 5.0)
+            mu[i0 : i0 + z.shape[0]] = self._w[0] + z @ self._w[1:]
         sig = np.full(mu.shape, self._sig_const, dtype=np.float64)
         return mu, sig
 
@@ -8094,9 +8218,16 @@ class UnifiedFourPhaseOrchestrator5B:
             realized_map: dict[int, tuple[np.ndarray, np.ndarray]] = {}
             widths: list[float] = []
             base_widths: list[float] = []
+            max_reg_mat_day: int | None = None
             for ci in range(n_c):
                 d_cur = int(bundle.origin_days_cal[ci])
-                d_mat = int(bundle.mat_days_cal[ci])
+                d_mat_raw = int(bundle.mat_days_cal[ci])
+                # Multi-exchange unified panels (e.g. DS2 interleaving 5-day US equities and
+                # 7-day Crypto) can yield Fri equity mat=Tue (d+4) followed by Sat crypto
+                # mat=Mon (d+2 < Tue). Enforce a strictly conservative causal maturity barrier
+                # d_mat >= d_mat_raw for the strict FIFO conformal ring (zero leakage; 0-ULP
+                # identical on single-calendar monotone streams).
+                d_mat = d_mat_raw if max_reg_mat_day is None else max(d_mat_raw, max_reg_mat_day)
                 if realized_map:
                     self.conformal_3e.update_matured(
                         cur_day=d_cur,
@@ -8117,6 +8248,8 @@ class UnifiedFourPhaseOrchestrator5B:
                     mat_session_idx=ci + 2,
                     is_segment_start=(ci == 0),
                 )
+                if bool(iss.get("registered", False)):
+                    max_reg_mat_day = d_mat if max_reg_mat_day is None else max(max_reg_mat_day, d_mat)
                 q_cal9 = iss["quantiles_9"]
                 widths.append(float(np.mean(q_cal9[:, -1] - q_cal9[:, 0])))
                 base_widths.append(float(np.mean(q9[:, -1] - q9[:, 0])))

@@ -916,10 +916,23 @@ def build_milestones(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "2026-12-17",
             (
                 "Integracion JEPA+Tronco, parada por meseta 3-fases (100 ep) "
-                "y cosecha real 2x RTX PRO 6000 + RTX 5050 (7.464 muestras, 0 ECC)"
+                "y cosecha real 2x RTX PRO 6000 (0 ECC verificados) + "
+                "RTX 5050 (ECC N/A; 7.464 muestras)"
             ),
             "memoria_unificada",
             r"Capítulo 15",
+        ),
+        (
+            "v15-w10-obs4-cap16",
+            "W10.5 + Obs 4N/30D · Cap 16",
+            "2026-12-18",
+            (
+                "Cierre P0-P3 W10/W10.5, F3 0-5D (<4 GiB, 0 host-syncs), "
+                "Observabilidad 4 Niveles / 30 Dominios en lazo cerrado "
+                "y 5/5 familias F1..F5 verificadas (54/54, 0 skips)"
+            ),
+            "memoria_unificada",
+            r"Capítulo 16",
         ),
     )
     milestones: list[dict[str, Any]] = []

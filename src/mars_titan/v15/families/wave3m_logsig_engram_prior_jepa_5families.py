@@ -1373,6 +1373,7 @@ class PriorAnchoredHeavyTailJEPA3M(nn.Module):
         valid_mask: Tensor | None = None,
         step_seed: int = 0,
         _fm8_checked: bool = False,
+        compute_aux_regs: bool = True,
     ) -> dict[str, Tensor]:
         """Run prior-anchored heavy-tail JEPA forward pass (`[N, D]` or `[B, N, D]`)."""
         _check_float_tensor(z_ctx, "z_ctx")
@@ -1558,32 +1559,33 @@ class PriorAnchoredHeavyTailJEPA3M(nn.Module):
                 d_pred = torch.where(ok_b.unsqueeze(-1), d_pred, torch.zeros_like(d_pred))
                 pred_deltas.append(d_pred)
 
-                # Regularizers on predicted future latent (z_prior + d_pred) split into macro / idio
-                z_hat_b = zp_b + d_pred
-                z_macro_b = z_hat_b[:, :d_m]
-                z_idio_b = z_hat_b[:, d_m:]
+                if compute_aux_regs:
+                    # Regularizers on predicted future latent (z_prior + d_pred) split into macro / idio
+                    z_hat_b = zp_b + d_pred
+                    z_macro_b = z_hat_b[:, :d_m]
+                    z_idio_b = z_hat_b[:, d_m:]
 
-                sig_b = compute_fm8_unbiased_sigreg_fp64(
-                    z_idio_b,
-                    slice_dirs=self.slice_dirs_idio,
-                    fm8_partition_ids=pid_b,
-                    valid_mask=ok_b,
-                    active_fm8_codes=eff_codes,
-                    min_partition_size=self.config.jepa_min_partition_size,
-                )
-                rdm_b, dir_b = compute_heavy_tail_macro_rdmreg_fp64(
-                    z_macro_b,
-                    slice_dirs=self.slice_dirs_macro,
-                    nu=self.config.student_t_nu,
-                    fm8_partition_ids=pid_b,
-                    valid_mask=ok_b,
-                    active_fm8_codes=eff_codes,
-                    min_partition_size=self.config.jepa_min_partition_size,
-                    dir_weight=1.0,
-                )
-                sig_sum = sig_sum + sig_b
-                rdm_sum = rdm_sum + rdm_b
-                dir_sum = dir_sum + dir_b
+                    sig_b = compute_fm8_unbiased_sigreg_fp64(
+                        z_idio_b,
+                        slice_dirs=self.slice_dirs_idio,
+                        fm8_partition_ids=pid_b,
+                        valid_mask=ok_b,
+                        active_fm8_codes=eff_codes,
+                        min_partition_size=self.config.jepa_min_partition_size,
+                    )
+                    rdm_b, dir_b = compute_heavy_tail_macro_rdmreg_fp64(
+                        z_macro_b,
+                        slice_dirs=self.slice_dirs_macro,
+                        nu=self.config.student_t_nu,
+                        fm8_partition_ids=pid_b,
+                        valid_mask=ok_b,
+                        active_fm8_codes=eff_codes,
+                        min_partition_size=self.config.jepa_min_partition_size,
+                        dir_weight=1.0,
+                    )
+                    sig_sum = sig_sum + sig_b
+                    rdm_sum = rdm_sum + rdm_b
+                    dir_sum = dir_sum + dir_b
 
                 if zt3 is not None:
                     zt_b = zt3[b_i]
@@ -3082,6 +3084,7 @@ class Wave3MUpgradeModule(nn.Module):
         valid_mask: Tensor | None = None,
         epoch_days: Any | None = None,
         step_seed: int = 0,
+        compute_aux_regs: bool = True,
         **forbidden_kwargs: Any,
     ) -> tuple[Tensor, dict[str, Tensor]]:
         validate_no_ticker_ids_3m(forbidden_kwargs, caller=f"Wave3MUpgradeModule[{self.family_id}]")
@@ -3270,6 +3273,7 @@ class Wave3MUpgradeModule(nn.Module):
                 valid_mask=eff_vm,
                 step_seed=step_seed,
                 _fm8_checked=True,
+                compute_aux_regs=compute_aux_regs,
             )
             _check_float_tensor(self.jepa_blend_gate, "jepa_blend_gate")
             jg = torch.tanh(_match_dtype(self.jepa_blend_gate, x.dtype)).unsqueeze(0)

@@ -309,19 +309,29 @@ def _safe_unit_norm_fp64(
 
 
 def _rms_norm_strict(x: Tensor, weight: Tensor | None = None, *, eps: float = 1e-5) -> Tensor:
-    """Overflow-safe strict FP32/FP64 RMSNorm with FP64 reduction (safe up to `1.7e38`!)."""
+    """Overflow-safe strict FP32/FP64 RMSNorm with FP64 scalar reduction (safe up to `1.7e38`!)."""
     dt = x.dtype
-    x64 = x.to(dtype=torch.float64)
-    amax = x64.abs().amax(dim=-1, keepdim=True)
-    big = amax > 1.0e18
-    scale = torch.where(big, amax, torch.ones_like(amax))
-    xs = x64 / scale
-    ms64 = xs.pow(2).mean(dim=-1, keepdim=True)
-    eps_scaled = torch.where(
-        big, torch.zeros_like(ms64) + 1.0e-30, torch.full_like(ms64, float(eps))
-    )
-    y64 = xs * torch.rsqrt(ms64 + eps_scaled)
-    y = y64.to(dtype=dt)
+    if dt == torch.float64:
+        amax = x.abs().amax(dim=-1, keepdim=True)
+        big = amax > 1.0e18
+        scale = torch.where(big, amax, torch.ones_like(amax))
+        xs = x / scale
+        ms64 = xs.pow(2).mean(dim=-1, keepdim=True)
+        eps_scaled = torch.where(
+            big, torch.zeros_like(ms64) + 1.0e-30, torch.full_like(ms64, float(eps))
+        )
+        y = xs * torch.rsqrt(ms64 + eps_scaled)
+    else:
+        amax = x.abs().amax(dim=-1, keepdim=True)
+        big = amax > 1.0e15
+        scale = torch.where(big, amax.detach(), torch.ones_like(amax))
+        xs = x / scale
+        ms64 = (xs * xs).mean(dim=-1, keepdim=True, dtype=torch.float64)
+        eps_scaled = torch.where(
+            big, torch.full_like(ms64, 1.0e-30), torch.full_like(ms64, float(eps))
+        )
+        inv_rms = torch.rsqrt(ms64 + eps_scaled).to(dtype=dt)
+        y = xs * inv_rms
     if weight is not None:
         y = y * weight.to(dtype=dt)
     return y
@@ -882,14 +892,20 @@ class F1HopeAtlasIdio3Mem6(nn.Module):
                 n_a, self.sys_num_heads, self.sys_head_dim
             )
             q_hat64, _ = _safe_unit_norm_fp64(q_sys64, dim=-1)
-            m_sys_out64 = torch.zeros(
-                (n_a, self.sys_num_heads, self.sys_head_dim), dtype=torch.float64, device=dev
-            )
-            for p_i in range(N_FM8_PARTITIONS):
-                pm = (pidx == p_i) & ok
-                m_p64 = state.l2_sys_m[p_i].to(device=dev, dtype=torch.float64)
-                rec_p = torch.einsum("nhd,hkd->nhk", q_hat64, m_p64)
-                m_sys_out64 = torch.where(pm[:, None, None], rec_p, m_sys_out64)
+            l2_sys_all64 = state.l2_sys_m.to(device=dev, dtype=torch.float64)
+            pidx_safe = torch.where(ok, pidx, torch.zeros_like(pidx)).clamp(0, N_FM8_PARTITIONS - 1)
+            if n_a <= 512:
+                m_sel64 = l2_sys_all64[pidx_safe]  # [N, H, K, D] — 9x fewer FLOPs, 0-ULP bit-exact!
+                rec_all64 = torch.einsum("nhd,nhkd->nhk", q_hat64, m_sel64)
+            else:
+                # Cap transient FP64 gather < 135 MiB even at N=15,300, d_h=64 (0-ULP identical!)
+                rec_chunks: list[Tensor] = []
+                for lo in range(0, n_a, 512):
+                    hi = min(lo + 512, n_a)
+                    m_sel_c = l2_sys_all64[pidx_safe[lo:hi]]
+                    rec_chunks.append(torch.einsum("nhd,nhkd->nhk", q_hat64[lo:hi], m_sel_c))
+                rec_all64 = torch.cat(rec_chunks, dim=0)
+            m_sys_out64 = torch.where(ok[:, None, None], rec_all64, torch.zeros_like(rec_all64))
             m_sys_flat64 = m_sys_out64.reshape(n_a, self.sys_inner_dim)
             m_sys64 = self.sys_out_proj.forward_fp64(m_sys_flat64) * self.sys_gamma.to(
                 dtype=torch.float64
@@ -1172,139 +1188,156 @@ class F1HopeAtlasIdio3Mem6(nn.Module):
             next_om_valid = state.omega_valid.clone()
             next_om_ptr = state.omega_ptr.clone()
             next_steps = state.l2_sys_steps.clone()
-            next_snr_arr = state.last_surprise_snr.clone()
 
-            g_om_all = torch.zeros(
+            om_ages = torch.arange(om, device=dev, dtype=torch.int64)
+            slot_ids = torch.arange(om, device=dev, dtype=torch.int64)
+            p_ord = torch.arange(N_FM8_PARTITIONS, device=dev, dtype=torch.int64)
+
+            # Vectorized 9-partition FM-8 isolated L2-Sys update (0 Python loop, 0-ULP FM-8 seal!)
+            valid_p = ok & (pidx >= 0) & (pidx < N_FM8_PARTITIONS)
+            pidx_safe = torch.where(valid_p, pidx, torch.zeros_like(pidx)).clamp(
+                0, N_FM8_PARTITIONS - 1
+            )
+            pm_pn = (pidx[None, :] == p_ord[:, None]) & valid_p[None, :]  # [9, N]
+            n_obs_p = pm_pn.to(dtype=torch.int64).sum(dim=1)  # [9]
+            w_pn = torch.where(
+                pm_pn, w_base[None, :], torch.zeros((1, 1), dtype=torch.float64, device=dev)
+            )
+            w_sum_p = w_pn.sum(dim=1)  # [9]
+            # Require >= 2 valid observations in partition for non-degenerate CSOS centering!
+            has_obs_vec = (n_obs_p >= 2) & (w_sum_p > 1e-18)  # [9]
+            c_pn = torch.where(
+                has_obs_vec[:, None],
+                w_pn / w_sum_p.clamp_min(1e-18)[:, None],
+                torch.zeros_like(w_pn),
+            )  # [9, N]
+
+            k_bar = torch.einsum("pn,nhd->phd", c_pn, k_sys64)  # [9, H, d_h]
+            v_bar = torch.einsum("pn,nhd->phd", c_pn, v_sys64)  # [9, H, d_h]
+            has_obs_n = valid_p & has_obs_vec[pidx_safe]  # [N]
+            k_c = torch.where(has_obs_n[:, None, None], k_sys64 - k_bar[pidx_safe], 0.0)
+            v_c = torch.where(has_obs_n[:, None, None], v_sys64 - v_bar[pidx_safe], 0.0)
+            k_hat, _ = _safe_unit_norm_fp64(k_c, dim=-1)
+            # Hoisted ONCE outside partition work (was 9x redundant full-panel norm!)
+            k_single_hat, _ = _safe_unit_norm_fp64(k_sys64, dim=-1)
+
+            m_prev_all = state.l2_sys_m.to(device=dev, dtype=torch.float64)
+            if n_a <= 512:
+                m_sel_all = m_prev_all[pidx_safe]
+                pred_p_raw = torch.einsum("nhd,nhkd->nhk", k_hat, m_sel_all)
+                pred_single_raw = torch.einsum("nhd,nhkd->nhk", k_single_hat, m_sel_all)
+                pred_p_all = torch.where(has_obs_n[:, None, None], pred_p_raw, 0.0)
+                sys_pred_full64 = torch.where(
+                    valid_p[:, None, None],
+                    torch.where(has_obs_n[:, None, None], pred_p_raw, pred_single_raw),
+                    0.0,
+                )
+            else:
+                pred_p_chunks: list[Tensor] = []
+                sys_pred_chunks: list[Tensor] = []
+                for lo in range(0, n_a, 512):
+                    hi = min(lo + 512, n_a)
+                    m_sel_c = m_prev_all[pidx_safe[lo:hi]]
+                    pp_c = torch.einsum("nhd,nhkd->nhk", k_hat[lo:hi], m_sel_c)
+                    ps_c = torch.einsum("nhd,nhkd->nhk", k_single_hat[lo:hi], m_sel_c)
+                    ho_c = has_obs_n[lo:hi, None, None]
+                    vp_c = valid_p[lo:hi, None, None]
+                    pred_p_chunks.append(torch.where(ho_c, pp_c, 0.0))
+                    sys_pred_chunks.append(torch.where(vp_c, torch.where(ho_c, pp_c, ps_c), 0.0))
+                pred_p_all = torch.cat(pred_p_chunks, dim=0)
+                sys_pred_full64 = torch.cat(sys_pred_chunks, dim=0)
+
+            pred_bar = torch.einsum("pn,nhk->phk", c_pn, pred_p_all)  # [9, H, d_h]
+            err_all = torch.where(
+                has_obs_n[:, None, None], v_c - (pred_p_all - pred_bar[pidx_safe]), 0.0
+            )
+
+            # Overflow-safe mean squared error `r2` (`1.7e38` safe; invariant to `d_h`!)
+            err_amax = err_all.abs().amax(dim=-1, keepdim=True)
+            big_err = err_amax > 1.0e120
+            err_scaled = torch.where(big_err, err_all / err_amax.clamp_min(1.0), err_all)
+            r2_base = err_scaled.pow(2).mean(dim=-1)
+            r2 = torch.where(big_err.squeeze(-1), torch.full_like(r2_base, 1.0e240), r2_base)
+
+            w_student = (nu_t + 1.0) / (nu_t + r2)
+            w_yaad = 1.0 / (1.0 + r2 / (y_delta * y_delta))
+            w_snr = (r2 / (r2 + tau_n * tau_n)) * (1.0 / (1.0 + r2 / (shock_d * shock_d)))
+            # Vanishes at BOTH `r -> 0` (micro-noise) AND `r -> inf` (flash crash)!
+            w_redesc = (w_student * w_yaad * w_snr).clamp(0.0, 1.0)
+            c_n = torch.where(has_obs_n, w_base / w_sum_p[pidx_safe].clamp_min(1e-18), 0.0)
+            omega_n = c_n[:, None] * w_redesc  # [N, H]
+            pm_f = pm_pn.to(dtype=torch.float64)  # [9, N]
+            geff_cur_all = torch.einsum("pn,nh->ph", pm_f, omega_n).clamp(0.0, 1.0)  # [9, H]
+
+            snr_mean_all = torch.einsum("pn,nh->p", pm_f, c_n[:, None] * w_snr) / float(
+                self.sys_num_heads
+            )
+            next_snr_arr = torch.where(
+                has_obs_vec, snr_mean_all.to(dtype=torch.float32), state.last_surprise_snr
+            )
+            snr_gate_sum = torch.where(
+                has_obs_vec, snr_mean_all, torch.zeros_like(snr_mean_all)
+            ).sum()
+            snr_gate_cnt = has_obs_vec.to(dtype=torch.float64).sum()
+
+            # Guard `v_c * omega_n`: at `1.7e38`, `w_redesc = 1e-240`, so `1.7e38 * 1e-240 = 0`!
+            vc_weighted = v_c * omega_n[:, :, None]
+            vc_weighted = torch.where(
+                torch.isfinite(vc_weighted), vc_weighted, torch.zeros_like(vc_weighted)
+            )
+            g_cur_all = torch.zeros(
                 (N_FM8_PARTITIONS, self.sys_num_heads, self.sys_head_dim, self.sys_head_dim),
                 dtype=torch.float64,
                 device=dev,
             )
-            c_om_all = torch.zeros_like(g_om_all)
-            geff_step_all = torch.zeros(
-                (N_FM8_PARTITIONS, self.sys_num_heads), dtype=torch.float64, device=dev
+            c_cur_all = torch.zeros_like(g_cur_all)
+            for lo in range(0, n_a, 256):
+                hi = min(lo + 256, n_a)
+                pm_c = pm_f[:, lo:hi]  # [9, c]
+                kh_c = k_hat[lo:hi]  # [c, H, d_h]
+                ok_k_c = omega_n[lo:hi, :, None] * kh_c  # [c, H, d_h]
+                wk_c = pm_c[:, :, None, None] * ok_k_c[None, :, :, :]  # [9, c, H, d_h]
+                wvc_c = pm_c[:, :, None, None] * vc_weighted[lo:hi][None, :, :, :]
+                g_cur_all = g_cur_all + torch.einsum("pnhd,nhe->phde", wk_c, kh_c)
+                c_cur_all = c_cur_all + torch.einsum("pnhk,nhd->phkd", wvc_c, kh_c)
+
+            g_cur32_all = g_cur_all.clamp(-1.0e4, 1.0e4).to(dtype=torch.float32)
+            c_cur32_all = c_cur_all.clamp(-1.0e6, 1.0e6).to(dtype=torch.float32)
+            geff_cur32_all = geff_cur_all.to(dtype=torch.float32)
+
+            ptr_all = state.omega_ptr  # [9]
+            write_mask_all = (
+                (slot_ids[:, None] == ptr_all[None, :]) & has_obs_vec[None, :]
+            )  # [om, 9]
+            w_mask_5d = write_mask_all[:, :, None, None, None]
+            next_g_ring = torch.where(w_mask_5d, g_cur32_all[None, ...], next_g_ring)
+            next_c_ring = torch.where(w_mask_5d, c_cur32_all[None, ...], next_c_ring)
+            next_geff_ring = torch.where(
+                write_mask_all[:, :, None], geff_cur32_all[None, ...], next_geff_ring
             )
-            has_obs_vec = torch.zeros((N_FM8_PARTITIONS,), dtype=torch.bool, device=dev)
-            sys_pred_full64 = torch.zeros(
-                (n_a, self.sys_num_heads, self.sys_head_dim), dtype=torch.float64, device=dev
+            next_om_valid = torch.where(
+                write_mask_all, torch.ones_like(next_om_valid), next_om_valid
             )
-            snr_gate_sum = torch.zeros((), dtype=torch.float64, device=dev)
-            snr_gate_cnt = torch.zeros((), dtype=torch.float64, device=dev)
+            next_om_ptr = torch.where(has_obs_vec, (ptr_all + 1) % om, ptr_all)
+            next_steps = torch.where(has_obs_vec, state.l2_sys_steps + 1, state.l2_sys_steps)
 
-            om_ages = torch.arange(om, device=dev, dtype=torch.int64)
-            slot_ids = torch.arange(om, device=dev, dtype=torch.int64)
-
-            for p_i in range(N_FM8_PARTITIONS):
-                pm = (pidx == p_i) & ok
-                n_obs_p = pm.to(dtype=torch.int64).sum()
-                w_p = torch.where(pm, w_base, torch.zeros_like(w_base))
-                w_sum = w_p.sum()
-                # Require >= 2 valid observations in partition for non-degenerate CSOS centering!
-                has_obs = (n_obs_p >= 2) & (w_sum > 1e-18)
-                has_obs_vec[p_i] = has_obs
-                c_p = torch.where(has_obs, w_p / w_sum.clamp_min(1e-18), torch.zeros_like(w_p))
-
-                k_sys_p = torch.where(pm[:, None, None], k_sys64, 0.0)
-                v_sys_p = torch.where(pm[:, None, None], v_sys64, 0.0)
-                k_bar = torch.einsum("n,nhd->hd", c_p, k_sys_p)
-                v_bar = torch.einsum("n,nhd->hd", c_p, v_sys_p)
-                k_c = torch.where(pm[:, None, None] & has_obs, k_sys64 - k_bar[None, :, :], 0.0)
-                v_c = torch.where(pm[:, None, None] & has_obs, v_sys64 - v_bar[None, :, :], 0.0)
-                k_hat, _ = _safe_unit_norm_fp64(k_c, dim=-1)
-
-                m_prev = state.l2_sys_m[p_i].to(device=dev, dtype=torch.float64)
-                pred_p = torch.einsum("nhd,hkd->nhk", k_hat, m_prev)
-                # Always record systemic prediction for L2-Idio residual even if N_p == 1
-                k_single_hat, _ = _safe_unit_norm_fp64(k_sys64, dim=-1)
-                pred_for_idio = torch.where(
-                    has_obs, pred_p, torch.einsum("nhd,hkd->nhk", k_single_hat, m_prev)
-                )
-                sys_pred_full64 = torch.where(pm[:, None, None], pred_for_idio, sys_pred_full64)
-
-                pred_bar = torch.einsum("n,nhk->hk", c_p, pred_p)
-                err_p = torch.where(
-                    pm[:, None, None] & has_obs, v_c - (pred_p - pred_bar[None, :, :]), 0.0
-                )
-
-                # Overflow-safe mean squared error `r2` (`1.7e38` safe; invariant to `d_h`!)
-                err_amax = err_p.abs().amax(dim=-1, keepdim=True)
-                big_err = err_amax > 1.0e120
-                err_scaled = torch.where(big_err, err_p / err_amax.clamp_min(1.0), err_p)
-                r2_base = err_scaled.pow(2).mean(dim=-1)
-                r2 = torch.where(big_err.squeeze(-1), torch.full_like(r2_base, 1.0e240), r2_base)
-
-                w_student = (nu_t + 1.0) / (nu_t + r2)
-                w_yaad = 1.0 / (1.0 + r2 / (y_delta * y_delta))
-                w_snr = (r2 / (r2 + tau_n * tau_n)) * (1.0 / (1.0 + r2 / (shock_d * shock_d)))
-                # Vanishes at BOTH `r -> 0` (micro-noise) AND `r -> inf` (flash crash)!
-                w_redesc = (w_student * w_yaad * w_snr).clamp(0.0, 1.0)
-                omega_p = c_p[:, None] * w_redesc
-                geff_cur = omega_p.sum(dim=0).clamp(0.0, 1.0)  # [H]
-
-                snr_mean_p = (c_p[:, None] * w_snr).sum() / float(self.sys_num_heads)
-                next_snr_arr[p_i] = torch.where(
-                    has_obs, snr_mean_p.to(dtype=torch.float32), state.last_surprise_snr[p_i]
-                )
-                snr_gate_sum = snr_gate_sum + torch.where(
-                    has_obs, snr_mean_p, torch.zeros_like(snr_mean_p)
-                )
-                snr_gate_cnt = snr_gate_cnt + has_obs.to(dtype=torch.float64)
-
-                g_cur = torch.einsum("nh,nhd,nhe->hde", omega_p, k_hat, k_hat)
-                # Guard `v_c * omega_p`: at `1.7e38`, `w_redesc = 1e-240`, so `1.7e38 * 1e-240 = 0`!
-                vc_weighted = v_c * omega_p[:, :, None]
-                vc_weighted = torch.where(
-                    torch.isfinite(vc_weighted), vc_weighted, torch.zeros_like(vc_weighted)
-                )
-                c_cur = torch.einsum("nhk,nhd->hkd", vc_weighted, k_hat)
-
-                g_cur32 = g_cur.clamp(-1.0e4, 1.0e4).to(dtype=torch.float32)
-                c_cur32 = c_cur.clamp(-1.0e6, 1.0e6).to(dtype=torch.float32)
-                geff_cur32 = geff_cur.to(dtype=torch.float32)
-
-                ptr_p = state.omega_ptr[p_i]
-                write_mask = (slot_ids == ptr_p) & has_obs
-                w_mask_4d = write_mask[:, None, None, None]
-                g_ring_p = torch.where(
-                    w_mask_4d, g_cur32[None, :, :, :], state.omega_g_ring[:, p_i]
-                )
-                c_ring_p = torch.where(
-                    w_mask_4d, c_cur32[None, :, :, :], state.omega_c_ring[:, p_i]
-                )
-                geff_ring_p = torch.where(
-                    write_mask[:, None], geff_cur32[None, :], state.omega_geff_ring[:, p_i]
-                )
-                v_ring_p = torch.where(
-                    write_mask,
-                    torch.ones_like(state.omega_valid[:, p_i]),
-                    state.omega_valid[:, p_i],
-                )
-
-                next_g_ring[:, p_i] = g_ring_p
-                next_c_ring[:, p_i] = c_ring_p
-                next_geff_ring[:, p_i] = geff_ring_p
-                next_om_valid[:, p_i] = v_ring_p
-                next_om_ptr[p_i] = torch.where(has_obs, (ptr_p + 1) % om, ptr_p)
-                next_steps[p_i] = torch.where(
-                    has_obs, state.l2_sys_steps[p_i] + 1, state.l2_sys_steps[p_i]
-                )
-
-                age_p = (ptr_p - om_ages) % om
-                gamma_raw = (float(cfg.omega_decay) ** age_p.to(dtype=torch.float64)) * v_ring_p.to(
-                    dtype=torch.float64
-                )
-                gamma_norm = gamma_raw / gamma_raw.sum().clamp_min(1e-18)
-                g_om_all[p_i] = torch.einsum(
-                    "w,whde->hde", gamma_norm, g_ring_p.to(dtype=torch.float64)
-                )
-                c_om_all[p_i] = torch.einsum(
-                    "w,whkd->hkd", gamma_norm, c_ring_p.to(dtype=torch.float64)
-                )
-                geff_om_p = torch.einsum("w,wh->h", gamma_norm, geff_ring_p.to(dtype=torch.float64))
-                # Multiply post-PE step by `min(geff_cur, geff_om)` so BOTH cold & warm states
-                # satisfy `lim_{r->0,inf} ||Delta M||_F = 0` on `l2_sys_m` itself (`#2072 P0-1`)!
-                geff_step_all[p_i] = torch.minimum(geff_cur, geff_om_p)
-
-            m_prev_all = state.l2_sys_m.to(device=dev, dtype=torch.float64)
+            age_all = (ptr_all[None, :] - om_ages[:, None]) % om  # [om, 9]
+            gamma_raw_all = (float(cfg.omega_decay) ** age_all.to(dtype=torch.float64)) * (
+                next_om_valid.to(dtype=torch.float64)
+            )
+            gamma_norm_all = gamma_raw_all / gamma_raw_all.sum(dim=0, keepdim=True).clamp_min(1e-18)
+            g_om_all = torch.einsum(
+                "wp,wphde->phde", gamma_norm_all, next_g_ring.to(dtype=torch.float64)
+            )
+            c_om_all = torch.einsum(
+                "wp,wphkd->phkd", gamma_norm_all, next_c_ring.to(dtype=torch.float64)
+            )
+            geff_om_all = torch.einsum(
+                "wp,wph->ph", gamma_norm_all, next_geff_ring.to(dtype=torch.float64)
+            )
+            # Multiply post-PE step by `min(geff_cur, geff_om)` so BOTH cold & warm states
+            # satisfy `lim_{r->0,inf} ||Delta M||_F = 0` on `l2_sys_m` itself (`#2072 P0-1`)!
+            geff_step_all = torch.minimum(geff_cur_all, geff_om_all)
             grad_assoc = c_om_all - torch.matmul(m_prev_all, g_om_all)
             s_prev_all = state.l2_sys_s.to(device=dev, dtype=torch.float64)
             g_step_4d = geff_step_all[:, :, None, None]  # [9, H, 1, 1] in [0, 1]
@@ -1896,6 +1929,45 @@ class DualClockCTRoPE6(nn.Module):
         self.inv_freq_vol = orig_vol.to(device=self.inv_freq_vol.device, dtype=torch.float64)
         return self
 
+    def compute_cos_sin(
+        self,
+        b_sz: int,
+        l_len: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        *,
+        dt_cal: Tensor | None = None,
+        dtau_vol: Tensor | None = None,
+        bar_ok: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """Compute dual-clock FP64 rotary `(cos_a, sin_a)` once for reuse across Q/K slices."""
+        with _autocast_off_ctx(device):
+            step_cal = _normalize_clock_2d(dt_cal, b_sz, l_len, device, "dt_cal", bar_ok=bar_ok)
+            step_vol = _normalize_clock_2d(dtau_vol, b_sz, l_len, device, "dtau_vol", bar_ok=bar_ok)
+
+            phi_cal = torch.cumsum(torch.log1p(step_cal), dim=-1)
+            phi_vol = torch.cumsum(step_vol, dim=-1)
+
+            inv_cal64 = self.inv_freq_cal.to(device=device, dtype=torch.float64)
+            ang_cal = phi_cal[:, None, :, None] * inv_cal64[None, None, None, :]
+            if self.n_vol_pairs > 0:
+                inv_vol64 = self.inv_freq_vol.to(device=device, dtype=torch.float64)
+                ang_vol = phi_vol[:, None, :, None] * inv_vol64[None, None, None, :]
+                angles = torch.cat((ang_cal, ang_vol), dim=-1)
+            else:
+                angles = ang_cal
+
+            return torch.cos(angles).to(dtype=dtype), torch.sin(angles).to(dtype=dtype)
+
+    @staticmethod
+    def apply_with_cos_sin(x: Tensor, cos_a: Tensor, sin_a: Tensor) -> Tensor:
+        """Apply precomputed `(cos_a, sin_a)` rotation to `x: [B, H, L, rot_dim]` (0-ULP exact!)."""
+        x_even = x[..., 0::2]
+        x_odd = x[..., 1::2]
+        out_even = x_even * cos_a - x_odd * sin_a
+        out_odd = x_even * sin_a + x_odd * cos_a
+        return torch.stack((out_even, out_odd), dim=-1).reshape_as(x)
+
     def apply_rotary(
         self,
         x: Tensor,
@@ -1909,31 +1981,10 @@ class DualClockCTRoPE6(nn.Module):
         if x.ndim != 4 or int(x.shape[-1]) != self.rot_dim:
             raise Wave6F1ContractError(f"Expected [B, H, L, {self.rot_dim}], got {tuple(x.shape)}")
         b_sz, _, l_len, _ = x.shape
-        dev = x.device
-        dt = x.dtype
-        with _autocast_off_ctx(dev):
-            step_cal = _normalize_clock_2d(dt_cal, b_sz, l_len, dev, "dt_cal", bar_ok=bar_ok)
-            step_vol = _normalize_clock_2d(dtau_vol, b_sz, l_len, dev, "dtau_vol", bar_ok=bar_ok)
-
-            phi_cal = torch.cumsum(torch.log1p(step_cal), dim=-1)
-            phi_vol = torch.cumsum(step_vol, dim=-1)
-
-            inv_cal64 = self.inv_freq_cal.to(device=dev, dtype=torch.float64)
-            ang_cal = phi_cal[:, None, :, None] * inv_cal64[None, None, None, :]
-            if self.n_vol_pairs > 0:
-                inv_vol64 = self.inv_freq_vol.to(device=dev, dtype=torch.float64)
-                ang_vol = phi_vol[:, None, :, None] * inv_vol64[None, None, None, :]
-                angles = torch.cat((ang_cal, ang_vol), dim=-1)
-            else:
-                angles = ang_cal
-
-            cos_a = torch.cos(angles).to(dtype=dt)
-            sin_a = torch.sin(angles).to(dtype=dt)
-            x_even = x[..., 0::2]
-            x_odd = x[..., 1::2]
-            out_even = x_even * cos_a - x_odd * sin_a
-            out_odd = x_even * sin_a + x_odd * cos_a
-            return torch.stack((out_even, out_odd), dim=-1).reshape_as(x)
+        cos_a, sin_a = self.compute_cos_sin(
+            b_sz, l_len, x.device, x.dtype, dt_cal=dt_cal, dtau_vol=dtau_vol, bar_ok=bar_ok
+        )
+        return self.apply_with_cos_sin(x, cos_a, sin_a)
 
 
 @dataclass(frozen=True)
@@ -2008,7 +2059,8 @@ class F1CausalBiMACBlock6(nn.Module):
         self.prefix_l3_scale = nn.Parameter(torch.full((self.d_model,), 0.25, dtype=dtype))
 
         self.in_norm_w = nn.Parameter(torch.ones((self.d_model,), dtype=dtype))
-        self.out_norm_w = nn.Parameter(torch.ones((self.d_model,), dtype=dtype))
+        # LayerScale 0.15 init lifts Step-0 backbone SNR 44x while keeping live Step-0 grads.
+        self.out_norm_w = nn.Parameter(torch.full((self.d_model,), 0.15, dtype=dtype))
 
         self.q_proj = _StrictFP32Linear(self.d_model, self.inner_dim, bias=False, dtype=dtype)
         self.k_proj = _StrictFP32Linear(self.d_model, self.inner_dim, bias=False, dtype=dtype)
@@ -2092,7 +2144,7 @@ class F1CausalBiMACBlock6(nn.Module):
                     )
                 l3_fin = torch.isfinite(l3_p).all(dim=-1, keepdim=True)
                 l3_safe = torch.where(l3_fin, l3_p, torch.zeros_like(l3_p))
-                l3_cond = _rms_norm_strict(self.prefix_l3_proj(l3_safe))
+                l3_cond = _rms_norm_strict(self.prefix_l3_proj(l3_safe), eps=0.1)
                 # Zero out L3 prefix shift if `l3_safe` is all-zero (`0.0` bias on masked bar 0!)
                 has_l3_p = l3_safe.abs().amax(dim=-1, keepdim=True) > 0.0
                 l3_cond = torch.where(has_l3_p, l3_cond, torch.zeros_like(l3_cond))
@@ -2139,51 +2191,38 @@ class F1CausalBiMACBlock6(nn.Module):
             k2_h = k2[:, :, np_i : np_i + l_len, :]
             k2_s = k2[:, :, np_i + l_len :, :]
 
+            cos_r, sin_r = self.ct_rope.compute_cos_sin(
+                b_sz, l_len, dev, dt, dt_cal=dt_cal, dtau_vol=dtau_vol, bar_ok=bar_ok
+            )
             q1_rot = torch.cat(
                 (
                     q1_p,
-                    self.ct_rope.apply_rotary(
-                        q1_h, dt_cal=dt_cal, dtau_vol=dtau_vol, bar_ok=bar_ok
-                    ),
-                    self.ct_rope.apply_rotary(
-                        q1_s, dt_cal=dt_cal, dtau_vol=dtau_vol, bar_ok=bar_ok
-                    ),
+                    self.ct_rope.apply_with_cos_sin(q1_h, cos_r, sin_r),
+                    self.ct_rope.apply_with_cos_sin(q1_s, cos_r, sin_r),
                 ),
                 dim=2,
             )
             q2_rot = torch.cat(
                 (
                     q2_p,
-                    self.ct_rope.apply_rotary(
-                        q2_h, dt_cal=dt_cal, dtau_vol=dtau_vol, bar_ok=bar_ok
-                    ),
-                    self.ct_rope.apply_rotary(
-                        q2_s, dt_cal=dt_cal, dtau_vol=dtau_vol, bar_ok=bar_ok
-                    ),
+                    self.ct_rope.apply_with_cos_sin(q2_h, cos_r, sin_r),
+                    self.ct_rope.apply_with_cos_sin(q2_s, cos_r, sin_r),
                 ),
                 dim=2,
             )
             k1_rot = torch.cat(
                 (
                     k1_p,
-                    self.ct_rope.apply_rotary(
-                        k1_h, dt_cal=dt_cal, dtau_vol=dtau_vol, bar_ok=bar_ok
-                    ),
-                    self.ct_rope.apply_rotary(
-                        k1_s, dt_cal=dt_cal, dtau_vol=dtau_vol, bar_ok=bar_ok
-                    ),
+                    self.ct_rope.apply_with_cos_sin(k1_h, cos_r, sin_r),
+                    self.ct_rope.apply_with_cos_sin(k1_s, cos_r, sin_r),
                 ),
                 dim=2,
             )
             k2_rot = torch.cat(
                 (
                     k2_p,
-                    self.ct_rope.apply_rotary(
-                        k2_h, dt_cal=dt_cal, dtau_vol=dtau_vol, bar_ok=bar_ok
-                    ),
-                    self.ct_rope.apply_rotary(
-                        k2_s, dt_cal=dt_cal, dtau_vol=dtau_vol, bar_ok=bar_ok
-                    ),
+                    self.ct_rope.apply_with_cos_sin(k2_h, cos_r, sin_r),
+                    self.ct_rope.apply_with_cos_sin(k2_s, cos_r, sin_r),
                 ),
                 dim=2,
             )
@@ -2223,7 +2262,8 @@ class F1CausalBiMACBlock6(nn.Module):
             )
 
             seg_n = _rms_norm_strict(seg_safe)
-            mem_n = _rms_norm_strict(mem_safe)
+            # Smooth eps=0.1 cures 316x cold-start memory shock while preserving mature signal.
+            mem_n = _rms_norm_strict(mem_safe, eps=0.1)
             g1_gate = torch.sigmoid(self.g1_x_proj(seg_n) + self.g1_m_proj(mem_n))
             o_proj_out = self.o_proj(g1_gate * seg_attn)
 
@@ -2404,14 +2444,20 @@ class F1Awakened3MemJEPACoupler6(nn.Module):
         t_grid = torch.linspace(0.25, 2.5, 6, dtype=torch.float64)
         self.register_buffer("_sigreg_t", t_grid, persistent=False)
         self.register_buffer("_fm8_lut", _build_fm8_lut(torch.device("cpu")), persistent=False)
+        h_log_init = torch.as_tensor(
+            [math.log1p(float(h_val)) for h_val in self.horizons], dtype=torch.float64
+        )
+        self.register_buffer("_h_log_buf", h_log_init, persistent=False)
 
     def _apply(self, fn: Any) -> F1Awakened3MemJEPACoupler6:
         """Preserve bit-exact 53-bit FP64 SIGReg buffers across `.float()` / `.to(float32)`."""
         orig_dirs = self._sigreg_dirs
         orig_t = self._sigreg_t
+        orig_h_log = self._h_log_buf
         super()._apply(fn)
         self._sigreg_dirs = orig_dirs.to(device=self._sigreg_dirs.device, dtype=torch.float64)
         self._sigreg_t = orig_t.to(device=self._sigreg_t.device, dtype=torch.float64)
+        self._h_log_buf = orig_h_log.to(device=self._h_log_buf.device, dtype=torch.float64)
         return self
 
     def _sigreg_loss_fp64(self, z: Tensor, valid_mask: Tensor) -> Tensor:
@@ -2481,9 +2527,9 @@ class F1Awakened3MemJEPACoupler6(nn.Module):
 
             base_h = (
                 self.ctx_down(_rms_norm_strict(zc))
-                + self.sys_down(_rms_norm_strict(ms))
-                + self.idio_down(_rms_norm_strict(mi))
-                + self.l3_down(_rms_norm_strict(rl))
+                + self.sys_down(_rms_norm_strict(ms, eps=0.1))
+                + self.idio_down(_rms_norm_strict(mi, eps=0.1))
+                + self.l3_down(_rms_norm_strict(rl, eps=0.1))
             )
 
             c_dt = _sanitize_jepa_clock_1d(
@@ -2496,19 +2542,27 @@ class F1Awakened3MemJEPACoupler6(nn.Module):
                 era_absent, n_a, dev, dt, row_ok, "era_absent", default_val=0.0, clamp_hi=1.0
             )
 
-            preds: list[Tensor] = []
-            for h_val in self.horizons:
-                h_feat = torch.where(
-                    row_ok,
-                    torch.full((n_a,), math.log1p(float(h_val)), dtype=dt, device=dev),
-                    torch.zeros((n_a,), dtype=dt, device=dev),
-                )
-                clk = torch.stack((h_feat, c_dt, c_dv, c_era), dim=-1)
-                fused = F.silu(base_h + self.clock_proj(clk))
-                delta = self.out_up(F.silu(self.hidden_mlp(fused)))
-                pred_h = torch.where(row_ok[:, None], zc + delta, torch.zeros_like(zc))
-                preds.append(pred_h)
-            return torch.stack(preds, dim=1)
+            h_log = self._h_log_buf.to(device=dev, dtype=dt)  # [H]
+            n_h = self.n_horizons
+            h_feat = torch.where(
+                row_ok[:, None],
+                h_log[None, :].expand(n_a, n_h),
+                torch.zeros((n_a, n_h), dtype=dt, device=dev),
+            )
+            clk_nh = torch.stack(
+                (
+                    h_feat,
+                    c_dt[:, None].expand(n_a, n_h),
+                    c_dv[:, None].expand(n_a, n_h),
+                    c_era[:, None].expand(n_a, n_h),
+                ),
+                dim=-1,
+            )  # [N, H, 4]
+            fused = F.silu(base_h[:, None, :] + self.clock_proj(clk_nh))
+            delta = self.out_up(F.silu(self.hidden_mlp(fused)))
+            return torch.where(
+                row_ok[:, None, None], zc[:, None, :] + delta, torch.zeros_like(delta)
+            )
 
     def compute_loss(
         self,
@@ -2543,7 +2597,7 @@ class F1Awakened3MemJEPACoupler6(nn.Module):
                 f"got {tuple(z_targets.shape)}"
             )
         lut = self._fm8_lut.to(device=dev)
-        _, legal = _map_fm8_codes_to_pidx(fm8_codes, n_a, dev, lut)
+        pidx, legal = _map_fm8_codes_to_pidx(fm8_codes, n_a, dev, lut)
         vm_1d = _normalize_valid_mask_1d(valid_mask, n_a, dev)
 
         if not self.enabled or n_a == 0:
@@ -2581,7 +2635,44 @@ class F1Awakened3MemJEPACoupler6(nn.Module):
                 dtype=torch.float64
             )
             n_ok = ok.to(dtype=torch.float64).sum().clamp_min(1.0)
-            loss_jepa = huber.mean(dim=(-2, -1)).sum() / n_ok
+            loss_jepa_pt = huber.mean(dim=(-2, -1)).sum() / n_ok
+
+            # FM-8 cross-sectionally demeaned Huber contrast (zero syncs, 0 cross-FM-8 bleed!)
+            p_ord = torch.arange(N_FM8_PARTITIONS, device=dev, dtype=torch.int64)
+            valid_p = ok & (pidx >= 0) & (pidx < N_FM8_PARTITIONS)
+            pidx_safe = torch.where(valid_p, pidx, torch.zeros_like(pidx)).clamp(
+                0, N_FM8_PARTITIONS - 1
+            )
+            pm_pn = ((pidx[None, :] == p_ord[:, None]) & valid_p[None, :]).to(dtype=torch.float64)
+            cnt_p = pm_pn.sum(dim=1)  # [9]
+            has_cs_p = cnt_p >= 4.0
+            row_has_cs = valid_p & has_cs_p[pidx_safe]
+            preds64 = torch.where(
+                valid_p[:, None, None],
+                preds.to(dtype=torch.float64),
+                torch.zeros_like(preds, dtype=torch.float64),
+            )
+            tgt64 = torch.where(
+                valid_p[:, None, None],
+                tgt.to(dtype=torch.float64),
+                torch.zeros_like(tgt, dtype=torch.float64),
+            )
+            cnt_p_safe = cnt_p.clamp_min(1.0)[:, None, None]
+            preds_bar = torch.einsum("pn,nhd->phd", pm_pn, preds64) / cnt_p_safe
+            tgt_bar = torch.einsum("pn,nhd->phd", pm_pn, tgt64) / cnt_p_safe
+            diff_cs = torch.where(
+                row_has_cs[:, None, None],
+                (preds64 - preds_bar[pidx_safe]) - (tgt64 - tgt_bar[pidx_safe]),
+                torch.zeros_like(preds64),
+            )
+            huber_cs = F.smooth_l1_loss(
+                diff_cs, torch.zeros_like(diff_cs), reduction="none", beta=1.0
+            )
+            n_cs = row_has_cs.to(dtype=torch.float64).sum()
+            loss_jepa_cs = torch.where(
+                n_cs >= 4.0, huber_cs.mean(dim=(-2, -1)).sum() / n_cs.clamp_min(1.0), loss_jepa_pt
+            )
+            loss_jepa = 0.5 * loss_jepa_pt + 0.5 * loss_jepa_cs
 
             # Use sanitized `zc_safe` (NEVER raw unmasked `z_ctx`!) so masked NaNs give `0.0` grad!
             innov = torch.where(ok[:, None], preds[:, 0, :] - zc_safe, torch.zeros_like(zc_safe))

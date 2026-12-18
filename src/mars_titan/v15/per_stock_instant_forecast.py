@@ -281,10 +281,12 @@ class PerStockInstantForecastOutput:
     horizon_probs_3way: torch.Tensor  # [..., H, 3] float64 (SURVIVE, UP_FIRST, DOWN_FIRST)
     factor_decomp: FactorDecompositionOutput
     uncertainty: UncertaintyDecompositionOutput
-    adverse_excursion_expected: torch.Tensor  # [..., H] float64 MAE >= 0 monotone in H
-    adverse_excursion_upper_q90: torch.Tensor  # [..., H] float64 >= expected, monotone in H
-    favorable_excursion_expected: torch.Tensor  # [..., H] float64 MFE >= 0 monotone in H
-    favorable_excursion_upper_q90: torch.Tensor  # [..., H] float64 >= expected, monotone in H
+    adverse_excursion_expected: torch.Tensor  # [..., H] float64 MAE mean >= 0 monotone in H
+    adverse_excursion_median: torch.Tensor  # [..., H] float64 MAE q50 >= 0 monotone in H
+    adverse_excursion_upper_q90: torch.Tensor  # [..., H] float64 >= median, monotone in H
+    favorable_excursion_expected: torch.Tensor  # [..., H] float64 MFE mean >= 0 monotone in H
+    favorable_excursion_median: torch.Tensor  # [..., H] float64 MFE q50 >= 0 monotone in H
+    favorable_excursion_upper_q90: torch.Tensor  # [..., H] float64 >= median, monotone in H
     structural_events: StructuralEventProbs
     decision_economics: DecisionEconomicsOutput
 
@@ -305,8 +307,10 @@ class PerStockInstantForecastOutput:
             "aleatoric_uncertainty": self.uncertainty.aleatoric_uncertainty.to(torch.float32),
             "total_uncertainty": self.uncertainty.total_uncertainty.to(torch.float32),
             "adverse_excursion_expected": self.adverse_excursion_expected.to(torch.float32),
+            "adverse_excursion_median": self.adverse_excursion_median.to(torch.float32),
             "adverse_excursion_upper_q90": self.adverse_excursion_upper_q90.to(torch.float32),
             "favorable_excursion_expected": self.favorable_excursion_expected.to(torch.float32),
+            "favorable_excursion_median": self.favorable_excursion_median.to(torch.float32),
             "favorable_excursion_upper_q90": self.favorable_excursion_upper_q90.to(torch.float32),
             "prob_reversal": self.structural_events.prob_reversal.to(torch.float32),
             "prob_continuation": self.structural_events.prob_continuation.to(torch.float32),
@@ -409,9 +413,11 @@ class PerStockInstantForecastAdapter(nn.Module):
         self.ensemble_mean_head = nn.Linear(trunk_dim, self.n_ensemble * self.num_horizons)
         self.ensemble_var_head = nn.Linear(trunk_dim, self.n_ensemble * self.num_horizons)
 
-        # 4) Monotone path MAE & MFE excursion increment heads (4 channels x H:
-        #    mae_exp_inc, mae_q90_gap, mfe_exp_inc, mfe_q90_gap)
-        self.excursion_head = nn.Linear(trunk_dim, 4 * self.num_horizons)
+        # 4) Monotone path MAE & MFE excursion increment heads (6 channels x H:
+        #    mae_med_inc, mae_q90_gap, mae_mean_inc, mfe_med_inc, mfe_q90_gap, mfe_mean_inc)
+        #    Decouples conditional mean from q90 (mean > q90 is valid on right-skewed excursions!)
+        #    while strictly preserving q90 >= median >= 0 and horizon monotonicity.
+        self.excursion_head = nn.Linear(trunk_dim, 6 * self.num_horizons)
 
         # 5) Structural event logits (4 events x H: reversal, continuation, false_breakout, ext_vol)
         self.event_head = nn.Linear(trunk_dim, 4 * self.num_horizons)
@@ -605,19 +611,36 @@ class PerStockInstantForecastAdapter(nn.Module):
             member_variances=ens_var,
         )
 
-        # 4) Monotone cumulative path excursions (MAE & MFE >= 0, q90 >= expected, monotone in H)
-        exc_64 = F.softplus(raw_exc.to(torch.float64)).view(*lead, 4, self.num_horizons) * 1e-2
-        mae_exp = torch.where(
+        # 4) Monotone cumulative path excursions:
+        #    - median (q50) >= 0 and q90 >= median (valid for ALL distributions, monotone in H)
+        #    - expected (mean) >= 0 decoupled from q90 (on right-skewed tails, mean > q90 is valid!)
+        #    Shift -4.6 gives softplus(-4.6) ~= 0.010 at init with unit gradient slope at scale.
+        exc_64 = F.softplus(raw_exc.to(torch.float64) - 4.6).view(*lead, 6, self.num_horizons)
+        mae_med = torch.where(
             m_h, torch.cumsum(exc_64[..., 0, :], dim=-1), torch.zeros_like(total_ret)
         )
+        s_mae = torch.cumsum(exc_64[..., 1, :], dim=-1)
+        s_mae_prev = F.pad(s_mae[..., :-1], (1, 0))
         mae_q90 = torch.where(
-            m_h, mae_exp + torch.cumsum(exc_64[..., 1, :], dim=-1), torch.zeros_like(total_ret)
+            m_h,
+            s_mae + torch.cummax(mae_med - s_mae_prev, dim=-1).values,
+            torch.zeros_like(total_ret),
         )
-        mfe_exp = torch.where(
+        mae_exp = torch.where(
             m_h, torch.cumsum(exc_64[..., 2, :], dim=-1), torch.zeros_like(total_ret)
         )
+        mfe_med = torch.where(
+            m_h, torch.cumsum(exc_64[..., 3, :], dim=-1), torch.zeros_like(total_ret)
+        )
+        s_mfe = torch.cumsum(exc_64[..., 4, :], dim=-1)
+        s_mfe_prev = F.pad(s_mfe[..., :-1], (1, 0))
         mfe_q90 = torch.where(
-            m_h, mfe_exp + torch.cumsum(exc_64[..., 3, :], dim=-1), torch.zeros_like(total_ret)
+            m_h,
+            s_mfe + torch.cummax(mfe_med - s_mfe_prev, dim=-1).values,
+            torch.zeros_like(total_ret),
+        )
+        mfe_exp = torch.where(
+            m_h, torch.cumsum(exc_64[..., 5, :], dim=-1), torch.zeros_like(total_ret)
         )
 
         # 5) Structural event probabilities in (0, 1)
@@ -652,8 +675,14 @@ class PerStockInstantForecastAdapter(nn.Module):
 
         action_valid = m_h & ec_valid
 
-        # Signal magnitude blends factor-decomposed expected return with directional edge
-        edge_mag = total_ret.abs()
+        # Unified signed expected PnL consistent with evaluator's executed_action = (p_up - p_dn):
+        # E[a * R] = (h_up - h_dn) * total_ret. On left-skew crash stocks where (h_up > h_dn)
+        # but total_ret < 0, signed_edge < 0 -> edge_mag = 0 (NEVER flips loss into fake gain!).
+        # When signed_pos == 0, `has_dir` masks act/wait to -inf so 0==0 ties strictly ABSTAIN.
+        signed_pos = h_up - h_dn
+        signed_edge = signed_pos * total_ret
+        edge_mag = F.relu(signed_edge)
+        has_dir = signed_pos.abs() > 0.0
         ev_abstain = torch.zeros_like(edge_mag)
         ev_act_now_raw = edge_mag - exec_cost - self.risk_aversion * tot_std
 
@@ -667,12 +696,14 @@ class PerStockInstantForecastAdapter(nn.Module):
             - self.risk_aversion * wait_std
         )
 
-        # Fail-closed action selection: non-finite or invalid/masked rows strictly ABSTAIN (0).
+        # Fail-closed action selection: non-finite, invalid, or zero-position rows strictly ABSTAIN.
         neg_inf = torch.full_like(ev_abstain, float("-inf"))
         act_score = torch.where(
-            action_valid & torch.isfinite(ev_act_now_raw), ev_act_now_raw, neg_inf
+            action_valid & has_dir & torch.isfinite(ev_act_now_raw), ev_act_now_raw, neg_inf
         )
-        wait_score = torch.where(action_valid & torch.isfinite(ev_wait_raw), ev_wait_raw, neg_inf)
+        wait_score = torch.where(
+            action_valid & has_dir & torch.isfinite(ev_wait_raw), ev_wait_raw, neg_inf
+        )
         ev_stack = torch.stack((ev_abstain, act_score, wait_score), dim=-1)  # [..., H, 3]
         rec_action = torch.where(
             action_valid,
@@ -711,8 +742,10 @@ class PerStockInstantForecastAdapter(nn.Module):
             factor_decomp=factor_decomp,
             uncertainty=uncertainty,
             adverse_excursion_expected=mae_exp,
+            adverse_excursion_median=mae_med,
             adverse_excursion_upper_q90=mae_q90,
             favorable_excursion_expected=mfe_exp,
+            favorable_excursion_median=mfe_med,
             favorable_excursion_upper_q90=mfe_q90,
             structural_events=events,
             decision_economics=decision_econ,
@@ -785,18 +818,25 @@ def per_stock_instant_forecast_loss(
         denom_h * float(out.uncertainty.member_means.shape[-2])
     )
 
-    # 4) MAE & MFE L1 + 90th-percentile pinball loss (tau = 0.90)
+    # 4) Strictly proper excursion elicitation:
+    #    - expected (mean): squared error (strictly mean-consistent!)
+    #    - median (q50): L1 absolute error (strictly median-consistent!)
+    #    - upper_q90: 90th-percentile pinball loss (strictly q90-consistent!)
     def _pinball_q90(pred_q: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         diff = target - pred_q
         return torch.maximum(0.90 * diff, (0.90 - 1.0) * diff)
 
     pred_mae_e = torch.where(m_h, out.adverse_excursion_expected, torch.zeros_like(y_mae))
     pred_mfe_e = torch.where(m_h, out.favorable_excursion_expected, torch.zeros_like(y_mfe))
+    pred_mae_m = torch.where(m_h, out.adverse_excursion_median, torch.zeros_like(y_mae))
+    pred_mfe_m = torch.where(m_h, out.favorable_excursion_median, torch.zeros_like(y_mfe))
     pred_mae_q = torch.where(m_h, out.adverse_excursion_upper_q90, torch.zeros_like(y_mae))
     pred_mfe_q = torch.where(m_h, out.favorable_excursion_upper_q90, torch.zeros_like(y_mfe))
     exc_elem = (
-        (pred_mae_e - y_mae).abs()
-        + (pred_mfe_e - y_mfe).abs()
+        (pred_mae_e - y_mae) ** 2
+        + (pred_mfe_e - y_mfe) ** 2
+        + (pred_mae_m - y_mae).abs()
+        + (pred_mfe_m - y_mfe).abs()
         + _pinball_q90(pred_mae_q, y_mae)
         + _pinball_q90(pred_mfe_q, y_mfe)
     )
@@ -861,6 +901,7 @@ class MultiHorizonCoherenceAudit:
     illegal_sqrt_h_quantile_flagged: bool
     illegal_variance_sum_flagged: bool
     flags: tuple[str, ...]
+    diagnostic_warnings: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -879,6 +920,7 @@ class MultiHorizonCoherenceAudit:
             "illegal_sqrt_h_quantile_flagged": bool(self.illegal_sqrt_h_quantile_flagged),
             "illegal_variance_sum_flagged": bool(self.illegal_variance_sum_flagged),
             "flags": list(self.flags),
+            "diagnostic_warnings": list(self.diagnostic_warnings),
         }
 
 
@@ -1018,6 +1060,15 @@ def audit_multihorizon_coherence(
                 flags.append("MFE_MONOTONICITY_VIOLATION")
 
     # Detect illegal quantile-sum (Q(h) = k * Q(h_0)) and illegal sqrt(h) fabrication
+    # Note (Codex #4): exact zero-autocorrelation i.i.d. Gaussian increments legitimately scale
+    # quantiles as sqrt(h) and variance as h -> gate hard failure on `autocorr_nonzero` and record
+    # non-fatal diagnostic trace when `empirical_lag1_autocorr` is explicitly proven ~= 0!
+    autocorr_nonzero = (
+        empirical_lag1_autocorr is None
+        or not math.isfinite(float(empirical_lag1_autocorr))
+        or abs(float(empirical_lag1_autocorr)) > 1e-3
+    )
+    diagnostic_warnings: list[str] = []
     illegal_q_sum = False
     illegal_q_sqrt = False
     if quantiles is not None:
@@ -1041,8 +1092,11 @@ def audit_multihorizon_coherence(
                     flags.append("ILLEGAL_QUANTILE_SUM_ASSUMPTION")
                 sqrt_pred = q0 * sqrt_ratios.reshape((1,) * (q.ndim - 2) + (h_cnt, 1))
                 if float(np.max(np.abs(q - sqrt_pred))) / q_scale <= fabrication_rtol:
-                    illegal_q_sqrt = True
-                    flags.append("ILLEGAL_SQRT_H_QUANTILE_FABRICATION")
+                    if autocorr_nonzero:
+                        illegal_q_sqrt = True
+                        flags.append("ILLEGAL_SQRT_H_QUANTILE_FABRICATION")
+                    else:
+                        diagnostic_warnings.append("DIAGNOSTIC_SQRT_H_IID_ORACLE_SHAPE")
 
     # Detect covariance-ignoring IID variance-sum: Var(h_m) == (h_m / h_0) * Var(h_0)
     illegal_var_sum = False
@@ -1067,13 +1121,12 @@ def audit_multihorizon_coherence(
                     v0 = v[..., :1]
                     iid_pred = v0 * ratios.reshape((1,) * (v.ndim - 1) + (h_cnt,))
                     rel_iid_err = float(np.max(np.abs(v - iid_pred))) / v_raw_max
-                    autocorr_nonzero = (
-                        empirical_lag1_autocorr is None
-                        or abs(float(empirical_lag1_autocorr)) > 1e-3
-                    )
-                    if rel_iid_err <= fabrication_rtol and autocorr_nonzero:
-                        illegal_var_sum = True
-                        flags.append("ILLEGAL_COVARIANCE_IGNORING_VARIANCE_SUM")
+                    if rel_iid_err <= fabrication_rtol:
+                        if autocorr_nonzero:
+                            illegal_var_sum = True
+                            flags.append("ILLEGAL_COVARIANCE_IGNORING_VARIANCE_SUM")
+                        else:
+                            diagnostic_warnings.append("DIAGNOSTIC_LINEAR_H_IID_VARIANCE_SHAPE")
 
     return MultiHorizonCoherenceAudit(
         passed=(len(flags) == 0),
@@ -1091,6 +1144,7 @@ def audit_multihorizon_coherence(
         illegal_sqrt_h_quantile_flagged=illegal_q_sqrt,
         illegal_variance_sum_flagged=illegal_var_sum,
         flags=tuple(flags),
+        diagnostic_warnings=tuple(diagnostic_warnings),
     )
 
 

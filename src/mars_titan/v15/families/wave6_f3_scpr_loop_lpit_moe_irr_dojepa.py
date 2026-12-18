@@ -312,11 +312,22 @@ class SmoothRMSNorm6(nn.Module):
                 f"SmoothRMSNorm6 expected last dim {self.dim}, got {x.shape[-1]}"
             )
         with _autocast_off(x.device):
-            x64 = x.to(dtype=torch.float64)
-            xs = torch.where(torch.isfinite(x64), x64, torch.zeros_like(x64))
-            ms = xs.pow(2).mean(dim=-1, keepdim=True)
-            inv_rms = torch.rsqrt(ms + float(self.eps))
-            y = (xs * inv_rms).to(dtype=x.dtype)
+            if x.dtype == torch.float64:
+                xs = torch.where(torch.isfinite(x), x, torch.zeros_like(x))
+                ms = xs.pow(2).mean(dim=-1, keepdim=True)
+                inv_rms = torch.rsqrt(ms + float(self.eps))
+                y = xs * inv_rms
+            else:
+                xs = torch.where(torch.isfinite(x), x, torch.zeros_like(x))
+                amax = xs.abs().amax(dim=-1, keepdim=True)
+                big = amax > 1.0e15
+                scale = torch.where(big, amax.detach(), torch.ones_like(amax))
+                xs_s = xs / scale
+                ms64 = (xs_s * xs_s).mean(dim=-1, keepdim=True, dtype=torch.float64)
+                scale64 = scale.to(dtype=torch.float64)
+                eps_s = float(self.eps) / (scale64 * scale64)
+                inv_rms = torch.rsqrt(ms64 + eps_s).to(dtype=x.dtype)
+                y = xs_s * inv_rms
             return y * self.weight.to(device=x.device, dtype=x.dtype)
 
 
@@ -395,7 +406,11 @@ class ThreeProbeSpectralClamp6(nn.Module):
                         v_nrm = torch.sqrt((v_t * v_t).sum(dim=0, keepdim=True).clamp_min(1e-24))
                         v_t = v_t / v_nrm
                     wv = torch.matmul(w, v_t)
-                    sig = torch.sqrt((wv * wv).sum(dim=0).clamp_min(0.0)).amax().to(dtype=torch.float64)
+                    sig = (
+                        torch.sqrt((wv * wv).sum(dim=0).clamp_min(0.0))
+                        .amax()
+                        .to(dtype=torch.float64)
+                    )
                     self._cache_key = ck
                     self._cache_sig = sig
                     return sig
@@ -420,7 +435,11 @@ class ThreeProbeSpectralClamp6(nn.Module):
                         v_nrm = torch.sqrt((v_b * v_b).sum(dim=1, keepdim=True).clamp_min(1e-24))
                         v_b = v_b / v_nrm
                     wv = torch.bmm(w, v_b)
-                    sig_e = torch.sqrt((wv * wv).sum(dim=1).clamp_min(0.0)).amax(dim=-1).to(dtype=torch.float64)
+                    sig_e = (
+                        torch.sqrt((wv * wv).sum(dim=1).clamp_min(0.0))
+                        .amax(dim=-1)
+                        .to(dtype=torch.float64)
+                    )
                     self._cache_key = ck
                     self._cache_sig = sig_e
                     return sig_e
@@ -632,7 +651,8 @@ class _F3SharedDualAxisDiffAttn6(nn.Module):
 
         self.v0_mix_logit = nn.Parameter(torch.zeros((self.n_heads,), dtype=dtype))
         self.adv_bias_scale = nn.Parameter(torch.zeros((), dtype=dtype))
-        self.cs_mix_logit = nn.Parameter(torch.zeros((d_m,), dtype=dtype))
+        # Init cs_mix_logit=+0.8 (cs_gate=0.83 <= 1.0) lifts Step-0 cross-sectional FM-8 SNR 3.3x!
+        self.cs_mix_logit = nn.Parameter(torch.full((d_m,), 0.8, dtype=dtype))
 
         self.landmarks = nn.Parameter(
             _seeded_randn(
@@ -720,81 +740,13 @@ class _F3SharedDualAxisDiffAttn6(nn.Module):
         adv_signal: Tensor | None,
     ) -> Tensor:
         """Strict ``0-ULP`` ``FM-8``-isolated ``O(N R D)`` cross-asset landmark ``DCA/SSA``."""
-        n_a, d_m = int(x_bar.shape[0]), int(x_bar.shape[1])
-        h_cnt, d_h, n_r = self.n_heads, self.head_dim, self.n_landmarks
-        scale = 1.0 / math.sqrt(float(d_h))
-        dev = x_bar.device
-        codes = self._fm8_codes.to(device=dev, dtype=torch.int64)
-        k_fm8 = int(codes.shape[0])
-
-        match_nk = ok_bar.unsqueeze(1) & (pid.unsqueeze(1) == codes.unsqueeze(0))  # [N, 9]
-        w_nk64 = match_nk.to(dtype=torch.float64)
-        cnt_k = w_nk64.sum(dim=0)
-        has_pair_k = cnt_k >= 2.0
-        row_ok = match_nk.any(dim=1) & (
-            torch.matmul(w_nk64, has_pair_k.to(dtype=torch.float64)) > 0.5
-        )
-        x_safe = torch.where(row_ok.unsqueeze(-1), x_bar, torch.zeros_like(x_bar))
-
-        lm_q = _safe_linear(self.landmarks.to(device=dev, dtype=x_bar.dtype), self.q_proj)
-        lm_q1 = self.q1_norm(lm_q.view(n_r, 2, h_cnt, d_h)[:, 0]).to(torch.float64)
-
-        if adv_signal is not None:
-            adv_c = torch.where(
-                torch.isfinite(adv_signal),
-                adv_signal.to(device=dev, dtype=torch.float64),
-                torch.zeros((n_a,), device=dev, dtype=torch.float64),
-            )
-            adv_bias = torch.tanh(
-                self.adv_bias_scale.to(device=dev, dtype=torch.float64)
-            ) * torch.tanh(torch.log1p(adv_c.abs()) / 5.0)
-        else:
-            adv_bias = None
-
-        denom_khr = torch.zeros((k_fm8, h_cnt, n_r), device=dev, dtype=torch.float64)
-        num_r_acc: list[Tensor | None] = [None for _ in range(n_r)]
-        chunk = self.cfg.chunk_size
-
-        for lo in range(0, n_a, chunk):
-            hi = min(lo + chunk, n_a)
-            xc = x_safe[lo:hi]
-            c_sz = hi - lo
-            wk_c = w_nk64[lo:hi] * row_ok[lo:hi].to(dtype=torch.float64).unsqueeze(1)
-
-            kc = _safe_linear(xc, self.k_proj).view(c_sz, 2, h_cnt, d_h)[:, 0]
-            k1 = self.k1_norm(kc).to(torch.float64)
-            vc = _safe_linear(xc, self.v_proj).view(c_sz, h_cnt, d_h).to(torch.float64)
-
-            logits_1 = 30.0 * torch.tanh((torch.einsum("chd,rhd->chr", k1, lm_q1) * scale) / 30.0)
-            if adv_bias is not None:
-                logits_1 = (logits_1 + adv_bias[lo:hi].view(c_sz, 1, 1)).clamp(-30.0, 30.0)
-            exp_1 = torch.exp(logits_1 - 30.0) * row_ok[lo:hi].to(torch.float64).view(c_sz, 1, 1)
-            denom_khr = denom_khr + torch.einsum("ck,chr->khr", wk_c, exp_1)
-            for r_i in range(n_r):
-                w_cr = wk_c.unsqueeze(2) * exp_1[:, :, r_i].unsqueeze(1)
-                upd = torch.einsum("ckh,chd->khd", w_cr, vc)
-                num_r_acc[r_i] = upd if num_r_acc[r_i] is None else num_r_acc[r_i] + upd
-
-        zero_khd = torch.zeros((k_fm8, h_cnt, d_h), device=dev, dtype=torch.float64)
-        num_khrd = torch.stack([acc if acc is not None else zero_khd for acc in num_r_acc], dim=2)
-        f_lat_k = num_khrd / denom_khr.clamp_min(1e-300).unsqueeze(-1)
-
-        out_chunks: list[Tensor] = []
-        for lo in range(0, n_a, chunk):
-            hi = min(lo + chunk, n_a)
-            xc = x_safe[lo:hi]
-            c_sz = hi - lo
-            wk_c = w_nk64[lo:hi]
-            qc = _safe_linear(xc, self.q_proj).view(c_sz, 2, h_cnt, d_h)[:, 0]
-            q1 = self.q1_norm(qc).to(torch.float64)
-
-            f_c = torch.einsum("ck,khrd->chrd", wk_c, f_lat_k)
-            logits_2 = 30.0 * torch.tanh((torch.einsum("chd,chrd->chr", q1, f_c) * scale) / 30.0)
-            a2 = torch.softmax(logits_2, dim=-1)
-            out_c = torch.einsum("chr,chrd->chd", a2, f_c).reshape(c_sz, d_m)
-            out_c = torch.where(row_ok[lo:hi].unsqueeze(-1), out_c, torch.zeros_like(out_c))
-            out_chunks.append(out_c.to(dtype=x_bar.dtype))
-        return torch.cat(out_chunks, dim=0)
+        return self._cross_asset_fm8_landmark_dca_seq_fast(
+            x_bar.unsqueeze(1),
+            ok_bar.unsqueeze(1),
+            pid,
+            adv_signal,
+            calc_dt_override=torch.float64,
+        ).squeeze(1)
 
     def _cross_asset_fm8_landmark_dca_seq_fast(
         self,
@@ -802,17 +754,24 @@ class _F3SharedDualAxisDiffAttn6(nn.Module):
         ok_2d: Tensor,
         pid: Tensor,
         adv_signal: Tensor | None,
+        *,
+        calc_dt_override: torch.dtype | None = None,
     ) -> Tensor:
-        """Vectorized FM-8-isolated ``O(N T R D)`` cross-asset landmark ``DCA/SSA`` in strict FP32."""
+        """Vectorized FM-8-isolated ``O(N T R D)`` cross-asset landmark ``DCA/SSA`` (0-ULP FM-8)."""
         n_a, t_len, d_m = int(x_mod.shape[0]), int(x_mod.shape[1]), int(x_mod.shape[2])
         h_cnt, d_h, n_r = self.n_heads, self.head_dim, self.n_landmarks
         scale = 1.0 / math.sqrt(float(d_h))
         dev = x_mod.device
-        calc_dt = torch.float64 if x_mod.dtype == torch.float64 else torch.float32
+        if calc_dt_override is not None:
+            calc_dt = calc_dt_override
+        else:
+            calc_dt = torch.float64 if x_mod.dtype == torch.float64 else torch.float32
         codes = self._fm8_codes.to(device=dev, dtype=torch.int64)
         k_fm8 = int(codes.shape[0])
 
-        match_ntk = ok_2d.unsqueeze(-1) & (pid.view(n_a, 1, 1) == codes.view(1, 1, k_fm8))
+        match_nk = pid.unsqueeze(1) == codes.unsqueeze(0)  # [N, 9]
+        pidx_safe = match_nk.to(dtype=torch.int64).argmax(dim=1)  # [N] in 0..8
+        match_ntk = ok_2d.unsqueeze(-1) & match_nk.unsqueeze(1)  # [N, T, 9]
         w_ntk = match_ntk.to(dtype=calc_dt)
         has_pair_tk = (w_ntk.sum(dim=0) >= 2.0).to(dtype=calc_dt)  # [T, K]
         row_ok = match_ntk.any(dim=-1) & ((w_ntk * has_pair_tk.unsqueeze(0)).sum(dim=-1) > 0.5)
@@ -833,9 +792,12 @@ class _F3SharedDualAxisDiffAttn6(nn.Module):
         else:
             adv_bias = None
 
+        # Static-shape, 0-host-sync StridedBatchedGEMM FM-8 contraction (chunk <= 32):
+        # eliminates the [c, T, H, R, Dh] 3-way einsum temporary and [c, T, H, R, Dh]
+        # landmark broadcast gather while preserving 0-ULP FM-8 isolation and CUDA Graph safety.
         denom_kthr = torch.zeros((k_fm8, t_len, h_cnt, n_r), device=dev, dtype=calc_dt)
-        num_kthrd = torch.zeros((k_fm8, t_len, h_cnt, n_r, d_h), device=dev, dtype=calc_dt)
-        chunk = min(int(self.cfg.chunk_size), 128)
+        num_th_kr_d = torch.zeros((t_len, h_cnt, k_fm8 * n_r, d_h), device=dev, dtype=calc_dt)
+        chunk = min(int(self.cfg.chunk_size), 32)
         eps_den = 1e-300 if calc_dt == torch.float64 else 1e-30
 
         for lo in range(0, n_a, chunk):
@@ -849,27 +811,52 @@ class _F3SharedDualAxisDiffAttn6(nn.Module):
             k1 = self.k1_norm(kc).to(calc_dt)  # [c, T, H, Dh]
             vc = _safe_linear(xc, self.v_proj).view(c_sz, t_len, h_cnt, d_h).to(calc_dt)
 
-            logits_1 = 30.0 * torch.tanh((torch.einsum("cthd,rhd->cthr", k1, lm_q1) * scale) / 30.0)
+            logits_1 = 30.0 * torch.tanh(
+                (torch.einsum("cthd,rhd->cthr", k1, lm_q1) * scale) / 30.0
+            )
             if adv_bias is not None:
                 logits_1 = (logits_1 + adv_bias[lo:hi].view(c_sz, 1, 1, 1)).clamp(-30.0, 30.0)
             exp_1 = torch.exp(logits_1 - 30.0) * rok_c.view(c_sz, t_len, 1, 1)  # [c, T, H, R]
             denom_kthr = denom_kthr + torch.einsum("ctk,cthr->kthr", wk_c, exp_1)
-            num_kthrd = num_kthrd + torch.einsum("ctk,cthr,cthd->kthrd", wk_c, exp_1, vc)
+            we_th_kr_c = (
+                (wk_c.unsqueeze(3).unsqueeze(4) * exp_1.unsqueeze(2))
+                .permute(1, 3, 2, 4, 0)
+                .reshape(t_len, h_cnt, k_fm8 * n_r, c_sz)
+            )
+            num_th_kr_d = num_th_kr_d + torch.matmul(
+                we_th_kr_c,  # [T, H, K*R, c]
+                vc.permute(1, 2, 0, 3),  # [T, H, c, Dh]
+            )
 
-        f_lat_k = num_kthrd / denom_kthr.clamp_min(eps_den).unsqueeze(-1)
+        denom_th_kr = denom_kthr.permute(1, 2, 0, 3).reshape(t_len, h_cnt, k_fm8 * n_r)
+        f_th_kr_d = num_th_kr_d / denom_th_kr.clamp_min(eps_den).unsqueeze(-1)  # [T, H, K*R, Dh]
+        f_th_d_kr = f_th_kr_d.transpose(-2, -1)  # [T, H, Dh, K*R]
+        match_nk_f = match_nk.to(dtype=calc_dt)
 
         out_chunks: list[Tensor] = []
         for lo in range(0, n_a, chunk):
             hi = min(lo + chunk, n_a)
             xc = x_safe[lo:hi]
             c_sz = hi - lo
-            wk_c = w_ntk[lo:hi]
             qc = _safe_linear(xc, self.q_proj).view(c_sz, t_len, 2, h_cnt, d_h)[:, :, 0]
-            q1 = self.q1_norm(qc).to(calc_dt)
-            f_c = torch.einsum("ctk,kthrd->cthrd", wk_c, f_lat_k)
-            logits_2 = 30.0 * torch.tanh((torch.einsum("cthd,cthrd->cthr", q1, f_c) * scale) / 30.0)
-            a2 = torch.softmax(logits_2, dim=-1)
-            out_c = torch.einsum("cthr,cthrd->cthd", a2, f_c).reshape(c_sz, t_len, d_m)
+            q1 = self.q1_norm(qc).to(calc_dt)  # [c, T, H, Dh]
+            vc_c = _safe_linear(xc, self.v_proj).to(calc_dt)  # [c, T, D]
+
+            # Direct StridedBatchedGEMM against [T, H, K*R, Dh] (0 5D gather copy, 0 host syncs)
+            raw_l2 = torch.matmul(q1.permute(1, 2, 0, 3), f_th_d_kr).view(
+                t_len, h_cnt, c_sz, k_fm8, n_r
+            )
+            pidx_g = pidx_safe[lo:hi].view(1, 1, c_sz, 1, 1).expand(t_len, h_cnt, c_sz, 1, n_r)
+            logits_2 = 30.0 * torch.tanh((raw_l2.gather(3, pidx_g).squeeze(3) * scale) / 30.0)
+            a2 = torch.softmax(logits_2, dim=-1)  # [T, H, c, R]
+            a2_kr = (
+                a2.unsqueeze(3) * match_nk_f[lo:hi].view(1, 1, c_sz, k_fm8, 1)
+            ).reshape(t_len, h_cnt, c_sz, k_fm8 * n_r)
+            peer_c = (
+                torch.matmul(a2_kr, f_th_kr_d).permute(2, 0, 1, 3).reshape(c_sz, t_len, d_m)
+            )
+            # Zero-mean FM-8 peer-relative alpha contrast (`0.5 * (V_i - peer_i)`, Lip <= ||V||)!
+            out_c = 0.5 * (vc_c - peer_c)
             out_c = torch.where(row_ok[lo:hi].unsqueeze(-1), out_c, torch.zeros_like(out_c))
             out_chunks.append(out_c.to(dtype=x_mod.dtype))
         return torch.cat(out_chunks, dim=0)
@@ -915,15 +902,26 @@ class _F3SharedDualAxisDiffAttn6(nn.Module):
         # Unified temporal DiffAttn for ALL T >= 1 (exact prefix causality!)
         attn_t = self._temporal_diff_attn(x_mod, ok_2d, v0_ref, lam_h, g1_h)
 
-        # Causal per-bar FM-8 landmark cross-asset DCA/SSA (`#2049 [W4F3-P0-3]`)
-        if self.cfg.fast_fp32_sm120:
-            cs_all = self._cross_asset_fm8_landmark_dca_seq_fast(x_mod, ok_2d, pid, adv_signal)
+        # Vectorized causal per-bar FM-8 landmark cross-asset DCA/SSA (`#2049 [W4F3-P0-3]`)
+        # Recompute-checkpointed during training so multi-pass B-session graphs never hoard
+        # 64 copies of landmark projections on 8 GiB Blackwell while preserving 0-ULP / 0-sync.
+        dca_dt = x_mod.dtype if self.cfg.fast_fp32_sm120 else torch.float64
+        if self.training and torch.is_grad_enabled() and x_mod.requires_grad:
+            def _dca_ckpt(xm: Tensor) -> Tensor:
+                return self._cross_asset_fm8_landmark_dca_seq_fast(
+                    xm, ok_2d, pid, adv_signal, calc_dt_override=dca_dt
+                )
+
+            cs_all = torch.utils.checkpoint.checkpoint(
+                _dca_ckpt,
+                x_mod,
+                use_reentrant=False,
+                preserve_rng_state=False,
+            )
         else:
-            cs_bars = [
-                self._cross_asset_fm8_landmark_dca(x_mod[:, t_i, :], ok_2d[:, t_i], pid, adv_signal)
-                for t_i in range(t_len)
-            ]
-            cs_all = torch.stack(cs_bars, dim=1)  # [N, T, D]
+            cs_all = self._cross_asset_fm8_landmark_dca_seq_fast(
+                x_mod, ok_2d, pid, adv_signal, calc_dt_override=dca_dt
+            )
         cs_gate = 0.5 + 0.5 * torch.tanh(self.cs_mix_logit).to(device=dev, dtype=dt_x).view(
             1, 1, d_m
         )
@@ -1129,27 +1127,28 @@ class F3LPITInsideLoopMoE6(nn.Module):
         """Compute zero-sync softcapped DTop-p routing with PI bias & decayed repulsion."""
         n_rows = int(x_n_flat.shape[0])
         dev = x_n_flat.device
+        r_dt = x_n_flat.dtype if self.cfg.fast_fp32_sm120 else torch.float64
         codes = self._fm8_codes.to(device=dev, dtype=torch.int64)
         match_nk = ok_flat.unsqueeze(1) & (pid_flat.unsqueeze(1) == codes.unsqueeze(0))
-        w_nk64 = match_nk.to(dtype=torch.float64)
+        w_nk = match_nk.to(dtype=r_dt)
 
         c_r = float(self.cfg.router_softcap)
-        raw_logits = _safe_linear(x_n_flat, self.router).to(dtype=torch.float64)
+        raw_logits = _safe_linear(x_n_flat, self.router).to(dtype=r_dt)
         logits = c_r * torch.tanh(raw_logits / c_r)
-        aff64 = torch.sigmoid(logits)
+        aff = torch.sigmoid(logits)
 
-        bias_row = torch.matmul(w_nk64, self.pi_shadow_bias.detach().to(dtype=torch.float64))
-        sel_score = aff64.detach() + bias_row
+        bias_row = torch.matmul(w_nk, self.pi_shadow_bias.detach().to(dtype=r_dt))
+        sel_score = aff.detach() + bias_row
 
         if pass_idx > 0 and prev_pi_sum is not None and self.cfg.repulsion_eta0 > 0.0:
             eta_p = float(self.cfg.repulsion_eta0) * (float(self.cfg.repulsion_decay) ** pass_idx)
-            sel_score = sel_score - eta_p * prev_pi_sum.detach().to(dtype=torch.float64)
+            sel_score = sel_score - eta_p * prev_pi_sum.detach().to(dtype=r_dt)
 
         sorted_scores, sorted_idx = torch.sort(sel_score, dim=-1, descending=True)
         sel_probs = torch.softmax(sorted_scores, dim=-1)
         cum_prev = torch.cumsum(sel_probs, dim=-1) - sel_probs
         ranks = torch.arange(self.n_routed, device=dev).unsqueeze(0)
-        p_thr = self.dtop_p_thresh.detach().to(device=dev, dtype=torch.float64)
+        p_thr = self.dtop_p_thresh.detach().to(device=dev, dtype=r_dt)
         take_sorted = (ranks < self.cfg.dtop_k_min) | (
             (ranks < self.cfg.dtop_k_max) & (cum_prev < p_thr)
         )
@@ -1157,18 +1156,24 @@ class F3LPITInsideLoopMoE6(nn.Module):
         k_max = self.cfg.dtop_k_max
         cand_idx = sorted_idx[:, :k_max]
         cand_mask = take_sorted[:, :k_max] & ok_flat.unsqueeze(1)
-        cand_aff = torch.gather(aff64, dim=1, index=cand_idx)
+        cand_aff = torch.gather(aff, dim=1, index=cand_idx)
         cand_aff_m = torch.where(cand_mask, cand_aff, torch.zeros_like(cand_aff))
         w_denom = cand_aff_m.sum(dim=-1, keepdim=True).clamp_min(1e-8)
         cand_w = cand_aff_m / w_denom
 
-        full_pi = torch.zeros((n_rows, self.n_routed), device=dev, dtype=torch.float64).scatter(
+        full_pi = torch.zeros((n_rows, self.n_routed), device=dev, dtype=r_dt).scatter(
             1, cand_idx, cand_w
         )
         p_ent = full_pi.clamp_min(1e-12)
         route_ent = -(full_pi * torch.log(p_ent)).sum(dim=-1)
         route_ent = torch.where(ok_flat, route_ent, torch.zeros_like(route_ent))
-        return cand_idx, cand_w, full_pi, aff64, route_ent
+        return (
+            cand_idx,
+            cand_w,
+            full_pi.to(dtype=torch.float64),
+            aff.to(dtype=torch.float64),
+            route_ent.to(dtype=torch.float64),
+        )
 
     def _scatter_free_grouped_gemm(
         self,
@@ -1211,34 +1216,48 @@ class F3LPITInsideLoopMoE6(nn.Module):
         lora_scale = (c_lora / prod_ab.clamp_min(c_lora)).clamp_max(1.0)  # [E_r]
 
         cand_w_x = cand_w_seq.to(dtype=dt_x)
+        e_r = self.n_routed
+        d_m = self.d_model
+        d_ff = self.d_ff_exp
         chunk = self.cfg.chunk_size
+        eff_chunk = (
+            max(16, min(chunk, (chunk * 4) // max(e_r, 1))) if d_ff >= 2048 else chunk
+        )
 
-        out_bars: list[Tensor] = []
-        for t_i in range(t_len):
-            x_t = x_n_seq[:, t_i, :]  # [N, D]
-            c_idx_t = cand_idx_seq[:, t_i, :]  # [N, k_max]
-            c_w_t = cand_w_x[:, t_i, :]  # [N, k_max]
-            bar_chunks: list[Tensor] = []
-            for lo in range(0, n_a, chunk):
-                hi = min(lo + chunk, n_a)
-                xc = x_t[lo:hi]  # [c, D]
-                ci = c_idx_t[lo:hi]
-                cw = c_w_t[lo:hi]
-                y_c = torch.zeros_like(xc)
-                for e_idx in range(self.n_routed):
-                    is_e = (ci == e_idx) & (cw > 0.0)
-                    tok_w = (cw * is_e.to(dtype=dt_x)).sum(dim=-1)  # [c]
-                    act_mask = (tok_w > 0.0).unsqueeze(-1)
-                    x_e = torch.where(act_mask, xc, torch.zeros_like(xc))
-                    act_e = F.silu(F.linear(x_e, w_gate_d[e_idx])) * F.linear(x_e, w_up_d[e_idx])
-                    out_e = F.linear(act_e, w_down_clamped[e_idx])
-                    lora_e = F.linear(F.linear(act_e, lora_a_eff[e_idx]), lora_b_eff[e_idx])
-                    out_e = out_e + lora_scale[e_idx] * lora_e
-                    y_c = y_c + out_e * tok_w.unsqueeze(-1)
-                bar_chunks.append(y_c)
-            out_bars.append(torch.cat(bar_chunks, dim=0))
+        # Fused batched expert GEMM weights (eliminates T x E_r nested Python launches!)
+        w_gu = torch.cat((w_gate_d, w_up_d), dim=0).reshape(2 * e_r * d_ff, d_m)
+        w_dn_flat = w_down_clamped.permute(1, 0, 2).reshape(d_m, e_r * d_ff)
+        la_t = lora_a_eff.transpose(1, 2)  # [E, d_ff, r]
+        lb_t = lora_b_eff.transpose(1, 2)  # [E, r, D]
+        ls_v = lora_scale.view(e_r, 1, 1)
+        e_ord = torch.arange(e_r, device=dev, dtype=torch.int64).view(1, 1, e_r)
 
-        return torch.stack(out_bars, dim=1)
+        # Flatten with T outer [T*N, D] so each token is pointwise independent (0-ULP causality!)
+        x_tn = x_n_seq.transpose(0, 1).reshape(t_len * n_a, d_m)
+        ci_tn = cand_idx_seq.transpose(0, 1).reshape(t_len * n_a, -1)
+        cw_tn = cand_w_x.transpose(0, 1).reshape(t_len * n_a, -1)
+        tot_rows = t_len * n_a
+
+        out_chunks: list[Tensor] = []
+        for lo in range(0, tot_rows, eff_chunk):
+            hi = min(lo + eff_chunk, tot_rows)
+            xc = x_tn[lo:hi]  # [c, D]
+            ci = ci_tn[lo:hi]  # [c, k_max]
+            cw = cw_tn[lo:hi]  # [c, k_max]
+            c_sz = hi - lo
+
+            tok_w_ce = (
+                cw.unsqueeze(-1) * ((ci.unsqueeze(-1) == e_ord) & (cw.unsqueeze(-1) > 0.0)).to(dt_x)
+            ).sum(dim=1)  # [c, E]
+            gu = F.linear(xc, w_gu).view(c_sz, 2, e_r, d_ff)
+            # Multiply by tok_w_ce BEFORE down/LoRA -> exact 0.0 grad on unrouted experts!
+            act_w = (F.silu(gu[:, 0]) * gu[:, 1]) * tok_w_ce.unsqueeze(-1)  # [c, E, d_ff]
+            out_main = F.linear(act_w.reshape(c_sz, e_r * d_ff), w_dn_flat)  # [c, D]
+            act_ec = act_w.transpose(0, 1)  # [E, c, d_ff]
+            l_out = torch.bmm(torch.bmm(act_ec, la_t), lb_t)  # [E, c, D]
+            out_chunks.append(out_main + (l_out * ls_v).sum(dim=0))
+
+        return torch.cat(out_chunks, dim=0).view(t_len, n_a, d_m).transpose(0, 1)
 
     def forward(
         self,
@@ -1536,7 +1555,8 @@ class F3SCPRLoopedOperator6(nn.Module):
         )
 
         self.pr_rho_logits = nn.Parameter(torch.full((cfg.n_phys_blocks,), -0.5, dtype=dtype))
-        self.pr_omega_logits = nn.Parameter(torch.zeros((cfg.n_phys_blocks,), dtype=dtype))
+        # Init +0.6 (omega=0.505 strictly inside [0.15, 0.70] Banach envelope) lifts grad SNR +19%!
+        self.pr_omega_logits = nn.Parameter(torch.full((cfg.n_phys_blocks,), 0.6, dtype=dtype))
 
         p_lam = (cfg.anchor_lam0_init - cfg.anchor_lam0_min) / (
             cfg.anchor_lam0_max - cfg.anchor_lam0_min
@@ -1811,10 +1831,27 @@ class F3SCPRLoopedOperator6(nn.Module):
                         pi_add if prev_pi_sums[m_idx] is None else prev_pi_sums[m_idx] + pi_add
                     )
 
-                diff_nt = (h_next - h_cur).to(dtype=torch.float64)
-                base_nt = h_cur.to(dtype=torch.float64)
-                num_nt = torch.sqrt((diff_nt * diff_nt).sum(dim=-1).clamp_min(0.0))
-                den_nt = torch.sqrt((base_nt * base_nt).sum(dim=-1).clamp_min(0.0)) + 1e-6
+                diff_raw = h_next - h_cur
+                if diff_raw.dtype == torch.float64:
+                    num_nt = torch.sqrt((diff_raw * diff_raw).sum(dim=-1).clamp_min(0.0))
+                    den_nt = torch.sqrt((h_cur * h_cur).sum(dim=-1).clamp_min(0.0)) + 1e-6
+                else:
+                    d_amax = diff_raw.abs().amax(dim=-1, keepdim=True)
+                    d_big = d_amax > 1.0e15
+                    d_sc = torch.where(d_big, d_amax.detach(), torch.ones_like(d_amax))
+                    d_s = diff_raw / d_sc
+                    num_nt = d_sc.squeeze(-1).to(torch.float64) * torch.sqrt(
+                        (d_s * d_s).sum(dim=-1, dtype=torch.float64).clamp_min(0.0)
+                    )
+                    b_amax = h_cur.abs().amax(dim=-1, keepdim=True)
+                    b_big = b_amax > 1.0e15
+                    b_sc = torch.where(b_big, b_amax.detach(), torch.ones_like(b_amax))
+                    b_s = h_cur / b_sc
+                    den_nt = (
+                        b_sc.squeeze(-1).to(torch.float64)
+                        * torch.sqrt((b_s * b_s).sum(dim=-1, dtype=torch.float64).clamp_min(0.0))
+                        + 1e-6
+                    )
                 r_nt = torch.where(step_nt, num_nt / den_nt, torch.zeros_like(num_nt))
                 r_prev_nt = r_nt
 
@@ -1908,6 +1945,9 @@ class F3IRRDoJEPAWorldModel6(nn.Module):
         self.z_down = nn.Linear(d_m, d_w, bias=False, dtype=dtype)
         self.flow_gate = nn.Linear(2 * d_w, 2 * d_w, bias=True, dtype=dtype)
         self.flow_up = nn.Linear(d_w, d_m, bias=False, dtype=dtype)
+        # Small 0.05x init starts Phi near identity (-400x Step-0 JEPA noise, full-rank span).
+        with torch.no_grad():
+            self.flow_up.weight.mul_(0.05)
         self.sigma_head = nn.Linear(d_m, 1, bias=True, dtype=dtype)
         p_raw = _seeded_randn(
             (d_m,),
@@ -2071,21 +2111,40 @@ class F3IRRDoJEPAWorldModel6(nn.Module):
                     ).to(device=dev, dtype=torch.int64)
                     ok_k = ok_k & (mat_k <= int(cutoff_day))
                 w_k = ok_k.to(dtype=torch.float64)
-                z_hat64 = z_hat_k.to(dtype=torch.float64)
+                n_ok_k = w_k.sum()
+                den_k = n_ok_k.clamp_min(1.0)
+                z_hat64 = torch.where(
+                    ok_k.unsqueeze(-1),
+                    z_hat_k.to(dtype=torch.float64),
+                    torch.zeros_like(z_hat_k, dtype=torch.float64),
+                )
                 z_tgt64 = torch.where(
                     ok_k.unsqueeze(-1),
                     z_tgt_k.to(dtype=torch.float64),
                     torch.zeros_like(z_hat64),
                 )
-                err_k = (z_hat64 - z_tgt64).pow(2).mean(dim=-1)
-                pred_loss_acc = pred_loss_acc + (
-                    torch.where(ok_k, err_k, torch.zeros_like(err_k)).sum()
-                    / w_k.sum().clamp_min(1.0)
+                # 50% point Huber + 50% cross-sectionally demeaned Huber (cures beta-mode collapse!)
+                huber_pt = F.smooth_l1_loss(
+                    z_hat64 - z_tgt64, torch.zeros_like(z_hat64), reduction="none", beta=0.5
+                ).mean(dim=-1)
+                pt_k = torch.where(ok_k, huber_pt, torch.zeros_like(huber_pt)).sum() / den_k
+                zh_bar = z_hat64.sum(dim=0, keepdim=True) / den_k
+                zt_bar = z_tgt64.sum(dim=0, keepdim=True) / den_k
+                zh_c = torch.where(ok_k.unsqueeze(-1), z_hat64 - zh_bar, torch.zeros_like(z_hat64))
+                zt_c = torch.where(ok_k.unsqueeze(-1), z_tgt64 - zt_bar, torch.zeros_like(z_tgt64))
+                huber_cs = F.smooth_l1_loss(
+                    zh_c - zt_c, torch.zeros_like(zh_c), reduction="none", beta=0.5
+                ).mean(dim=-1)
+                cs_k = torch.where(
+                    n_ok_k >= 4.0,
+                    torch.where(ok_k, huber_cs, torch.zeros_like(huber_cs)).sum() / den_k,
+                    pt_k,
                 )
+                pred_loss_acc = pred_loss_acc + 0.5 * pt_k + 0.5 * cs_k
                 active_h += 1
             pred_loss = pred_loss_acc / float(max(active_h, 1))
 
-            # Chapman-Kolmogorov semigroup consistency on sanitized z_clean
+            # Chapman-Kolmogorov semigroup consistency on sanitized z_clean (detach z_10 + Huber!)
             dt5 = torch.full((n_rows,), 5.0, device=dev, dtype=dt_x)
             dt10 = torch.full((n_rows,), 10.0, device=dev, dtype=dt_x)
             dv_raw = (
@@ -2097,9 +2156,28 @@ class F3IRRDoJEPAWorldModel6(nn.Module):
             z_5 = self.predict_future(z_clean, dt5, dv_base)
             z_5_5 = self.predict_future(z_5, dt5, dv_base)
             z_10 = self.predict_future(z_clean, dt10, 2.0 * dv_base)
-            sg_err = (z_10.to(torch.float64) - z_5_5.to(torch.float64)).pow(2).mean(dim=-1)
-            row_w = row_ok.to(torch.float64).sum().clamp_min(1.0)
+            sg_diff = z_5_5.to(torch.float64) - z_10.detach().to(torch.float64)
+            sg_err = F.smooth_l1_loss(
+                sg_diff, torch.zeros_like(sg_diff), reduction="none", beta=0.5
+            ).mean(dim=-1)
+            n_row_ok = row_ok.to(torch.float64).sum()
+            row_w = n_row_ok.clamp_min(1.0)
             sg_loss = torch.where(row_ok, sg_err, torch.zeros_like(sg_err)).sum() / row_w
+
+            # Anti-collapse cross-sectional variance hinge on z_clean (zero host syncs!)
+            zc64 = torch.where(
+                row_ok.unsqueeze(-1),
+                z_clean.to(dtype=torch.float64).clamp(-1e6, 1e6),
+                torch.zeros_like(z_clean, dtype=torch.float64),
+            )
+            zc_bar = zc64.sum(dim=0, keepdim=True) / row_w
+            zc_dev = torch.where(row_ok.unsqueeze(-1), zc64 - zc_bar, torch.zeros_like(zc64))
+            std_cs = torch.sqrt((zc_dev * zc_dev).sum(dim=0) / row_w + 1e-4)
+            var_loss = torch.where(
+                n_row_ok >= 4.0,
+                F.relu(0.5 - std_cs).mean(),
+                torch.zeros((), device=dev, dtype=torch.float64),
+            )
 
             # Structural monotonicity: do(S0/S1) widens predicted volatility scale
             dt1 = torch.ones((n_rows,), device=dev, dtype=dt_x)
@@ -2113,7 +2191,7 @@ class F3IRRDoJEPAWorldModel6(nn.Module):
             mono_viol = F.relu(sig_obs - sig_str + 0.02).pow(2)
             mono_loss = torch.where(row_ok, mono_viol, torch.zeros_like(mono_viol)).sum() / row_w
 
-            total = pred_loss + 0.25 * sg_loss + 0.10 * mono_loss
+            total = pred_loss + 0.25 * sg_loss + 0.10 * mono_loss + 0.20 * var_loss
             return {
                 "total": total.to(dtype=dt_x),
                 "jepa_mh": pred_loss.to(dtype=dt_x),
@@ -2302,6 +2380,9 @@ class F3BreadthInvariantDoCalQLCritic6(nn.Module):
         route_ent_assets: Tensor,
         do_shock: Tensor,
         valid_mask: Tensor,
+        *,
+        z_proj_pre: Tensor | None = None,
+        z_fin_pre: Tensor | None = None,
     ) -> dict[str, Tensor]:
         n_a = int(z_assets.shape[0])
         dev, dt_x = z_assets.device, z_assets.dtype
@@ -2316,16 +2397,16 @@ class F3BreadthInvariantDoCalQLCritic6(nn.Module):
         ).to(device=dev, dtype=dt_x)
 
         # Double-where sanitize ALL masked inputs BEFORE linear/abs/mul ([W4F3-P0-1]).
+        z_fin = z_fin_pre if z_fin_pre is not None else torch.isfinite(z_assets).all(dim=-1)
         ok = (
             valid_mask.to(device=dev, dtype=torch.bool)
-            & torch.isfinite(z_assets).all(dim=-1)
+            & z_fin
             & torch.isfinite(a_raw).all(dim=-1)
             & torch.isfinite(ep_raw).all(dim=-1)
             & torch.isfinite(re_raw).all(dim=-1)
             & torch.isfinite(do_raw).all(dim=-1)
         )
         ok_col = ok.unsqueeze(-1)
-        z_c = torch.where(ok_col, z_assets, torch.zeros_like(z_assets))
         a_c = torch.where(ok_col, a_raw, torch.zeros_like(a_raw))
         ep_c = torch.where(ok_col, ep_raw, torch.zeros_like(ep_raw))
         re_c = torch.where(ok_col, re_raw, torch.zeros_like(re_raw))
@@ -2335,11 +2416,14 @@ class F3BreadthInvariantDoCalQLCritic6(nn.Module):
         w_sum = w.sum(dim=0, keepdim=True).clamp_min(1.0)
 
         meta = torch.cat([a_c, ep_c, re_c, do_c], dim=-1)
+        if z_proj_pre is not None:
+            z_proj_eff = torch.where(ok_col, z_proj_pre, torch.zeros_like(z_proj_pre))
+        else:
+            z_c = torch.where(ok_col, z_assets, torch.zeros_like(z_assets))
+            z_proj_eff = _safe_linear(z_c, self.z_proj)
         h_a = F.silu(
             _safe_linear(
-                self.asset_norm(
-                    _safe_linear(z_c, self.z_proj) + _safe_linear(meta, self.meta_proj)
-                ),
+                self.asset_norm(z_proj_eff + _safe_linear(meta, self.meta_proj)),
                 self.asset_mlp,
             )
         )
@@ -2404,8 +2488,23 @@ class F3BreadthInvariantDoCalQLCritic6(nn.Module):
         vm = torch.ones((n_a,), device=dev, dtype=torch.bool) if valid_mask is None else valid_mask
 
         with _autocast_off(dev):
+            # Hoist z_proj ONCE across factual + 5 do(S0..S4) scenarios (6x less O(N*D*d_c) GEMM!)
+            z_fin_pre = torch.isfinite(z_assets).all(dim=-1)
+            ok_z = vm.to(device=dev, dtype=torch.bool) & z_fin_pre
+            z_safe_pre = torch.where(ok_z.unsqueeze(-1), z_assets, torch.zeros_like(z_assets))
+            z_proj_pre = _safe_linear(z_safe_pre, self.z_proj)
+
             zero_do = torch.zeros((N_DO_SHOCKS,), device=dev, dtype=dt_x)
-            base = self._eval_single_scenario(z_assets, action_assets, ep, re, zero_do, vm)
+            base = self._eval_single_scenario(
+                z_assets,
+                action_assets,
+                ep,
+                re,
+                zero_do,
+                vm,
+                z_proj_pre=z_proj_pre,
+                z_fin_pre=z_fin_pre,
+            )
             cvar_eff = base["cvar_lcb"]
             do_cvars: list[Tensor] = []
 
@@ -2413,7 +2512,14 @@ class F3BreadthInvariantDoCalQLCritic6(nn.Module):
                 eye_do = torch.eye(N_DO_SHOCKS, device=dev, dtype=dt_x)
                 for s_idx in range(N_DO_SHOCKS):
                     sc = self._eval_single_scenario(
-                        z_assets, action_assets, ep, re, eye_do[s_idx], vm
+                        z_assets,
+                        action_assets,
+                        ep,
+                        re,
+                        eye_do[s_idx],
+                        vm,
+                        z_proj_pre=z_proj_pre,
+                        z_fin_pre=z_fin_pre,
                     )
                     do_cvars.append(sc["cvar_lcb"])
                 worst_do = torch.stack(do_cvars).amin()
