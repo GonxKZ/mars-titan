@@ -484,4 +484,74 @@ def test_09_cautious_adamw_bounded_trust_region_and_eps() -> None:
     )
 
 
+def test_10_canonical_546_indicator_ledger_zero_gaps() -> None:
+    """Certify exact 546/546 indicator coverage across all 30 categories with 0 unmapped items
+    and honest N/A_STRICT_FP32_CONTRACT marking on forbidden FP16/BF16/INT8 metrics."""
+    total_defined = sum(len(v) for v in obs4.CANONICAL_546_INDICATORS_BY_CATEGORY.values())
+    assert len(obs4.CANONICAL_546_INDICATORS_BY_CATEGORY) == 30
+    assert total_defined == 546, f"Expected exact 546 canonical indicators, got {total_defined}"
+
+    rng = np.random.default_rng(546)
+    s_n, a_n = 12, 24
+    y_dev = rng.standard_normal((s_n, a_n)) * 0.02
+    mu_dev = 0.2 * y_dev + rng.standard_normal((s_n, a_n)) * 0.005
+    val_dev = np.ones((s_n, a_n), dtype=bool)
+    x_p = rng.standard_normal((s_n, a_n, 114))
+    h_p = rng.standard_normal((s_n, a_n, 32))
+    base_summary = {
+        "latest_epoch_4level": {
+            "level1_global": {
+                "01_gradients": {"l2_norm": 0.5, "gsnr": 1.2, "density": 0.9},
+                "02_parameter_updates": {"effective_lr": 1e-3, "adam_variance_adaptation_mean": 5e4},
+                "03_convergence_and_curvature": {"hessian_lambda_max": 12.0, "basin_stability": 0.95},
+                "04_loss_function": {"train_loss_mean": 0.1, "cal_loss": 0.12},
+                "27_compute_efficiency": {"flops_per_step_est": 1e9, "samples_per_sec": 300.0},
+                "28_numerical_stability": {"fp32_strict_pure": True, "nonfinite_grad_steps": 0},
+            },
+            "level2_layer_wise": {"L00": {"update_to_weight_ratio": 1e-3, "grad_l2_norm": 0.2}},
+            "level3_component_wise": {
+                "parameter_components": {
+                    "f3_scpr_attention": {"gsnr": 1.1},
+                    "f3_moe_experts": {"gsnr": 0.9},
+                    "w3m_engram_memory": {"gsnr": 0.8},
+                },
+                "activation_and_module_probes": {"act_rms_mean": 0.7, "dead_neuron_pct": 0.01},
+            },
+        },
+        "scorecard_30domain": obs4.compute_30domain_comprehensive_scorecard_fp64(
+            y_dev=y_dev,
+            mu_dev=mu_dev,
+            sigma_dev=np.full_like(y_dev, 0.02),
+            valid_dev=val_dev,
+            x_cal_last=x_p,
+            n_params=100_000,
+        ),
+        "05_06_representation_geometry_and_info": obs4.compute_representation_geometry_info_fp64(
+            h_p.reshape(-1, 32), x_in=x_p.reshape(-1, 114), y_target=y_dev.reshape(-1), max_points=128
+        ),
+        "08_learning_efficiency": {"learning_curve_slope": -0.05, "learning_curve_area": 1.5, "total_samples_seen": 1000},
+        "25_reinforcement_learning": {"net_sharpe_1x": 0.5, "constraint_violations": 0},
+        "26_reasoning_and_planning": {"looped_l2_cal_mse_gain": 1e-4, "constraint_satisfaction_rate": 1.0},
+        "29_transfer_and_continual_learning": {"jepa_drift_forgetting": 0.002, "cross_phase_cka_retention": {"P1_to_P3": 0.99}},
+    }
+    ledger = obs4.build_canonical_546_indicator_ledger_fp64(
+        summary_payload=base_summary,
+        y_dev=y_dev,
+        mu_dev=mu_dev,
+        valid_dev=val_dev,
+        x_probe_cal=x_p,
+        h_probe_cal=h_p,
+        family="F3",
+    )
+    assert ledger["categories_count"] == 30
+    assert ledger["total_indicators"] == 546
+    assert ledger["unmapped_count"] == 0
+    assert ledger["na_strict_fp32_contract_count"] == 7
+    assert ledger["measured_count"] == 539
+    assert ledger["by_category"]["28_numerical_stability"]["fp32_vs_bf16_divergence"]["status"] == "N/A_STRICT_FP32_CONTRACT"
+    assert ledger["by_category"]["14_robustness"]["local_lipschitz_constant"]["value"] > 0.0
+    assert ledger["by_category"]["23_time_series_and_sequences"]["dtw_distance"]["value"] >= 0.0
+
+
+
 
