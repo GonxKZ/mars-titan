@@ -546,24 +546,33 @@ def _validate_active_csr_contract(
                 f"CSR_COL_IDX_LEN_MISMATCH: len(col_idx)={col_idx.size} != nnz={nnz}"
             )
         if nnz > 0:
-            col_i64 = _narrow_integer_to_int64(
-                col_idx, label="col_idx", overflow_exc=V15BFormatError
-            )
-            c_min = int(col_i64.min())
-            c_max = int(col_i64.max())
+            if col_idx.dtype == np.uint64:
+                col_arr = _narrow_integer_to_int64(
+                    col_idx, label="col_idx", overflow_exc=V15BFormatError
+                )
+            else:
+                col_arr = col_idx
+            c_min = int(col_arr.min())
+            c_max = int(col_arr.max())
             if c_min < 0 or c_max >= int(max_col_idx_exclusive):
                 raise V15BFormatError(
                     f"CSR_COL_IDX_OUT_OF_RANGE: [{c_min}, {c_max}] outside "
                     f"[0, {int(max_col_idx_exclusive)})"
                 )
-            for t_i in range(int(day_int.size)):
-                lo = int(rp_i64[t_i])
-                hi = int(rp_i64[t_i + 1])
-                if hi - lo > 1 and bool(np.any(np.diff(col_i64[lo:hi]) <= 0)):
-                    raise V15BFormatError(
-                        f"CSR_COL_IDX_NON_STRICT_OR_DUP[session={t_i}]: "
-                        "col_idx must be strictly increasing within each session"
-                    )
+            if nnz > 1:
+                non_inc = col_arr[1:] <= col_arr[:-1]
+                if bool(np.any(non_inc)):
+                    b_pos = rp_i64[1:-1]
+                    valid_b = b_pos[(b_pos > 0) & (b_pos < nnz)]
+                    if valid_b.size > 0:
+                        non_inc[valid_b - 1] = False
+                    if bool(np.any(non_inc)):
+                        bad_idx = int(np.argmax(non_inc))
+                        t_i = int(np.searchsorted(rp_i64, bad_idx + 1, side="right") - 1)
+                        raise V15BFormatError(
+                            f"CSR_COL_IDX_NON_STRICT_OR_DUP[session={t_i}]: "
+                            "col_idx must be strictly increasing within each session"
+                        )
 
 
 def _validate_terminal_events_side_table(
@@ -2185,6 +2194,9 @@ class NVMLTelemetrySampler:
                 "throttle_reasons_hex": None,
                 "vram_used_mib": None,
                 "vram_total_mib": None,
+                "ecc_supported": False,
+                "ecc_sbe_count": None,
+                "ecc_dbe_count": None,
                 "poll_latency_us": 0.0,
             }
         if not self._ensure_init() or self._nvml is None or self._handle is None:
@@ -2201,6 +2213,9 @@ class NVMLTelemetrySampler:
                 "throttle_reasons_hex": None,
                 "vram_used_mib": None,
                 "vram_total_mib": None,
+                "ecc_supported": False,
+                "ecc_sbe_count": None,
+                "ecc_dbe_count": None,
                 "poll_latency_us": 0.0,
                 "reason": self._unavailable_reason,
             }
@@ -2259,6 +2274,39 @@ class NVMLTelemetrySampler:
                 except Exception:
                     continue
 
+        ecc_supported: bool = False
+        ecc_sbe_count: int | None = None
+        ecc_dbe_count: int | None = None
+        get_ecc_mode = getattr(nvml, "nvmlDeviceGetEccMode", None)
+        get_ecc_tot = getattr(nvml, "nvmlDeviceGetTotalEccErrors", None)
+        if callable(get_ecc_mode) and callable(get_ecc_tot):
+            try:
+                cur_ecc, _pend_ecc = get_ecc_mode(handle)
+                feat_en = int(getattr(nvml, "NVML_FEATURE_ENABLED", 1))
+                if int(cur_ecc) == feat_en:
+                    sbe_t = int(getattr(nvml, "NVML_MEMORY_ERROR_TYPE_CORRECTED", 0))
+                    dbe_t = int(getattr(nvml, "NVML_MEMORY_ERROR_TYPE_UNCORRECTED", 1))
+                    c_cands = (
+                        int(getattr(nvml, "NVML_AGGREGATE_ECC", 1)),
+                        int(getattr(nvml, "NVML_VOLATILE_ECC", 0)),
+                    )
+                    for c_type in c_cands:
+                        try:
+                            sbe_v = int(get_ecc_tot(handle, sbe_t, c_type))
+                            dbe_v = int(get_ecc_tot(handle, dbe_t, c_type))
+                            if sbe_v >= 0 and dbe_v >= 0:
+                                ecc_supported = True
+                                ecc_sbe_count = sbe_v
+                                ecc_dbe_count = dbe_v
+                                break
+                        except Exception:
+                            continue
+            except Exception:
+                # Non-ECC GPUs (e.g. GeForce RTX 5050) report NotSupported -> keep None, NEVER 0!
+                ecc_supported = False
+                ecc_sbe_count = None
+                ecc_dbe_count = None
+
         poll_us = max(0.0, float(time.perf_counter_ns() - t0_ns) / 1000.0)
         return {
             "enabled": True,
@@ -2273,6 +2321,9 @@ class NVMLTelemetrySampler:
             "throttle_reasons_hex": throttle_hex,
             "vram_used_mib": vram_used_mib,
             "vram_total_mib": vram_total_mib,
+            "ecc_supported": ecc_supported,
+            "ecc_sbe_count": ecc_sbe_count,
+            "ecc_dbe_count": ecc_dbe_count,
             "poll_latency_us": round(poll_us, 2),
         }
 

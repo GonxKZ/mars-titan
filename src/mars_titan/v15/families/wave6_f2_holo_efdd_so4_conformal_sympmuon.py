@@ -303,6 +303,59 @@ def _complex_phi1_phi2_f32(a: Tensor, b: Tensor) -> tuple[Tensor, Tensor, Tensor
     return phi1_re, phi1_im, phi2_re, phi2_im
 
 
+def _polar_efdd_precompute_factors_f32(
+    log_r: Tensor,
+    dphi: Tensor,
+) -> list[tuple[int, Tensor, Tensor, Tensor]]:
+    """Precompute Kogge-Stone Polar-EFDD `(offset, r_r, c_r, s_r)` transition factors in FP32."""
+    lh = log_r.to(dtype=torch.float32).clamp(max=0.0)
+    ll = torch.zeros_like(lh)
+    ph = dphi.to(dtype=torch.float32)
+    pl = torch.zeros_like(ph)
+    t_len = int(lh.shape[-2])
+    factors: list[tuple[int, Tensor, Tensor, Tensor]] = []
+    offset = 1
+    while offset < t_len:
+        lh_l, ll_l = lh[..., :-offset, :], ll[..., :-offset, :]
+        ph_l, pl_l = ph[..., :-offset, :], pl[..., :-offset, :]
+        lh_r, ll_r = lh[..., offset:, :], ll[..., offset:, :]
+        ph_r, pl_r = ph[..., offset:, :], pl[..., offset:, :]
+
+        r_r = torch.exp((lh_r + ll_r).clamp(max=0.0))
+        ang_r = _cody_waite_reduce_efdd_f32(ph_r, pl_r)
+        c_r = torch.cos(ang_r)
+        s_r = torch.sin(ang_r)
+        factors.append((offset, r_r, c_r, s_r))
+
+        if (offset << 1) < t_len:
+            n_lh, n_ll = _efdd_add_f32(lh_r, ll_r, lh_l, ll_l)
+            n_ph, n_pl = _efdd_add_f32(ph_r, pl_r, ph_l, pl_l)
+            lh = torch.cat((lh[..., :offset, :], n_lh), dim=-2)
+            ll = torch.cat((ll[..., :offset, :], n_ll), dim=-2)
+            ph = torch.cat((ph[..., :offset, :], n_ph), dim=-2)
+            pl = torch.cat((pl[..., :offset, :], n_pl), dim=-2)
+        offset <<= 1
+    return factors
+
+
+def _polar_efdd_apply_factors_f32(
+    factors: list[tuple[int, Tensor, Tensor, Tensor]],
+    b_re: Tensor,
+    b_im: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Apply precomputed Kogge-Stone transition factors to forcing `(b_re, b_im)` (0-ULP exact!)."""
+    br = b_re.to(dtype=torch.float32)
+    bi = b_im.to(dtype=torch.float32)
+    for offset, r_r, c_r, s_r in factors:
+        br_l, bi_l = br[..., :-offset, :], bi[..., :-offset, :]
+        br_r, bi_r = br[..., offset:, :], bi[..., offset:, :]
+        n_br = r_r * (c_r * br_l - s_r * bi_l) + br_r
+        n_bi = r_r * (s_r * br_l + c_r * bi_l) + bi_r
+        br = torch.cat((br[..., :offset, :], n_br), dim=-2)
+        bi = torch.cat((bi[..., :offset, :], n_bi), dim=-2)
+    return br, bi
+
+
 def polar_efdd_parallel_scan_f32(
     log_r: Tensor,
     dphi: Tensor,
@@ -529,17 +582,47 @@ class F2HoloPolarEFDDScan6(nn.Module):
         ds: Tensor,
         omega: Tensor,
     ) -> tuple[Tensor, Tensor]:
-        """Lindeberg `K`-stage time-causal recursive complex Gabor-wavelet cascade (`0-ULP`)."""
+        """Lindeberg `K`-stage time-causal recursive complex Gabor-wavelet cascade (`0-ULP`).
+
+        Precomputes shared `(ExpFOH, Polar-EFDD)` transition factors ONCE across all `K` stages
+        (`3x` less EFDD/Cody-Waite/trig work) and applies strictly causal finite-window resonant
+        envelope gain `inv_gain = (-expm1(-gamma * t_cum)) / gamma` (restoring `O(1)` gain and
+        `10^7x` gradient SNR on slow macro/century bands where `gamma * T << 1`!).
+        """
         q_val = 2.0 + F.softplus(self.gabor_raw_q)  # Q >= 2.0 constant-Q wavelet
         gamma = (omega.abs() / q_val).clamp(min=self.lambda_floor, max=self.lambda_max)
+
+        # Shared ExpFOH & Polar-EFDD transition factors across all K stages (0-ULP exact reuse!)
+        a = -gamma * ds
+        b = omega * ds
+        p1_re, p1_im, p2_re, p2_im = _complex_phi1_phi2_f32(a, b)
+        c_re = p2_re * ds
+        c_im = p2_im * ds
+        d_re = (p1_re - p2_re) * ds
+        d_im = (p1_im - p2_im) * ds
+        scan_factors = _polar_efdd_precompute_factors_f32(a, b)
+
+        # Strictly causal finite-window resonant envelope gain (0-ULP future causality!)
+        ds_pos = ds.clamp_min(1e-4)
+        t_cum = torch.cumsum(ds_pos, dim=-2)
+        u_env = (gamma * t_cum).clamp_min(0.0)
+        u_small = u_env < 1e-3
+        u_s = torch.where(u_small, u_env, torch.zeros_like(u_env))
+        u_l = torch.where(u_small, torch.ones_like(u_env), u_env).clamp_min(1e-3)
+        inv_gain_s = t_cum * (1.0 - u_s * (0.5 - u_s * ((1.0 / 6.0) - u_s * (1.0 / 24.0))))
+        inv_gain_l = (-torch.expm1(-u_l)) / gamma.clamp_min(1e-12)
+        inv_gain = torch.where(u_small, inv_gain_s, inv_gain_l).clamp_min(1e-6)
+
         cur_re, cur_im = u_re, u_im
+        zero_step = torch.zeros_like(u_re[..., :1, :])
         for _ in range(self.gabor_stages):
-            cur_re, cur_im = self._run_expfoh_efdd_stage(
-                cur_re, cur_im, ds, gamma, omega, ou_scale=False
-            )
-            # Scale-normalize each stage by gamma_b so peak envelope is O(1) across all bands
-            cur_re = cur_re * gamma
-            cur_im = cur_im * gamma
+            u_prev_re = torch.cat((zero_step, cur_re[..., :-1, :]), dim=-2)
+            u_prev_im = torch.cat((zero_step, cur_im[..., :-1, :]), dim=-2)
+            b_re = (c_re * cur_re - c_im * cur_im) + (d_re * u_prev_re - d_im * u_prev_im)
+            b_im = (c_re * cur_im + c_im * cur_re) + (d_re * u_prev_im + d_im * u_prev_re)
+            cur_re, cur_im = _polar_efdd_apply_factors_f32(scan_factors, b_re, b_im)
+            cur_re = cur_re / inv_gain
+            cur_im = cur_im / inv_gain
         return cur_re, cur_im
 
     def forward(
@@ -882,27 +965,43 @@ class F2ChunkSO4MagnusKuramoto6(nn.Module):
         )
         m_sec_bt = m_sec.permute(0, 2, 1, 3).reshape(bt, n_assets, r_max)  # [BT, N, r_max]
 
-        # Asset -> (K, r_max) unnormalized weight: [BT, N, K*r_max]
-        w_kr = (
-            liq_bt.unsqueeze(-1).unsqueeze(-1) * m_fm8_bt.unsqueeze(-1) * m_sec_bt.unsqueeze(-2)
-        ).reshape(bt, n_assets, n_buckets_active * r_max)
-
-        w_sum = w_kr.sum(dim=1, keepdim=True)  # [BT, 1, K*r_max]
-        w_norm = torch.where(w_sum > 1e-12, w_kr / w_sum.clamp_min(1e-12), torch.zeros_like(w_kr))
+        # Pre-normalize per-partition liquidity weights in [0, 1] so ONE bmm pair produces BOTH
+        # sector order parameters z_ord AND partition order parameter z_part (0-ULP FM-8 isolated!).
+        w_part = liq_bt.unsqueeze(-1) * m_fm8_bt  # [BT, N, K]
+        w_part_sum = w_part.sum(dim=1, keepdim=True)  # [BT, 1, K]
+        w_part_norm = torch.where(
+            w_part_sum > 1e-12, w_part / w_part_sum.clamp_min(1e-12), torch.zeros_like(w_part)
+        )
+        w_kr_pnorm = (w_part_norm.unsqueeze(-1) * m_sec_bt.unsqueeze(-2)).reshape(
+            bt, n_assets, n_buckets_active * r_max
+        )
+        s_frac = w_kr_pnorm.sum(dim=1, keepdim=True)  # [BT, 1, K*r_max]
+        w_raw_sum_ok = (
+            s_frac.view(bt, n_buckets_active, r_max) * w_part_sum.view(bt, n_buckets_active, 1)
+        ) > 1e-12
 
         u_re_bt = u_re.permute(0, 2, 1, 3).reshape(bt, n_assets, n_pairs)
         u_im_bt = u_im.permute(0, 2, 1, 3).reshape(bt, n_assets, n_pairs)
 
-        # Exact O(N * K * r_max * P) deterministic FP32 GEMM for complex order parameters Z!
-        w_t = w_norm.transpose(1, 2)  # [BT, K*r_max, N]
-        z_ord_re = torch.bmm(w_t, u_re_bt).view(bt, n_buckets_active, r_max, n_pairs)
-        z_ord_im = torch.bmm(w_t, u_im_bt).view(bt, n_buckets_active, r_max, n_pairs)
+        # Single fused O(N * K * r_max * P) deterministic FP32 GEMM pair for z_ord AND z_part!
+        w_t = w_kr_pnorm.transpose(1, 2)  # [BT, K*r_max, N]
+        num_ord_re = torch.bmm(w_t, u_re_bt).view(bt, n_buckets_active, r_max, n_pairs)
+        num_ord_im = torch.bmm(w_t, u_im_bt).view(bt, n_buckets_active, r_max, n_pairs)
 
-        # Cross-sector lead-lag field F_{k,s,p} = sum_{s'} K_{b(p),s,s'} e^{-i alpha} Z_{k,s',p}
-        k_p = self.kura_coupling[self.pair_to_band]  # [P, r_max, r_max]
-        a_p = self.kura_alpha[self.pair_to_band]  # [P, r_max, r_max]
-        c_mat = k_p * torch.cos(a_p)
-        s_mat = -k_p * torch.sin(a_p)
+        s_frac_v = s_frac.view(bt, n_buckets_active, r_max, 1)
+        w_ok_v = w_raw_sum_ok.unsqueeze(-1) & (s_frac_v > 1e-30)
+        z_ord_re = torch.where(
+            w_ok_v, num_ord_re / s_frac_v.clamp_min(1e-30), torch.zeros_like(num_ord_re)
+        )
+        z_ord_im = torch.where(
+            w_ok_v, num_ord_im / s_frac_v.clamp_min(1e-30), torch.zeros_like(num_ord_im)
+        )
+
+        # Cross-sector lead-lag: hoist cos/sin BEFORE pair_to_band indexing (P/16 fewer trigs).
+        c_band = self.kura_coupling * torch.cos(self.kura_alpha)
+        s_band = -self.kura_coupling * torch.sin(self.kura_alpha)
+        c_mat = c_band[self.pair_to_band]  # [P, r_max, r_max]
+        s_mat = s_band[self.pair_to_band]  # [P, r_max, r_max]
 
         act_bt = active_sec.reshape(bt, n_buckets_active, r_max, 1).to(dtype=torch.float32)
         bk = bt * n_buckets_active
@@ -930,15 +1029,10 @@ class F2ChunkSO4MagnusKuramoto6(nn.Module):
         torque_bt = asset_f_im * u_re_bt - asset_f_re * u_im_bt  # [BT, N, P]
         delta_omega = torque_bt.view(bsz, t_len, n_assets, n_pairs).permute(0, 2, 1, 3)
 
-        # Partition-level Kuramoto order parameter R_FM8 in [0, 1] per asset:
-        # Compute per-partition liquidity-weighted mean complex vector Z_part = sum_j w_j u_j
-        w_part = liq_bt.unsqueeze(-1) * m_fm8_bt  # [BT, N, K]
-        w_part_sum = w_part.sum(dim=1, keepdim=True)
-        w_part_norm = torch.where(
-            w_part_sum > 1e-12, w_part / w_part_sum.clamp_min(1e-12), torch.zeros_like(w_part)
-        )
-        z_part_re = torch.bmm(w_part_norm.transpose(1, 2), u_re_bt)  # [BT, K, P]
-        z_part_im = torch.bmm(w_part_norm.transpose(1, 2), u_im_bt)  # [BT, K, P]
+        # Partition-level Kuramoto order parameter R_FM8 in [0, 1] directly from sum_s(num_ord)
+        # since sum_s m_sec[n, s] == 1.0 identically (saves 2 full-panel O(BT*K*N*P) bmm calls!).
+        z_part_re = num_ord_re.sum(dim=2)  # [BT, K, P]
+        z_part_im = num_ord_im.sum(dim=2)  # [BT, K, P]
         r_part_k = torch.sqrt(z_part_re * z_part_re + z_part_im * z_part_im + 1e-12).mean(dim=-1)
         # Map partition R back to each asset [BT, N, 1] via m_fm8_bt @ r_part_k
         r_asset_bt = torch.bmm(m_fm8_bt, r_part_k.unsqueeze(-1))  # [BT, N, 1]
@@ -1349,11 +1443,22 @@ class F2ConformalTorusJEPA6(nn.Module):
             denom = float(max(1, int(th_flat.shape[0])))
 
         # Sobolev H^{-1} weighted circular Fourier uniformity across harmonics m = 1..M
-        circ_pen = torch.zeros((), device=theta.device, dtype=torch.float32)
-        for m in range(1, self.sigreg_harmonics + 1):
-            c_m = (torch.cos(m * th_flat) * vm).sum(dim=0) / denom
-            s_m = (torch.sin(m * th_flat) * vm).sum(dim=0) / denom
-            circ_pen = circ_pen + (1.0 / (m * m)) * (c_m * c_m + s_m * s_m).mean()
+        n_flat = int(th_flat.shape[0])
+        m_cnt = self.sigreg_harmonics
+        if n_flat * p_dim * m_cnt <= 2_000_000:
+            m_vec = torch.arange(1, m_cnt + 1, device=theta.device, dtype=torch.float32)
+            ang = th_flat.unsqueeze(0) * m_vec.view(m_cnt, 1, 1)  # [M, N_flat, P]
+            vm_3 = vm.unsqueeze(0)
+            c_all = (torch.cos(ang) * vm_3).sum(dim=1) / denom  # [M, P]
+            s_all = (torch.sin(ang) * vm_3).sum(dim=1) / denom
+            w_m = 1.0 / (m_vec * m_vec)
+            circ_pen = (w_m * (c_all * c_all + s_all * s_all).mean(dim=-1)).sum()
+        else:
+            circ_pen = torch.zeros((), device=theta.device, dtype=torch.float32)
+            for m in range(1, m_cnt + 1):
+                c_m = (torch.cos(m * th_flat) * vm).sum(dim=0) / denom
+                s_m = (torch.sin(m * th_flat) * vm).sum(dim=0) / denom
+                circ_pen = circ_pen + (1.0 / (m * m)) * (c_m * c_m + s_m * s_m).mean()
 
         # Radial variance floor (prevents log-radius collapse to constant)
         rh_mean = (rh_flat * vm).sum(dim=0, keepdim=True) / denom
@@ -1404,8 +1509,30 @@ class F2ConformalTorusJEPA6(nn.Module):
                 vm_loss = vm_nll_all.mean()
                 rad_loss = rad_nll_all.mean()
 
+            # Cross-sectional radial innovation contrast (`[L-F2]`, zero syncs!) so tied poles
+            # learn relative amplitude breakouts instead of only common-mode volatility.
+            p_dim = int(rho_ctx.shape[-1])
+            pred_rad_innov = (pred["rho_hat"] - rho_ctx).reshape(-1, p_dim)
+            tgt_rad_innov = (rho_tgt - rho_ctx).reshape(-1, p_dim)
+            if vm is not None:
+                vm_f = vm.reshape(-1, 1).to(dtype=torch.float32)
+            else:
+                vm_f = torch.ones((pred_rad_innov.shape[0], 1), device=dev, dtype=torch.float32)
+            n_cs = vm_f.sum()
+            den_cs = n_cs.clamp_min(1.0)
+            pi_m = pred_rad_innov * vm_f
+            ti_m = tgt_rad_innov * vm_f
+            pi_c = (pi_m - pi_m.sum(dim=0, keepdim=True) / den_cs) * vm_f
+            ti_c = (ti_m - ti_m.sum(dim=0, keepdim=True) / den_cs) * vm_f
+            cs_huber_rows = F.smooth_l1_loss(pi_c, ti_c, reduction="none", beta=0.25).mean(dim=-1)
+            cs_rad_huber = torch.where(
+                n_cs >= 4.0,
+                (cs_huber_rows * vm_f.squeeze(-1)).sum() / den_cs,
+                torch.zeros((), device=dev, dtype=torch.float32),
+            )
+
             sigreg = self.circular_sigreg_loss(rho_ctx, theta_ctx, valid_mask=vm)
-            total_loss = vm_loss + rad_loss + self.sigreg_weight * sigreg
+            total_loss = vm_loss + rad_loss + 0.25 * cs_rad_huber + self.sigreg_weight * sigreg
 
             return {
                 "total_loss": total_loss,

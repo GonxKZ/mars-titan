@@ -1379,6 +1379,7 @@ def test_w0a_1_psr_cl_500step_fp32_polar_express_drift_and_no_redo_bias_rebirth(
     assert drift_leg > 0.10, f"expected legacy pre-polar Polar Express breach, got {drift_leg:.4f}"
 
     # 4. Bias-Cleared Zero-Shock SwiGLU NO-ReDo ([CARBON-T8-04]): 0 shock, 0 V_r drift, rebirth!
+    torch.manual_seed(20261201)
     h_dim = 16
     fc_up = nn.Linear(d_in, 2 * h_dim, bias=True, dtype=torch.float64)
     fc_dn = nn.Linear(h_dim, d_out, bias=False, dtype=torch.float64)

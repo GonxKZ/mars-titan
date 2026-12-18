@@ -501,10 +501,10 @@ def cholesky_fp64_no_cusolver(spd_mat: Tensor, *, min_diag: float = 1e-12) -> Te
         a64 = 0.5 * (a_in.to(torch.float64) + a_in.to(torch.float64).transpose(0, 1))
         a64, _ = _sanitize_fp(a64)
         zero = torch.zeros((), dtype=torch.float64, device=a64.device)
-        cols: list[Tensor] = []
+        l_prev: Tensor | None = None
         for j in range(m):
-            if j > 0:
-                prev_row = torch.stack([cols[k][j] for k in range(j)])
+            if l_prev is not None:
+                prev_row = l_prev[j]  # [j] zero-copy view!
                 s_diag = (prev_row * prev_row).sum()
             else:
                 prev_row = zero
@@ -512,18 +512,22 @@ def cholesky_fp64_no_cusolver(spd_mat: Tensor, *, min_diag: float = 1e-12) -> Te
             rem = a64[j, j] - s_diag
             piv_ok = rem > float(min_diag)
             diag_j = torch.sqrt(rem.clamp_min(float(min_diag)))
-            col_j = torch.zeros((m,), dtype=torch.float64, device=a64.device)
-            col_j[j] = diag_j
+            parts: list[Tensor] = []
+            if j > 0:
+                parts.append(torch.zeros((j,), dtype=torch.float64, device=a64.device))
+            parts.append(diag_j.unsqueeze(0))
             if j + 1 < m:
-                if j > 0:
-                    prev_sub = torch.stack([cols[k][j + 1 :] for k in range(j)], dim=1)
-                    col_dot = prev_sub @ prev_row
+                if l_prev is not None:
+                    col_dot = l_prev[j + 1 :] @ prev_row
                 else:
                     col_dot = zero
                 sub_raw = (a64[j + 1 :, j] - col_dot) / diag_j
-                col_j[j + 1 :] = torch.where(piv_ok, sub_raw, torch.zeros_like(sub_raw))
-            cols.append(col_j)
-        return torch.stack(cols, dim=1)
+                parts.append(torch.where(piv_ok, sub_raw, torch.zeros_like(sub_raw)))
+            col_j = torch.cat(parts, dim=0).unsqueeze(1)
+            l_prev = col_j if l_prev is None else torch.cat((l_prev, col_j), dim=1)
+        if l_prev is None:
+            return torch.zeros((0, 0), dtype=torch.float64, device=a64.device)
+        return l_prev
 
 
 def solve_lower_fp64_no_cusolver(lower_mat: Tensor, rhs: Tensor) -> Tensor:
@@ -539,12 +543,11 @@ def solve_lower_fp64_no_cusolver(lower_mat: Tensor, rhs: Tensor) -> Tensor:
     with _autocast_off(l_in.device):
         l64 = l_in.to(torch.float64)
         b64 = b_in.to(torch.float64).unsqueeze(-1) if is_1d else b_in.to(torch.float64)
-        rows: list[Tensor] = []
+        x_prev: Tensor | None = None
         for i in range(m):
             acc = b64[i]
-            if i > 0:
-                prev_x = torch.stack(rows, dim=0)
-                acc = acc - (l64[i, :i].unsqueeze(0) @ prev_x).squeeze(0)
+            if x_prev is not None:
+                acc = acc - (l64[i, :i].unsqueeze(0) @ x_prev).squeeze(0)
             diag_i = l64[i, i]
             safe_diag = torch.where(
                 diag_i.abs() >= 1e-12,
@@ -553,8 +556,9 @@ def solve_lower_fp64_no_cusolver(lower_mat: Tensor, rhs: Tensor) -> Tensor:
                     diag_i >= 0.0, torch.full_like(diag_i, 1e-12), torch.full_like(diag_i, -1e-12)
                 ),
             )
-            rows.append(acc / safe_diag)
-        out = torch.stack(rows, dim=0)
+            row_i = (acc / safe_diag).unsqueeze(0)
+            x_prev = row_i if x_prev is None else torch.cat((x_prev, row_i), dim=0)
+        out = x_prev if x_prev is not None else b64
         return out.squeeze(-1) if is_1d else out
 
 
@@ -571,12 +575,11 @@ def solve_upper_fp64_no_cusolver(upper_mat: Tensor, rhs: Tensor) -> Tensor:
     with _autocast_off(u_in.device):
         u64 = u_in.to(torch.float64)
         b64 = b_in.to(torch.float64).unsqueeze(-1) if is_1d else b_in.to(torch.float64)
-        rows_rev: list[Tensor] = []
+        x_next: Tensor | None = None
         for i in range(m - 1, -1, -1):
             acc = b64[i]
-            if rows_rev:
-                next_x = torch.stack(list(reversed(rows_rev)), dim=0)
-                acc = acc - (u64[i, i + 1 :].unsqueeze(0) @ next_x).squeeze(0)
+            if x_next is not None:
+                acc = acc - (u64[i, i + 1 :].unsqueeze(0) @ x_next).squeeze(0)
             diag_i = u64[i, i]
             safe_diag = torch.where(
                 diag_i.abs() >= 1e-12,
@@ -585,8 +588,9 @@ def solve_upper_fp64_no_cusolver(upper_mat: Tensor, rhs: Tensor) -> Tensor:
                     diag_i >= 0.0, torch.full_like(diag_i, 1e-12), torch.full_like(diag_i, -1e-12)
                 ),
             )
-            rows_rev.append(acc / safe_diag)
-        out = torch.stack(list(reversed(rows_rev)), dim=0)
+            row_i = (acc / safe_diag).unsqueeze(0)
+            x_next = row_i if x_next is None else torch.cat((row_i, x_next), dim=0)
+        out = x_next if x_next is not None else b64
         return out.squeeze(-1) if is_1d else out
 
 
@@ -658,7 +662,13 @@ def _mgs_orthonormalize_cols_fp64(mat: Tensor) -> Tensor:
     return torch.stack(cols, dim=1)
 
 
-def _spectral_norm_3probe_fp64(weight: Tensor, u_buf: Tensor) -> tuple[Tensor, Tensor]:
+def _spectral_norm_3probe_fp64(
+    weight: Tensor,
+    u_buf: Tensor,
+    *,
+    probe_cache: dict[str, Any] | None = None,
+    cache_key: str | None = None,
+) -> tuple[Tensor, Tensor]:
     """Deflated 4-probe 2-pass-MGS 8-step subspace spectral regularizer (`0` `torch.linalg`!).
 
     Eliminates rank-1 AND rank-2/multi-column decoy blindspots (`#2079 PROBE 3`, `#2080 PROBE 3`):
@@ -672,44 +682,63 @@ def _spectral_norm_3probe_fp64(weight: Tensor, u_buf: Tensor) -> tuple[Tensor, T
     w64, _ = _sanitize_fp(weight.to(torch.float64))
     m, n = int(w64.shape[0]), int(w64.shape[1])
     dev = weight.device
-    with torch.no_grad():
-        w_det = w64.detach()
-        u0_raw, _ = _sanitize_fp(u_buf.detach().to(device=dev, dtype=torch.float64))
-        if int(u0_raw.shape[0]) != m:
-            u0_raw = torch.ones((m,), dtype=torch.float64, device=dev)
-        u0_n = _safe_vec_norm_fp64(u0_raw)
-        e0 = torch.zeros((m,), dtype=torch.float64, device=dev)
-        e0[0] = 1.0
-        u0 = torch.where(u0_n > 1e-12, u0_raw / u0_n.clamp_min(1e-12), e0)
-
-        # Probe 1: max-L2-norm column of deflated W_1 = W - u0 (u0^T W) (immune to rank-2 decoys!)
-        w1 = w_det - u0.unsqueeze(1) * (u0.unsqueeze(0) @ w_det)
-        col1_idx = (w1 * w1).sum(dim=0).argmax()
-        u1_col = w1.index_select(1, col1_idx.unsqueeze(0)).squeeze(1)
-
-        # Deflate W_2 against u1_col direction for Probe 2 (immune to 63-col equal-norm decoys!)
-        u1_tmp = u1_col - (u0 * u1_col).sum() * u0
-        u1_tn = _safe_vec_norm_fp64(u1_tmp)
-        u1_dir = torch.where(u1_tn > 1e-12, u1_tmp / u1_tn.clamp_min(1e-12), torch.zeros_like(u0))
-        w2 = w1 - u1_dir.unsqueeze(1) * (u1_dir.unsqueeze(0) @ w1)
-        s_alt = 1.0 - 2.0 * (torch.arange(n, device=dev, dtype=torch.float64) % 2.0)
-        u2_img = w2 @ s_alt
-        idx_m = torch.arange(m, device=dev, dtype=torch.float64) + 1.0
-        u3_trig = torch.cos(idx_m * 2.399963229728653)
-
-        k_eff = min(4, m, n)
-        raw_probes = torch.stack((u0, u1_col, u2_img, u3_trig), dim=1)[:, :k_eff]
-        u_mat = _mgs_orthonormalize_cols_fp64(raw_probes)
-        v_mat = torch.zeros((n, k_eff), dtype=torch.float64, device=dev)
-        for _ in range(8):
-            v_mat = _mgs_orthonormalize_cols_fp64(w_det.transpose(0, 1) @ u_mat)
-            u_mat = _mgs_orthonormalize_cols_fp64(w_det @ v_mat)
-
-        col_norms_det = _safe_vec_norm_fp64(w_det @ v_mat, dim=0)
-        best_idx = col_norms_det.argmax()
-        u_best = u_mat.index_select(1, best_idx.unsqueeze(0)).squeeze(1)
-        v_best = v_mat.index_select(1, best_idx.unsqueeze(0)).squeeze(1)
-
+    _ver_sig: tuple[int, int, int, int, str] | None = None
+    _cached_uv: tuple[Tensor, Tensor] | None = None
+    if probe_cache is not None and cache_key is not None:
+        _ver_sig = (
+            int(weight._version),
+            int(weight.data_ptr()),
+            int(u_buf._version),
+            int(u_buf.data_ptr()),
+            str(dev),
+        )
+        _hit = probe_cache.get(cache_key)
+        if _hit is not None and _hit[0] == _ver_sig:
+            _cached_uv = _hit[1]
+    if _cached_uv is not None:
+        u_best, v_best = _cached_uv
+    else:
+        with torch.no_grad():
+            w_det = w64.detach()
+            u0_raw, _ = _sanitize_fp(u_buf.detach().to(device=dev, dtype=torch.float64))
+            if int(u0_raw.shape[0]) != m:
+                u0_raw = torch.ones((m,), dtype=torch.float64, device=dev)
+            u0_n = _safe_vec_norm_fp64(u0_raw)
+            e0 = torch.zeros((m,), dtype=torch.float64, device=dev)
+            e0[0] = 1.0
+            u0 = torch.where(u0_n > 1e-12, u0_raw / u0_n.clamp_min(1e-12), e0)
+    
+            # Probe 1: max-L2 column of deflated W_1 = W - u0 (u0^T W) (immune to rank-2 decoys)
+            w1 = w_det - u0.unsqueeze(1) * (u0.unsqueeze(0) @ w_det)
+            col1_idx = (w1 * w1).sum(dim=0).argmax()
+            u1_col = w1.index_select(1, col1_idx.unsqueeze(0)).squeeze(1)
+    
+            # Deflate W_2 against u1_col direction for Probe 2 (immune to 63-col equal-norm decoys!)
+            u1_tmp = u1_col - (u0 * u1_col).sum() * u0
+            u1_tn = _safe_vec_norm_fp64(u1_tmp)
+            u1_dir = torch.where(
+                u1_tn > 1e-12, u1_tmp / u1_tn.clamp_min(1e-12), torch.zeros_like(u0)
+            )
+            w2 = w1 - u1_dir.unsqueeze(1) * (u1_dir.unsqueeze(0) @ w1)
+            s_alt = 1.0 - 2.0 * (torch.arange(n, device=dev, dtype=torch.float64) % 2.0)
+            u2_img = w2 @ s_alt
+            idx_m = torch.arange(m, device=dev, dtype=torch.float64) + 1.0
+            u3_trig = torch.cos(idx_m * 2.399963229728653)
+    
+            k_eff = min(4, m, n)
+            raw_probes = torch.stack((u0, u1_col, u2_img, u3_trig), dim=1)[:, :k_eff]
+            u_mat = _mgs_orthonormalize_cols_fp64(raw_probes)
+            v_mat = torch.zeros((n, k_eff), dtype=torch.float64, device=dev)
+            for _ in range(8):
+                v_mat = _mgs_orthonormalize_cols_fp64(w_det.transpose(0, 1) @ u_mat)
+                u_mat = _mgs_orthonormalize_cols_fp64(w_det @ v_mat)
+    
+            col_norms_det = _safe_vec_norm_fp64(w_det @ v_mat, dim=0)
+            best_idx = col_norms_det.argmax()
+            u_best = u_mat.index_select(1, best_idx.unsqueeze(0)).squeeze(1)
+            v_best = v_mat.index_select(1, best_idx.unsqueeze(0)).squeeze(1)
+            if probe_cache is not None and cache_key is not None and _ver_sig is not None:
+                probe_cache[cache_key] = (_ver_sig, (u_best, v_best))
     sig_sub = _safe_vec_norm_fp64(w64 @ v_best) * 1.04
     h_prod = w64.abs().sum(dim=0).max() * w64.abs().sum(dim=1).max()
     h_pos = h_prod > 0.0
@@ -890,9 +919,9 @@ class F4LJDLogNCDECore6(nn.Module):
             r_nlin = min(256, max(32, d // 8))
         self._nlin_rank: int | None = r_nlin
 
-        # Liquid time constants & zero-init state/tool modulation
-        self.tau_cal_raw = nn.Parameter(torch.zeros(hd, dtype=dt))
-        self.tau_vol_raw = nn.Parameter(torch.zeros(hd, dtype=dt))
+        # Multi-scale dual-clock liquid time constants (fast shock -> slow macro; `[L-F4]`!)
+        self.tau_cal_raw = nn.Parameter(torch.linspace(-2.2, 2.2, hd, dtype=dt))
+        self.tau_vol_raw = nn.Parameter(torch.linspace(2.2, -2.2, hd, dtype=dt))
         self.tau_state_down = nn.Linear(d, min(32, hd), bias=False, dtype=dt)
         self.tau_state_up = nn.Linear(min(32, hd), hd, bias=False, dtype=dt)
         nn.init.zeros_(self.tau_state_up.weight)
@@ -971,12 +1000,23 @@ class F4LJDLogNCDECore6(nn.Module):
     @staticmethod
     def _rms_norm(x: Tensor, w: Tensor) -> Tensor:
         """Globally `< 1.0`-Lipschitz Smooth RMS saturation (`eps = 1.01`, `|w_eff| <= 1.0`)."""
-        x64, _ = _sanitize_fp(x.to(torch.float64))
-        scale = x64.abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
-        xn = x64 / scale
-        inv = torch.rsqrt((xn * xn).mean(dim=-1, keepdim=True) + 1.01 / (scale * scale))
         w_eff = w.to(device=x.device, dtype=x.dtype).clamp(-1.0, 1.0)
-        return (xn * inv).to(x.dtype) * w_eff
+        if x.dtype == torch.float64:
+            x64, _ = _sanitize_fp(x)
+            scale = x64.abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
+            xn = x64 / scale
+            inv = torch.rsqrt((xn * xn).mean(dim=-1, keepdim=True) + 1.01 / (scale * scale))
+            return (xn * inv) * w_eff
+        xs, _ = _sanitize_fp(x)
+        amax = xs.abs().amax(dim=-1, keepdim=True)
+        # Keep scale=1.0 when amax<=1e15, cast scalar scale to FP64 BEFORE squaring (3e38-safe!)
+        big = amax > 1.0e15
+        scale = torch.where(big, amax.detach(), torch.ones_like(amax))
+        xn = xs / scale
+        scale64 = scale.to(torch.float64)
+        ms64 = (xn * xn).mean(dim=-1, keepdim=True, dtype=torch.float64)
+        inv = torch.rsqrt(ms64 + 1.01 / (scale64 * scale64)).to(dtype=x.dtype)
+        return (xn * inv) * w_eff
 
     def _compute_h_spectral_scales(self) -> tuple[Tensor, Tensor | None, Tensor, Tensor]:
         """Compute stateless spectral scales (`Lip_h(forcing) <= c_F <= 0.75`, `0` mutation).
@@ -987,8 +1027,16 @@ class F4LJDLogNCDECore6(nn.Module):
         c_max = float(self.cfg.spectral_bound_c)
         c_main = 0.80 * c_max
         c_levy_half = math.sqrt(0.20 * c_max)
-        sig_lh, _ = _spectral_norm_3probe_fp64(self.logsig_levy_h_proj.weight, self._spec_u_levy_h)
-        sig_lo, _ = _spectral_norm_3probe_fp64(self.logsig_levy_out.weight, self._spec_u_levy_out)
+        pc = getattr(self, "_spec_probe_cache", None)
+        if pc is None:
+            pc = {}
+            self._spec_probe_cache = pc
+        sig_lh, _ = _spectral_norm_3probe_fp64(
+            self.logsig_levy_h_proj.weight, self._spec_u_levy_h, probe_cache=pc, cache_key="lh"
+        )
+        sig_lo, _ = _spectral_norm_3probe_fp64(
+            self.logsig_levy_out.weight, self._spec_u_levy_out, probe_cache=pc, cache_key="lo"
+        )
         s_lh = (c_levy_half / sig_lh.clamp_min(c_levy_half)).to(
             dtype=self.logsig_levy_h_proj.weight.dtype
         )
@@ -997,7 +1045,7 @@ class F4LJDLogNCDECore6(nn.Module):
         )
         if self._nlin_rank is None:
             w = self.nlin_h.weight
-            sig, _ = _spectral_norm_3probe_fp64(w, self._spec_u_h)
+            sig, _ = _spectral_norm_3probe_fp64(w, self._spec_u_h, probe_cache=pc, cache_key="h")
             scale = (c_main / sig.clamp_min(c_main)).to(dtype=w.dtype)
             return scale, None, s_lh, s_lo
         hdn = self.nlin_h_down
@@ -1007,8 +1055,8 @@ class F4LJDLogNCDECore6(nn.Module):
         c_half = math.sqrt(c_main)
         w1 = hdn.weight
         w2 = hup.weight
-        sig1, _ = _spectral_norm_3probe_fp64(w1, self._spec_u_h)
-        sig2, _ = _spectral_norm_3probe_fp64(w2, self._spec_u_h2)
+        sig1, _ = _spectral_norm_3probe_fp64(w1, self._spec_u_h, probe_cache=pc, cache_key="h1")
+        sig2, _ = _spectral_norm_3probe_fp64(w2, self._spec_u_h2, probe_cache=pc, cache_key="h2")
         s1 = (c_half / sig1.clamp_min(c_half)).to(dtype=w1.dtype)
         s2 = (c_half / sig2.clamp_min(c_half)).to(dtype=w2.dtype)
         return s1, s2, s_lh, s_lo
@@ -1093,8 +1141,10 @@ class F4LJDLogNCDECore6(nn.Module):
         h_in: Tensor,
         u_tool: Tensor,
         logsig_14: Tensor | None,
-        alpha_sub: Tensor,
-        omega_sub: Tensor,
+        om0_r: Tensor,
+        om0_i: Tensor,
+        om1_r: Tensor,
+        om1_i: Tensor,
         scale1: Tensor,
         scale2: Tensor | None,
         scale_lh: Tensor,
@@ -1102,7 +1152,6 @@ class F4LJDLogNCDECore6(nn.Module):
     ) -> Tensor:
         """Single exact L-stable 2-stage Complex ETD2RK substep (`0` host syncs, `0` mutations)."""
         hd = self.half_d
-        p0_r, p0_i, om0_r, om0_i, om1_r, om1_i = complex_etd_phi_fp64(alpha_sub, omega_sub)
         h64 = h_in.to(torch.float64)
         h_re, h_im = h64[..., :hd], h64[..., hd:]
 
@@ -1123,7 +1172,6 @@ class F4LJDLogNCDECore6(nn.Module):
         du_re, du_im = u1[..., :hd] - u0_re, u1[..., hd:] - u0_im
         z2_re = z1_re + (om1_r * du_re - om1_i * du_im)
         z2_im = z1_im + (om1_r * du_im + om1_i * du_re)
-        _ = p0_r, p0_i
         return torch.cat((z2_re, z2_im), dim=-1).to(dtype=h_in.dtype)
 
     def extract_alpha_half_life(
@@ -1294,6 +1342,8 @@ class F4LJDLogNCDECore6(nn.Module):
             alpha_sub = alpha_tot * inv_s
             omega_sub = omega_tot * inv_s
 
+            # Precompute complex ETD phi factors ONCE outside n_sub loop (2x less FP64 Horner!)
+            _, _, om0_r, om0_i, om1_r, om1_i = complex_etd_phi_fp64(alpha_sub, omega_sub)
             scale1, scale2, scale_lh, scale_lo = self._compute_h_spectral_scales()
             h_cur = hs
             use_ckpt = self.training and self.cfg.use_checkpointing and (n_sub > 1)
@@ -1302,15 +1352,27 @@ class F4LJDLogNCDECore6(nn.Module):
                     if ls_safe is None:
                         if scale2 is None:
                             h_cur = _torch_checkpoint(
-                                lambda _h, _u, _a, _w, _s1, _slh, _slo: (
+                                lambda _h, _u, _o0r, _o0i, _o1r, _o1i, _s1, _slh, _slo: (
                                     self._etd2rk_complex_substep(
-                                        _h, _u, None, _a, _w, _s1, None, _slh, _slo
+                                        _h,
+                                        _u,
+                                        None,
+                                        _o0r,
+                                        _o0i,
+                                        _o1r,
+                                        _o1i,
+                                        _s1,
+                                        None,
+                                        _slh,
+                                        _slo,
                                     )
                                 ),
                                 h_cur,
                                 us,
-                                alpha_sub,
-                                omega_sub,
+                                om0_r,
+                                om0_i,
+                                om1_r,
+                                om1_i,
                                 scale1,
                                 scale_lh,
                                 scale_lo,
@@ -1318,15 +1380,27 @@ class F4LJDLogNCDECore6(nn.Module):
                             )
                         else:
                             h_cur = _torch_checkpoint(
-                                lambda _h, _u, _a, _w, _s1, _s2, _slh, _slo: (
+                                lambda _h, _u, _o0r, _o0i, _o1r, _o1i, _s1, _s2, _slh, _slo: (
                                     self._etd2rk_complex_substep(
-                                        _h, _u, None, _a, _w, _s1, _s2, _slh, _slo
+                                        _h,
+                                        _u,
+                                        None,
+                                        _o0r,
+                                        _o0i,
+                                        _o1r,
+                                        _o1i,
+                                        _s1,
+                                        _s2,
+                                        _slh,
+                                        _slo,
                                     )
                                 ),
                                 h_cur,
                                 us,
-                                alpha_sub,
-                                omega_sub,
+                                om0_r,
+                                om0_i,
+                                om1_r,
+                                om1_i,
                                 scale1,
                                 scale2,
                                 scale_lh,
@@ -1335,16 +1409,28 @@ class F4LJDLogNCDECore6(nn.Module):
                             )
                     elif scale2 is None:
                         h_cur = _torch_checkpoint(
-                            lambda _h, _u, _l, _a, _w, _s1, _slh, _slo: (
+                            lambda _h, _u, _l, _o0r, _o0i, _o1r, _o1i, _s1, _slh, _slo: (
                                 self._etd2rk_complex_substep(
-                                    _h, _u, _l, _a, _w, _s1, None, _slh, _slo
+                                    _h,
+                                    _u,
+                                    _l,
+                                    _o0r,
+                                    _o0i,
+                                    _o1r,
+                                    _o1i,
+                                    _s1,
+                                    None,
+                                    _slh,
+                                    _slo,
                                 )
                             ),
                             h_cur,
                             us,
                             ls_safe,
-                            alpha_sub,
-                            omega_sub,
+                            om0_r,
+                            om0_i,
+                            om1_r,
+                            om1_i,
                             scale1,
                             scale_lh,
                             scale_lo,
@@ -1356,8 +1442,10 @@ class F4LJDLogNCDECore6(nn.Module):
                             h_cur,
                             us,
                             ls_safe,
-                            alpha_sub,
-                            omega_sub,
+                            om0_r,
+                            om0_i,
+                            om1_r,
+                            om1_i,
                             scale1,
                             scale2,
                             scale_lh,
@@ -1366,7 +1454,17 @@ class F4LJDLogNCDECore6(nn.Module):
                         )
                 else:
                     h_cur = self._etd2rk_complex_substep(
-                        h_cur, us, ls_safe, alpha_sub, omega_sub, scale1, scale2, scale_lh, scale_lo
+                        h_cur,
+                        us,
+                        ls_safe,
+                        om0_r,
+                        om0_i,
+                        om1_r,
+                        om1_i,
+                        scale1,
+                        scale2,
+                        scale_lh,
+                        scale_lo,
                     )
 
             # Subcritical Hawkes jump intensity update + cadlag jump-reset operator
@@ -1572,9 +1670,48 @@ class F4LJDLogNCDECore6(nn.Module):
             is_jump = (jg64 > 0.05) & ok
             is_cont = (~is_jump) & ok
 
-            cont_den = is_cont.to(torch.float64).sum().clamp_min(1.0)
-            cont_loss = (
+            cont_cnt = is_cont.to(torch.float64).sum()
+            cont_den = cont_cnt.clamp_min(1.0)
+            cont_pt = (
                 torch.where(is_cont, row_huber, torch.zeros_like(row_huber)).sum() / cont_den
+            )
+            # 50% cross-sectionally demeaned state-innovation Huber (`[L-F4]`, zero syncs!)
+            hs64_det = torch.where(
+                ok.unsqueeze(-1), hs_safe.detach().to(torch.float64), torch.zeros_like(pred64)
+            )
+            d_m = int(pred64.shape[-1])
+            ic_f = is_cont.reshape(-1)
+            ic_col = ic_f.unsqueeze(-1)
+            pi_flat = torch.where(ic_col, (pred64 - hs64_det).reshape(-1, d_m), 0.0)
+            ti_flat = torch.where(ic_col, (tgt64 - hs64_det).reshape(-1, d_m), 0.0)
+            pi_c = torch.where(ic_col, pi_flat - pi_flat.sum(dim=0, keepdim=True) / cont_den, 0.0)
+            ti_c = torch.where(ic_col, ti_flat - ti_flat.sum(dim=0, keepdim=True) / cont_den, 0.0)
+            diff_cs = pi_c - ti_c
+            huber_cs_row = torch.where(
+                diff_cs.abs() <= 1.0, 0.5 * diff_cs * diff_cs, diff_cs.abs() - 0.5
+            ).mean(dim=-1)
+            cont_cs = torch.where(
+                cont_cnt >= 4.0,
+                torch.where(ic_f, huber_cs_row, torch.zeros_like(huber_cs_row)).sum() / cont_den,
+                cont_pt,
+            )
+            cont_loss = 0.5 * cont_pt + 0.5 * cont_cs
+
+            # Anti-collapse cross-sectional variance hinge on sanitized hs_safe (1e308-safe!)
+            ok_cnt = ok_f.sum()
+            ok_flat = ok.reshape(-1)
+            hs_var64 = torch.where(
+                ok_flat.unsqueeze(-1),
+                hs_safe.to(torch.float64).clamp(-1e6, 1e6).reshape(-1, d_m),
+                0.0,
+            )
+            hs_mean = hs_var64.sum(dim=0, keepdim=True) / denom
+            hs_dev = torch.where(ok_flat.unsqueeze(-1), hs_var64 - hs_mean, 0.0)
+            hs_std = torch.sqrt((hs_dev * hs_dev).sum(dim=0) / denom + 1e-4)
+            var_pen = torch.where(
+                ok_cnt >= 4.0,
+                F.relu(0.5 - hs_std).mean(),
+                torch.zeros((), dtype=torch.float64, device=dev),
             )
 
             # Strictly causal pre-jump Hawkes point-process NLL (`[W4F4-P0-4]` / `[W4F4-P1-2]`):
@@ -1630,7 +1767,12 @@ class F4LJDLogNCDECore6(nn.Module):
             jump_den = is_jump.to(torch.float64).sum().clamp_min(1.0)
             jump_loss = torch.where(is_jump, j_huber, torch.zeros_like(j_huber)).sum() / jump_den
 
-            total = cont_loss + float(w_hawkes) * hawkes_nll + float(w_jump) * jump_loss
+            total = (
+                cont_loss
+                + float(w_hawkes) * hawkes_nll
+                + float(w_jump) * jump_loss
+                + 0.15 * var_pen
+            )
             return {
                 "total_loss": total,
                 "cont_loss": cont_loss,
@@ -1979,6 +2121,25 @@ class F4POEBArsenal32Module6(nn.Module):
         """Compute Marchenko-Pastur Precision-Ridge GLS weights & Cholesky `L` (`0` cuSOLVER)."""
         n_t = self.cfg.n_tools
         dev = self._corr_ema.device
+        p_key = int(partition_idx)
+        ver_sig = (
+            int(self._corr_ema._version),
+            int(self._n_eff_ema._version),
+            int(self._ic_ema._version),
+            int(self._ic_var_ema._version),
+            int(self._corr_ema.data_ptr()),
+            int(self._n_eff_ema.data_ptr()),
+            int(self._ic_ema.data_ptr()),
+            int(self._ic_var_ema.data_ptr()),
+            str(dev),
+        )
+        gls_cache = getattr(self, "_mp_gls_cache", None)
+        if gls_cache is None:
+            gls_cache = {}
+            self._mp_gls_cache = gls_cache
+        hit = gls_cache.get(p_key)
+        if hit is not None and hit[0] == ver_sig:
+            return hit[1]
         with _autocast_off(dev):
             r_ema = self._corr_ema[partition_idx]
             n_eff = self._n_eff_ema[partition_idx].clamp_min(float(n_t))
@@ -1993,7 +2154,52 @@ class F4POEBArsenal32Module6(nn.Module):
             mu_eb = mu_ic * js_shrink
 
             w_gls, chol_l = solve_spd_fp64_no_cusolver(r_ridge, mu_eb)
-            return w_gls, chol_l, lam_mp
+            res = (w_gls.detach(), chol_l.detach(), lam_mp.detach())
+            gls_cache[p_key] = (ver_sig, res)
+            return res
+
+    def _get_cached_mp_tables(
+        self,
+        dev: torch.device,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        """Return cached stacked `[P, ...]` FP64 tables incl. `L_p^{-1}` (kills 115k launches!)."""
+        ver_sig = (
+            int(self._corr_ema._version),
+            int(self._n_eff_ema._version),
+            int(self._ic_ema._version),
+            int(self._ic_var_ema._version),
+            int(self._tool_mean_ema._version),
+            int(self._tool_std_ema._version),
+            int(self._corr_ema.data_ptr()),
+            int(self._tool_mean_ema.data_ptr()),
+            str(dev),
+        )
+        t_cache = getattr(self, "_mp_tables_cache", None)
+        if t_cache is not None and t_cache[0] == ver_sig:
+            return t_cache[1]
+        with _autocast_off(dev):
+            n_p = len(self.cfg.active_fm8_codes)
+            eye_t = torch.eye(self.cfg.n_tools, dtype=torch.float64, device=dev)
+            l_inv_list: list[Tensor] = []
+            w_gls_abs_list: list[Tensor] = []
+            for p_i in range(n_p):
+                w_gls_p, chol_l_p, _ = self.compute_mp_gls_weights(p_i)
+                l_inv_p = solve_lower_fp64_no_cusolver(chol_l_p.to(dev), eye_t).detach()
+                l_inv_list.append(l_inv_p)
+                w_gls_abs_list.append(w_gls_p.to(dev).abs().detach())
+            l_inv_all = torch.stack(l_inv_list, dim=0)  # [P, 32, 32]
+            w_gls_abs_all = torch.stack(w_gls_abs_list, dim=0)  # [P, 32]
+            mu_all = self._tool_mean_ema.to(device=dev, dtype=torch.float64).detach()  # [P, 32]
+            sd_all = (
+                self._tool_std_ema.to(device=dev, dtype=torch.float64).clamp_min(1e-6).detach()
+            )
+            ic_all = self._ic_ema.to(device=dev, dtype=torch.float64).detach()
+            ic_sign_all = torch.where(
+                ic_all < -1e-8, -torch.ones_like(ic_all), torch.ones_like(ic_all)
+            )
+            tables = (l_inv_all, w_gls_abs_all, mu_all, sd_all, ic_sign_all)
+            self._mp_tables_cache = (ver_sig, tables)
+            return tables
 
     def _forward_2d(
         self,
@@ -2051,36 +2257,35 @@ class F4POEBArsenal32Module6(nn.Module):
                 elig_bool, ss.to(torch.float64), torch.zeros_like(ss, dtype=torch.float64)
             )
 
-            # Per-FM-8 standardized MP Precision-Ridge orthogonalization & sign-aligned opinions
-            sig_orth64 = torch.zeros_like(s_clean64)
-            s_aligned64 = torch.zeros_like(s_clean64)
-            gls_prior64 = torch.zeros_like(s_clean64)
-            eye_t = torch.eye(self.cfg.n_tools, dtype=torch.float64, device=dev)
-            for p_i, code_int in enumerate(self.cfg.active_fm8_codes):
-                pm_row = row_ok & (pid == int(code_int))
-                mu_p = self._tool_mean_ema[p_i].unsqueeze(0)
-                sd_p = self._tool_std_ema[p_i].clamp_min(1e-6).unsqueeze(0)
-                s_std_p = torch.where(
-                    elig_bool, (s_clean64 - mu_p) / sd_p, torch.zeros_like(s_clean64)
-                )
-                w_gls_p, chol_l_p, _ = self.compute_mp_gls_weights(p_i)
-                # Solve L_p @ Y^T = S_std^T => Y = S_std @ L_p^{-T} (`0` cuSOLVER!)
-                l_inv_p = solve_lower_fp64_no_cusolver(chol_l_p, eye_t)
-                orth_p = s_std_p @ l_inv_p.transpose(0, 1)
-                ic_p = self._ic_ema[p_i]
-                ic_sign_p = torch.where(
-                    ic_p < -1e-8, -torch.ones_like(ic_p), torch.ones_like(ic_p)
-                ).unsqueeze(0)
-                sig_orth64 = torch.where(pm_row.unsqueeze(-1), orth_p, sig_orth64)
-                s_aligned64 = torch.where(pm_row.unsqueeze(-1), s_std_p * ic_sign_p, s_aligned64)
-                gls_prior64 = torch.where(
-                    pm_row.unsqueeze(-1),
-                    w_gls_p.abs().unsqueeze(0).expand(n_rows, -1),
-                    gls_prior64,
-                )
+            # Vectorized FM-8 MP Precision-Ridge orthogonalization (cached L_p^{-1}, 0-ULP FM-8).
+            l_inv_all, w_gls_abs_all, mu_all, sd_all, ic_sign_all = self._get_cached_mp_tables(dev)
+            codes = self._fm8_codes.to(device=dev, dtype=torch.int64)
+            match_np = pid.unsqueeze(1) == codes.unsqueeze(0)  # [N, P]
+            has_code = row_ok & match_np.any(dim=1)  # [N]
+            pidx_safe = match_np.to(dtype=torch.int64).argmax(dim=1)  # [N] in 0..P-1
 
-            sig_orth64 = torch.where(elig_bool, sig_orth64, torch.zeros_like(sig_orth64))
-            s_aligned64 = torch.where(elig_bool, s_aligned64, torch.zeros_like(s_aligned64))
+            s_std = torch.where(
+                elig_bool, (s_clean64 - mu_all[pidx_safe]) / sd_all[pidx_safe], 0.0
+            )
+            if n_rows <= 2048:
+                orth_all = torch.einsum("nt,nkt->nk", s_std, l_inv_all[pidx_safe])
+            else:
+                orth_chunks: list[Tensor] = []
+                for lo in range(0, n_rows, 2048):
+                    hi = min(lo + 2048, n_rows)
+                    orth_chunks.append(
+                        torch.einsum("nt,nkt->nk", s_std[lo:hi], l_inv_all[pidx_safe[lo:hi]])
+                    )
+                orth_all = torch.cat(orth_chunks, dim=0)
+
+            hc_col = has_code.unsqueeze(-1)
+            sig_orth64 = torch.where(hc_col & elig_bool, orth_all, torch.zeros_like(orth_all))
+            s_aligned64 = torch.where(
+                hc_col & elig_bool, s_std * ic_sign_all[pidx_safe], torch.zeros_like(s_std)
+            )
+            gls_prior64 = torch.where(
+                hc_col, w_gls_abs_all[pidx_safe], torch.zeros_like(s_std)
+            )
             sig_orth = sig_orth64.to(dtype=out_dt)
 
             # Context router + clamped causal EB-GLS prior + 3-state proxy honesty penalty
@@ -2198,21 +2403,24 @@ class F4POEBArsenal32Module6(nn.Module):
                 "v_tool": torch.zeros((0, n_a), dtype=out_dt, device=dev),
                 "u_tool_uncertainty": torch.zeros((0, n_a), dtype=out_dt, device=dev),
             }
-        outs = [
-            self._forward_2d(
-                h_in[b],
-                s_in[b],
-                observed_mask=observed_mask[b] if observed_mask is not None else None,
-                proxy_fallback_mask=(
-                    proxy_fallback_mask[b] if proxy_fallback_mask is not None else None
-                ),
-                fm8_partition_ids=fm8_2d[b] if fm8_2d is not None else None,
-                valid_mask=vm_2d[b],
-                unknown_fm8_policy=eff_pol,
-            )
-            for b in range(b_sz)
-        ]
-        return {k: torch.stack([o[k] for o in outs], dim=0) for k in outs[0]}
+        bn = b_sz * n_a
+        flat_out = self._forward_2d(
+            h_in.reshape(bn, self.d_model),
+            s_in.reshape(bn, self.cfg.n_tools),
+            observed_mask=observed_mask.reshape(bn, self.cfg.n_tools)
+            if observed_mask is not None
+            else None,
+            proxy_fallback_mask=proxy_fallback_mask.reshape(bn, self.cfg.n_tools)
+            if proxy_fallback_mask is not None
+            else None,
+            fm8_partition_ids=fm8_2d.reshape(bn) if fm8_2d is not None else None,
+            valid_mask=vm_2d.reshape(bn),
+            unknown_fm8_policy=eff_pol,
+        )
+        return {
+            k: v.reshape(b_sz, n_a, *v.shape[1:]) if v.ndim > 1 else v.reshape(b_sz, n_a)
+            for k, v in flat_out.items()
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -2828,7 +3036,27 @@ class F4LieGGNPSGDTriad6(nn.Module):
             ).transpose(0, 1)
             return t2.to(dtype=g_in.dtype)
 
-    def raw_kronecker_leverage(self, a_in: Tensor, w_readout: Tensor) -> Tensor:
+    def compute_out_gain(self, w_readout: Tensor) -> Tensor:
+        """Precompute `||Q_L w||^2` ONCE across temporal bars (`0-ULP` identical per bar!)."""
+        w_chk = validate_strict_fp32_fp64(w_readout, "w_readout")
+        w1 = w_chk.reshape(-1)
+        if int(w1.shape[0]) != self.d_out:
+            raise Wave6F4ContractError(f"w_readout len {int(w1.shape[0])} != d_out {self.d_out}")
+        with _autocast_off(w_chk.device):
+            w64, _ = _sanitize_fp(w1.to(torch.float64))
+            if self.use_dense:
+                ql_w = self.ql @ w64
+            else:
+                ql_w = self._lra_apply_q(self.dl, self.ul, self.sl, w64.unsqueeze(-1)).squeeze(-1)
+            return (ql_w * ql_w).sum().clamp_min(1e-12)
+
+    def raw_kronecker_leverage(
+        self,
+        a_in: Tensor,
+        w_readout: Tensor,
+        *,
+        precomputed_out_gain: Tensor | None = None,
+    ) -> Tensor:
         """Zero-forward-overhead raw Kronecker-Laplace leverage `||Q_R a_i||^2 * ||Q_L w||^2`."""
         a_chk = validate_strict_fp32_fp64(a_in, "a_in")
         w_chk = validate_strict_fp32_fp64(w_readout, "w_readout")
@@ -2841,18 +3069,18 @@ class F4LieGGNPSGDTriad6(nn.Module):
             return torch.zeros(a_chk.shape[:-1], dtype=a_chk.dtype, device=a_chk.device)
         with _autocast_off(a_chk.device):
             a64, _ = _sanitize_fp(a_chk.to(torch.float64))
-            w64, _ = _sanitize_fp(w1.to(torch.float64))
             a_flat = a64.reshape(-1, self.d_in)
             if self.use_dense:
                 qr_a = a_flat @ self.qr.transpose(0, 1)
-                ql_w = self.ql @ w64
             else:
                 qr_a = self._lra_apply_q(
                     self.dr, self.ur, self.sr, a_flat.transpose(0, 1)
                 ).transpose(0, 1)
-                ql_w = self._lra_apply_q(self.dl, self.ul, self.sl, w64.unsqueeze(-1)).squeeze(-1)
+            if precomputed_out_gain is not None:
+                out_gain = precomputed_out_gain.to(device=a_chk.device, dtype=torch.float64)
+            else:
+                out_gain = self.compute_out_gain(w_chk)
             in_lev = (qr_a * qr_a).sum(dim=-1)
-            out_gain = (ql_w * ql_w).sum().clamp_min(1e-12)
             return (in_lev * out_gain).reshape(a_chk.shape[:-1])
 
     @torch.no_grad()
@@ -2894,6 +3122,7 @@ class F4LieGGNPSGDTriad6(nn.Module):
         valid_mask: Tensor | None = None,
         fm8_partition_ids: Tensor | None = None,
         unknown_fm8_policy: UnknownFM8Policy | None = None,
+        precomputed_out_gain: Tensor | None = None,
     ) -> dict[str, Tensor]:
         """Compute `CAL`-normalized fail-closed `F4` Tri-Factor Epistemic Std (`0` fwd passes!).
 
@@ -2969,7 +3198,9 @@ class F4LieGGNPSGDTriad6(nn.Module):
 
             # Double-where clean active inputs before leverage so masked NaN has 0.0 backward bleed
             a_safe = torch.where(clean_ok.unsqueeze(-1), a_chk, torch.zeros_like(a_chk))
-            raw_lev_clean = self.raw_kronecker_leverage(a_safe, w_chk)
+            raw_lev_clean = self.raw_kronecker_leverage(
+                a_safe, w_chk, precomputed_out_gain=precomputed_out_gain
+            )
             med_safe = self.cal_leverage_median.clamp_min(1e-12)
             u_tilde_clean = (raw_lev_clean / med_safe).clamp(0.0, 1e4)
             u_tool = torch.log1p(vt64_safe)
@@ -3537,6 +3768,7 @@ class F4Wave6UpgradeBundle(nn.Module):
         wr_eff: Tensor,
         sa_1d: Tensor,
         unknown_fm8_policy: UnknownFM8Policy,
+        precomputed_out_gain: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, dict[str, Tensor]]:
         """Execute one cross-sectional `[N, D]` bar with masked `0.0` & active-`NaN` fail-closed."""
         ode = self.ode_core
@@ -3656,6 +3888,7 @@ class F4Wave6UpgradeBundle(nn.Module):
             v_tool=vt_for_epi,
             hawkes_lambda=hl_for_epi,
             valid_mask=slot_active,
+            precomputed_out_gain=precomputed_out_gain,
         )
         z_1d = torch.zeros((n_a,), dtype=out_dt, device=dev)
         tau_out = torch.where(slot_active, ode_out["tau_alpha"], z_1d)
@@ -3928,6 +4161,8 @@ class F4Wave6UpgradeBundle(nn.Module):
             "u_tilde_sq": [],
         }
 
+        # Precompute w_readout-only ||Q_L w||^2 ONCE across all T bars (0-ULP 2D==T1==T5!)
+        out_gain_pre = triad.compute_out_gain(wr_eff)
         for t in range(t_len):
             h_t = h_in[:, t, :]
             vm_t = vm_nt[:, t]
@@ -3986,6 +4221,7 @@ class F4Wave6UpgradeBundle(nn.Module):
                 wr_eff=wr_eff,
                 sa_1d=sa_t,
                 unknown_fm8_policy=eff_pol,
+                precomputed_out_gain=out_gain_pre,
             )
             # Clean active bars advance causal `(h_state, lam_state)`; masked/NaN bars hold state!
             h_state = torch.where(row_clean_t.unsqueeze(-1), h_out_t, h_state)

@@ -2159,6 +2159,7 @@ class DSRGlobalTrialLedger6:
             },
             sort_keys=True,
             separators=(",", ":"),
+            allow_nan=False,
         )
         rec_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
         rec = DSRTrialRecord6(
@@ -2223,6 +2224,7 @@ class DSRGlobalTrialLedger6:
                 },
                 sort_keys=True,
                 separators=(",", ":"),
+                allow_nan=False,
             )
             chk = hashlib.sha256(payload.encode("utf-8")).hexdigest()
             if chk != rec.record_hash:
@@ -2446,6 +2448,7 @@ class SOTACert54DominanceEngine6:
         horizon_days: int = 1,
         train_mean_y: float = 0.0,
         train_std_y: float | None = None,
+        mu_dir_panel: np.ndarray | None = None,
     ) -> dict[str, Any]:
         """Compute all 7 blocks / 54 dominance metrics using live certified repo stat engines."""
         if family not in CANONICAL_FAMILIES:
@@ -2517,7 +2520,18 @@ class SOTACert54DominanceEngine6:
         r2_zero = 1.0 - mse / v0 if v0 > 1e-18 else 0.0
         r2_mean = 1.0 - mse / vm_tr if vm_tr > 1e-18 else 0.0
         y_pos = yv > 0.0
-        m_pos = mv > 0.0
+        if mu_dir_panel is not None:
+            md_p = _validate_strict_fp_numpy_6(
+                mu_dir_panel, "mu_dir_panel", ndim=2, require_finite=False
+            ).astype(np.float64, copy=False)
+            if md_p.shape != yt.shape:
+                raise Wave6E2EContractError("mu_dir_panel shape must match [T, N]")
+            md_v = md_p[vm]
+            if not bool(np.isfinite(md_v).all()):
+                raise Wave6E2EPrecisionError("Active mu_dir_panel entries contain non-finite values")
+            m_pos = md_v > 0.0
+        else:
+            m_pos = mv > 0.0
         tp = float(np.sum(y_pos & m_pos))
         tn = float(np.sum((~y_pos) & (~m_pos)))
         fp = float(np.sum((~y_pos) & m_pos))

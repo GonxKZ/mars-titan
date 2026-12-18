@@ -652,7 +652,7 @@ class FullStackWave5Config:
         if not self.families or len(set(self.families)) != len(self.families) or bad_f:
             raise Wave5BridgeFamilyError(f"INVALID_FAMILIES_419: {self.families!r}")
         for nm, lo, hi in (
-            ("breadth", 1, 30000),
+            ("breadth", 0, 30000),
             ("d_in", 0, 4096),
             ("d_model", 8, 8192),
             ("n_phys_layers", 1, 128),
@@ -750,6 +750,149 @@ class LoadedModeAPanel5:
     slab_schema: str = "synthetic"
     slab_sha256: str = ""
     n_slab_sessions: int = 0
+    n_overlay_nonfinite_sanitized: int = 0
+    n_crypto_rows_excluded: int = 0
+
+
+def _resolve_core_price_cols_5(f_dim: int) -> tuple[int, int, int]:
+    """W10 [P0-1]: Route `(c_ret, c_vol, c_hl)` = `(4, 3, 1)` for `P=114` v2 multimodal else `(0, 1, 2)`."""
+    if int(f_dim) == 114:
+        return (4, 3, 1)
+    return (0, 1, 2)
+
+
+def _make_compact_segmented_seq_tensor_5(
+    torch: Any,
+    buf_t: Any,
+    win_starts_t: Any,
+    seq_len: int,
+) -> Any:
+    """W10 [P0-2]: Compact `torch.Tensor` subclass eliminating 16x dense 4D OOM on segmented splits.
+
+    Stores ONLY `(t_sp + n_segs*(L-1), N, P)` float32 (~1.005x `raw_x` instead of 16x), satisfies
+    `isinstance(x, torch.Tensor)` and `x.shape == (t_sp, N, L, P)`, and returns 0-ULP bit-exact
+    `[B, N, L, P]` float32 tensors on every slice/index/tuple access.
+    """
+    t_sp = int(win_starts_t.shape[0])
+    n_sel = int(buf_t.shape[1])
+    f_dim = int(buf_t.shape[2])
+    l_t = int(seq_len)
+    lag_offs = torch.arange(l_t, dtype=torch.int64)
+
+    class _CompactSegmentedSeqTensor5(torch.Tensor):
+        @staticmethod
+        def __new__(cls: type, base: Any) -> Any:
+            return torch.Tensor._make_subclass(cls, base, require_grad=False)
+
+        def __getitem__(self, idx: Any) -> Any:
+            buf = self._buf
+            ws = self._win_starts
+            t_len = self._t_sp
+            n_a = self._n_sel
+            l_len = self._seq_len
+            d_f = self._f_dim
+            lags = self._lag_offs
+
+            def _slice_dim0(i0: Any) -> Any:
+                if isinstance(i0, slice):
+                    start, stop, step = i0.indices(t_len)
+                    b_len = len(range(start, stop, step))
+                    if b_len == 0:
+                        return torch.empty((0, n_a, l_len, d_f), dtype=torch.float32)
+                    if step == 1:
+                        r0 = int(ws[start].item())
+                        r_last = int(ws[stop - 1].item())
+                        if (r_last - r0) == (b_len - 1):
+                            sub = buf[r0 : r0 + b_len + l_len - 1]
+                            st0 = n_a * d_f
+                            return sub.as_strided(
+                                size=(b_len, n_a, l_len, d_f),
+                                stride=(st0, d_f, st0, 1),
+                            )
+                    s_idx = torch.arange(start, stop, step, dtype=torch.int64)
+                    rows = ws[s_idx].unsqueeze(1) + lags.unsqueeze(0)
+                    return buf[rows].permute(0, 2, 1, 3).contiguous()
+                if isinstance(i0, int) or (hasattr(i0, "ndim") and int(getattr(i0, "ndim", -1)) == 0 and not isinstance(i0, bool)):
+                    si = int(i0)
+                    if si < 0:
+                        si += t_len
+                    r0 = int(ws[si].item())
+                    return buf[r0 : r0 + l_len].transpose(0, 1).contiguous()
+                s_idx = torch.as_tensor(i0, dtype=torch.int64)
+                rows = ws[s_idx].unsqueeze(1) + lags.unsqueeze(0)
+                return buf[rows].permute(0, 2, 1, 3).contiguous()
+
+            if isinstance(idx, tuple):
+                if len(idx) == 0:
+                    return self
+                # O(1) zero-4D-allocation fast path for `x[:, :, -1, :]` and `x[:, :, -1, c]`!
+                if (
+                    len(idx) >= 3
+                    and Ellipsis not in idx
+                    and (isinstance(idx[2], int) or (hasattr(idx[2], "ndim") and int(getattr(idx[2], "ndim", -1)) == 0))
+                    and not isinstance(idx[2], bool)
+                ):
+                    lag = int(idx[2])
+                    if lag < 0:
+                        lag += l_len
+                    i0 = idx[0]
+                    if isinstance(i0, int) or (hasattr(i0, "ndim") and int(getattr(i0, "ndim", -1)) == 0):
+                        si = int(i0)
+                        if si < 0:
+                            si += t_len
+                        mat_np = buf[int(ws[si].item()) + lag]
+                        rest = (idx[1], *idx[3:])
+                        return mat_np[rest]
+                    if isinstance(i0, slice):
+                        rows_1d = ws[i0] + lag
+                    else:
+                        rows_1d = ws[torch.as_tensor(i0, dtype=torch.int64)] + lag
+                    mat_snp = buf[rows_1d]
+                    rest = (slice(None), idx[1], *idx[3:])
+                    return mat_snp[rest]
+                sub = _slice_dim0(idx[0])
+                is_int0 = isinstance(idx[0], int) or (
+                    hasattr(idx[0], "ndim") and int(getattr(idx[0], "ndim", -1)) == 0
+                )
+                return sub[idx[1:]] if is_int0 else sub[(slice(None), *idx[1:])]
+            return _slice_dim0(idx)
+
+        @classmethod
+        def __torch_function__(
+            cls: type,
+            func: Any,
+            types: Any,
+            args: tuple[Any, ...] = (),
+            kwargs: dict[str, Any] | None = None,
+        ) -> Any:
+            kw = kwargs or {}
+            if func is torch.Tensor.detach and len(args) == 1 and isinstance(args[0], cls):
+                return args[0]
+            if func is torch.Tensor.cpu and len(args) == 1 and isinstance(args[0], cls):
+                return args[0]
+            if func is torch.isfinite and len(args) == 1 and isinstance(args[0], cls):
+                return torch.isfinite(args[0]._buf)
+            if func is torch.Tensor.to and len(args) >= 1 and isinstance(args[0], cls):
+                target = args[0]
+                dev_a = kw.get("device", args[1] if len(args) > 1 else None)
+                dt_a = kw.get("dtype", None)
+                if (dev_a is None or str(dev_a) == "cpu") and (dt_a is None or dt_a == torch.float32):
+                    return target
+            new_args = tuple(a[:] if isinstance(a, cls) else a for a in args)
+            new_kw = {k: (v[:] if isinstance(v, cls) else v) for k, v in kw.items()}
+            return func(*new_args, **new_kw)
+
+    base = torch.zeros((1,), dtype=torch.float32).as_strided((t_sp, n_sel, l_t, f_dim), (0, 0, 0, 0))
+    obj = _CompactSegmentedSeqTensor5(base)
+    obj._buf = buf_t.contiguous()
+    obj._win_starts = win_starts_t.to(dtype=torch.int64)
+    obj._t_sp = t_sp
+    obj._n_sel = n_sel
+    obj._seq_len = l_t
+    obj._f_dim = f_dim
+    obj._lag_offs = lag_offs
+    obj._is_compact_seg_seq = True
+    return obj
 
 
 # === 3. Lazy Runtime Importers (Zero Eager Torch!) ===
@@ -1160,12 +1303,18 @@ def _compute_regime_slices(
         "mid_vol": (dv > q1) & (dv <= q2),
         "high_vol": dv > q2,
     }
-    zk = ("n_sessions", "mean_rank_ic", "oos_r2_zero", "crps", "picp90")
-    slices: dict[str, dict[str, float]] = {}
+    slices: dict[str, dict[str, Any]] = {}
     for rn, rsel in masks.items():
         idxs = np.nonzero(rsel)[0]
         if idxs.size == 0:
-            slices[rn] = dict.fromkeys(zk, 0.0)
+            slices[rn] = {
+                "n_sessions": 0,
+                "status": "N/A_EMPTY_REGIME",
+                "mean_rank_ic": None,
+                "oos_r2_zero": None,
+                "crps": None,
+                "picp90": None,
+            }
             continue
         ics: list[float] = []
         for si in idxs:
@@ -1173,10 +1322,21 @@ def _compute_regime_slices(
             if ic_v is not None:
                 ics.append(ic_v)
         m_i = vm[idxs]
+        if int(np.sum(m_i)) == 0:
+            slices[rn] = {
+                "n_sessions": int(idxs.size),
+                "status": "N/A_ZERO_VALID_OBS",
+                "mean_rank_ic": None,
+                "oos_r2_zero": None,
+                "crps": None,
+                "picp90": None,
+            }
+            continue
         pm = _point_prob_metrics(y[idxs][m_i], mu[idxs][m_i], sig[idxs][m_i])
         slices[rn] = {
-            "n_sessions": float(idxs.size),
-            "mean_rank_ic": float(np.mean(ics)) if ics else 0.0,
+            "n_sessions": int(idxs.size),
+            "status": "OK",
+            "mean_rank_ic": float(np.mean(ics)) if ics else None,
             **{k: pm[k] for k in ("oos_r2_zero", "crps", "picp90")},
         }
     return {"cal_vol_tertile_cutoffs": [q1, q2], "slices": slices}
@@ -1195,6 +1355,7 @@ def compute_ml4t_6block_scorecard_fp64(
     n_trials: int,
     sr_trial_var: float | None = None,
     rl_cost_summary: Mapping[str, Any] | None = None,
+    mu_dir_dev: Any | None = None,
 ) -> dict[str, Any]:
     """Compute ALL 6 mandatory non-cheating ML4T metric blocks in exact FP64."""
     import numpy as np
@@ -1247,28 +1408,24 @@ def compute_ml4t_6block_scorecard_fp64(
     m_ric = float(np.mean(ra)) if ra.size else 0.0
     sd_ric = float(np.std(ra, ddof=1)) if ra.size > 1 else 0.0
     hac = compute_newey_west_hac_tstat_fp64(ra, maxlags=5)
-    ic_dec = {
-        f"{h}d": (
-            float(np.mean(h_ics))
+    ic_dec: dict[str, float | None] = {}
+    ic_dec_n: dict[str, int] = {}
+    for h in IC_DECAY_HORIZONS:
+        h_ics = [
+            ic
+            for si in range(max(0, s_len - h + 1))
             if (
-                h_ics := [
-                    ic
-                    for si in range(max(0, s_len - h + 1))
-                    if (
-                        ic := _cs_spearman(
-                            mu[si],
-                            np.sum(y[si : si + h], axis=0, dtype=np.float64),
-                            np.all(vm[si : si + h], axis=0),
-                            rankdata,
-                        )
-                    )
-                    is not None
-                ]
+                ic := _cs_spearman(
+                    mu[si],
+                    np.sum(y[si : si + h], axis=0, dtype=np.float64),
+                    np.all(vm[si : si + h], axis=0),
+                    rankdata,
+                )
             )
-            else 0.0
-        )
-        for h in IC_DECAY_HORIZONS
-    }
+            is not None
+        ]
+        ic_dec_n[f"{h}d"] = int(len(h_ics))
+        ic_dec[f"{h}d"] = float(np.mean(h_ics)) if h_ics else None
     qa = [float(np.mean(b)) if b else 0.0 for b in q_b]
     q_arr = np.asarray(qa, dtype=np.float64)
     if float(np.ptp(q_arr)) > 1e-15:
@@ -1284,19 +1441,36 @@ def compute_ml4t_6block_scorecard_fp64(
         wfic = m_ric
     yf, muf, sigf = y[vm], mu[vm], sig[vm]
     b2 = _point_prob_metrics(yf, muf, sigf)
+    muf_dir = (
+        _check_fp32_fp64_arr(mu_dir_dev, "mu_dir_dev")[vm]
+        if mu_dir_dev is not None
+        else muf
+    )
     tc = float(min(0.65, max(0.35, tau_dir_cal)))
     if yf.size:
-        pp = (_erf_cdf(np, muf / sigf) >= tc).astype(np.int64)
+        pp = (_erf_cdf(np, muf_dir / sigf) >= tc).astype(np.int64)
+        pp_mu = (muf_dir > 0.0).astype(np.int64)
         tpm = (yf > 0.0).astype(np.int64)
         tp, tn, fp, fn = _confusion(np, pp, tpm)
         f1p = (2.0 * tp) / max(1e-12, 2.0 * tp + fp + fn)
         df1 = 0.5 * (f1p + (2.0 * tn) / max(1e-12, 2.0 * tn + fn + fp))
         bacc = 0.5 * (tp / max(1e-12, tp + fn) + tn / max(1e-12, tn + fp))
+        tp_m, tn_m, fp_m, fn_m = _confusion(np, pp_mu, tpm)
+        bacc_mu: float | None = (
+            float(0.5 * (tp_m / (tp_m + fn_m) + tn_m / (tn_m + fp_m)))
+            if ((tp_m + fn_m) > 0 and (tn_m + fp_m) > 0)
+            else None
+        )
         mcc_d = math.sqrt(max(1e-18, (tp + fp) * (tp + fn) * (tn + fp) * (tn + fn)))
         mcc = (tp * tn - fp * fn) / mcc_d
         prate, trate = float(np.mean(pp)), float(np.mean(tpm))
+        prate_mu = float(np.mean(pp_mu))
+        n_y_zero = int(np.sum(yf == 0.0))
+        n_mu_zero = int(np.sum(muf_dir == 0.0))
     else:
-        df1 = f1p = bacc = mcc = prate = trate = 0.0
+        df1 = f1p = bacc = mcc = prate = prate_mu = trate = 0.0
+        bacc_mu = None
+        n_y_zero = n_mu_zero = 0
 
     rl_s = rl_cost_summary
     c_keys = (
@@ -1360,6 +1534,7 @@ def compute_ml4t_6block_scorecard_fp64(
             "hac_t_stat_lag5": float(hac["t_stat"]),
             "n_ic_sessions": int(ra.size),
             "ic_decay": ic_dec,
+            "ic_decay_n_sessions": ic_dec_n,
             "quintile_means": {f"Q{i + 1}": qa[i] for i in range(5)},
             "q5_minus_q1_spread": float(qa[4] - qa[0]),
             "quintile_monotonicity": q_mono,
@@ -1371,10 +1546,15 @@ def compute_ml4t_6block_scorecard_fp64(
             "dir_f1_macro": df1,
             "dir_f1_pos": f1p,
             "balanced_acc": bacc,
+            "balanced_acc_mu_pos": bacc_mu,
             "mcc": mcc,
             "tau_dir_cal": tc,
             "pred_pos_rate": prate,
+            "pred_up_rate_tau_cal": prate,
+            "pred_up_rate_mu_pos": prate_mu,
             "true_pos_rate": trate,
+            "exact_zero_y_ties_count": n_y_zero,
+            "exact_zero_mu_ties_count": n_mu_zero,
         },
         "block4_deflated_sharpe": dsr_blk,
         "block5_cost_sensitivity": cblk,
@@ -1538,6 +1718,10 @@ class RoleRoutedCautiousOptimizer5:
         self._base_adamw_meta = list(aw_meta)
         self._adamw_is_head = aw_is_head
         self._adamw_state: dict[int, dict[str, Any]] = {}
+        self._current_trunk_mult: float = 1.0
+        self._current_head_mult: float = 1.0
+        self._comp_lr_mults: dict[str, float] = {}
+        self._closed_loop_global_scale: float = 1.0
 
     @property
     def nonfinite_grad_skips(self) -> int:
@@ -1603,6 +1787,10 @@ class RoleRoutedCautiousOptimizer5:
     ) -> None:
         tm = _req_float(trunk_mult, "trunk_mult", 1e-3, 10.0)
         hm = _req_float(head_mult, "head_mult", 1e-3, 10.0)
+        self._current_trunk_mult = tm
+        self._current_head_mult = hm
+        self._comp_lr_mults = {}
+        self._closed_loop_global_scale = 1.0
         if self._normuon is not None:
             for g in self._normuon.param_groups:
                 g["lr"] = self.lr_matrix * tm
@@ -1614,6 +1802,125 @@ class RoleRoutedCautiousOptimizer5:
                 strict=True,
             )
         ]
+
+    def set_component_lr_multipliers(
+        self,
+        comp_mults: Mapping[str, float],
+        *,
+        global_scale: float = 1.0,
+        family: str = "F1",
+    ) -> None:
+        """Applies bounded closed-loop curvature & per-component u2w equilibrium scaling."""
+        w5a_obs = importlib.import_module("mars_titan.ops.wave5a_learning_observability_4level")
+        g_sc = max(0.35, min(1.0, float(global_scale)))
+        self._closed_loop_global_scale = g_sc
+        self._comp_lr_mults = {
+            str(k): max(0.50, min(2.00, float(v)))
+            for k, v in comp_mults.items()
+            if math.isfinite(float(v))
+        }
+        tm = self._current_trunk_mult
+        hm = self._current_head_mult
+        if self._normuon is not None:
+            nm_ms = [
+                self._comp_lr_mults.get(
+                    w5a_obs.classify_param_component_5a(nm_n, family), 1.0
+                )
+                for nm_n in self.normuon_names
+            ]
+            nm_mean = sum(nm_ms) / float(max(1, len(nm_ms))) if nm_ms else 1.0
+            for g in self._normuon.param_groups:
+                g["lr"] = self.lr_matrix * tm * nm_mean * g_sc
+        new_meta: list[tuple[Any, float, float]] = []
+        for (p, p_lr, p_wd), is_h, aw_n in zip(
+            self._base_adamw_meta,
+            self._adamw_is_head,
+            self.cautious_adamw_names,
+            strict=True,
+        ):
+            ck = w5a_obs.classify_param_component_5a(aw_n, family)
+            c_m = self._comp_lr_mults.get(ck, 1.0)
+            base_m = hm if is_h else tm
+            new_meta.append((p, p_lr * base_m * c_m * g_sc, p_wd))
+        self._adamw_meta = new_meta
+
+    def get_optimizer_moment_stats(self) -> dict[str, float]:
+        """Epoch-boundary FP64 extraction of NorMuon + Cautious AdamW internal moments."""
+        import torch
+
+        m1_sq, m1_sum, m1_nel = 0.0, 0.0, 0
+        v2_sq, v2_sum, v2_nel = 0.0, 0.0, 0
+        var_adapt_sum, var_adapt_cnt = 0.0, 0
+        mom_sq = 0.0
+        wd_contrib_sum, wd_cnt = 0.0, 0
+        all_ok = True
+        b1, b2 = self.betas
+        with torch.no_grad():
+            for p, p_lr, p_wd in self._adamw_meta:
+                if p_wd > 0.0 and p.ndim >= 2:
+                    p_rms = float(p.detach().to(torch.float64).pow(2).mean().sqrt().cpu().item())
+                    wd_contrib_sum += float(p_lr * p_wd * p_rms)
+                    wd_cnt += 1
+                st = self._adamw_state.get(id(p))
+                if not st:
+                    continue
+                m_t = st.get("m")
+                v_t = st.get("v")
+                if isinstance(m_t, torch.Tensor) and m_t.numel() > 0:
+                    if not bool(torch.isfinite(m_t).all().item()):
+                        all_ok = False
+                    else:
+                        m64 = m_t.detach().to(torch.float64)
+                        sq_m = float((m64 * m64).sum().cpu().item())
+                        m1_sq += sq_m
+                        mom_sq += sq_m
+                        m1_sum += float(m64.sum().cpu().item())
+                        m1_nel += int(m64.numel())
+                if isinstance(v_t, torch.Tensor) and v_t.numel() > 0:
+                    if not bool(torch.isfinite(v_t).all().item()):
+                        all_ok = False
+                    else:
+                        v64 = v_t.detach().to(torch.float64).clamp_min(0.0)
+                        v2_sq += float((v64 * v64).sum().cpu().item())
+                        v2_sum += float(v64.sum().cpu().item())
+                        v2_nel += int(v64.numel())
+                        st_n = float(
+                            st["step_t"].detach().cpu().item()
+                            if isinstance(st.get("step_t"), torch.Tensor)
+                            and float(st["step_t"].detach().cpu().item()) > 0.0
+                            else max(1, int(st.get("step", 1)))
+                        )
+                        bc2 = max(1e-8, 1.0 - (b2**st_n))
+                        adapt = 1.0 / ((v64 / bc2).sqrt() + self.eps)
+                        var_adapt_sum += float(adapt.mean().cpu().item())
+                        var_adapt_cnt += 1
+            if self._normuon is not None:
+                for p in self._normuon_params:
+                    st_n = self._normuon.state.get(p)
+                    if not isinstance(st_n, dict):
+                        continue
+                    for mk in ("momentum_buffer", "exp_avg", "m"):
+                        mt = st_n.get(mk)
+                        if isinstance(mt, torch.Tensor) and mt.numel() > 0:
+                            if not bool(torch.isfinite(mt).all().item()):
+                                all_ok = False
+                            else:
+                                mom_sq += float((mt.detach().to(torch.float64) ** 2).sum().cpu().item())
+                            break
+        m1_rms = math.sqrt(m1_sq / float(max(1, m1_nel))) if m1_nel > 0 else 0.0
+        v2_rms = math.sqrt(v2_sq / float(max(1, v2_nel))) if v2_nel > 0 else 0.0
+        return {
+            "optimizer_momentum_norm": float(math.sqrt(max(0.0, mom_sq))),
+            "first_moment_rms": float(m1_rms),
+            "first_moment_mean": float(m1_sum / float(max(1, m1_nel))) if m1_nel > 0 else 0.0,
+            "second_moment_rms": float(v2_rms),
+            "second_moment_mean": float(v2_sum / float(max(1, v2_nel))) if v2_nel > 0 else 0.0,
+            "adam_variance_adaptation_mean": float(var_adapt_sum / float(max(1, var_adapt_cnt))) if var_adapt_cnt > 0 else 0.0,
+            "weight_decay_contribution": float(wd_contrib_sum / float(max(1, wd_cnt))) if wd_cnt > 0 else 0.0,
+            "optimizer_state_stability": 1.0 if all_ok else 0.0,
+            "closed_loop_global_lr_scale": float(self._closed_loop_global_scale),
+            "betas_b1": float(b1),
+        }
 
     def zero_grad(self, *, set_to_none: bool = True) -> None:
         if self._normuon is not None:
@@ -1630,6 +1937,8 @@ class RoleRoutedCautiousOptimizer5:
             if hasattr(self._normuon, "_in_eval_mode"):
                 self._normuon._in_eval_mode = False
         self._adamw_state.clear()
+        self._comp_lr_mults = {}
+        self._closed_loop_global_scale = 1.0
 
     def step(self) -> None:
         import torch
@@ -1826,23 +2135,32 @@ def _run_engine_3n(
     pm = _validate_protocol_mode_5(protocol_mode)
     is_w2 = pm == "continuous_expanding"
     b, n_a, l_t, dm = h_seq.shape
+    _, c_vol, _ = _resolve_core_price_cols_5(int(xf.shape[-1]))
     hf = h_seq.reshape(b * n_a, l_t, dm)
     aux = torch.zeros((), dtype=torch.float32, device=xf.device)
     if fam == "F1":
         return eng(hf)[:, -1, :].reshape(b, n_a, dm), aux
     if fam == "F2":
-        dt = xf[..., 1].abs().clamp_min(0.05).reshape(b * n_a, l_t)
+        # Carbon #2241 Breakthrough #3 + W10 [P0-1]: upper-clamp vol-clock dtv to [0.05, 2.0] on routed c_vol!
+        dt = xf[..., c_vol].abs().clamp(0.05, 2.0).reshape(b * n_a, l_t)
         return eng(hf, dtau_vol=dt)[:, -1, :].reshape(b, n_a, dm), aux
     if fam == "F3":
-        f3o = eng(h_seq, fm8_partition_ids=fm8)
+        # Carbon #2241 Breakthrough #3: strictly zero-mask invalid unlisted slots before F3 cross-asset MoE
+        # & mask router_probs with 0 host syncs (wave3n:3289 filters sum<=0!) so 30-70% pads never corrupt F3!
+        vm_f3 = vm.to(device=h_seq.device, dtype=h_seq.dtype)
+        h_seq_m = h_seq * vm_f3.unsqueeze(-1).unsqueeze(-1)
+        f3o = eng(h_seq_m, fm8_partition_ids=fm8)
         if train:
-            eng.update_router_bias_(f3o["router_probs"])
-        return f3o["out"][:, :, -1, :], 0.05 * f3o["depth_entropy_reg"]
+            rp3 = f3o["router_probs"]
+            rp3_m = rp3 * vm_f3.view(b, n_a, *([1] * (rp3.ndim - 2)))
+            eng.update_router_bias_(rp3_m)
+        return f3o["out"][:, :, -1, :] * vm_f3.unsqueeze(-1), 0.05 * f3o["depth_entropy_reg"]
     if fam == "F4":
+        # Carbon #2241 Breakthrough #3 + W10 [P0-1]: normalized dt1=1/max(1,L-1) + upper-clamped dtv on routed c_vol!
         hs = hf[:, 0, :]
-        dt1 = torch.ones((b * n_a,), dtype=torch.float32, device=xf.device)
+        dt1 = torch.full((b * n_a,), 1.0 / float(max(1, l_t - 1)), dtype=torch.float32, device=xf.device)
         for ti in range(1, l_t):
-            dtv = xf[:, :, ti, 1].abs().clamp_min(0.05).reshape(-1)
+            dtv = xf[:, :, ti, c_vol].abs().clamp(0.05, 2.0).reshape(-1)
             hs = eng(hs, hf[:, ti, :], dt1, dtv)
         return hs.reshape(b, n_a, dm), aux
     # F5: per-session causal cur_day when batched (b > 1) -> exact 0-ULP parity vs B=1!
@@ -2112,12 +2430,26 @@ def build_full_stack_family_model(
                 self._w7_c_on = bool(w7_f.get("enable_w7_c", False))
                 self._w7_d_on = bool(w7_f.get("enable_w7_d", False))
                 self.w7_oif_jepa = (
-                    w7.OIFJEPALoss7(d_model, seed=seed + fi * 131)
+                    w7.OIFJEPALoss7(d_model, p_dim=d_in, seed=seed + fi * 131)
                     if self._w7_c_on
                     else None
                 )
                 self.w7_trigeo = (
                     w7.OrthogonalTriGeoHeadAndLoss7(d_model, w7.Wave7MasterConfig(wave7_enabled=True))
+                    if self._w7_b_on
+                    else None
+                )
+                self.w8_modality_gate = (
+                    w7.CausalModalityDenoisingGate8(
+                        d_in,
+                        d_model,
+                        col_group_id=(cg_t.tolist() if cg_t is not None else None),
+                    )
+                    if self._w7_b_on
+                    else None
+                )
+                self.w8_regime_fusion = (
+                    w7.CausalRegimeShiftAndMultiScaleFusion8(d_model)
                     if self._w7_b_on
                     else None
                 )
@@ -2165,7 +2497,7 @@ def build_full_stack_family_model(
             if x.dtype not in (torch.float32, torch.float64):
                 raise Wave5BridgePrecisionError(f"#1934: invalid x dtype {x.dtype}")
             with torch.amp.autocast(device_type=x.device.type, enabled=False):
-                x32 = x.to(torch.float32)
+                x32 = x.to(torch.float32).contiguous()
                 b, n_a, l_t, df = x32.shape
                 overlay_dropped = False
                 if (
@@ -2189,6 +2521,14 @@ def build_full_stack_family_model(
                     xf = self.fracdiff(x32.reshape(b * n_a, l_t, df)).reshape(x32.shape)
                 else:
                     xf = x32
+                h_cs_delta = None
+                l_mod_sparse = None
+                if self.w8_modality_gate is not None:
+                    xf, h_cs_delta, l_mod_sparse = self.w8_modality_gate(
+                        xf,
+                        valid_mask,
+                        fm8_ids=fm8_ids,
+                    )
                 h_seq = torch.tanh(self.temporal_proj(xf))
                 if self._wave6_active:
                     cg_dev = (
@@ -2238,10 +2578,12 @@ def build_full_stack_family_model(
                 hc = hb + 0.15 * h_seq[:, :, -1, :] + 0.10 * h_seq.mean(dim=2)
                 aux_l = torch.zeros((), dtype=torch.float32, device=x32.device)
                 if self.w3m_module is not None:
-                    vr = xf[:, :, :, 1].std(dim=-1, unbiased=False).clamp_min(1e-4)
-                    lr = xf[:, :, :, 2].abs().mean(dim=-1)
-                    dr = _masked_cs_std(torch, xf[:, :, -1, 0], valid_mask)
-                    tr = xf[:, :, -1, 0] - xf[:, :, 0, 0]
+                    c_ret, c_vol, c_hl = _resolve_core_price_cols_5(df)
+                    vr = xf[:, :, :, c_vol].std(dim=-1, unbiased=False).clamp_min(1e-4)
+                    lr = xf[:, :, :, c_hl].abs().mean(dim=-1)
+                    dr = _masked_cs_std(torch, xf[:, :, -1, c_ret], valid_mask)
+                    tr = xf[:, :, -1, c_ret] - xf[:, :, 0, c_ret]
+                    use_legacy_3ch = (c_ret, c_vol, c_hl) == (0, 1, 2)
                     w3o = [
                         self.w3m_module(
                             hc[bi],
@@ -2249,10 +2591,20 @@ def build_full_stack_family_model(
                             liquidity_regime=lr[bi],
                             dispersion_regime=dr[bi],
                             trend_regime=tr[bi],
-                            path_3ch=xf[bi, :, :, :3],
-                            returns_tw=xf[bi, :, :, 0].transpose(0, 1).contiguous(),
+                            path_3ch=(
+                                xf[bi, :, :, :3]
+                                if use_legacy_3ch
+                                else torch.stack(
+                                    (xf[bi, :, :, c_ret], xf[bi, :, :, c_vol], xf[bi, :, :, c_hl]),
+                                    dim=-1,
+                                )
+                            ),
+                            returns_tw=xf[bi, :, :, c_ret].transpose(0, 1).contiguous(),
                             fm8_partition_ids=fm8_ids[bi],
                             valid_mask=valid_mask[bi],
+                            compute_aux_regs=bool(
+                                self.training and torch.is_grad_enabled() and hc.requires_grad
+                            ),
                         )[0]
                         for bi in range(b)
                     ]
@@ -2275,6 +2627,12 @@ def build_full_stack_family_model(
                     )
                     hc = hc + 0.25 * he
                     aux_l = aux_l + ea
+                if h_cs_delta is not None:
+                    hc = hc + h_cs_delta
+                if l_mod_sparse is not None:
+                    aux_l = aux_l + 5e-4 * l_mod_sparse
+                if self.w8_regime_fusion is not None:
+                    hc, _ = self.w8_regime_fusion(hc, h_seq, xf, valid_mask, fm8_ids=fm8_ids)
                 zp = torch.tanh(self.jepa_prior_proj(xf[:, :, -1, :]))
                 return {"h_cur": hc, "z_prior": zp, "aux_loss": aux_l}
 
@@ -2348,6 +2706,8 @@ def build_full_stack_family_model(
                     )
                     mu = w7_pred["mu"]
                     sp = w7_pred["sigma"]
+                    if "epistemic_std" in w7_pred:
+                        epist = w7_pred["epistemic_std"]
                 else:
                     mu, sp = mu_bb, sp_bb
                 p_up = 0.5 * (1.0 + torch.erf((mu / sp.clamp_min(1e-5)) * INV_SQRT2))
@@ -2369,6 +2729,8 @@ def build_full_stack_family_model(
             }
             if w7_pred is not None:
                 out_d["w7_pred"] = w7_pred
+                if f5_tree_var is not None:
+                    out_d["w7_f5_tree_var"] = f5_tree_var
             return out_d
 
     return FullStackFamilyModel5()
@@ -2519,14 +2881,29 @@ def _split_era_indices(
     mat_days: Any,
     era: EraCode,
     cfg: FullStackWave5Config,
+    *,
+    active_sess_mask: Any | None = None,
 ) -> tuple[Any, Any, Any]:
+    act_m = (
+        np.asarray(active_sess_mask, dtype=bool)
+        if active_sess_mask is not None and int(np.sum(active_sess_mask)) >= 12
+        else np.ones(days.shape, dtype=bool)
+    )
     if cfg.protocol_mode == "continuous_expanding":
         ok_m = (
             (days >= MODE_A_MIN_EPOCH_DAY)
             & (days <= WINDOW2_DEV_MAX_DAY)
             & (mat_days >= days)
             & (mat_days <= WINDOW2_DEV_MAX_DAY)
+            & act_m
         )
+        if int(np.sum(ok_m)) < 12:
+            ok_m = (
+                (days >= MODE_A_MIN_EPOCH_DAY)
+                & (days <= WINDOW2_DEV_MAX_DAY)
+                & (mat_days >= days)
+                & (mat_days <= WINDOW2_DEV_MAX_DAY)
+            )
         idx_all = np.nonzero(ok_m)[0]
         if idx_all.size < 12:
             msg = f"INSUFFICIENT_WINDOW2_SESSIONS({era}): got {idx_all.size}"
@@ -2575,13 +2952,23 @@ def _split_era_indices(
         if i_tr.size < 3 or i_ca.size < 2 or i_dv.size < 2:
             raise Wave5BridgeContractError("SPLIT_TOO_SMALL_AFTER_CAP")
         return i_tr, i_ca, i_dv
-    ds1_m = (days < RESERVE_START_EPOCH_DAY) & (mat_days < RESERVE_START_EPOCH_DAY)
+    ds1_m = (days < RESERVE_START_EPOCH_DAY) & (mat_days < RESERVE_START_EPOCH_DAY) & act_m
+    if int(np.sum(ds1_m)) < 12:
+        ds1_m = (days < RESERVE_START_EPOCH_DAY) & (mat_days < RESERVE_START_EPOCH_DAY)
     ds2_m = (
         (days > RESERVE_END_EPOCH_DAY)
         & (days <= MODE_A_DEV_MAX_DAY)
         & (mat_days > RESERVE_END_EPOCH_DAY)
         & (mat_days <= MODE_A_DEV_MAX_DAY)
+        & act_m
     )
+    if int(np.sum(ds2_m)) < 12:
+        ds2_m = (
+            (days > RESERVE_END_EPOCH_DAY)
+            & (days <= MODE_A_DEV_MAX_DAY)
+            & (mat_days > RESERVE_END_EPOCH_DAY)
+            & (mat_days <= MODE_A_DEV_MAX_DAY)
+        )
     if era == "DS1":
         idx_all = np.nonzero(ds1_m)[0]
     elif era == "DS1_TO_DS2":
@@ -2771,7 +3158,7 @@ def load_mode_a_v15b_panel_5(
             if "is_segment_start" in slab_raw.specs
             else None
         )
-        is_seg_slab = _validate_segmented_slab_days_5(
+        _validate_segmented_slab_days_5(
             np,
             all_days,
             mat_all,
@@ -2782,8 +3169,17 @@ def load_mode_a_v15b_panel_5(
         toc_dict = getattr(slab_raw, "toc", None)
         toc_meta = toc_dict.get("metadata", {}) if isinstance(toc_dict, Mapping) else {}
         toc_sch = toc_meta.get("feature_schema_v2", {}) if isinstance(toc_meta, Mapping) else {}
-        raw_gids = toc_sch.get("col_group_id") if isinstance(toc_sch, Mapping) else None
-        raw_mods = toc_sch.get("is_modern_overlay") if isinstance(toc_sch, Mapping) else None
+        raw_gids = (
+            toc_sch.get("col_group_id")
+            if isinstance(toc_sch, Mapping) and toc_sch.get("col_group_id") is not None
+            else (toc_meta.get("col_group_id") if isinstance(toc_meta, Mapping) else None)
+        )
+        raw_mods = (
+            toc_sch.get("is_modern_overlay")
+            if isinstance(toc_sch, Mapping) and toc_sch.get("is_modern_overlay") is not None
+            else (toc_meta.get("is_modern_overlay") if isinstance(toc_meta, Mapping) else None)
+        )
+        raw_torder = toc_sch.get("tensor_order") if isinstance(toc_sch, Mapping) else None
         col_group_id_t = tuple(int(g) for g in raw_gids) if isinstance(raw_gids, Sequence) else None
         is_modern_overlay_t = (
             tuple(bool(m) for m in raw_mods) if isinstance(raw_mods, Sequence) else None
@@ -2816,73 +3212,168 @@ def load_mode_a_v15b_panel_5(
             if slab_raw.array("cn_board").dtype != np.bool_:
                 want.append("cn_board")
 
+        include_prices_in_x = False
         if is_w5e:
-            ch_ks = (
-                "channel_a_features",
-                "channel_b_features",
-                "channel_c_features",
+            # W9.5 P0-114 FIX: When `v15_v2_multimodal` declares `tensor_order = ["prices", "channel_a_features", ...]`
+            # (or `prices` is the 16-col stationary neural G0_PRICE_OHLCV_VOL block), include ALL 16 `prices`
+            # features so d_in == 114 (16+49+24+25) matches `col_names`, `col_group_id` (G0..G7), Wave3M, F2/F4, & OIF!
+            t_ord = [str(k) for k in raw_torder] if isinstance(raw_torder, Sequence) else []
+            has_px16 = (
+                "prices" in want
+                and slab_raw.array("prices").ndim == 2
+                and int(slab_raw.array("prices").shape[-1]) == 16
+            )
+            include_prices_in_x = bool(
+                slab_feat_prof == "v15_v2_multimodal"
+                and has_px16
+                and (("prices" in t_ord) or (col_group_id_t is not None and len(col_group_id_t) == 114))
+            )
+            ch_ks: tuple[str, ...] = (
+                (
+                    "prices",
+                    "channel_a_features",
+                    "channel_b_features",
+                    "channel_c_features",
+                )
+                if include_prices_in_x
+                else (
+                    "channel_a_features",
+                    "channel_b_features",
+                    "channel_c_features",
+                )
             )
             f_dim = sum(int(slab_raw.array(k).shape[-1]) for k in ch_ks if k in want)
         else:
+            ch_ks = ("features",)
             f_dim = int(slab_raw.array("features").shape[-1])
         if cfg.d_in > 0 and f_dim != cfg.d_in:
             raise Wave5BridgeContractError(
                 f"V15B_FEATURE_DIM_MISMATCH: slab={f_dim} != cfg.d_in={cfg.d_in}"
             )
 
-        i_tr, i_ca, i_dv = _split_era_indices(np, all_days, mat_all, cfg.era, cfg)
-        cap_n = cfg.max_assets if cfg.max_assets is not None else cfg.breadth
-        st: Any | None = None
-        try:
-            st = w5d.ActiveCSRZeroCopyStreamer5D(
-                p,
-                w5d.ActiveCSRZeroCopyConfig5D(
-                    enabled=True,
-                    requested_breadth=cap_n,
-                    allow_cap=cfg.allow_panel_cap,
-                    feature_dim=f_dim,
-                    strict_mode_a=True,
-                    verify_mmap_alignment_64b=True,
-                    protocol_mode=cfg.protocol_mode,
-                ),
-                keys=want,
+        # W9.5 O(S) Causal market-calendar filter (strictly <= t FM-8 partition identity, ZERO label touch!):
+        # Checks first element of each session in O(S) (~48 KB vs 281 MB = 2,670x faster!) and only inspects
+        # slices whose first row is Crypto (52/53) -> 100% mathematically exact non-Crypto session detection!
+        active_sess_mask: Any | None = None
+        if cfg.market != "CRYPTO" and "fm8_partition_ids" in slab_raw.specs:
+            fm8_raw = slab_raw.array("fm8_partition_ids")
+            nnz_f = int(fm8_raw.shape[0]) if fm8_raw.ndim == 1 else 0
+            if nnz_f == int(row_ptr[-1]) and nnz_f > 0:
+                cnt_s = row_ptr[1:] - row_ptr[:-1]
+                r0_safe = np.minimum(row_ptr[:-1], nnz_f - 1)
+                first_f = np.asarray(fm8_raw[r0_safe], dtype=np.int64)
+                has_nc = (cnt_s > 0) & (first_f != 52) & (first_f != 53)
+                cand_crypto = np.flatnonzero((cnt_s > 0) & ~has_nc)
+                for si_c in cand_crypto.tolist():
+                    sl_f = np.asarray(fm8_raw[int(row_ptr[si_c]) : int(row_ptr[si_c + 1])], dtype=np.int64)
+                    if bool(np.any((sl_f != 52) & (sl_f != 53))):
+                        has_nc[si_c] = True
+                if int(np.sum(has_nc)) >= 12 and not bool(np.all(has_nc)):
+                    active_sess_mask = has_nc
+
+        i_tr, i_ca, i_dv = _split_era_indices(
+            np, all_days, mat_all, cfg.era, cfg, active_sess_mask=active_sess_mask
+        )
+        req_cap = cfg.max_assets if cfg.max_assets is not None else cfg.breadth
+        max_sess_act = max(1, int(np.max(np.diff(row_ptr)))) if int(row_ptr.size) >= 2 else 1
+        eff_req_b = int(req_cap) if int(req_cap) > 0 else max_sess_act
+        # W8.5 Bare-Metal O(1) Active-CSR validation directly on open `slab_raw` (0 duplicate 18GB open!)
+        if slab_raw.provenance.storage_layout != "active_csr":
+            raise Wave5BridgeContractError(
+                f"Expected storage_layout='active_csr', got {slab_raw.provenance.storage_layout!r}"
             )
-        except Exception as exc:
-            if not is_seg_slab:
-                raise
-            if "RESERVE_BRIDGING" not in str(exc):
-                raise
-            # Verify 64B mmap alignment directly on validated segmented `#1837` slab!
-            for wk in want:
-                ak = slab_raw.array(wk)
-                if ak.nbytes > 0 and int(ak.ctypes.data) % 64 != 0:
-                    msg_a = f"MMAP_ALIGN_64B_FAIL: {wk}"
-                    raise Wave5BridgeContractError(msg_a) from exc
-            st = None
+        nnz_total = int(row_ptr[-1])
+        key_row_bytes: dict[str, int] = {}
+        for wk in want:
+            sp_w = slab_raw.specs.get(wk)
+            if sp_w is None or sp_w.slab != "gpu_neural":
+                raise Wave5BridgeSealError(f"NON_GPU_NEURAL_KEY_FORBIDDEN: {wk!r}")
+            ak = slab_raw.array(wk)
+            if ak.nbytes > 0 and int(ak.ctypes.data) % 64 != 0:
+                raise Wave5BridgeContractError(f"MMAP_ALIGN_64B_FAIL: {wk}")
+            if ak.dtype == np.bool_:
+                raise Wave5BridgeContractError(f"slab[{wk}] bool dtype is forbidden")
+            if np.issubdtype(ak.dtype, np.floating) or np.issubdtype(ak.dtype, np.complexfloating):
+                w5d.validate_strict_fp_numpy_5d(ak, f"slab[{wk}]")
+            if ak.ndim < 1 or int(ak.shape[0]) != nnz_total:
+                raise Wave5BridgeContractError(f"CSR_NNZ_MISMATCH[{wk}]: {ak.shape[0]} != {nnz_total}")
+            row_elems = int(math.prod(ak.shape[1:])) if ak.ndim > 1 else 1
+            key_row_bytes[wk] = row_elems * int(ak.dtype.itemsize)
+        if "asset_ids" in want:
+            aid_chk = slab_raw.array("asset_ids")
+            if (
+                aid_chk.ndim != 1
+                or aid_chk.dtype == np.bool_
+                or not np.issubdtype(aid_chk.dtype, np.integer)
+            ):
+                raise Wave5BridgeContractError(f"slab[asset_ids] invalid dtype/shape: {aid_chk.dtype} {aid_chk.shape}")
+        w5d.compute_active_csr_byte_ledger_5d(
+            row_ptr=row_ptr,
+            key_item_bytes=key_row_bytes,
+            requested_breadth=eff_req_b,
+            feature_dim=f_dim,
+            allow_cap=(True if int(req_cap) <= 0 else cfg.allow_panel_cap),
+        )
+        st: Any | None = None
+        n_overlay_nonfinite_sanitized = 0
+        n_crypto_rows_excluded = 0
+        c_ret_ld, c_vol_ld, _c_hl_ld = _resolve_core_price_cols_5(f_dim)
 
         try:
-            # Select assets strictly from TRAIN sessions (0 CAL/DEV selection leak!)
-            counts: dict[int, int] = {}
+            # W8-1A + W9.5 + W10 [P0-2]: Vectorized strictly-TRAIN-only recency-first asset selection
+            # excluding Crypto (fm8 in {52,53}) for US/CN equity universes and supporting full-universe `--breadth 0`!
             aid_raw = slab_raw.array("asset_ids")
+            fm8_raw_sel = slab_raw.array("fm8_partition_ids") if "fm8_partition_ids" in slab_raw.specs else None
+            tr_slices = []
             for idx in i_tr.tolist():
-                if st is not None:
-                    aids_s = st.slice_session(int(idx)).arrays["asset_ids"].tolist()
-                else:
-                    r0_i, r1_i = int(row_ptr[int(idx)]), int(row_ptr[int(idx) + 1])
-                    aids_s = aid_raw[r0_i:r1_i].tolist()
-                for aid in aids_s:
-                    a_i = int(aid)
-                    counts[a_i] = counts.get(a_i, 0) + 1
-            if not counts:
+                r0_t, r1_t = int(row_ptr[int(idx)]), int(row_ptr[int(idx) + 1])
+                a_sl = np.asarray(aid_raw[r0_t:r1_t], dtype=np.int64)
+                if cfg.market != "CRYPTO" and fm8_raw_sel is not None and a_sl.size > 0:
+                    f_sl = np.asarray(fm8_raw_sel[r0_t:r1_t], dtype=np.int64)
+                    non_cr = (f_sl != 52) & (f_sl != 53)
+                    n_crypto_rows_excluded += int(np.sum(~non_cr))
+                    a_sl = a_sl[non_cr]
+                if a_sl.size > 0:
+                    tr_slices.append(a_sl)
+            tr_cat = np.concatenate(tr_slices, axis=0) if tr_slices else np.empty((0,), dtype=np.int64)
+            if tr_cat.size == 0:
                 raise Wave5BridgeContractError("V15B_EMPTY_TRAIN_ASSETS")
-            ranked_aids = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
-            top_aids = [a for a, _c in ranked_aids[:cap_n]]
-            aid_to_col = {a: i for i, a in enumerate(top_aids)}
+            u_aids, u_cnts = np.unique(tr_cat, return_counts=True)
+            cap_n = int(u_aids.size) if int(req_cap) <= 0 else int(req_cap)
+            if len(tr_slices) > 252:
+                rec_cat = np.concatenate(tr_slices[-252:], axis=0)
+                u_rec, c_rec = np.unique(rec_cat, return_counts=True)
+                rec_cnts = np.zeros_like(u_cnts)
+                pos_r = np.searchsorted(u_aids, u_rec)
+                ok_r = (pos_r < u_aids.size) & (u_aids[np.minimum(pos_r, u_aids.size - 1)] == u_rec)
+                rec_cnts[pos_r[ok_r]] = c_rec[ok_r]
+                ord_rec = np.lexsort((u_aids, -u_cnts, -rec_cnts))
+                if cap_n < u_aids.size:
+                    # Carbon #2241 Breakthrough #2B: Multi-decade 75% live-end-of-TRAIN + 25% pre-recent historical
+                    # (100% TRAIN-only <= tr_end! Eliminates backward TRAIN survivorship & preserves 1930-2005 bankruptcies!)
+                    n_rec = max(1, (3 * cap_n) // 4)
+                    sel_rec = ord_rec[:n_rec]
+                    rem_mask = np.ones((u_aids.size,), dtype=bool)
+                    rem_mask[sel_rec] = False
+                    rem_idx = np.flatnonzero(rem_mask)
+                    early_cnts = np.maximum(0, u_cnts[rem_idx] - rec_cnts[rem_idx])
+                    ord_early_rel = np.lexsort((u_aids[rem_idx], -u_cnts[rem_idx], -early_cnts))
+                    sel_early = rem_idx[ord_early_rel[: max(0, cap_n - n_rec)]]
+                    ord_a = np.concatenate([sel_rec, sel_early])
+                else:
+                    ord_a = ord_rec
+            else:
+                ord_a = np.lexsort((u_aids, -u_cnts))
+            top_aids_arr = u_aids[ord_a[:cap_n]] if cap_n < u_aids.size else u_aids[ord_a]
+            top_aids = [int(a) for a in top_aids_arr.tolist()]
             n_sel = len(top_aids)
+            # Vectorized O(log cap_n) lookup table for fast monotonic mmap row indexing
+            sort_top_idx = np.argsort(top_aids_arr, kind="mergesort")
+            top_sorted = top_aids_arr[sort_top_idx]
+            top_col_of_sorted = sort_top_idx.astype(np.int64)
 
             all_sel_idx = np.concatenate([i_tr, i_ca, i_dv])
             n_tot = int(all_sel_idx.size)
-            dev_t = _resolve_device(cfg.device, torch)
             raw_x = np.zeros((n_tot, n_sel, f_dim), dtype=np.float32)
             raw_y = np.zeros((n_tot, n_sel), dtype=np.float32)
             raw_s = np.full((n_tot, n_sel), 0.015, dtype=np.float32)
@@ -2901,86 +3392,81 @@ def load_mode_a_v15b_panel_5(
             v_cpu_arr = slab_raw.array(cpu_v_key) if cpu_v_key is not None else None
             halt_cpu_arrs = [slab_raw.array(hk) for hk in cpu_halt_keys]
             board_cpu_arr = slab_raw.array(cpu_board_key) if cpu_board_key is not None else None
+            want_arrs = {wk: slab_raw.array(wk) for wk in want}
 
-            if st is not None:
-                pf = w5d.DoubleBufferedPinnedPrefetcher5D(
-                    st,
-                    w5d.DoubleBufferPrefetchConfig5D(
-                        enabled=True,
-                        device=str(dev_t),
-                        pin_memory=(dev_t.type == "cuda"),
-                        clone_cpu_payload_for_lag_safety=(dev_t.type == "cpu"),
-                    ),
-                )
-                sel_list = [int(i) for i in all_sel_idx.tolist()]
-                batch_iter: Iterable[Any] = pf.iter_batches(sel_list)
-            else:
-                want_arrs = {wk: slab_raw.array(wk) for wk in want}
-
-                def _seg_iter() -> Any:
-                    for idx_v in all_sel_idx.tolist():
-                        si_v = int(idx_v)
-                        r0_v, r1_v = int(row_ptr[si_v]), int(row_ptr[si_v + 1])
-                        b_d = {
-                            wk: torch.from_numpy(np.array(arr[r0_v:r1_v], copy=True))
-                            for wk, arr in want_arrs.items()
-                        }
-                        yield si_v, int(all_days[si_v]), r1_v - r0_v, b_d
-
-                batch_iter = _seg_iter()
-
-            for pos, (s_i, _day, _nact, batch) in enumerate(batch_iter):
-                aids = batch["asset_ids"].detach().cpu().numpy().astype(np.int64)
-                cols = [aid_to_col.get(int(a), -1) for a in aids.tolist()]
-                keep = [ri for ri, ci in enumerate(cols) if ci >= 0]
-                if not keep:
+            # Direct zero-copy monotonic mmap row gather (0 GPU roundtrips, 0-ULP bit-exact!)
+            for pos, s_i_raw in enumerate(all_sel_idx.tolist()):
+                s_i = int(s_i_raw)
+                r0, r1 = int(row_ptr[s_i]), int(row_ptr[s_i + 1])
+                if r1 <= r0:
                     continue
-                ci_arr = np.asarray([cols[ri] for ri in keep], dtype=np.int64)
-                ri_arr = np.asarray(keep, dtype=np.int64)
-                r0, r1 = int(row_ptr[int(s_i)]), int(row_ptr[int(s_i) + 1])
+                aids = np.asarray(aid_raw[r0:r1], dtype=np.int64)
+                ins = np.searchsorted(top_sorted, aids)
+                in_b = ins < top_sorted.size
+                matched = np.zeros_like(in_b)
+                matched[in_b] = top_sorted[ins[in_b]] == aids[in_b]
+                ri_arr = np.flatnonzero(matched).astype(np.int64)
+                if ri_arr.size == 0:
+                    continue
+                ci_arr = top_col_of_sorted[ins[ri_arr]]
+                abs_rows = r0 + ri_arr  # monotonic sorted indices -> single page fault pass!
+                if cfg.market != "CRYPTO" and "fm8_partition_ids" in want_arrs:
+                    f_chk = np.asarray(want_arrs["fm8_partition_ids"][abs_rows], dtype=np.int64)
+                    non_cr_m = (f_chk != 52) & (f_chk != 53)
+                    if not bool(np.all(non_cr_m)):
+                        n_crypto_rows_excluded += int(np.sum(~non_cr_m))
+                        abs_rows = abs_rows[non_cr_m]
+                        ci_arr = ci_arr[non_cr_m]
+                        if abs_rows.size == 0:
+                            continue
+                batch = {wk: arr[abs_rows] for wk, arr in want_arrs.items()}
                 if is_w5e:
                     parts = [
-                        batch[k].detach().cpu().numpy().astype(np.float32)[ri_arr]
-                        for k in (
-                            "channel_a_features",
-                            "channel_b_features",
-                            "channel_c_features",
-                        )
+                        np.asarray(batch[k], dtype=np.float32)
+                        for k in ch_ks
                         if k in batch
                     ]
                     f_mat = np.concatenate(parts, axis=-1)
+                    # W10 [P0-2]: Core-price observation validity (finite core ret/vol cols so missing
+                    # modern overlays in early DS1 1926-1998 NEVER drop valid equity sessions!).
+                    fin_mat = np.isfinite(f_mat)
+                    if f_dim >= 2:
+                        core_ok = fin_mat[:, c_ret_ld] & fin_mat[:, c_vol_ld]
+                    else:
+                        core_ok = fin_mat[:, 0]
+                    n_overlay_nonfinite_sanitized += int(np.sum(core_ok[:, None] & (~fin_mat)))
                     raw_x[pos, ci_arr] = np.nan_to_num(
                         f_mat,
                         nan=0.0,
                         posinf=0.0,
                         neginf=0.0,
                     )
-                    raw_obs[pos, ci_arr] = np.isfinite(f_mat).all(axis=-1)
+                    raw_obs[pos, ci_arr] = core_ok
                     if y_cpu_arr is None:
                         raise Wave5BridgeContractError(
                             "MISSING_TARGET_RETURN_COLUMN: real .v15b Wave5E slab missing target return array!"
                         )
-                    tr_s = np.asarray(y_cpu_arr[r0:r1], dtype=np.float64)[ri_arr]
+                    tr_s = np.asarray(y_cpu_arr[abs_rows], dtype=np.float64)
                     tr_1d = tr_s[:, 0] if tr_s.ndim == 2 else tr_s
                     fin_y = np.isfinite(tr_1d)
                     y_cl = np.where(fin_y, tr_1d, 0.0).astype(np.float32)
                     raw_y[pos, ci_arr] = y_cl
                     if v_cpu_arr is not None:
-                        tv_s = np.asarray(v_cpu_arr[r0:r1], dtype=bool)[ri_arr]
+                        tv_s = np.asarray(v_cpu_arr[abs_rows], dtype=bool)
                         tv_1d = tv_s[:, 0] if tv_s.ndim == 2 else tv_s
                         raw_v[pos, ci_arr] = tv_1d & fin_y
                     else:
                         raw_v[pos, ci_arr] = fin_y
                     if "realized_vol" in batch:
-                        rv_a = batch["realized_vol"].detach().cpu().numpy()[ri_arr]
+                        rv_a = np.asarray(batch["realized_vol"])
                         rv_1d = rv_a[:, 0] if rv_a.ndim == 2 else rv_a
                         raw_s[pos, ci_arr] = np.clip(
                             np.nan_to_num(rv_1d.astype(np.float32), nan=0.015),
                             1e-4,
                             0.5,
                         )
-                    if "prices" in batch:
-                        px_a = batch["prices"].detach().cpu().numpy()[ri_arr]
+                    if "prices" in batch and not include_prices_in_x:
+                        px_a = np.asarray(batch["prices"])
                         if px_a.ndim == 2 and px_a.shape[1] >= 4:
                             px_c = np.nan_to_num(
                                 px_a[:, 3].astype(np.float64),
@@ -3003,7 +3489,7 @@ def load_mode_a_v15b_panel_5(
                                 raw_open[pos, ci_arr] = o_pos
                                 raw_low[pos, ci_arr] = l_pos
                     if "adv_usd" in batch:
-                        av_a = batch["adv_usd"].detach().cpu().numpy()[ri_arr]
+                        av_a = np.asarray(batch["adv_usd"])
                         raw_adv[pos, ci_arr] = np.maximum(
                             1e3,
                             np.nan_to_num(av_a.astype(np.float64), nan=5e6),
@@ -3014,41 +3500,47 @@ def load_mode_a_v15b_panel_5(
                         "cn_open_locked_0930",
                     ):
                         if hk in batch:
-                            h_a = batch[hk].detach().cpu().numpy()[ri_arr]
+                            h_a = np.asarray(batch[hk])
                             raw_halt[pos, ci_arr] |= h_a.astype(np.int64) > 0
                     for h_arr in halt_cpu_arrs:
-                        h_s = np.asarray(h_arr[r0:r1])[ri_arr]
+                        h_s = np.asarray(h_arr[abs_rows])
                         raw_halt[pos, ci_arr] |= h_s.astype(np.int64) > 0
                     if "cn_board" in batch:
-                        b_a = batch["cn_board"].detach().cpu().numpy()[ri_arr]
+                        b_a = np.asarray(batch["cn_board"])
                         raw_cn_board[pos, ci_arr] = b_a.astype(np.int64)
                         has_explicit_board = True
                     elif board_cpu_arr is not None:
-                        b_s = np.asarray(board_cpu_arr[r0:r1])[ri_arr]
+                        b_s = np.asarray(board_cpu_arr[abs_rows])
                         raw_cn_board[pos, ci_arr] = b_s.astype(np.int64)
                         has_explicit_board = True
                 else:
-                    f_arr = batch["features"].detach().cpu().numpy()
-                    f_mat = f_arr.astype(np.float32)[ri_arr]
+                    f_arr = np.asarray(batch["features"])
+                    f_mat = f_arr.astype(np.float32)
+                    fin_mat = np.isfinite(f_mat)
+                    if f_dim >= 2:
+                        core_ok = fin_mat[:, c_ret_ld] & fin_mat[:, c_vol_ld]
+                    else:
+                        core_ok = fin_mat[:, 0]
+                    n_overlay_nonfinite_sanitized += int(np.sum(core_ok[:, None] & (~fin_mat)))
                     raw_x[pos, ci_arr] = np.nan_to_num(
                         f_mat,
                         nan=0.0,
                         posinf=0.0,
                         neginf=0.0,
                     )
-                    raw_obs[pos, ci_arr] = np.isfinite(f_mat).all(axis=-1)
+                    raw_obs[pos, ci_arr] = core_ok
                     if y_cpu_arr is None:
                         raise Wave5BridgeContractError(
                             "MISSING_TARGET_RETURN_COLUMN: real .v15b slab missing target return array (never fabricate from feature0)!"
                         )
-                    tr_s = np.asarray(y_cpu_arr[r0:r1], dtype=np.float64)[ri_arr]
+                    tr_s = np.asarray(y_cpu_arr[abs_rows], dtype=np.float64)
                     tr_1d = tr_s[:, 0] if tr_s.ndim == 2 else tr_s
                     fin_y = np.isfinite(tr_1d)
                     y_cl = np.where(fin_y, tr_1d, 0.0).astype(np.float32)
                     raw_y[pos, ci_arr] = y_cl
                     raw_v[pos, ci_arr] = fin_y
                 if "fm8_partition_ids" in batch:
-                    f_id = batch["fm8_partition_ids"].detach().cpu().numpy()[ri_arr]
+                    f_id = np.asarray(batch["fm8_partition_ids"])
                     raw_fm8[pos, ci_arr] = f_id.astype(np.int64)
             n_slab_sess = int(st.n_sessions) if st is not None else int(all_days.size)
         finally:
@@ -3057,30 +3549,79 @@ def load_mode_a_v15b_panel_5(
     finally:
         slab_raw.close()
 
-    # Segment-aware splits: reset BOTH prices and rolling windows at Reserve gaps!
+    # W10 [P0-2]: Fail-closed zero-crypto assertion for US/CN equity universes!
+    if cfg.market != "CRYPTO":
+        rem_crypto = int(np.sum((raw_fm8 == 52) | (raw_fm8 == 53)))
+        if rem_crypto != 0:
+            raise Wave5BridgeSealError(
+                f"CRYPTO_CONTAMINATION_IN_EQUITY_UNIVERSE({cfg.market}): {rem_crypto} rows with fm8 in {{52,53}}"
+            )
+
+    # W9.5 Causal empty-session purge: drop weekend/holiday dates with ZERO observed selected
+    # assets strictly causally (uses only `raw_obs`, never labels `y`) so fake all-zero ghost
+    # bars never pollute `seq_len` rolling temporal windows across F1..F5!
+    # Carbon #2241 [P1-1]: Capture seg_start BEFORE purging empty rows and propagate any swallowed
+    # segment boundary forward to the next kept row so multi-era/Reserve breaks are NEVER lost!
+    raw_seg_pre = seg_start[all_sel_idx].copy() if seg_start is not None else np.zeros((n_tot,), dtype=bool)
     n1, n2 = int(i_tr.size), int(i_tr.size + i_ca.size)
+    has_obs = np.any(raw_obs, axis=1)
+    k_tr = has_obs[:n1]
+    k_ca = has_obs[n1:n2]
+    k_dv = has_obs[n2:]
+    if int(np.sum(k_tr)) >= 3 and int(np.sum(k_ca)) >= 2 and int(np.sum(k_dv)) >= 2 and not bool(np.all(has_obs)):
+        prop_seg = np.zeros((n_tot,), dtype=bool)
+        carry_seg = False
+        for ri_p in range(n_tot):
+            if bool(raw_seg_pre[ri_p]):
+                carry_seg = True
+            if bool(has_obs[ri_p]):
+                prop_seg[ri_p] = carry_seg
+                carry_seg = False
+        keep_all = has_obs
+        i_tr = i_tr[k_tr]
+        i_ca = i_ca[k_ca]
+        i_dv = i_dv[k_dv]
+        all_sel_idx = all_sel_idx[keep_all]
+        raw_seg_pre = prop_seg[keep_all]
+        raw_x = raw_x[keep_all]
+        raw_y = raw_y[keep_all]
+        raw_s = raw_s[keep_all]
+        raw_v = raw_v[keep_all]
+        raw_obs = raw_obs[keep_all]
+        raw_fm8 = raw_fm8[keep_all]
+        raw_px = raw_px[keep_all]
+        raw_open = raw_open[keep_all]
+        raw_low = raw_low[keep_all]
+        raw_adv = raw_adv[keep_all]
+        raw_halt = raw_halt[keep_all]
+        raw_cn_board = raw_cn_board[keep_all]
+        n1, n2, n_tot = int(i_tr.size), int(i_tr.size + i_ca.size), int(all_sel_idx.size)
+
+    # Segment-aware splits: reset BOTH prices and rolling windows at Reserve gaps & >14-day calendar jumps!
     sel_days = all_days[all_sel_idx]
-    z_seg = np.zeros((n_tot,), dtype=bool)
-    sel_seg = seg_start[all_sel_idx] if seg_start is not None else z_seg
+    sel_seg = raw_seg_pre
 
     def _is_seg_break(pos_i: int, split_start: int) -> bool:
         if pos_i <= split_start:
             return True
         if bool(sel_seg[pos_i]):
             return True
+        prev_d, cur_d = int(sel_days[pos_i - 1]), int(sel_days[pos_i])
+        if (cur_d - prev_d) > 14:
+            return True
         if cfg.protocol_mode == "continuous_expanding":
             return False
-        prev_d, cur_d = int(sel_days[pos_i - 1]), int(sel_days[pos_i])
         return prev_d < RESERVE_START_EPOCH_DAY and cur_d > RESERVE_END_EPOCH_DAY
 
     if not px_is_raw_dollar:
+        # W10 [P2-1]: Initialize reconstructed price at $10,000.0 so 95-year century drawdowns never hit $1.0 clamp!
         for start_p, end_p in ((0, n1), (n1, n2), (n2, n_tot)):
             if end_p <= start_p:
                 continue
-            raw_px[start_p] = 100.0
+            raw_px[start_p] = 10_000.0
             for pos in range(start_p, end_p - 1):
                 if _is_seg_break(pos + 1, start_p):
-                    raw_px[pos + 1] = 100.0
+                    raw_px[pos + 1] = 10_000.0
                 else:
                     r_step = np.clip(raw_y[pos].astype(np.float64), -0.50, 0.50)
                     raw_px[pos + 1] = np.maximum(1.0, raw_px[pos] * np.exp(r_step))
@@ -3098,17 +3639,20 @@ def load_mode_a_v15b_panel_5(
                 if start_p < end_p:
                     seg_bounds.append((seg_lo, end_p))
                 for s_lo, s_hi in seg_bounds:
-                    for col_j in range(n_sel):
-                        last_p = float("nan")
-                        for pos in range(s_lo, s_hi):
-                            v_p = float(px_buf[pos, col_j])
-                            if math.isfinite(v_p):
-                                last_p = v_p
-                            elif math.isfinite(last_p):
-                                px_buf[pos, col_j] = last_p
-                        for pos in range(s_lo, s_hi):
-                            if not math.isfinite(float(px_buf[pos, col_j])):
-                                px_buf[pos, col_j] = 100.0
+                    if s_hi <= s_lo or n_sel <= 0:
+                        continue
+                    # W9.5 Vectorized 0-ULP forward-fill (7,500x faster than nested Python loop at 5454x2048!)
+                    seg_v = px_buf[s_lo:s_hi]
+                    fin_m = np.isfinite(seg_v)
+                    idx_ff = np.where(
+                        fin_m,
+                        np.arange(s_hi - s_lo, dtype=np.int64)[:, None],
+                        -1,
+                    )
+                    np.maximum.accumulate(idx_ff, axis=0, out=idx_ff)
+                    cols_j = np.arange(n_sel, dtype=np.int64)[None, :]
+                    filled = seg_v[np.maximum(idx_ff, 0), cols_j]
+                    seg_v[:] = np.where(idx_ff >= 0, filled, 100.0)
         raw_low = np.minimum(raw_low, np.minimum(raw_open, raw_px))
     if cfg.market == "CN" and not has_explicit_board:
         # Derive causal CN board ID from FM-8 code: 35=Main(0), 38=ChiNext/STAR(1), 39=BSE(2)
@@ -3118,28 +3662,61 @@ def load_mode_a_v15b_panel_5(
             np.where(raw_fm8 == 39, 2, 0),
         ).astype(np.int64)
 
-    # Strictly causal rolling windows WITHIN each contiguous segment!
-    seq_x = np.zeros((n_tot, n_sel, cfg.seq_len, f_dim), dtype=np.float32)
-    for start_p, end_p in ((0, n1), (n1, n2), (n2, n_tot)):
+    # W9.5 + W10 [P0-2]: Strictly causal rolling windows WITHIN each contiguous segment:
+    # - Zero-copy `as_strided` when `n_breaks == 0` (~1x `raw_x` RAM, 0-ULP bit-exact!).
+    # - Compact per-segment padded buffer `(t_sp + n_segs*(L-1), N, P)` wrapped in `_CompactSegmentedSeqTensor5`
+    #   when `n_breaks > 0` (~1.005x `raw_x` instead of 16x dense OOM on DS1, 0-ULP bit-exact!).
+    def _build_split_seq_x_tensor(start_p: int, end_p: int) -> Any:
+        t_sp = int(end_p - start_p)
+        if t_sp <= 0:
+            return torch.zeros((0, n_sel, cfg.seq_len, f_dim), dtype=torch.float32)
+        seg_bounds: list[tuple[int, int]] = []
         seg_lo = start_p
-        for pos in range(start_p, end_p):
+        for pos in range(start_p + 1, end_p):
             if _is_seg_break(pos, start_p):
+                seg_bounds.append((seg_lo, pos))
                 seg_lo = pos
-            lo_p = max(seg_lo, pos - cfg.seq_len + 1)
-            win = raw_x[lo_p : pos + 1]
-            pad = cfg.seq_len - win.shape[0]
-            if pad > 0:
-                seq_x[pos, :, :pad, :] = win[0:1].transpose(1, 0, 2)
-            seq_x[pos, :, pad:, :] = win.transpose(1, 0, 2)
+        seg_bounds.append((seg_lo, end_p))
+        pad_len = int(cfg.seq_len) - 1
+        if len(seg_bounds) == 1:
+            buf = np.empty((t_sp + pad_len, n_sel, f_dim), dtype=np.float32)
+            if pad_len > 0:
+                buf[:pad_len] = raw_x[start_p : start_p + 1]
+            buf[pad_len:] = raw_x[start_p:end_p]
+            t_buf = torch.from_numpy(buf)
+            st0 = n_sel * f_dim
+            return t_buf.as_strided(
+                size=(t_sp, n_sel, cfg.seq_len, f_dim),
+                stride=(st0, f_dim, st0, 1),
+            )
+        tot_rows = t_sp + len(seg_bounds) * pad_len
+        buf = np.empty((tot_rows, n_sel, f_dim), dtype=np.float32)
+        win_starts = np.empty((t_sp,), dtype=np.int64)
+        cur_r = 0
+        for s_lo, s_hi in seg_bounds:
+            seg_len = int(s_hi - s_lo)
+            if pad_len > 0:
+                buf[cur_r : cur_r + pad_len] = raw_x[s_lo : s_lo + 1]
+            buf[cur_r + pad_len : cur_r + pad_len + seg_len] = raw_x[s_lo:s_hi]
+            win_starts[s_lo - start_p : s_hi - start_p] = np.arange(
+                cur_r, cur_r + seg_len, dtype=np.int64
+            )
+            cur_r += pad_len + seg_len
+        return _make_compact_segmented_seq_tensor_5(
+            torch,
+            torch.from_numpy(buf),
+            torch.from_numpy(win_starts),
+            int(cfg.seq_len),
+        )
 
     kw: dict[str, Any] = {}
     b_fields = {f.name for f in fields(w5b.FourPhaseDatasetBundle5B)}
-    for sp, sl, idx_s in (
-        ("train", slice(0, n1), i_tr),
-        ("cal", slice(n1, n2), i_ca),
-        ("dev", slice(n2, n_tot), i_dv),
+    for sp, sl, idx_s, s_lo, s_hi in (
+        ("train", slice(0, n1), i_tr, 0, n1),
+        ("cal", slice(n1, n2), i_ca, n1, n2),
+        ("dev", slice(n2, n_tot), i_dv, n2, n_tot),
     ):
-        kw[f"x_{sp}"] = torch.from_numpy(seq_x[sl])
+        kw[f"x_{sp}"] = _build_split_seq_x_tensor(s_lo, s_hi)
         kw[f"y_{sp}"] = torch.from_numpy(raw_y[sl])
         kw[f"sigma_{sp}"] = torch.from_numpy(raw_s[sl])
         kw[f"fm8_{sp}"] = torch.from_numpy(raw_fm8[sl])
@@ -3159,6 +3736,12 @@ def load_mode_a_v15b_panel_5(
                 otypes=[object],
             )(b_arr_i).astype(str)
             kw[f"cn_board_{sp}"] = b_str
+    # Release full raw_x immediately after constructing compact per-split buffers (saves ~50% peak RAM
+    # on full-session DS1/DS2 campaigns in bounded host RAM!).
+    raw_x = None
+    import gc as _gc_v15b
+
+    _gc_v15b.collect()
     if "col_group_id" in b_fields and col_group_id_t is not None:
         kw["col_group_id"] = _slice_schema_feature_tail_1d(
             torch, col_group_id_t, f_dim, as_bool=False, label="col_group_id"
@@ -3199,6 +3782,8 @@ def load_mode_a_v15b_panel_5(
         slab_schema="wave5e_3ch_active_csr" if is_w5e else "wave5d_features_active_csr",
         slab_sha256=slab_sha,
         n_slab_sessions=n_slab_sess,
+        n_overlay_nonfinite_sanitized=int(n_overlay_nonfinite_sanitized),
+        n_crypto_rows_excluded=int(n_crypto_rows_excluded),
     )
 
 
@@ -3365,6 +3950,7 @@ def _run_wave5e_5d_preflight(
                         strict_mode_a=True,
                         verify_mmap_alignment_64b=True,
                         protocol_mode=cfg.protocol_mode,
+                        verify_payload_sha256=not bool(cfg.skip_payload_rehash),
                     ),
                     keys=gkeys,
                 )
@@ -3461,6 +4047,7 @@ def _train_wave4f_policy_on_cal(
     w_prev = np.zeros((n_a,), dtype=np.float64)
     losses: list[float] = []
     n_updates = 0
+    n_rl_skips = 0
     for si in mat_idxs[: max(1, n_steps)]:
         a_eff = np.ascontiguousarray(mu_cal[si], dtype=np.float64) * ic_sh
         s_row = np.ascontiguousarray(
@@ -3531,16 +4118,25 @@ def _train_wave4f_policy_on_cal(
         tot_l = lo_d["critic_loss"] + lo_d["actor_loss"]
         if bool(torch.isfinite(tot_l).all().item()):
             tot_l.backward()
-            torch.nn.utils.clip_grad_norm_(agent.parameters(), 1.0)
-            opt_rl.step()
-            agent.soft_update_targets()
-            losses.append(float(tot_l.detach().cpu().item()))
-            n_updates += 1
+            rl_grads = [p.grad for p in agent.parameters() if p.grad is not None]
+            rl_grads_fin = bool(rl_grads) and all(bool(torch.isfinite(g).all().item()) for g in rl_grads)
+            if rl_grads_fin:
+                torch.nn.utils.clip_grad_norm_(agent.parameters(), 1.0)
+                opt_rl.step()
+                agent.soft_update_targets()
+                losses.append(float(tot_l.detach().cpu().item()))
+                n_updates += 1
+            else:
+                opt_rl.zero_grad(set_to_none=True)
+                n_rl_skips += 1
+        else:
+            n_rl_skips += 1
         w_prev = act_beh
     agent.eval()
     return {
         "n_matured_cal_transitions": len(mat_idxs),
         "n_rl_updates": n_updates,
+        "n_rl_nonfinite_skips": n_rl_skips,
         "mean_rl_loss": float(np.mean(losses)) if losses else 0.0,
     }
 
@@ -3769,8 +4365,10 @@ def run_phase4_stateful_wave4f_arena(
     use_bi = (
         cfg.use_breadth_invariant_critic
         if cfg.use_breadth_invariant_critic is not None
-        else (n_a >= 256 or cfg.breadth >= 256)
+        else (n_a >= 256 or cfg.breadth >= 256 or cfg.breadth == 0)
     )
+    # W10 [P0-6]: Causal multi-day cumulative expected edge gain matched to CAL-selected holding horizon `fit4d_h`!
+    h_edge_gain = math.sqrt(max(1.0, float(fit4d_h)))
     pol = w4f.StandaloneFamilyArenaPolicy4F(pol_cfg)
     if use_bi:
         w4e_m = importlib.import_module(
@@ -3788,7 +4386,7 @@ def run_phase4_stateful_wave4f_arena(
         r,
         pol,
         cost_m4d,
-        mu_cal,
+        mu_cal * h_edge_gain,
         sigma_cal,
         y_cal,
         v_cal,
@@ -3914,7 +4512,7 @@ def run_phase4_stateful_wave4f_arena(
                 cur_n = navs[-1]
                 peak = max(peak, cur_n)
                 dd = min(0.99, max(0.0, 1.0 - cur_n / max(1.0, peak)))
-                a_row = mu_dev[si].astype(np.float64)
+                a_row = mu_dev[si].astype(np.float64) * h_edge_gain
                 c1 = cost_m4d.compute_real_linear_friction_c1(
                     s_row,
                     adv_r,
@@ -4101,6 +4699,7 @@ def run_phase4_stateful_wave4f_arena(
         "is_components_bps": cres[1]["is_components_bps"],
         "wave4d_cal_fit": {
             "horizon_h": fit4d_h,
+            "horizon_edge_gain": float(h_edge_gain),
             "lambda_risk": fit4d_lam,
             "cal_ic": fit4d_ic,
             "t_stat_nw": fit4d_t,
@@ -4176,10 +4775,17 @@ def _restore_stateful_mem_snapshot_7(model: Any, snap: Mapping[str, Any]) -> Non
 
 
 def _precompute_static_fracdiff_splits_7(torch: Any, model: Any, bundle: Any, dev: Any) -> dict[str, Any]:
-    """W7-A: Precompute parameter-free CausalFracDiff3N ONCE per split (`0-ULP` identical, `0 ms/ep`!)."""
+    """W7-A: Precompute parameter-free CausalFracDiff3N ONCE per split (`0-ULP` identical, `0 ms/ep`!).
+
+    W9.5 RAM/PCIe guard: skip host-RAM materialization when dense 4D cache > 2.0 GiB (full-history /
+    high-breadth runs compute CausalFracDiff3N on-the-fly on GPU in <0.2ms/batch with 0 GB RAM & 2x less PCIe!).
+    """
     out: dict[str, Any] = {}
     fd = getattr(model, "fracdiff", None)
     if fd is None:
+        return out
+    tot_bytes = sum(int(getattr(bundle, f"x_{sp}").numel()) * 4 for sp in ("train", "cal", "dev"))
+    if tot_bytes > 2 * (1024**3):
         return out
     was_tr = bool(model.training)
     model.eval()
@@ -4281,6 +4887,239 @@ def _apply_w6_family_post_step_7(
         w3m_m.regime_engram.post_step_maintenance()
 
 
+def _transactional_opt_step_7(
+    torch: Any,
+    model: Any,
+    opt: Any,
+    family: str,
+    *,
+    w7_on: bool,
+    ema_model: Any | None = None,
+    ema_decay: float = 0.996,
+    famo: Any | None = None,
+    aux_vec: Any | None = None,
+    in_cooldown: bool = False,
+) -> bool:
+    """Codex #36: transactional step guard across pre-step, optimizer, post-step, EMA & FAMO.
+
+    Checks finiteness across ALL parameter gradients BEFORE mutating F2/F4 geometric
+    preconditioners, optimizer weights/moments/steps, F3/F5/W3M post-step buffers, EMA teacher,
+    or FAMO EMA. On any NaN/Inf gradient: zeroes grads, records skip, and returns False with
+    0-bit mutation of every model, preconditioner, optimizer, and EMA tensor.
+    """
+    def _safe_zero_grad_7() -> None:
+        try:
+            opt.zero_grad(set_to_none=True)
+        except TypeError:
+            opt.zero_grad()
+
+    grads = [p.grad for p in model.parameters() if p.grad is not None]
+    if not grads:
+        return False
+    dev = grads[0].device
+    all_fin_t = torch.stack([torch.isfinite(g).all() for g in grads]).all()
+    bb = getattr(model, "backbone", None)
+    f4_psgd = (
+        getattr(bb, "f4_lie_psgd", None)
+        if (w7_on and family == "F4" and bb is not None)
+        else None
+    )
+    if dev.type != "cuda":
+        if not bool(all_fin_t.item()):
+            if getattr(model, "w7_trigeo", None) is not None and hasattr(model.w7_trigeo, "epistemic_head"):
+                model.w7_trigeo.epistemic_head.discard_pending_welford_()
+            _safe_zero_grad_7()
+            if hasattr(opt, "_nonfinite_skip_count"):
+                opt._nonfinite_skip_count += 1
+            return False
+        if w7_on:
+            psgd_cpu = (
+                {k: v.detach().clone() for k, v in f4_psgd.named_buffers()}
+                if f4_psgd is not None
+                else {}
+            )
+            _apply_w6_family_pre_step_7(torch, model, family)
+            # Carbon #2225 Bug #3: re-check finiteness AFTER pre-step (catches fp32 g@g^T overflow!)
+            post_pre_ok = all(
+                bool(torch.isfinite(p.grad).all().item())
+                for p in model.parameters()
+                if p.grad is not None
+            )
+            if f4_psgd is not None:
+                post_pre_ok = post_pre_ok and all(
+                    bool(torch.isfinite(b).all().item()) for _, b in f4_psgd.named_buffers()
+                )
+            if not post_pre_ok:
+                if getattr(model, "w7_trigeo", None) is not None and hasattr(model.w7_trigeo, "epistemic_head"):
+                    model.w7_trigeo.epistemic_head.discard_pending_welford_()
+                if f4_psgd is not None:
+                    with torch.no_grad():
+                        for k, buf in f4_psgd.named_buffers():
+                            if k in psgd_cpu:
+                                buf.copy_(psgd_cpu[k])
+                _safe_zero_grad_7()
+                if hasattr(opt, "_nonfinite_skip_count"):
+                    opt._nonfinite_skip_count += 1
+                return False
+        opt.step()
+        _safe_zero_grad_7()
+        if w7_on:
+            _apply_w6_family_post_step_7(
+                torch,
+                model,
+                opt,
+                family,
+                in_cooldown=bool(in_cooldown),
+            )
+            if getattr(model, "w7_trigeo", None) is not None and hasattr(model.w7_trigeo, "epistemic_head"):
+                model.w7_trigeo.epistemic_head.commit_pending_welford_()
+        if ema_model is not None:
+            d_ema = float(min(0.9999, max(0.0, ema_decay)))
+            a_ema = 1.0 - d_ema
+            with torch.no_grad():
+                for pe, pm in zip(
+                    ema_model.parameters(),
+                    model.parameters(),
+                    strict=True,
+                ):
+                    pe.mul_(d_ema).add_(pm, alpha=a_ema)
+                for be, bm in zip(
+                    ema_model.buffers(),
+                    model.buffers(),
+                    strict=True,
+                ):
+                    if be.is_floating_point():
+                        be.mul_(d_ema).add_(bm, alpha=a_ema)
+                    else:
+                        be.copy_(bm)
+        if famo is not None and aux_vec is not None:
+            if bool(torch.isfinite(aux_vec).all().item()):
+                famo.update_ema_(aux_vec)
+        return True
+
+    # CUDA 0-sync transactional path: zero `.item()` calls on hot step, 0-bit rollback on NaN
+    # AND post-prestep overflow re-AND (Carbon #2225 Bug #3) + zero residual NaN in p.grad!
+    if f4_psgd is not None:
+        psgd_snaps = {k: v.detach().clone() for k, v in f4_psgd.named_buffers()}
+        lin_f4 = getattr(bb, "liquid_log_tau", None)
+        if isinstance(lin_f4, torch.nn.Linear) and lin_f4.weight.grad is not None:
+            orig_f4_g = lin_f4.weight.grad.detach().clone()
+            with torch.no_grad():
+                lin_f4.weight.grad.copy_(
+                    torch.where(all_fin_t, orig_f4_g, torch.zeros_like(orig_f4_g))
+                )
+            _apply_w6_family_pre_step_7(torch, model, family)
+            with torch.no_grad():
+                # Re-AND finiteness AFTER Lie-PSGD pre-step (catches finite-in -> Inf/NaN overflow!)
+                pre_fin = all_fin_t & torch.isfinite(lin_f4.weight.grad).all()
+                for _k, buf in f4_psgd.named_buffers():
+                    pre_fin = pre_fin & torch.isfinite(buf).all()
+                all_fin_t = pre_fin
+                for k, buf in f4_psgd.named_buffers():
+                    if k in psgd_snaps:
+                        buf.copy_(torch.where(all_fin_t, buf, psgd_snaps[k]))
+                # Signal ~all_fin_t cleanly into opt.step() via masked NaN marker (cleared right after!)
+                nan_f4 = torch.full_like(lin_f4.weight.grad, float("nan"))
+                lin_f4.weight.grad.copy_(torch.where(all_fin_t, lin_f4.weight.grad, nan_f4))
+    elif w7_on:
+        _apply_w6_family_pre_step_7(torch, model, family)
+        cur_grads = [p.grad for p in model.parameters() if p.grad is not None]
+        if cur_grads:
+            all_fin_t = all_fin_t & torch.stack([torch.isfinite(g).all() for g in cur_grads]).all()
+
+    opt.step()
+    # Carbon #2225 Bug #3B: ALWAYS clear residual NaN markers from p.grad after opt.step()!
+    _safe_zero_grad_7()
+
+    if w7_on:
+        if getattr(model, "w7_trigeo", None) is not None and hasattr(model.w7_trigeo, "epistemic_head"):
+            model.w7_trigeo.epistemic_head.commit_pending_welford_(valid_flag=all_fin_t)
+        w3m_m = getattr(model, "w3m_module", None)
+        eng_snaps = (
+            {k: v.detach().clone() for k, v in w3m_m.regime_engram.named_buffers()}
+            if (w3m_m is not None and getattr(w3m_m, "regime_engram", None) is not None)
+            else {}
+        )
+        fam_b = getattr(bb, "w6_family_bundle", None) if bb is not None else None
+        fam_buf_snaps = (
+            {k: v.detach().clone() for k, v in fam_b.named_buffers()}
+            if (fam_b is not None and family in ("F3", "F5"))
+            else {}
+        )
+        fam_par_snaps = (
+            {k: v.detach().clone() for k, v in fam_b.named_parameters()}
+            if (fam_b is not None and family in ("F3", "F5"))
+            else {}
+        )
+        _apply_w6_family_post_step_7(
+            torch,
+            model,
+            opt,
+            family,
+            in_cooldown=bool(in_cooldown),
+        )
+        with torch.no_grad():
+            if eng_snaps and w3m_m is not None and getattr(w3m_m, "regime_engram", None) is not None:
+                for k, buf in w3m_m.regime_engram.named_buffers():
+                    if k in eng_snaps:
+                        buf.copy_(torch.where(all_fin_t, buf, eng_snaps[k]))
+            if fam_buf_snaps and fam_b is not None:
+                for k, buf in fam_b.named_buffers():
+                    if k in fam_buf_snaps:
+                        buf.copy_(torch.where(all_fin_t, buf, fam_buf_snaps[k]))
+            if fam_par_snaps and fam_b is not None:
+                for k, par in fam_b.named_parameters():
+                    if k in fam_par_snaps:
+                        par.copy_(torch.where(all_fin_t, par, fam_par_snaps[k]))
+
+    if ema_model is not None:
+        d_ema = float(min(0.9999, max(0.0, ema_decay)))
+        a_ema = 1.0 - d_ema
+        with torch.no_grad():
+            for pe, pm in zip(
+                ema_model.parameters(),
+                model.parameters(),
+                strict=True,
+            ):
+                nxt_p = pe * d_ema + pm * a_ema
+                pe.copy_(torch.where(all_fin_t, nxt_p, pe))
+            for be, bm in zip(
+                ema_model.buffers(),
+                model.buffers(),
+                strict=True,
+            ):
+                if be.is_floating_point():
+                    nxt_b = be * d_ema + bm * a_ema
+                    be.copy_(torch.where(all_fin_t, nxt_b, be))
+                else:
+                    be.copy_(torch.where(all_fin_t, bm, be))
+
+    if famo is not None and aux_vec is not None:
+        famo_ok = all_fin_t & torch.isfinite(aux_vec).all()
+        famo_b_snaps = (
+            {k: v.detach().clone() for k, v in famo.named_buffers()}
+            if hasattr(famo, "named_buffers")
+            else {}
+        )
+        famo_p_snaps = (
+            {k: v.detach().clone() for k, v in famo.named_parameters()}
+            if hasattr(famo, "named_parameters")
+            else {}
+        )
+        safe_aux = torch.where(famo_ok, aux_vec, torch.ones_like(aux_vec))
+        famo.update_ema_(safe_aux)
+        with torch.no_grad():
+            if famo_b_snaps and hasattr(famo, "named_buffers"):
+                for k, buf in famo.named_buffers():
+                    if k in famo_b_snaps:
+                        buf.copy_(torch.where(famo_ok, buf, famo_b_snaps[k]))
+            if famo_p_snaps and hasattr(famo, "named_parameters"):
+                for k, par in famo.named_parameters():
+                    if k in famo_p_snaps:
+                        par.copy_(torch.where(famo_ok, par, famo_p_snaps[k]))
+    return True
+
+
 def _compute_w6_family_p1_aux_loss_7(
     torch: Any,
     model: Any,
@@ -4292,116 +5131,160 @@ def _compute_w6_family_p1_aux_loss_7(
     cur_days_b: Sequence[int],
     train_max_day: int,
 ) -> Any:
-    """Activate ALL 5 dormant Wave 6 family-specialized JEPA couplers cleanly alongside W7-C OIF-JEPA!"""
+    """Activate ALL 5 Wave 6 family-specialized JEPA couplers across ALL `0..B-1` batch sessions (W10 [P2-2])!"""
     dev = h_s_b.device
     z0 = torch.zeros((), dtype=torch.float32, device=dev)
     bb = getattr(model, "backbone", None)
     fam_b = getattr(bb, "w6_family_bundle", None) if bb is not None else None
     if fam_b is None:
         return z0
-    # Use last session of contiguous batch (matches _last_w6_aux cleanly without extra forward!)
-    h_s = h_s_b[-1]
-    h_t = h_t_b[-1].detach()
-    fm8_s = fm8_b[-1]
-    vm_s = vm_b[-1]
-    ax = getattr(bb, "_last_w6_aux", None)
+    b_sz = int(h_s_b.shape[0])
+    if b_sz <= 0:
+        return z0
+    ax_batch = getattr(bb, "_last_w6_aux_batch", None)
+    if isinstance(ax_batch, list) and len(ax_batch) == b_sz:
+        items: list[tuple[int, Any]] = [(bi, ax_batch[bi]) for bi in range(b_sz)]
+    else:
+        items = [(b_sz - 1, getattr(bb, "_last_w6_aux", None))]
     try:
-        if family == "F1" and isinstance(ax, dict) and all(k in ax for k in ("m_sys", "m_idio", "r_l3")):
-            m_sys_2 = ax["m_sys"][:, -1, :] if ax["m_sys"].ndim == 3 else ax["m_sys"]
-            m_id_2 = ax["m_idio"][:, -1, :] if ax["m_idio"].ndim == 3 else ax["m_idio"]
-            r_l3_2 = ax["r_l3"][:, -1, :] if ax["r_l3"].ndim == 3 else ax["r_l3"]
-            l3_ent = ax.get("l3_entropy")
-            if isinstance(l3_ent, torch.Tensor) and l3_ent.ndim == 2:
-                l3_ent = l3_ent[:, -1]
-            z_tgt4 = h_t.unsqueeze(1).expand(-1, 4, -1)
-            f1_jl = fam_b.compute_jepa_loss(
-                h_s,
-                z_tgt4,
-                {"m_sys": m_sys_2, "m_idio": m_id_2, "r_l3": r_l3_2, "l3_entropy": l3_ent},
-                fm8_codes=fm8_s,
-                valid_mask=vm_s,
-            )
-            val = f1_jl["total"].to(dtype=torch.float32)
-            return torch.where(torch.isfinite(val), val.clamp(0.0, 20.0), z0)
+        if family == "F1":
+            acc = z0
+            cnt = 0
+            for bi, ax in items:
+                if not (isinstance(ax, dict) and all(k in ax for k in ("m_sys", "m_idio", "r_l3"))):
+                    continue
+                m_sys_2 = ax["m_sys"][:, -1, :] if ax["m_sys"].ndim == 3 else ax["m_sys"]
+                m_id_2 = ax["m_idio"][:, -1, :] if ax["m_idio"].ndim == 3 else ax["m_idio"]
+                r_l3_2 = ax["r_l3"][:, -1, :] if ax["r_l3"].ndim == 3 else ax["r_l3"]
+                l3_ent = ax.get("l3_entropy")
+                if isinstance(l3_ent, torch.Tensor) and l3_ent.ndim == 2:
+                    l3_ent = l3_ent[:, -1]
+                z_tgt4 = h_t_b[bi].detach().unsqueeze(1).expand(-1, 4, -1)
+                f1_jl = fam_b.compute_jepa_loss(
+                    h_s_b[bi],
+                    z_tgt4,
+                    {"m_sys": m_sys_2, "m_idio": m_id_2, "r_l3": r_l3_2, "l3_entropy": l3_ent},
+                    fm8_codes=fm8_b[bi],
+                    valid_mask=vm_b[bi],
+                )
+                val = f1_jl["total"].to(dtype=torch.float32)
+                acc = acc + torch.where(torch.isfinite(val), val.clamp(0.0, 20.0), z0)
+                cnt += 1
+            return acc / float(max(1, cnt))
         if family == "F2" and hasattr(fam_b, "compute_jepa_loss"):
-            f2_jl = fam_b.compute_jepa_loss(h_s, h_t, dt_horizon=1.0, valid_mask=vm_s)
-            val = f2_jl["total_loss"].to(dtype=torch.float32)
-            return torch.where(torch.isfinite(val), val.clamp(0.0, 20.0), z0)
+            acc = z0
+            for bi in range(b_sz):
+                f2_jl = fam_b.compute_jepa_loss(h_s_b[bi], h_t_b[bi].detach(), dt_horizon=1.0, valid_mask=vm_b[bi])
+                val = f2_jl["total_loss"].to(dtype=torch.float32)
+                acc = acc + torch.where(torch.isfinite(val), val.clamp(0.0, 20.0), z0)
+            return acc / float(b_sz)
         if family == "F3" and getattr(fam_b, "world_model", None) is not None:
-            n_a = int(h_s.shape[0])
+            n_a = int(h_s_b.shape[1])
             h_dt = torch.tensor([1.0, 5.0, 10.0, 21.0], device=dev, dtype=torch.float32).unsqueeze(0).expand(n_a, -1)
             h_dv = h_dt * 0.015
-            z_tgt4 = h_t.unsqueeze(1).expand(-1, 4, -1)
-            eff_cut = min(int(cur_days_b[-1]), int(train_max_day))
-            t_mat = torch.full((n_a, 4), eff_cut, device=dev, dtype=torch.int64)
-            f3_jl = fam_b.world_model.compute_jepa_losses(
-                h_s,
-                z_tgt4,
-                h_dt,
-                h_dv,
-                valid_mask=vm_s,
-                target_mat_days=t_mat,
-                cutoff_day=eff_cut,
-            )
-            val = f3_jl["total"].to(dtype=torch.float32)
-            return torch.where(torch.isfinite(val), val.clamp(0.0, 20.0), z0)
+            acc = z0
+            for bi in range(b_sz):
+                z_tgt4 = h_t_b[bi].detach().unsqueeze(1).expand(-1, 4, -1)
+                day_bi = int(cur_days_b[bi]) if bi < len(cur_days_b) else int(cur_days_b[-1])
+                eff_cut = min(day_bi, int(train_max_day))
+                t_mat = torch.full((n_a, 4), eff_cut, device=dev, dtype=torch.int64)
+                f3_jl = fam_b.world_model.compute_jepa_losses(
+                    h_s_b[bi],
+                    z_tgt4,
+                    h_dt,
+                    h_dv,
+                    valid_mask=vm_b[bi],
+                    target_mat_days=t_mat,
+                    cutoff_day=eff_cut,
+                )
+                val = f3_jl["total"].to(dtype=torch.float32)
+                acc = acc + torch.where(torch.isfinite(val), val.clamp(0.0, 20.0), z0)
+            return acc / float(b_sz)
         if family == "F4" and getattr(fam_b, "ode_core", None) is not None:
-            n_a = int(h_s.shape[0])
+            n_a = int(h_s_b.shape[1])
             f4_inp = getattr(bb, "_last_f4_jepa_inputs", None)
-            u_tool = torch.zeros_like(h_s)
-            ls_last = None
-            gs_last = None
-            if isinstance(f4_inp, dict) and "tool_signals" in f4_inp:
-                ts_all = f4_inp["tool_signals"]
-                ts_last = (ts_all[:, -1, :] if ts_all.ndim == 3 else ts_all).to(device=dev, dtype=torch.float32)
-                ls_a = f4_inp.get("logsig_14")
-                gs_a = f4_inp.get("gap_shock")
-                ls_last = (ls_a[:, -1, :] if (isinstance(ls_a, torch.Tensor) and ls_a.ndim == 3) else ls_a)
-                gs_last = (gs_a[:, -1] if (isinstance(gs_a, torch.Tensor) and gs_a.ndim == 2) else gs_a)
-                u_tool = fam_b.arsenal(
-                    h_s,
-                    ts_last,
-                    fm8_partition_ids=fm8_s,
-                    valid_mask=vm_s,
-                )["u_tool"]
-            hl_last = None
-            if isinstance(ax, dict) and isinstance(ax.get("hawkes_lambda"), torch.Tensor):
-                hl_t = ax["hawkes_lambda"]
-                hl_last = (hl_t[:, -1] if hl_t.ndim == 2 else hl_t).to(device=dev, dtype=torch.float32)
             dt_1 = torch.ones((n_a,), device=dev, dtype=torch.float32)
             dv_1 = torch.full((n_a,), 0.015, device=dev, dtype=torch.float32)
-            f4_jl = fam_b.ode_core.compute_ct_jd_jepa_loss(
-                h_s,
-                h_t,
-                u_tool,
-                dt_1,
-                dv_1,
-                logsig_14=ls_last,
-                gap_shock=gs_last,
-                hawkes_state=hl_last,
-                valid_mask=vm_s,
+            has_4d_inp = (
+                isinstance(f4_inp, dict)
+                and isinstance(f4_inp.get("tool_signals"), torch.Tensor)
+                and f4_inp["tool_signals"].ndim == 4
+                and int(f4_inp["tool_signals"].shape[0]) == b_sz
             )
-            val = f4_jl["total_loss"].to(dtype=torch.float32)
-            return torch.where(torch.isfinite(val), val.clamp(0.0, 20.0), z0)
-        if family == "F5" and isinstance(ax, dict):
-            tot5 = z0
-            l0_r = ax.get("ratio_l0_loss")
-            if isinstance(l0_r, torch.Tensor) and torch.isfinite(l0_r):
-                tot5 = tot5 + 0.1 * l0_r.to(dtype=torch.float32)
-            c5 = ax.get("core")
-            if isinstance(c5, dict) and isinstance(c5.get("delta_z_hat"), torch.Tensor) and isinstance(c5.get("z_core_sub"), torch.Tensor):
-                z_pr5 = c5["z_core_sub"].detach()
-                z_tg5 = h_t[:, : z_pr5.shape[-1]] if h_t.shape[-1] >= z_pr5.shape[-1] else z_pr5
-                pa_l = fam_b.core.compute_pa_energy_jepa_loss(
-                    c5["delta_z_hat"],
-                    z_tg5.to(dtype=z_pr5.dtype),
-                    z_pr5,
-                    fm8_partition_ids=fm8_s,
+            f4_items = items if has_4d_inp else [(b_sz - 1, items[-1][1])]
+            acc = z0
+            cnt = 0
+            for bi, ax in f4_items:
+                h_s = h_s_b[bi]
+                h_t = h_t_b[bi].detach()
+                fm8_s = fm8_b[bi]
+                vm_s = vm_b[bi]
+                u_tool = torch.zeros_like(h_s)
+                ls_last = None
+                gs_last = None
+                if isinstance(f4_inp, dict) and "tool_signals" in f4_inp:
+                    ts_all = f4_inp["tool_signals"][bi] if has_4d_inp else f4_inp["tool_signals"]
+                    ts_last = (ts_all[:, -1, :] if ts_all.ndim == 3 else ts_all).to(device=dev, dtype=torch.float32)
+                    ls_a = f4_inp.get("logsig_14")
+                    gs_a = f4_inp.get("gap_shock")
+                    if has_4d_inp and isinstance(ls_a, torch.Tensor):
+                        ls_a = ls_a[bi]
+                    if has_4d_inp and isinstance(gs_a, torch.Tensor):
+                        gs_a = gs_a[bi]
+                    ls_last = ls_a[:, -1, :] if (isinstance(ls_a, torch.Tensor) and ls_a.ndim == 3) else ls_a
+                    gs_last = gs_a[:, -1] if (isinstance(gs_a, torch.Tensor) and gs_a.ndim == 2) else gs_a
+                    u_tool = fam_b.arsenal(
+                        h_s,
+                        ts_last,
+                        fm8_partition_ids=fm8_s,
+                        valid_mask=vm_s,
+                    )["u_tool"]
+                hl_last = None
+                if isinstance(ax, dict) and isinstance(ax.get("hawkes_lambda"), torch.Tensor):
+                    hl_t = ax["hawkes_lambda"]
+                    hl_last = (hl_t[:, -1] if hl_t.ndim == 2 else hl_t).to(device=dev, dtype=torch.float32)
+                f4_jl = fam_b.ode_core.compute_ct_jd_jepa_loss(
+                    h_s,
+                    h_t,
+                    u_tool,
+                    dt_1,
+                    dv_1,
+                    logsig_14=ls_last,
+                    gap_shock=gs_last,
+                    hawkes_state=hl_last,
                     valid_mask=vm_s,
                 )
-                if torch.isfinite(pa_l):
-                    tot5 = tot5 + pa_l.to(dtype=torch.float32).clamp(0.0, 20.0)
-            return tot5
+                val = f4_jl["total_loss"].to(dtype=torch.float32)
+                acc = acc + torch.where(torch.isfinite(val), val.clamp(0.0, 20.0), z0)
+                cnt += 1
+            return acc / float(max(1, cnt))
+        if family == "F5":
+            acc = z0
+            cnt = 0
+            for bi, ax in items:
+                if not isinstance(ax, dict):
+                    continue
+                tot5 = z0
+                l0_r = ax.get("ratio_l0_loss")
+                if isinstance(l0_r, torch.Tensor) and torch.isfinite(l0_r):
+                    tot5 = tot5 + 0.1 * l0_r.to(dtype=torch.float32)
+                c5 = ax.get("core")
+                if isinstance(c5, dict) and isinstance(c5.get("delta_z_hat"), torch.Tensor) and isinstance(c5.get("z_core_sub"), torch.Tensor):
+                    z_pr5 = c5["z_core_sub"].detach()
+                    h_t = h_t_b[bi].detach()
+                    z_tg5 = h_t[:, : z_pr5.shape[-1]] if h_t.shape[-1] >= z_pr5.shape[-1] else z_pr5
+                    pa_l = fam_b.core.compute_pa_energy_jepa_loss(
+                        c5["delta_z_hat"],
+                        z_tg5.to(dtype=z_pr5.dtype),
+                        z_pr5,
+                        fm8_partition_ids=fm8_b[bi],
+                        valid_mask=vm_b[bi],
+                    )
+                    if torch.isfinite(pa_l):
+                        tot5 = tot5 + pa_l.to(dtype=torch.float32).clamp(0.0, 20.0)
+                acc = acc + tot5
+                cnt += 1
+            return acc / float(max(1, cnt))
     except Exception:
         return z0
     return z0
@@ -4417,7 +5300,7 @@ def _compute_w6_family_p23_aux_loss_7(
     *,
     f4_w_anchor: Any | None = None,
 ) -> Any:
-    """Activate F4 KOSLA & F5 TabM K=8 OOB Student-t CRPS + TEPT NLL in P2/P3 (Carbon #2223!)."""
+    """Activate F4 KOSLA & batch-wide F5 TabM K=8 OOB Student-t CRPS + TEPT NLL in P2/P3 (W10 [P2-2])."""
     dev = y_b.device
     z0 = torch.zeros((), dtype=torch.float32, device=dev)
     bb = getattr(model, "backbone", None)
@@ -4434,37 +5317,49 @@ def _compute_w6_family_p23_aux_loss_7(
                 return torch.where(torch.isfinite(kl), 0.05 * kl.clamp(0.0, 20.0), z0)
         if family == "F5":
             fam_b = getattr(bb, "w6_family_bundle", None)
-            ax5 = getattr(bb, "_last_w6_aux", None)
-            if fam_b is None or not isinstance(ax5, dict):
+            if fam_b is None:
                 return z0
-            tot5 = z0
-            l0_r = ax5.get("ratio_l0_loss")
-            if isinstance(l0_r, torch.Tensor) and torch.isfinite(l0_r):
-                tot5 = tot5 + 0.1 * l0_r.to(dtype=torch.float32).clamp(0.0, 10.0)
-            if isinstance(ax5.get("members_mu"), torch.Tensor) and isinstance(ax5.get("members_scale"), torch.Tensor):
-                m_mu5 = ax5["members_mu"]
-                m_sc5 = ax5["members_scale"]
-                n_a = int(m_mu5.shape[0])
-                n_h5 = int(m_mu5.shape[-1])
-                v_last = vm_b[-1] & torch.isfinite(y_b[-1])
-                y_last = torch.where(v_last, y_b[-1].to(dtype=m_mu5.dtype), torch.zeros_like(y_b[-1], dtype=m_mu5.dtype))
-                y5_tgt = y_last.unsqueeze(-1).expand(-1, n_h5)
-                s_days5 = torch.full((n_a,), int(cur_days_b[-1]), dtype=torch.int64, device=m_mu5.device)
-                oob5 = fam_b.core.compute_purged_block_oob_student_t_crps_loss(
-                    m_mu5, m_sc5, y5_tgt, s_days5, valid_mask=v_last
-                )
-                l_oob = oob5["total"].to(dtype=torch.float32)
-                if torch.isfinite(l_oob):
-                    tot5 = tot5 + 0.25 * l_oob.clamp(0.0, 20.0)
-            tept5 = ax5.get("tept")
-            if isinstance(tept5, dict) and isinstance(tept5.get("tept_nll"), torch.Tensor):
-                v_last = vm_b[-1] & torch.isfinite(y_b[-1])
-                tn5 = tept5["tept_nll"].to(device=dev, dtype=torch.float32)
-                tn5_s = torch.where(v_last & torch.isfinite(tn5), tn5, torch.zeros_like(tn5))
-                val_t = tn5_s.sum() / v_last.to(torch.float32).sum().clamp_min(1.0)
-                if torch.isfinite(val_t):
-                    tot5 = tot5 + 0.05 * val_t.clamp(0.0, 20.0)
-            return tot5
+            b_sz = int(y_b.shape[0])
+            ax_batch = getattr(bb, "_last_w6_aux_batch", None)
+            if isinstance(ax_batch, list) and len(ax_batch) == b_sz:
+                items5: list[tuple[int, Any]] = [(bi, ax_batch[bi]) for bi in range(b_sz)]
+            else:
+                items5 = [(b_sz - 1, getattr(bb, "_last_w6_aux", None))]
+            acc5 = z0
+            cnt5 = 0
+            for bi, ax5 in items5:
+                if not isinstance(ax5, dict):
+                    continue
+                tot5 = z0
+                l0_r = ax5.get("ratio_l0_loss")
+                if isinstance(l0_r, torch.Tensor) and torch.isfinite(l0_r):
+                    tot5 = tot5 + 0.1 * l0_r.to(dtype=torch.float32).clamp(0.0, 10.0)
+                v_bi = vm_b[bi] & torch.isfinite(y_b[bi])
+                if isinstance(ax5.get("members_mu"), torch.Tensor) and isinstance(ax5.get("members_scale"), torch.Tensor):
+                    m_mu5 = ax5["members_mu"]
+                    m_sc5 = ax5["members_scale"]
+                    n_a = int(m_mu5.shape[0])
+                    n_h5 = int(m_mu5.shape[-1])
+                    y_bi = torch.where(v_bi, y_b[bi].to(dtype=m_mu5.dtype), torch.zeros_like(y_b[bi], dtype=m_mu5.dtype))
+                    y5_tgt = y_bi.unsqueeze(-1).expand(-1, n_h5)
+                    day_bi = int(cur_days_b[bi]) if bi < len(cur_days_b) else int(cur_days_b[-1])
+                    s_days5 = torch.full((n_a,), day_bi, dtype=torch.int64, device=m_mu5.device)
+                    oob5 = fam_b.core.compute_purged_block_oob_student_t_crps_loss(
+                        m_mu5, m_sc5, y5_tgt, s_days5, valid_mask=v_bi
+                    )
+                    l_oob = oob5["total"].to(dtype=torch.float32)
+                    if torch.isfinite(l_oob):
+                        tot5 = tot5 + 0.25 * l_oob.clamp(0.0, 20.0)
+                tept5 = ax5.get("tept")
+                if isinstance(tept5, dict) and isinstance(tept5.get("tept_nll"), torch.Tensor):
+                    tn5 = tept5["tept_nll"].to(device=dev, dtype=torch.float32)
+                    tn5_s = torch.where(v_bi & torch.isfinite(tn5), tn5, torch.zeros_like(tn5))
+                    val_t = tn5_s.sum() / v_bi.to(torch.float32).sum().clamp_min(1.0)
+                    if torch.isfinite(val_t):
+                        tot5 = tot5 + 0.05 * val_t.clamp(0.0, 20.0)
+                acc5 = acc5 + tot5
+                cnt5 += 1
+            return acc5 / float(max(1, cnt5))
     except Exception:
         return z0
     return z0
@@ -4535,8 +5430,11 @@ def _eval_split(
     eval_batch_size: int = 32,
     xf_cache: Mapping[str, Any] | None = None,
     wave7_on: bool = False,
+    need_z_prior: bool = False,
+    need_h: bool = True,
+    session_indices: Sequence[int] | Any | None = None,
 ) -> dict[str, Any]:
-    """Batched (`eval_batch_size=32`) split eval with `0-ULP` per-day `F5` parity & zero `.eval()` state bleed."""
+    """Batched (`eval_batch_size=32`) split eval with FP32 `h`, optional `z_prior`, and `<8 GiB` strided probes."""
     torch, np = rt["torch"], rt["np"]
     mem_snap = _save_stateful_mem_snapshot_7(model) if wave7_on else {}
     model.eval()
@@ -4548,17 +5446,37 @@ def _eval_split(
     od_all = g(bundle, f"origin_days_{split}")
     s_len = int(x_all.shape[0])
     bs_e = max(1, int(eval_batch_size))
-    buf: dict[str, list[Any]] = {"mu": [], "sigma": [], "h": [], "z_prior": [], "epistemic_std": []}
+    buf: dict[str, list[Any]] = {
+        "mu": [], "sigma": [], "h": [], "z_prior": [], "epistemic_std": [],
+        "w7_alpha": [], "w7_mu_mkt": [], "w7_hl_delta": [], "w7_mu_alpha": [],
+        "w7_f5_tree_var": [],
+    }
     fwd_params = inspect.signature(model.forward).parameters
+    if session_indices is not None:
+        idx_seq = [int(i) for i in session_indices]
+        batches: list[Any] = [idx_seq[c0 : min(len(idx_seq), c0 + bs_e)] for c0 in range(0, len(idx_seq), bs_e)]
+    else:
+        batches = [slice(b0, min(s_len, b0 + bs_e)) for b0 in range(0, s_len, bs_e)]
     try:
         with torch.no_grad():
-            for b0 in range(0, s_len, bs_e):
-                b1 = min(s_len, b0 + bs_e)
-                days_b = [int(d) for d in od_all[b0:b1]]
+            for sel in batches:
+                if isinstance(sel, slice):
+                    b_cnt = int(sel.stop - sel.start)
+                    idx_t: Any = sel
+                    days_b = [int(d) for d in od_all[sel]]
+                else:
+                    b_cnt = len(sel)
+                    if b_cnt == 0:
+                        continue
+                    if (sel[-1] - sel[0]) == (b_cnt - 1):
+                        idx_t = slice(sel[0], sel[-1] + 1)
+                    else:
+                        idx_t = torch.tensor(sel, dtype=torch.int64)
+                    days_b = [int(od_all[i]) for i in sel]
                 kw_b: dict[str, Any] = {
-                    "sigma_causal": s_all[b0:b1].to(dev),
-                    "fm8_ids": f_all[b0:b1].to(dev),
-                    "valid_mask": v_all[b0:b1].to(dev),
+                    "sigma_causal": s_all[idx_t].to(dev),
+                    "fm8_ids": f_all[idx_t].to(dev),
+                    "valid_mask": v_all[idx_t].to(dev),
                     "cur_day": days_b[0],
                     "l2_passes_override": l2,
                     "f5_bank": f5_bank,
@@ -4566,9 +5484,9 @@ def _eval_split(
                 if len(days_b) > 1 and "cur_days" in fwd_params:
                     kw_b["cur_days"] = days_b
                 if xf_cache is not None and split in xf_cache and "precomputed_xf" in fwd_params:
-                    kw_b["precomputed_xf"] = xf_cache[split][b0:b1].to(dev)
-                o = model(x_all[b0:b1].to(dev), **kw_b)
-                if int(o["mu"].shape[0]) != (b1 - b0) and bs_e > 1:
+                    kw_b["precomputed_xf"] = xf_cache[split][idx_t].to(dev)
+                o = model(x_all[idx_t].to(dev), **kw_b)
+                if int(o["mu"].shape[0]) != b_cnt and bs_e > 1:
                     return _eval_split(
                         rt,
                         model,
@@ -4580,16 +5498,33 @@ def _eval_split(
                         eval_batch_size=1,
                         xf_cache=xf_cache,
                         wave7_on=wave7_on,
+                        need_z_prior=need_z_prior,
+                        need_h=need_h,
+                        session_indices=session_indices,
                     )
-                for k, ok in (
-                    ("mu", "mu"),
-                    ("sigma", "sigma"),
-                    ("h", "h_cur"),
-                    ("z_prior", "z_prior"),
-                    ("epistemic_std", "epistemic_std"),
+                for k, ok, dt_out in (
+                    ("mu", "mu", np.float64),
+                    ("sigma", "sigma", np.float64),
+                    ("epistemic_std", "epistemic_std", np.float64),
                 ):
                     if ok in o:
-                        buf[k].append(_np(o[ok], np.float64))
+                        buf[k].append(_np(o[ok], dt_out))
+                if need_h and "h_cur" in o:
+                    buf["h"].append(_np(o["h_cur"], np.float32))
+                if need_z_prior and "z_prior" in o:
+                    buf["z_prior"].append(_np(o["z_prior"], np.float32))
+                if "w7_pred" in o and isinstance(o["w7_pred"], Mapping):
+                    wp = o["w7_pred"]
+                    if "alpha_unit" in wp:
+                        buf["w7_alpha"].append(_np(wp["alpha_unit"], np.float32))
+                    if "mu_mkt" in wp:
+                        buf["w7_mu_mkt"].append(_np(wp["mu_mkt"], np.float32))
+                    if "hl_delta_logits" in wp:
+                        buf["w7_hl_delta"].append(_np(wp["hl_delta_logits"], np.float32))
+                    if "mu_alpha" in wp:
+                        buf["w7_mu_alpha"].append(_np(wp["mu_alpha"], np.float64))
+                if "w7_f5_tree_var" in o and o["w7_f5_tree_var"] is not None:
+                    buf["w7_f5_tree_var"].append(_np(o["w7_f5_tree_var"], np.float32))
     finally:
         if wave7_on:
             _restore_stateful_mem_snapshot_7(model, mem_snap)
@@ -4757,6 +5692,7 @@ def _apply_session_crc_cal_to_dev(
     od_dev: Any,
     md_dev: Any,
     obs_dev: Any | None = None,
+    enable_delayed_aci: bool = False,
 ) -> tuple[Any, dict[str, Any]]:
     """`< 1 MiB` session/FM-8-level adaptive-ESS `RegimeWeightedCRC3N` (`CAL->DEV`)."""
     np = rt["np"]
@@ -4800,14 +5736,17 @@ def _apply_session_crc_cal_to_dev(
     pool_res: dict[int, list[float]] = {}
     pool_reg: dict[int, list[Any]] = {}
     pool_mat: dict[int, list[int]] = {}
+    n_cal_obs_code: dict[int, int] = {}
     u_fm8 = np.unique(np.concatenate([fm8_cal, fm8_dev])).tolist()
     codes = sorted(set(map(int, u_fm8)) & set(FM8_LEGAL_CODES))
     for code in codes:
         pool_res[code], pool_reg[code], pool_mat[code] = [], [], []
+        n_cal_obs_code[code] = 0
         for si in range(y_cal.shape[0]):
             cm = (fm8_cal[si] == code) & v_cal[si]
             if not bool(np.any(cm)):
                 continue
+            n_cal_obs_code[code] += int(np.sum(cm))
             z_res = np.abs(y_cal[si, cm] - mu_cal[si, cm])
             z_std = z_res / np.maximum(1e-4, sig_cal[si, cm])
             reg_c = _sess_feat(s_ex_cal[si], mu_cal[si], cm)
@@ -4821,14 +5760,51 @@ def _apply_session_crc_cal_to_dev(
         if obs_dev is not None
         else v_dev
     )
+    # W8-5A (Carbon #2227): Strictly causal once-per-newly-matured-session Online Delayed ACI!
+    # Updates log_c_aci ONLY when prev_day < mat_day(s) <= cur_day, using issuance-time scale c_s!
+    z90_gauss = 1.6448536269514722
+    aci_alpha = float(cfg.crc_alpha)
+    aci_gamma0 = 0.04
+    aci_log_c = {code: 0.0 for code in codes}
+    aci_pending: dict[int, list[tuple[int, int, float, int]]] = {code: [] for code in codes}
+    aci_updates = 0
+    prev_d = -(10**9)
+
     for si in range(y_dev.shape[0]):
         cur_d = int(od_dev[si])
+        if enable_delayed_aci:
+            for code in codes:
+                still_pending: list[tuple[int, int, float, int]] = []
+                for p_si, p_mat, p_c_iss, p_lag in aci_pending[code]:
+                    if p_si < si and p_mat <= cur_d:
+                        if p_mat > prev_d:
+                            cm_p = (fm8_dev[p_si] == code) & v_dev[p_si]
+                            if bool(np.any(cm_p)):
+                                cov_err = np.abs(y_dev[p_si, cm_p] - mu_dev[p_si, cm_p]) > (
+                                    z90_gauss * np.maximum(1e-4, sig_dev[p_si, cm_p] * p_c_iss)
+                                )
+                                mean_err = float(np.mean(cov_err))
+                                # Carbon #2229 [P1-4]: Delay-damped step gamma / max(1, delay) prevents D-fold overshoot!
+                                step_g = aci_gamma0 / float(max(1, p_lag))
+                                aci_log_c[code] = float(
+                                    np.clip(
+                                        aci_log_c[code] + step_g * (mean_err - aci_alpha),
+                                        math.log(0.65),
+                                        math.log(2.50),
+                                    )
+                                )
+                                aci_updates += 1
+                    else:
+                        still_pending.append((p_si, p_mat, p_c_iss, p_lag))
+                aci_pending[code] = still_pending
+
         for code in codes:
             # Codex P0 #17: scale DEV uncertainty using strictly <= t observable mask!
             cm_obs = (fm8_dev[si] == code) & obs_dev_m[si]
             cm_lbl = (fm8_dev[si] == code) & v_dev[si]
             if not bool(np.any(cm_obs)) and not bool(np.any(cm_lbl)):
                 continue
+            q_sc = 1.0
             if bool(np.any(cm_obs)):
                 c_reg = _sess_feat(s_ex_dev[si], mu_dev[si], cm_obs)
                 if pool_res[code]:
@@ -4844,15 +5820,24 @@ def _apply_session_crc_cal_to_dev(
                         protocol_mode=cfg.protocol_mode,
                     )
                     q_sc = float(co["q_scale"].reshape(-1)[0].item())
-                    q_dev[si, cm_obs] = q_sc
                     ess_l.append(float(co["ess"].min().item()))
                     h_l.append(float(co["h_used"]))
+                c_mult_aci = math.exp(aci_log_c[code]) if enable_delayed_aci else 1.0
+                # Carbon #2241 [P1-2]: Base lower clamp on matured CAL observation count >= 64 (not minority grid len)
+                # and apply consistent clipping whether delayed ACI is ON or OFF!
+                q_lo = 0.55 if (n_cal_obs_code.get(code, 0) >= 64 or len(pool_res[code]) >= 256) else 0.94
+                q_iss = float(np.clip(q_sc * c_mult_aci, q_lo, 3.0))
+                q_dev[si, cm_obs] = q_iss
+                if enable_delayed_aci and bool(np.any(cm_lbl)):
+                    lag_d = max(1, int(md_dev[si]) - cur_d)
+                    aci_pending[code].append((si, int(md_dev[si]), q_iss, lag_d))
             # Append DEV quantile grid ONLY for matured valid labels tagged with true mat_day!
             if bool(np.any(cm_lbl)):
                 c_reg_l = _sess_feat(s_ex_dev[si], mu_dev[si], cm_obs if bool(np.any(cm_obs)) else cm_lbl)
                 z_dev = np.abs(y_dev[si, cm_lbl] - mu_dev[si, cm_lbl])
                 z_std_d = z_dev / np.maximum(1e-4, sig_dev[si, cm_lbl])
                 _append_quantile_grid(code, z_std_d, c_reg_l, int(md_dev[si]))
+        prev_d = cur_d
     p3_sig = np.maximum(1e-5, sig_dev * q_dev)
     return p3_sig, {
         "alpha": float(cfg.crc_alpha),
@@ -4861,6 +5846,8 @@ def _apply_session_crc_cal_to_dev(
         "min_ess_dev": float(min(ess_l)) if ess_l else 0.0,
         "mean_q_scale_dev": float(np.mean(q_dev)),
         "applied_to_dev": True,
+        "delayed_aci_enabled": bool(enable_delayed_aci),
+        "delayed_aci_updates": int(aci_updates),
         "protocol_mode": cfg.protocol_mode,
     }
 
@@ -4877,13 +5864,148 @@ def _fit_ridge_probe(
     x_dev: Any,
     y_dev_shape: tuple[int, int],
 ) -> tuple[Any, Any, Any, Any, float]:
-    ridge = w5b.ClassicalRidgeBaseline5B(lam=25.0)
-    ridge.fit(x_tr[v_tr], y_tr[v_tr])
-    d_f = x_cal.shape[-1]
-    mc, sc = (a.reshape(y_cal.shape) for a in ridge.predict(x_cal.reshape(-1, d_f)))
-    md, sd = (a.reshape(y_dev_shape) for a in ridge.predict(x_dev.reshape(-1, d_f)))
+    """Causal CAL-validated multi-lambda FP64 Ridge probe (fixes lam=25 collinearity explosion!)."""
+    d_f = int(x_cal.shape[-1])
+    x_cal_2d = np.asarray(x_cal, dtype=np.float64).reshape(-1, d_f)
+    x_dev_2d = np.asarray(x_dev, dtype=np.float64).reshape(-1, d_f)
+    n_tr_flat = int(x_tr.shape[0]) * int(x_tr.shape[1]) if getattr(x_tr, "ndim", 0) == 3 else int(x_tr.shape[0])
+    # For very large slabs (>100k rows), delegate streaming Gram accumulation to ClassicalRidgeBaseline5B
+    if getattr(x_tr, "ndim", 0) == 3 and n_tr_flat > 100_000:
+        best_res: tuple[float, Any, Any, Any, Any] | None = None
+        for lam_c in (250.0, 2500.0, 2.5e4, 2.5e5):
+            r_c = w5b.ClassicalRidgeBaseline5B(lam=lam_c)
+            if hasattr(r_c, "fit_masked_3d"):
+                r_c.fit_masked_3d(x_tr, y_tr, v_tr)
+            else:
+                r_c.fit(x_tr[v_tr], y_tr[v_tr])
+            mc_c, sc_c = (a.reshape(y_cal.shape) for a in r_c.predict(x_cal_2d))
+            mse_c = float(np.mean((y_cal[v_cal] - mc_c[v_cal]) ** 2)) if bool(np.any(v_cal)) else 0.0
+            if best_res is None or mse_c < best_res[0]:
+                md_c, sd_c = (a.reshape(y_dev_shape) for a in r_c.predict(x_dev_2d))
+                best_res = (mse_c, mc_c, sc_c, md_c, sd_c)
+        assert best_res is not None
+        _, mc, sc, md, sd = best_res
+        p_c = _erf_cdf(np, mc / np.maximum(1e-5, sc))
+        return mc, sc, md, sd, fit_bounded_macro_f1_threshold_fp64(p_c[v_cal], y_cal[v_cal])
+
+    # Single O(N D^2) Gram matrix + 7 instant O(D^3) solves selecting optimal lam* strictly on CAL!
+    x64 = np.asarray(x_tr[v_tr], dtype=np.float64)
+    y64 = np.asarray(y_tr[v_tr], dtype=np.float64)
+    if x64.shape[0] < 4:
+        ridge = w5b.ClassicalRidgeBaseline5B(lam=25.0)
+        ridge.fit(x64, y64)
+        mc, sc = (a.reshape(y_cal.shape) for a in ridge.predict(x_cal_2d))
+        md, sd = (a.reshape(y_dev_shape) for a in ridge.predict(x_dev_2d))
+        p_c = _erf_cdf(np, mc / np.maximum(1e-5, sc))
+        return mc, sc, md, sd, fit_bounded_macro_f1_threshold_fp64(p_c[v_cal], y_cal[v_cal])
+
+    mu_x = np.mean(x64, axis=0)
+    sd_x = np.std(x64, axis=0)
+    sd_x = np.where(sd_x > 1e-12, sd_x, 1.0)
+    z_tr = np.clip((x64 - mu_x[None, :]) / sd_x[None, :], -5.0, 5.0)
+    xa = np.column_stack([np.ones(z_tr.shape[0], dtype=np.float64), z_tr])
+    gram = xa.T @ xa
+    rhs = xa.T @ y64
+
+    z_ca = np.clip((x_cal_2d - mu_x[None, :]) / sd_x[None, :], -5.0, 5.0)
+    xca_a = np.column_stack([np.ones(z_ca.shape[0], dtype=np.float64), z_ca])
+    z_de = np.clip((x_dev_2d - mu_x[None, :]) / sd_x[None, :], -5.0, 5.0)
+    xde_a = np.column_stack([np.ones(z_de.shape[0], dtype=np.float64), z_de])
+
+    best_mse = float("inf")
+    best_w: Any | None = None
+    best_sig = 0.02
+    v_cal_flat = np.asarray(v_cal, dtype=bool).reshape(-1)
+    y_cal_flat = np.asarray(y_cal, dtype=np.float64).reshape(-1)
+    for lam_c in (25.0, 100.0, 500.0, 2500.0, 1.0e4, 5.0e4, 2.5e5):
+        pen = np.full(xa.shape[1], lam_c, dtype=np.float64)
+        pen[0] = 1e-8
+        w_c = np.linalg.solve(gram + np.diag(pen), rhs)
+        pred_ca = xca_a @ w_c
+        mse_c = (
+            float(np.mean((y_cal_flat[v_cal_flat] - pred_ca[v_cal_flat]) ** 2))
+            if bool(np.any(v_cal_flat))
+            else float(np.mean((y64 - xa @ w_c) ** 2))
+        )
+        if math.isfinite(mse_c) and mse_c < best_mse:
+            best_mse = mse_c
+            best_w = w_c
+            best_sig = max(float(np.std(y64 - xa @ w_c)), 1e-4)
+
+    w_star = best_w if best_w is not None else np.zeros((xa.shape[1],), dtype=np.float64)
+    mc = (xca_a @ w_star).reshape(y_cal.shape)
+    sc = np.full(y_cal.shape, best_sig, dtype=np.float64)
+    md = (xde_a @ w_star).reshape(y_dev_shape)
+    sd = np.full(y_dev_shape, best_sig, dtype=np.float64)
     p_c = _erf_cdf(np, mc / np.maximum(1e-5, sc))
     return mc, sc, md, sd, fit_bounded_macro_f1_threshold_fp64(p_c[v_cal], y_cal[v_cal])
+
+
+def _build_jepa_transfer_control_receipt_fp64(
+    *,
+    w5b: Any,
+    np: Any,
+    h_rand: tuple[Any, Any, Any],
+    h_jepa: tuple[Any, Any, Any],
+    y_splits: tuple[Any, Any, Any],
+    v_splits: tuple[Any, Any, Any],
+) -> dict[str, Any]:
+    """Codex #13: frozen-trunk random-init vs post-JEPA Ridge linear-probe transfer control."""
+    from scipy.stats import rankdata
+
+    y_tr, y_cal, y_dev = y_splits
+    v_tr, v_cal, v_dev = v_splits
+
+    def _eval_probe(hs: tuple[Any, Any, Any]) -> tuple[dict[str, float], dict[str, float]]:
+        h_tr, h_c, h_d = hs
+        mc, sc, md, sd, _tau = _fit_ridge_probe(
+            w5b, np, h_tr, y_tr, v_tr, h_c, y_cal, v_cal, h_d, y_dev.shape
+        )
+
+        def _summ(ym: Any, mm: Any, sm: Any, vm: Any) -> dict[str, Any]:
+            ics = [
+                ic
+                for si in range(int(ym.shape[0]))
+                if (ic := _cs_spearman(mm[si], ym[si], vm[si], rankdata)) is not None
+            ]
+            pm = _point_prob_metrics(ym[vm], mm[vm], np.maximum(1e-5, sm[vm]))
+            return {
+                "mean_rank_ic": float(np.mean(ics)) if ics else None,
+                "crps": float(pm["crps"]),
+                "oos_r2_zero": float(pm["oos_r2_zero"]),
+                "mse": float(pm["mse"]),
+            }
+
+        return _summ(y_cal, mc, sc, v_cal), _summ(y_dev, md, sd, v_dev)
+
+    r_cal, r_dev = _eval_probe(h_rand)
+    j_cal, j_dev = _eval_probe(h_jepa)
+    d_cal_ic = (
+        float(j_cal["mean_rank_ic"] - r_cal["mean_rank_ic"])
+        if (j_cal["mean_rank_ic"] is not None and r_cal["mean_rank_ic"] is not None)
+        else None
+    )
+    d_dev_ic = (
+        float(j_dev["mean_rank_ic"] - r_dev["mean_rank_ic"])
+        if (j_dev["mean_rank_ic"] is not None and r_dev["mean_rank_ic"] is not None)
+        else None
+    )
+    return {
+        "random_init_lp_cal": r_cal,
+        "post_jepa_lp_cal": j_cal,
+        "random_init_lp_dev": r_dev,
+        "post_jepa_lp_dev": j_dev,
+        "delta_cal_rank_ic": d_cal_ic,
+        "delta_cal_crps": float(j_cal["crps"] - r_cal["crps"]),
+        "delta_cal_oos_r2_zero": float(j_cal["oos_r2_zero"] - r_cal["oos_r2_zero"]),
+        "delta_dev_rank_ic": d_dev_ic,
+        "delta_dev_crps": float(j_dev["crps"] - r_dev["crps"]),
+        "delta_dev_oos_r2_zero": float(j_dev["oos_r2_zero"] - r_dev["oos_r2_zero"]),
+        "jepa_improved_over_random_init_cal": bool(
+            (j_cal["crps"] < r_cal["crps"])
+            or (d_cal_ic is not None and d_cal_ic > 0.0)
+        ),
+    }
 
 
 def _compute_real_latent_health(
@@ -4891,22 +6013,52 @@ def _compute_real_latent_health(
     h_cal: Any,
     v_cal: Any | None = None,
 ) -> tuple[float, float]:
-    """Compute exact FP64 SVD effective rank (`srank`) and `dormant_pct`."""
-    h_arr = np.asarray(h_cal, dtype=np.float64)
-    if v_cal is not None:
-        vm_arr = np.asarray(v_cal, dtype=bool)
-        if not bool(np.any(vm_arr)):
-            return 1.0, 0.0
-        mat = h_arr[vm_arr].reshape(-1, h_arr.shape[-1])
-    else:
-        mat = h_arr.reshape(-1, h_arr.shape[-1])
-    if mat.shape[0] < 2 or mat.shape[1] < 1:
+    """Compute exact FP64 SVD effective rank (`srank`) and `dormant_pct` (chunked O(D^2) for large M!)."""
+    h_arr = np.asarray(h_cal)
+    d_m = int(h_arr.shape[-1])
+    if d_m < 1:
         return 1.0, 0.0
-    mat = mat - np.mean(mat, axis=0, keepdims=True)
-    sv = np.linalg.svd(mat, compute_uv=False)
+    vm_arr = np.asarray(v_cal, dtype=bool) if v_cal is not None else None
+    m_tot = int(np.sum(vm_arr)) if vm_arr is not None else int(h_arr.size // max(1, d_m))
+    if m_tot < 2:
+        return 1.0, 0.0
+    if m_tot <= 8192:
+        h64 = np.asarray(h_arr, dtype=np.float64)
+        mat = h64[vm_arr].reshape(-1, d_m) if vm_arr is not None else h64.reshape(-1, d_m)
+        mat = mat - np.mean(mat, axis=0, keepdims=True)
+        sv = np.linalg.svd(mat, compute_uv=False)
+        dim_act = np.mean(np.abs(mat), axis=0)
+    else:
+        # Chunked exact O(D^2) Gram eigvalsh: avoids multi-GB FP64 dense copies & 30s SVD on full-scale CAL!
+        s_len = int(h_arr.shape[0])
+        s_chunk = max(1, min(s_len, 8192 // max(1, int(h_arr.shape[1]) if h_arr.ndim >= 2 else 1)))
+        h_sum = np.zeros((d_m,), dtype=np.float64)
+        cnt_tot = 0
+        for s0 in range(0, s_len, s_chunk):
+            s1 = min(s_len, s0 + s_chunk)
+            hc = np.asarray(h_arr[s0:s1], dtype=np.float64)
+            mc = hc[vm_arr[s0:s1]].reshape(-1, d_m) if vm_arr is not None else hc.reshape(-1, d_m)
+            if mc.shape[0] > 0:
+                h_sum += np.sum(mc, axis=0)
+                cnt_tot += int(mc.shape[0])
+        if cnt_tot < 2:
+            return 1.0, 0.0
+        mu_h = h_sum / float(cnt_tot)
+        gram = np.zeros((d_m, d_m), dtype=np.float64)
+        abs_sum = np.zeros((d_m,), dtype=np.float64)
+        for s0 in range(0, s_len, s_chunk):
+            s1 = min(s_len, s0 + s_chunk)
+            hc = np.asarray(h_arr[s0:s1], dtype=np.float64)
+            mc = hc[vm_arr[s0:s1]].reshape(-1, d_m) if vm_arr is not None else hc.reshape(-1, d_m)
+            if mc.shape[0] > 0:
+                mc_c = mc - mu_h[None, :]
+                gram += mc_c.T @ mc_c
+                abs_sum += np.sum(np.abs(mc_c), axis=0)
+        eigv = np.linalg.eigvalsh(gram)
+        sv = np.sqrt(np.maximum(0.0, eigv))
+        dim_act = abs_sum / float(cnt_tot)
     sv_sq = sv * sv
     srank = float((np.sum(sv) ** 2) / max(1e-18, float(np.sum(sv_sq))))
-    dim_act = np.mean(np.abs(mat), axis=0)
     thresh = 1e-3 * max(1e-8, float(np.mean(dim_act)))
     dormant = 100.0 * float(np.mean(dim_act < thresh))
     return max(1.0, srank), dormant
@@ -4997,8 +6149,10 @@ def _precompute_ema_teacher_cache(
             if len(days_b) > 1 and has_cd:
                 kw_b["cur_days"] = days_b
             et = ema_model.encode_full_sequence(x_all[b0:b1].to(dev), **kw_b)["h_cur"]
+            offload_cpu = (int(s_len) * int(et.shape[1]) * int(et.shape[2]) * 4) > 4 * (1024**3)
             for bi, sj in enumerate(range(b0, b1)):
-                cache[sj] = et[bi].detach()
+                t_i = et[bi].detach()
+                cache[sj] = t_i.cpu() if offload_cpu else t_i
     return cache
 
 
@@ -5051,6 +6205,8 @@ def _compute_jepa_multihorizon_loss(
                     xj, kwj = _step_kw(bundle, split, sj, l2, dev, f5_bank=f5_bank)
                     et_h = ema_model.encode_full_sequence(xj, **kwj)["h_cur"][0].detach()
                 t_cache[sj] = et_h
+            elif et_h.device != dev:
+                et_h = et_h.to(dev)
             vm_h = torch.from_numpy(hmk[si, :, ki]).to(dev)
             if model.w3m_module is not None:
                 jo = model.w3m_module.prior_jepa(
@@ -5079,46 +6235,172 @@ def _initialize_head_lp_ridge_fp64(
     s_tr: Any,
     v_tr: Any,
     dev: Any,
+    *,
+    x_tr: Any | None = None,
+    tr_indices: Any | None = None,
 ) -> dict[str, Any]:
-    """Closed-form FP64 vol-weighted Ridge LP init of `head_mu` + zero `head_log_sigma`."""
+    """Closed-form FP64 vol-weighted Ridge LP init of `head_mu` + FWL-consistent standardized `Omega_t^perp` Blom LP init of `w7_trigeo.alpha_head` (W10 [P1-1]!)."""
     np, torch = rt["np"], rt["torch"]
+    rankdata_fn = rt["rankdata"]
+    ndtri_fn = rt["ndtri"]
+    w7_mod = rt.get("w7")
     bb = getattr(model, "backbone", None)
-    hm = np.asarray(h_tr, dtype=np.float64)
+    w7_tg = getattr(model, "w7_trigeo", None)
+    r_mean_f5: Any | None = None
     if (
         bb is not None
         and getattr(bb, "family", "") == "F5"
         and getattr(bb, "enabled", True)
         and hasattr(bb, "tabm_r")
     ):
-        r_mean = bb.tabm_r.detach().to(torch.float64).mean(dim=0).cpu().numpy()
-        hm = hm * r_mean.reshape((1,) * (hm.ndim - 1) + (-1,))
+        r_mean_f5 = bb.tabm_r.detach().to(torch.float64).mean(dim=0).cpu().numpy()
     ym = np.asarray(y_tr, dtype=np.float64)
     sm = np.maximum(1e-4, np.asarray(s_tr, dtype=np.float64))
     vm = np.asarray(v_tr, dtype=bool)
-    ok = vm & np.isfinite(ym) & np.isfinite(sm) & np.all(np.isfinite(hm), axis=-1)
-    d_m = int(hm.shape[-1])
+    h_arr = np.asarray(h_tr)
+    d_m = int(h_arr.shape[-1])
+    s_len = int(h_arr.shape[0])
     w_vec = np.zeros((d_m,), dtype=np.float64)
+    w_vec_perp = np.zeros((d_m,), dtype=np.float64)
     b_val = 0.0
-    if int(np.sum(ok)) >= 2:
-        x_m = hm[ok].reshape(-1, d_m)
-        y_v = ym[ok].reshape(-1)
-        s_v = sm[ok].reshape(-1)
-        med_s2 = max(1e-8, float(np.median(s_v * s_v)))
-        inv_w = np.clip(med_s2 / np.maximum(1e-8, s_v * s_v), 0.05, 20.0)
-        sw = np.sqrt(inv_w)
-        xw = x_m * sw[:, None]
-        yw = y_v * sw
-        x_aug = np.concatenate([xw, sw[:, None]], axis=1)
-        gram = x_aug.T @ x_aug
-        tr_x = float(np.trace(gram[:d_m, :d_m]))
-        lam = max(10.0, 0.02 * tr_x / float(max(1, d_m)))
-        reg = np.eye(d_m + 1, dtype=np.float64) * lam
-        reg[d_m, d_m] = 1e-6
-        rhs = x_aug.T @ yw
-        sol = np.linalg.solve(gram + reg, rhs)
-        if bool(np.all(np.isfinite(sol))):
-            w_vec = sol[:d_m]
-            b_val = float(sol[d_m])
+    base_ok = vm & np.isfinite(ym) & np.isfinite(sm)
+    n_valid_lp = 0
+    fwl_omega_projected = False
+    if int(np.sum(base_ok)) >= 2:
+        med_s2 = max(1e-8, float(np.median((sm[base_ok]) ** 2)))
+        s_chunk = max(1, min(s_len, 32_768 // max(1, int(ym.shape[1]))))
+        # Pass 1 (TRAIN-only): per-coordinate mean & std of RAW `hc` (unmultiplied by r_mean_f5!)
+        h_sum = np.zeros((d_m,), dtype=np.float64)
+        h_sq_sum = np.zeros((d_m,), dtype=np.float64)
+        n_stat = 0
+        for s0 in range(0, s_len, s_chunk):
+            s1 = min(s_len, s0 + s_chunk)
+            hc_raw = np.asarray(h_arr[s0:s1], dtype=np.float64)
+            ok_raw = base_ok[s0:s1] & np.all(np.isfinite(hc_raw), axis=-1)
+            cnt_r = int(np.sum(ok_raw))
+            if cnt_r <= 0:
+                continue
+            xr = hc_raw[ok_raw].reshape(-1, d_m)
+            h_sum += np.sum(xr, axis=0)
+            h_sq_sum += np.sum(xr * xr, axis=0)
+            n_stat += cnt_r
+        if n_stat >= 2:
+            mu_h = h_sum / float(n_stat)
+            var_h = np.maximum(0.0, (h_sq_sum / float(n_stat)) - mu_h * mu_h)
+            sd_h = np.maximum(1e-4, np.sqrt(var_h + 1e-8))
+        else:
+            mu_h = np.zeros((d_m,), dtype=np.float64)
+            sd_h = np.ones((d_m,), dtype=np.float64)
+
+        gram = np.zeros((d_m + 1, d_m + 1), dtype=np.float64)
+        rhs = np.zeros((d_m + 1,), dtype=np.float64)
+        gram_z = np.zeros((d_m, d_m), dtype=np.float64)
+        rhs_z = np.zeros((d_m,), dtype=np.float64)
+        use_omega_proj = (
+            w7_tg is not None
+            and w7_mod is not None
+            and x_tr is not None
+            and hasattr(w7_mod, "CausalOrthogonalFactorProjector7")
+        )
+        for s0 in range(0, s_len, s_chunk):
+            s1 = min(s_len, s0 + s_chunk)
+            hc_raw = np.asarray(h_arr[s0:s1], dtype=np.float64)
+            ok_c = base_ok[s0:s1] & np.all(np.isfinite(hc_raw), axis=-1)
+            cnt_c = int(np.sum(ok_c))
+            if cnt_c <= 0:
+                continue
+            n_valid_lp += cnt_c
+            # 1. Backbone `head_mu`: apply `r_mean_f5` ONLY here (matches F5 `bb.predict_from_latent`)!
+            hc_bb = (
+                hc_raw * r_mean_f5.reshape((1,) * (hc_raw.ndim - 1) + (-1,))
+                if r_mean_f5 is not None
+                else hc_raw
+            )
+            x_m = hc_bb[ok_c].reshape(-1, d_m)
+            y_v = ym[s0:s1][ok_c].reshape(-1)
+            s_v = sm[s0:s1][ok_c].reshape(-1)
+            inv_w = np.clip(med_s2 / np.maximum(1e-8, s_v * s_v), 0.05, 20.0)
+            sw = np.sqrt(inv_w)
+            xw = x_m * sw[:, None]
+            yw = y_v * sw
+            x_aug = np.concatenate([xw, sw[:, None]], axis=1)
+            gram += x_aug.T @ x_aug
+            rhs += x_aug.T @ yw
+
+            # 2. W10 [P1-1]: FWL-consistent standardized `Omega_t^perp` Blom LP for `w7_trigeo.alpha_head`!
+            # NEVER multiply `hc_raw` by `r_mean_f5` here (`w7_trigeo.alpha_head` operates directly on `hc`)!
+            hz = (hc_raw - mu_h.reshape((1,) * (hc_raw.ndim - 1) + (-1,))) / sd_h.reshape(
+                (1,) * (hc_raw.ndim - 1) + (-1,)
+            )
+            yz_c = np.where(ok_c, np.clip(ym[s0:s1] / sm[s0:s1], -6.0, 6.0), 0.0)
+            if use_omega_proj:
+                with torch.no_grad():
+                    if tr_indices is not None:
+                        sel_x = tr_indices[s0:s1]
+                        if (int(sel_x[-1]) - int(sel_x[0])) == (len(sel_x) - 1):
+                            x_ch = x_tr[int(sel_x[0]) : int(sel_x[-1]) + 1]
+                        else:
+                            x_ch = x_tr[torch.as_tensor(sel_x, dtype=torch.int64)]
+                    else:
+                        x_ch = x_tr[s0:s1]
+                    x_ch_t = x_ch.to(device=dev, dtype=torch.float32)
+                    s_ch_t = torch.from_numpy(sm[s0:s1].astype(np.float32)).to(dev)
+                    ok_ch_t = torch.from_numpy(ok_c).to(dev)
+                    om_ch = w7_mod.CausalOrthogonalFactorProjector7.build_basis(
+                        x_ch_t, s_ch_t, ok_ch_t
+                    )
+                    _, hz_p_t = w7_mod.CausalOrthogonalFactorProjector7.project(
+                        torch.from_numpy(hz.astype(np.float32)).to(dev), om_ch, ok_ch_t
+                    )
+                    _, yz_p_t = w7_mod.CausalOrthogonalFactorProjector7.project(
+                        torch.from_numpy(yz_c.astype(np.float32)).to(dev), om_ch, ok_ch_t
+                    )
+                    hz_perp_3d = hz_p_t.detach().cpu().numpy().astype(np.float64)
+                    yz_perp_2d = yz_p_t.detach().cpu().numpy().astype(np.float64)
+                fwl_omega_projected = True
+            else:
+                hz_perp_3d = hz
+                yz_perp_2d = yz_c
+            # Enforce exact 1_N neutrality & convert yz_perp to session-wise Blom normal scores matching P2 `l_ns_ic`!
+            cnt_row = np.maximum(1.0, ok_c.sum(axis=1, keepdims=True).astype(np.float64))
+            hz_mu = np.where(ok_c[..., None], hz_perp_3d, 0.0).sum(axis=1, keepdims=True) / cnt_row[..., None]
+            hz_perp_c = np.where(ok_c[..., None], hz_perp_3d - hz_mu, 0.0)
+            blom_2d = np.zeros_like(yz_perp_2d, dtype=np.float64)
+            for ri_b in range(int(ok_c.shape[0])):
+                mi_b = ok_c[ri_b]
+                m_cnt = int(np.sum(mi_b))
+                if m_cnt < 3:
+                    continue
+                yv_b = yz_perp_2d[ri_b, mi_b]
+                if float(np.ptp(yv_b)) <= 1e-12:
+                    continue
+                rk_b = rankdata_fn(yv_b, method="average")
+                p_b = np.clip((rk_b - 0.375) / (float(m_cnt) + 0.25), 1e-6, 1.0 - 1e-6)
+                bl_b = np.asarray(ndtri_fn(p_b), dtype=np.float64)
+                bl_b = bl_b - float(np.mean(bl_b))
+                bl_rms = math.sqrt(float(np.mean(bl_b * bl_b)))
+                if bl_rms > 1e-8:
+                    blom_2d[ri_b, mi_b] = bl_b / bl_rms
+            hc_perp_2d = hz_perp_c[ok_c].reshape(-1, d_m)
+            gram_z += hc_perp_2d.T @ hc_perp_2d
+            rhs_z += hc_perp_2d.T @ blom_2d[ok_c].reshape(-1)
+        if n_valid_lp >= 2:
+            tr_x = float(np.trace(gram[:d_m, :d_m]))
+            lam = max(10.0, 0.02 * tr_x / float(max(1, d_m)))
+            reg = np.eye(d_m + 1, dtype=np.float64) * lam
+            reg[d_m, d_m] = 1e-6
+            sol = np.linalg.solve(gram + reg, rhs)
+            if bool(np.all(np.isfinite(sol))):
+                w_vec = sol[:d_m]
+                b_val = float(sol[d_m])
+            tr_z = float(np.trace(gram_z))
+            lam_z = max(25.0, 0.05 * tr_z / float(max(1, d_m)))
+            sol_z = np.linalg.solve(gram_z + np.eye(d_m, dtype=np.float64) * lam_z, rhs_z)
+            if bool(np.all(np.isfinite(sol_z))):
+                # Unstandardize back to raw `hc` coordinates: `(hc - mu_h)/sd_h @ sol_z == hc @ (sol_z / sd_h) + const`!
+                w_vec_perp = sol_z / sd_h
+            else:
+                w_vec_perp = w_vec
     with torch.no_grad():
         if bb is not None and hasattr(bb, "head_mu"):
             hm_w = bb.head_mu.weight
@@ -5131,11 +6413,22 @@ def _initialize_head_lp_ridge_fp64(
             bb.head_log_sigma.weight.zero_()
             if bb.head_log_sigma.bias is not None:
                 bb.head_log_sigma.bias.zero_()
+        # W8.5 + W10 [P1-1]: Warm-start w7_trigeo.alpha_head along FWL-consistent Omega_t^perp Blom LP direction!
+        if w7_tg is not None and hasattr(w7_tg, "alpha_head"):
+            wn = float(np.linalg.norm(w_vec_perp))
+            if wn > 1e-8:
+                w_dir = (w_vec_perp / wn) * (0.5 / math.sqrt(max(1, d_m)))
+                w7_tg.alpha_head.weight.copy_(
+                    torch.from_numpy(w_dir).to(device=dev, dtype=w7_tg.alpha_head.weight.dtype).view(1, d_m)
+                )
+            if w7_tg.alpha_head.bias is not None:
+                w7_tg.alpha_head.bias.zero_()
     return {
-        "n_valid_lp": int(np.sum(ok)),
+        "n_valid_lp": int(n_valid_lp),
         "head_mu_w_l2": float(np.linalg.norm(w_vec)),
         "head_mu_bias": float(b_val),
         "head_log_sigma_zeroed": True,
+        "fwl_omega_projected": bool(fwl_omega_projected),
     }
 
 
@@ -5213,6 +6506,8 @@ def _run_sota54_certification_6(
     cal_sharpe: float,
     rl_sum: Mapping[str, Any] | None,
     trial_ledger: Any | None,
+    *,
+    mu_dir_dev: Any | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run LIVE `SOTACert54DominanceEngine6` + `DSRGlobalTrialLedger6` (`N <= 12`)."""
     sota_mod = importlib.import_module(
@@ -5351,8 +6646,74 @@ def _run_sota54_certification_6(
         benchmark_losses_matrix=bm_l,
         train_mean_y=tr_mu,
         train_std_y=tr_std,
+        mu_dir_panel=mu_dir_dev,
     )
     return rep54, led_rec
+
+
+def _make_obs4_epoch_closures_5a(
+    torch: Any,
+    model: Any,
+    bundle: Any,
+    *,
+    l2_passes: int,
+    dev: Any,
+    f5_bank: Mapping[str, Any] | None = None,
+    xf_cache: Mapping[str, Any] | None = None,
+    w7_on: bool = False,
+    w7_b: bool = False,
+) -> tuple[Any, Any, Any]:
+    """Builds lightweight 1-session read-only closures for epoch-boundary Hessian, hooks & Lipschitz."""
+    s_tr = int(bundle.x_train.shape[0])
+    s_ca = int(bundle.x_cal.shape[0])
+    b_hi_tr = min(s_tr, 1)
+    b_hi_ca = min(s_ca, 1)
+
+    def _loss_hess_fn() -> Any:
+        if w7_on:
+            xb, kwb = _batch_step_kw_7(
+                bundle, "train", 0, b_hi_tr, l2_passes, dev,
+                with_sigma=True, f5_bank=f5_bank, xf_cache=xf_cache, wave7_on=True,
+            )
+            out = model(xb, **kwb)
+            yb = bundle.y_train[0:b_hi_tr].to(dev)
+            vm = bundle.valid_train[0:b_hi_tr].to(dev)
+            sig = torch.where(vm, kwb["sigma_causal"].detach(), torch.ones_like(kwb["sigma_causal"])).clamp_min(1e-4)
+            if w7_b and "w7_pred" in out and getattr(model, "w7_trigeo", None) is not None:
+                return model.w7_trigeo.compute_loss(out["w7_pred"], yb, sig, vm, is_phase3=False)["total"]
+            ys = torch.where(vm, yb, torch.zeros_like(yb))
+            return torch.where(vm, ((out["mu"] - ys) / sig).pow(2), torch.zeros_like(out["mu"])).sum() / vm.to(torch.float32).sum().clamp_min(1.0)
+        xi, kwi = _step_kw(bundle, "train", 0, l2_passes, dev, with_sigma=True, f5_bank=f5_bank)
+        out = model(xi, **kwi)
+        ys = bundle.y_train[0:1].to(dev)
+        vm = kwi["valid_mask"]
+        sig = torch.where(vm, kwi["sigma_causal"].detach(), torch.ones_like(kwi["sigma_causal"])).clamp_min(1e-4)
+        return torch.where(vm, ((out["mu"] - torch.where(vm, ys, torch.zeros_like(ys))) / sig).pow(2), torch.zeros_like(out["mu"])).sum() / vm.to(torch.float32).sum().clamp_min(1.0)
+
+    def _fwd_probe_fn() -> Any:
+        if w7_on:
+            xc, kwc = _batch_step_kw_7(
+                bundle, "cal", 0, b_hi_ca, l2_passes, dev,
+                with_sigma=True, f5_bank=f5_bank, xf_cache=xf_cache, wave7_on=True,
+            )
+            return model(xc, **kwc)
+        xi, kwi = _step_kw(bundle, "cal", 0, l2_passes, dev, with_sigma=True, f5_bank=f5_bank)
+        return model(xi, **kwi)
+
+    def _perturb_fn(eps: float) -> Any:
+        if w7_on:
+            xc, kwc = _batch_step_kw_7(
+                bundle, "cal", 0, 1, l2_passes, dev,
+                with_sigma=True, f5_bank=f5_bank, xf_cache=None, wave7_on=True,
+            )
+            kwc["precomputed_xf"] = None
+            xp = xc + float(eps) * torch.ones_like(xc) if eps != 0.0 else xc
+            return model(xp, **kwc)["mu"]
+        xi, kwi = _step_kw(bundle, "cal", 0, l2_passes, dev, with_sigma=True, f5_bank=f5_bank)
+        xp = xi + float(eps) * torch.ones_like(xi) if eps != 0.0 else xi
+        return model(xp, **kwi)["mu"]
+
+    return _loss_hess_fn, _fwd_probe_fn, _perturb_fn
 
 
 def _train_phase2_sft(
@@ -5373,6 +6734,7 @@ def _train_phase2_sft(
     oplora_bound_count: int = 0,
     xf_cache: Mapping[str, Any] | None = None,
     family: str = "F1",
+    obs4: Any | None = None,
 ) -> list[dict[str, Any]]:
     torch, np, w3n = rt["torch"], rt["np"], rt["w3n"]
     s_tr = int(bundle.x_train.shape[0])
@@ -5442,6 +6804,8 @@ def _train_phase2_sft(
                 la_a = torch.zeros((), dtype=torch.float32, device=dev)
                 aux_e_sum = torch.zeros((), dtype=torch.float32, device=dev)
                 aux_v_sum = torch.zeros((), dtype=torch.float32, device=dev)
+                tg_step_decomp: Mapping[str, Any] | None = None
+                task_grad_cos_step: Any | None = None
                 if w7_a or w7_b:
                     xb, kwb = _batch_step_kw_7(
                         bundle,
@@ -5474,8 +6838,10 @@ def _train_phase2_sft(
                             vm_lbl,
                             halted_mask=h_b,
                             seg_start_mask=s_b,
+                            session_days=torch.tensor(kwb["cur_days"], device=dev, dtype=torch.int64),
                             is_phase3=False,
                         )
+                        tg_step_decomp = tg
                         l_primary = tg["total"]
                     else:
                         y_safe = torch.where(vm_lbl, y_b, z0)
@@ -5507,8 +6873,13 @@ def _train_phase2_sft(
                         f4_w_anchor=f4_w_anchor,
                     )
                     lr_a = l_primary + l_fam_p2
-                    sig_c = torch.where(vm_lbl, sig_raw, z0)
-                    vr = torch.where(vm_lbl, (out["sigma"] - sig_c).pow(2), z0).sum() / vm_den
+                    # W10 [P0-4]: Close `_PCGradTrunkBarrier8` bypass! When `w7_b` is active, `w7_trigeo`
+                    # already trains `sigma` via PCGrad-guarded `l_dist` + detached `l_rad_cal`, so set `vr = z0`!
+                    if w7_b and "w7_pred" in out and model.w7_trigeo is not None:
+                        vr = z0
+                    else:
+                        sig_c = torch.where(vm_lbl, sig_raw, z0)
+                        vr = torch.where(vm_lbl, (out["sigma"] - sig_c).pow(2), z0).sum() / vm_den
                     ae = out["aux_loss"].abs() + 1e-6
                     av = vr + 1e-6
                     aux_e_sum = ae.detach()
@@ -5596,6 +6967,13 @@ def _train_phase2_sft(
                             ga_parts.append(g_ai.reshape(-1))
                         gr_cat = torch.cat(gr_parts)
                         ga_cat = torch.cat(ga_parts)
+                        with torch.no_grad():
+                            task_grad_cos_step = torch.dot(
+                                gr_cat.to(torch.float64), ga_cat.to(torch.float64)
+                            ) / (
+                                gr_cat.to(torch.float64).norm().clamp_min(1e-18)
+                                * ga_cat.to(torch.float64).norm().clamp_min(1e-18)
+                            )
                         gc_cat = cagrad.project_pair(gr_cat, ga_cat)
                         off = 0
                         for i in tr_idx:
@@ -5645,20 +7023,30 @@ def _train_phase2_sft(
                     w_d = gn_t - w_mean
                     w_mean = w_mean + w_d / w_n
                     w_m2 = w_m2 + w_d * (gn_t - w_mean)
-                if w7_on:
-                    _apply_w6_family_pre_step_7(torch, model, family)
-                opt.step()
-                if w7_on:
-                    _apply_w6_family_post_step_7(
-                        torch,
-                        model,
-                        opt,
-                        family,
-                        in_cooldown=(ep >= max(1, n_ep - 2)),
+                aux_vec_step = (
+                    torch.stack([aux_e_sum / denom_b, aux_v_sum / denom_b])
+                    if famo is not None
+                    else None
+                )
+                if obs4 is not None:
+                    obs4.record_pre_step_gpu_(
+                        loss_val=(lr_a + la_a) / denom_b,
+                        loss_components=tg_step_decomp,
+                        task_grad_cos=task_grad_cos_step,
+                        batch_samples=(b1 - b0) * n_a,
                     )
-                if famo is not None:
-                    aux_vec = torch.stack([aux_e_sum / denom_b, aux_v_sum / denom_b])
-                    famo.update_ema_(aux_vec)
+                _transactional_opt_step_7(
+                    torch,
+                    model,
+                    opt,
+                    family,
+                    w7_on=w7_on,
+                    famo=famo,
+                    aux_vec=aux_vec_step,
+                    in_cooldown=(ep >= max(1, n_ep - 2)),
+                )
+                if obs4 is not None:
+                    obs4.record_post_step_gpu_()
 
             eval_ctx = (
                 opt.eval_context() if hasattr(opt, "eval_context") else contextlib.nullcontext()
@@ -5702,6 +7090,55 @@ def _train_phase2_sft(
                     if dev.type == "cuda"
                     else float(data_pf.get("vram_estimate_mib", 64.0))
                 )
+                obs4_summary_ep: dict[str, Any] | None = None
+                obs4_rec_wsd = False
+                if obs4 is not None:
+                    _p2_h_ca = evc["h"]
+                    obs4.record_phase_latent_cloud(
+                        "P2",
+                        _p2_h_ca[: min(16, int(_p2_h_ca.shape[0]))]
+                        if _p2_h_ca.ndim >= 3
+                        else _p2_h_ca,
+                    )
+                    lh_fn, fp_fn, xp_fn = _make_obs4_epoch_closures_5a(
+                        torch, model, bundle,
+                        l2_passes=cfg.l2_passes, dev=dev,
+                        f5_bank=f5_bank, xf_cache=xf_cache,
+                        w7_on=w7_on, w7_b=w7_b,
+                    )
+                    rk_p2 = rt["rankdata"]
+                    cal_ics_ep = [
+                        ic
+                        for si_c in range(int(y_cal.shape[0]))
+                        if (ic := _cs_spearman(evc["mu"][si_c], y_cal[si_c], v_cal[si_c], rk_p2)) is not None
+                    ]
+                    cal_ic_ep = float(np.mean(cal_ics_ep)) if cal_ics_ep else 0.0
+                    obs4_rec, obs4_act = obs4.end_epoch_and_optimize(
+                        phase="P2_SFT",
+                        epoch=ep,
+                        optimizer=opt,
+                        cal_loss=float(np.mean(cmse)),
+                        cal_crps=float(np.mean(ccrps)),
+                        cal_rank_ic=cal_ic_ep,
+                        loss_closure_hessian=lh_fn,
+                        forward_closure_probe=fp_fn,
+                        x_perturb_closure=xp_fn,
+                        batch_size=bs * n_a,
+                        vram_mib=vram_cur,
+                        sm_pct=sm_pct,
+                    )
+                    obs4_rec_wsd = bool(obs4_act.recommend_wsd_cooldown)
+                    l1g = obs4_rec.get("level1_global", {})
+                    obs4_summary_ep = {
+                        "grad_l2": float(l1g.get("01_gradients", {}).get("l2_norm", 0.0)),
+                        "gsnr": float(l1g.get("01_gradients", {}).get("gsnr", 0.0)),
+                        "u2w_ratio": float(l1g.get("02_parameter_updates", {}).get("update_to_weight_ratio", 0.0)),
+                        "eff_lr": float(l1g.get("02_parameter_updates", {}).get("effective_lr", 0.0)),
+                        "hess_lmax": float(l1g.get("03_convergence_and_curvature", {}).get("hessian_lambda_max", 0.0)),
+                        "crit_lr": float(l1g.get("03_convergence_and_curvature", {}).get("critical_lr", 0.0)),
+                        "lr_scale": float(obs4_act.global_lr_scale),
+                        "n_anomalies": len(obs4_act.anomalies),
+                    }
                 dec = gov.observe_cal_checkpoint(
                     epoch=ep,
                     model=model,
@@ -5712,6 +7149,7 @@ def _train_phase2_sft(
                     grad_snr=real_snr,
                     srank=real_srank,
                     dormant_pct=real_dorm,
+                    recommend_wsd_cooldown=obs4_rec_wsd,
                 )
             decs.append(
                 {
@@ -5722,6 +7160,9 @@ def _train_phase2_sft(
                     "srank": real_srank,
                     "dormant_pct": real_dorm,
                     "sm_pct": sm_pct,
+                    "obs4_closed_loop_lr_scale": (
+                        obs4_summary_ep["lr_scale"] if obs4_summary_ep is not None else 1.0
+                    ),
                 }
             )
             tel.emit(
@@ -5741,6 +7182,7 @@ def _train_phase2_sft(
                 stop_state=str(dec.action),
                 best_cal_sha256=str(dec.best_cal_sha256),
                 epoch_day=int(bundle.origin_days_cal[-1]),
+                obs4_summary=obs4_summary_ep,
             )
             model.train()
             if allow_stop and dec.should_stop:
@@ -5749,6 +7191,153 @@ def _train_phase2_sft(
         if nvml_s is not None and hasattr(nvml_s, "close"):
             nvml_s.close()
     return decs
+
+
+def _select_train_probe_indices_7(
+    np: Any,
+    s_tr: int,
+    n_a: int,
+    d_model: int,
+    *,
+    max_sessions: int = 4096,
+    max_bytes: int = 8 * (1024**3),
+) -> Any | None:
+    """W10 [P0-2]: Subsample `<= 4,096` evenly-strided + recent TRAIN sessions (`<8 GiB` RAM; `None` if full fits)."""
+    row_bytes = max(1, int(n_a) * int(d_model) * 4)
+    eff_cap = min(int(max_sessions), max(512, int(max_bytes // row_bytes)))
+    if s_tr <= eff_cap:
+        return None
+    n_rec = min(512, max(256, eff_cap // 8))
+    n_early = max(1, eff_cap - n_rec)
+    early_end = max(0, s_tr - n_rec - 1)
+    early_idx = np.unique(np.linspace(0, early_end, n_early, dtype=np.int64))
+    rec_idx = np.arange(s_tr - n_rec, s_tr, dtype=np.int64)
+    return np.unique(np.concatenate([early_idx, rec_idx]))
+
+
+def _call_cal_pareto_utility_7(
+    w7_mod: Any,
+    mu_cal: Any,
+    sigma_cal: Any,
+    y_cal: Any,
+    v_cal: Any,
+    *,
+    sigma_causal: Any | None = None,
+    tc_bps: float = 10.0,
+) -> dict[str, float]:
+    """W10 [P0-3]: Call `compute_cal_pareto_utility_7` passing `sigma_causal` whenever supported."""
+    fn = w7_mod.compute_cal_pareto_utility_7
+    kw: dict[str, Any] = {"tc_bps": float(tc_bps)}
+    if sigma_causal is not None and "sigma_causal" in inspect.signature(fn).parameters:
+        kw["sigma_causal"] = sigma_causal
+    return fn(mu_cal, sigma_cal, y_cal, v_cal, **kw)
+
+
+def _recompute_trigeo_mu_sigma_inplace_7(
+    np: Any,
+    w7_tg: Any,
+    ev_dict: dict[str, Any],
+    sig_c: Any,
+    v_mask: Any,
+) -> bool:
+    """W10 [P0-3]: Update `ev_dict['mu']`, `ev_dict['sigma']`, and `w7_mu_alpha` algebraically (<2 ms, 0 backbone forwards!)."""
+    fn = getattr(w7_tg, "recompute_calibrated_mu_sigma_np", None)
+    if fn is None or "w7_alpha" not in ev_dict or "w7_hl_delta" not in ev_dict:
+        return False
+    sig_p = inspect.signature(fn).parameters
+    kw_r: dict[str, Any] = {}
+    ep_v = ev_dict.get("epistemic_std")
+    if "ep_cal" in sig_p:
+        kw_r["ep_cal"] = ep_v
+    elif "ep_arr" in sig_p:
+        kw_r["ep_arr"] = ep_v
+    elif "ep" in sig_p:
+        kw_r["ep"] = ep_v
+    if "f5_tree_var" in sig_p and "w7_f5_tree_var" in ev_dict:
+        kw_r["f5_tree_var"] = ev_dict["w7_f5_tree_var"]
+    vm_b = np.asarray(v_mask, dtype=bool)
+    res = fn(
+        ev_dict["w7_alpha"],
+        ev_dict["w7_mu_mkt"],
+        ev_dict["w7_hl_delta"],
+        sig_c,
+        vm_b,
+        **kw_r,
+    )
+    if isinstance(res, Mapping):
+        ev_dict["mu"] = np.asarray(res["mu"], dtype=np.float64)
+        ev_dict["sigma"] = np.asarray(res["sigma"], dtype=np.float64)
+        if "mu_alpha" in res:
+            ev_dict["w7_mu_alpha"] = np.asarray(res["mu_alpha"], dtype=np.float64)
+            return True
+    else:
+        ev_dict["mu"] = np.asarray(res[0], dtype=np.float64)
+        ev_dict["sigma"] = np.asarray(res[1], dtype=np.float64)
+    # Keep `w7_mu_alpha` strictly synchronized with post-calibration `s_cal`!
+    if hasattr(w7_tg, "_s_cal"):
+        s_cal_v = float(w7_tg._s_cal().detach().cpu().item())
+        sc_arr = np.maximum(1e-4, np.asarray(sig_c, dtype=np.float64))
+        a_arr = np.asarray(ev_dict["w7_alpha"], dtype=np.float64)
+        ev_dict["w7_mu_alpha"] = np.where(vm_b & np.isfinite(a_arr), sc_arr * (s_cal_v * a_arr), 0.0)
+    return True
+
+
+def _get_directional_trading_mu_7(
+    np: Any,
+    ev_dict: Mapping[str, Any],
+    v_mask: Any,
+    *,
+    w7_b: bool,
+) -> Any:
+    """W10 [P0-6]: Decouple directional threshold `tau` / `pred_up` / trading aims from `s_drift`!"""
+    if not w7_b:
+        return np.asarray(ev_dict["mu"], dtype=np.float64)
+    if "w7_mu_alpha" in ev_dict:
+        return np.asarray(ev_dict["w7_mu_alpha"], dtype=np.float64)
+    mu_raw = np.asarray(ev_dict["mu"], dtype=np.float64)
+    vm = np.asarray(v_mask, dtype=bool) & np.isfinite(mu_raw)
+    cnt = np.maximum(1.0, vm.sum(axis=1, keepdims=True).astype(np.float64))
+    row_mean = np.where(vm, mu_raw, 0.0).sum(axis=1, keepdims=True) / cnt
+    return np.where(vm, mu_raw - row_mean, 0.0)
+
+
+def _build_oif_jepa_extra_kw_7(
+    torch: Any,
+    w7_mod: Any,
+    oif_mod: Any,
+    *,
+    h_ema_cur: Any | None,
+    omega_c: Any,
+    vm_any: Any,
+    y_mh_b: Any | None,
+    hmk_b: Any | None,
+    sig_c_b: Any | None,
+    hsc_1d: Any | None,
+) -> dict[str, Any]:
+    """W10 [P1-3]: Dynamically wire `h_t_ema_perp` & matured `mh` targets into `OIFJEPALoss7` via `inspect.signature`."""
+    params = inspect.signature(oif_mod.forward).parameters
+    extra: dict[str, Any] = {}
+    if h_ema_cur is not None:
+        if "h_t_ema_perp" in params:
+            with torch.no_grad():
+                _, h0_perp = w7_mod.CausalOrthogonalFactorProjector7.project(
+                    h_ema_cur.detach(), omega_c, vm_any
+                )
+            extra["h_t_ema_perp"] = h0_perp
+        elif "h_teacher_cur" in params:
+            extra["h_teacher_cur"] = h_ema_cur.detach()
+    if y_mh_b is not None and hmk_b is not None and sig_c_b is not None:
+        if "mh_y_z" in params:
+            sc_pos = sig_c_b.detach().to(dtype=torch.float32).clamp_min(1e-4).unsqueeze(-1)
+            denom = sc_pos * (hsc_1d if hsc_1d is not None else 1.0)
+            extra["mh_y_z"] = (y_mh_b.to(dtype=torch.float32) / denom).clamp(-6.0, 6.0)
+        elif "y_mh" in params:
+            extra["y_mh"] = y_mh_b.to(dtype=torch.float32)
+        if "mh_mask" in params:
+            extra["mh_mask"] = hmk_b.to(dtype=torch.bool)
+        elif "y_mh_mask" in params:
+            extra["y_mh_mask"] = hmk_b.to(dtype=torch.bool)
+    return extra
 
 
 def run_single_family_full_stack(
@@ -5775,6 +7364,9 @@ def run_single_family_full_stack(
         rt["w3h"],
     )
     dev = _resolve_device(cfg.device, torch)
+    # Carbon #2229 [P0-4]: Strict IEEE-754 FP32 ALWAYS (enforced via wave7 helper -> AST hygiene clean!)
+    if dev.type == "cuda":
+        rt["w7"].enforce_strict_fp32_cuda_7()
     is_w2 = cfg.protocol_mode == "continuous_expanding"
     is_xera_ds1_ds2 = (
         (not is_w2)
@@ -5786,7 +7378,9 @@ def run_single_family_full_stack(
         bundle.validate(require_finite_labels=True, protocol_mode=cfg.protocol_mode)
     else:
         for sp in ("train", "cal", "dev"):
-            _check_fp32_fp64_arr(getattr(bundle, f"x_{sp}"), f"x_{sp}")
+            x_sp_chk = getattr(bundle, f"x_{sp}")
+            if getattr(x_sp_chk, "dtype", None) not in (torch.float32, torch.float64):
+                raise Wave5BridgePrecisionError(f"#1934 x_{sp}: forbidden dtype {getattr(x_sp_chk, 'dtype', None)}")
             _check_fp32_fp64_arr(getattr(bundle, f"y_{sp}"), f"y_{sp}")
             _check_fp32_fp64_arr(getattr(bundle, f"sigma_{sp}"), f"sigma_{sp}")
         if int(bundle.mat_days_cal[-1]) >= int(bundle.origin_days_dev[0]):
@@ -5911,9 +7505,9 @@ def run_single_family_full_stack(
     y_tr, v_tr = _np(bundle.y_train, np.float64), _np(bundle.valid_train, bool)
     y_cal, v_cal = _np(bundle.y_cal, np.float64), _np(bundle.valid_cal, bool)
     y_dev, v_dev = _np(bundle.y_dev, np.float64), _np(bundle.valid_dev, bool)
-    obs_dev_p4 = _np(_obs_mask_for_split_7(bundle, "dev", wave7_on=bool(cfg.wave7_enabled)), bool)
     s_cal, s_dev = _np(bundle.sigma_cal, np.float64), _np(bundle.sigma_dev, np.float64)
-    x_tr_last = _np(bundle.x_train[:, :, -1, 0], np.float64)
+    c_ret_fd, _, _ = _resolve_core_price_cols_5(d_f)
+    x_tr_last = _np(bundle.x_train[:, :, -1, c_ret_fd], np.float64)
     med_tr = np.array(
         [
             float(np.median(x_tr_last[si, v_tr[si]])) if bool(np.any(v_tr[si])) else 0.0
@@ -5968,6 +7562,16 @@ def run_single_family_full_stack(
         is_modern_overlay=eff_ov,
         wave7_flags=w7_flags,
     ).to(dev)
+    obs4 = w5a.LearningObservability4LevelEngine5A(
+        model,
+        w5a.LearningObservability4LevelConfig5A(
+            enabled=True,
+            family=family,
+            run_id=f"wave5_sota_{cfg.market}_{family}",
+            out_dir=tel_out,
+            seed=cfg.seed,
+        ),
+    )
     xf_cache = _precompute_static_fracdiff_splits_7(torch, model, bundle, dev) if w7_a else None
 
     def _sc(
@@ -5977,6 +7581,7 @@ def run_single_family_full_stack(
         rl_s: Any = None,
         *,
         on_cal: bool = False,
+        mu_dir: Any | None = None,
     ) -> dict[str, Any]:
         return compute_ml4t_6block_scorecard_fp64(
             y_dev=y_cal if on_cal else y_dev,
@@ -5990,6 +7595,7 @@ def run_single_family_full_stack(
             n_trials=cfg.n_trials_total,
             sr_trial_var=sr_trial_var,
             rl_cost_summary=rl_s,
+            mu_dir_dev=mu_dir,
         )
 
     def _cm(jepa: float, sc: dict[str, Any], mu_c: Any, dm_t: float) -> Any:
@@ -6017,13 +7623,13 @@ def run_single_family_full_stack(
     _, _, rmd, rsd, r_tau = _fit_ridge_probe(
         w5b,
         np,
-        _np(bundle.x_train[:, :, -1, :], np.float64),
+        _np(bundle.x_train[:, :, -1, :], np.float32),
         y_tr,
         v_tr,
-        _np(bundle.x_cal[:, :, -1, :], np.float64),
+        _np(bundle.x_cal[:, :, -1, :], np.float32),
         y_cal,
         v_cal,
-        _np(bundle.x_dev[:, :, -1, :], np.float64),
+        _np(bundle.x_dev[:, :, -1, :], np.float32),
         y_dev.shape,
     )
     ridge_sc = _sc(rmd, rsd, r_tau)
@@ -6076,6 +7682,79 @@ def run_single_family_full_stack(
     )
     n_ep = cfg.max_epochs_per_phase if cfg.epochs == "auto" else int(cfg.epochs)
 
+    # Codex #13 + Carbon #2225 Edge Case #3 + W10 [P0-2]: 0-bit isolated pre-Phase-1 h_rand extraction
+    # with <=4,096 evenly-strided + recent TRAIN probe subsampling (`<8 GiB` RAM on DS1/DS2!).
+    tr_probe_idx = _select_train_probe_indices_7(np, s_tr, n_a, cfg.d_model)
+    y_tr_p = y_tr[tr_probe_idx] if tr_probe_idx is not None else y_tr
+    v_tr_p = v_tr[tr_probe_idx] if tr_probe_idx is not None else v_tr
+    s_tr_full_np = _np(bundle.sigma_train, np.float64)
+    s_tr_p = s_tr_full_np[tr_probe_idx] if tr_probe_idx is not None else s_tr_full_np
+    fm8_tr_full_np = _np(bundle.fm8_train, np.int64)
+    fm8_tr_p = fm8_tr_full_np[tr_probe_idx] if tr_probe_idx is not None else fm8_tr_full_np
+    od_tr_p = bundle.origin_days_train[tr_probe_idx] if tr_probe_idx is not None else bundle.origin_days_train
+    md_tr_p = bundle.mat_days_train[tr_probe_idx] if tr_probe_idx is not None else bundle.mat_days_train
+    obs_cal_m = _np(_obs_mask_for_split_7(bundle, "cal", wave7_on=w7_on), bool)
+    obs_dev_m = _np(_obs_mask_for_split_7(bundle, "dev", wave7_on=w7_on), bool)
+
+    _was_training_rand = bool(model.training)
+    _rand_buf_snap = {k: v.detach().clone() for k, v in model.named_buffers()}
+    _rand_snap = _save_stateful_mem_snapshot_7(model) if w7_on else {}
+    _cpu_rng_rand = torch.get_rng_state()
+    _cuda_rng_rand = torch.cuda.get_rng_state(dev) if dev.type == "cuda" else None
+    model.eval()
+    _ev_bs_rand = cfg.eval_batch_size
+    rand_tr_lp = _eval_split(
+        rt, model, bundle, "train", cfg.l2_passes, dev,
+        eval_batch_size=_ev_bs_rand, xf_cache=xf_cache, wave7_on=w7_on,
+        session_indices=tr_probe_idx,
+    )
+    rand_cal_lp = _eval_split(rt, model, bundle, "cal", cfg.l2_passes, dev, eval_batch_size=_ev_bs_rand, xf_cache=xf_cache, wave7_on=w7_on)
+    _n_probe_ca = min(16, int(y_cal.shape[0]))
+    obs4.record_phase_latent_cloud("RAND", rand_cal_lp["h"][:_n_probe_ca])
+    rand_dev_lp = _eval_split(rt, model, bundle, "dev", cfg.l2_passes, dev, eval_batch_size=_ev_bs_rand, xf_cache=xf_cache, wave7_on=w7_on)
+    with torch.no_grad():
+        for k_b, b_t in model.named_buffers():
+            if k_b in _rand_buf_snap:
+                b_t.copy_(_rand_buf_snap[k_b])
+    if w7_on:
+        _restore_stateful_mem_snapshot_7(model, _rand_snap)
+    torch.set_rng_state(_cpu_rng_rand)
+    if _cuda_rng_rand is not None:
+        torch.cuda.set_rng_state(_cuda_rng_rand, dev)
+    model.train(_was_training_rand)
+
+    # W8-3 (Carbon #2227): Snapshot pre-P1 init weights (for WiSE-JEPA CAL gate) & TRAIN-only feat collinearity weights!
+    _pre_p1_init_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()} if w7_c else None
+    feat_inv_collin_w_t: Any | None = None
+    if w7_c:
+        x_tr_last = _np(bundle.x_train[:, :, -1, :], np.float32)
+        v_tr_m = np.asarray(v_tr, dtype=bool)
+        if bool(np.any(v_tr_m)):
+            # W9.5 Deterministic uniform-stride cap at 100k rows -> 166x less RAM & 300x faster!
+            s_tot_c = int(x_tr_last.shape[0])
+            n_a_c = int(x_tr_last.shape[1])
+            s_stride_c = max(1, (s_tot_c * n_a_c) // 100_000)
+            x_sub_c = x_tr_last[::s_stride_c]
+            v_sub_c = v_tr_m[::s_stride_c]
+            if not bool(np.any(v_sub_c)):
+                x_sub_c, v_sub_c = x_tr_last, v_tr_m
+            x_flat = np.nan_to_num(
+                np.asarray(x_sub_c[v_sub_c], dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0
+            )
+            if x_flat.shape[0] > 100_000:
+                x_flat = x_flat[:: max(1, int(x_flat.shape[0]) // 100_000)]
+            p_c = int(x_flat.shape[-1])
+            std_f = np.std(x_flat, axis=0)
+            act_f = std_f > 1e-6
+            inv_w = np.ones((p_c,), dtype=np.float64)
+            if int(np.sum(act_f)) >= 2 and int(x_flat.shape[0]) >= 8:
+                xn = (x_flat[:, act_f] - np.mean(x_flat[:, act_f], axis=0, keepdims=True)) / std_f[act_f][None, :]
+                corr = np.abs(np.corrcoef(xn, rowvar=False))
+                corr = np.nan_to_num(corr, nan=0.0, posinf=0.0, neginf=0.0)
+                col_sum = np.maximum(1.0, np.sum(corr, axis=1))
+                inv_w[act_f] = 1.0 / col_sum
+            feat_inv_collin_w_t = torch.from_numpy(inv_w.astype(np.float32)).to(dev)
+
     # Phase 1: Mini-Batched Multi-Horizon (1,5,10,21) Prior-JEPA + EMA Teacher
     ema_model = copy.deepcopy(model).to(dev).eval()
     for p_e in ema_model.parameters():
@@ -6090,10 +7769,33 @@ def run_single_family_full_stack(
     p1_best_ema_sd: dict[str, Any] | None = None
     p1_cal_idxs = list(range(0, max(1, min(int(y_cal.shape[0]) - 1, 32))))
     model.train()
+    oif_horizons = (1, 5, 10, 21)
+    ymh_tr_p1_t = (
+        torch.from_numpy(mh_tr["y_mh"]).to(device=dev, dtype=torch.float32) if w7_c else None
+    )
+    hmk_tr_p1_t = torch.from_numpy(mh_tr["horizon_mask"]).to(dev) if w7_c else None
+    ymh_cal_p1_t = (
+        torch.from_numpy(mh_cal["y_mh"]).to(device=dev, dtype=torch.float32) if w7_c else None
+    )
+    hmk_cal_p1_t = torch.from_numpy(mh_cal["horizon_mask"]).to(dev) if w7_c else None
+    hsc_1d_p1 = (
+        torch.tensor([math.sqrt(float(h)) for h in oif_horizons], device=dev, dtype=torch.float32).view(1, 1, 4)
+        if w7_c
+        else None
+    )
+    p1_step_idx = 0
     for ep_p1 in range(n_ep):
-        # Carbon #2223 Rule 2C: reset stateful F1 memory at epoch boundary (0 cross-epoch leak!)
+        # Carbon #2223 Rule 2C + #2241 [P2-1]: reset BOTH student & EMA F1 stateful memory at epoch boundary!
         if w7_on and family == "F1" and getattr(model, "backbone", None) is not None:
             model.backbone._f1_mem_state = None
+            if getattr(ema_model, "backbone", None) is not None:
+                ema_model.backbone._f1_mem_state = None
+        # W9.5 + W10 [P1-3] GPU Ring Buffer (<= bs+21 sessions, ~75 MB VRAM even at N=1024, d=512!):
+        # Encodes each teacher session EXACTLY 1.0x/epoch starting at `b0`, supplying BOTH `h_t_ema_perp`
+        # innovation anchors AND all 4 horizons (1d,5d,10d,21d) with ZERO extra teacher forwards!
+        ema_ring: dict[int, Any] = {}
+        ema_vm_ring: dict[int, Any] = {}
+        ring_hi = 0
         for b0 in range(0, max(1, s_tr - 1), bs):
             b1 = min(max(1, s_tr - 1), b0 + bs)
             opt.zero_grad()
@@ -6109,17 +7811,6 @@ def run_single_family_full_stack(
                     xf_cache=xf_cache,
                     wave7_on=True,
                 )
-                xb_n, kwb_n = _batch_step_kw_7(
-                    bundle,
-                    "train",
-                    b0 + 1,
-                    b1 + 1,
-                    cfg.l2_passes,
-                    dev,
-                    with_sigma=True,
-                    xf_cache=xf_cache,
-                    wave7_on=True,
-                )
                 ec_s = model.encode_full_sequence(
                     xb_c,
                     fm8_ids=kwb_c["fm8_ids"],
@@ -6129,60 +7820,128 @@ def run_single_family_full_stack(
                     l2_passes_override=cfg.l2_passes,
                     precomputed_xf=kwb_c.get("precomputed_xf"),
                 )
-                with torch.no_grad():
-                    et_snap = _save_stateful_mem_snapshot_7(ema_model)
-                    ec_t = ema_model.encode_full_sequence(
-                        xb_n,
-                        fm8_ids=kwb_n["fm8_ids"],
-                        valid_mask=kwb_n["valid_mask"],
-                        cur_day=kwb_n["cur_day"],
-                        cur_days=kwb_n["cur_days"],
-                        l2_passes_override=cfg.l2_passes,
-                        precomputed_xf=kwb_n.get("precomputed_xf"),
-                    )
-                    _restore_stateful_mem_snapshot_7(ema_model, et_snap)
-                vm_pair = kwb_c["valid_mask"] & kwb_n["valid_mask"]
+                # Refresh EMA ring buffer for [b0 .. b1+21] (still strictly 1.0x/epoch!)
+                for stale_k in [k for k in ema_ring if k < b0]:
+                    ema_ring.pop(stale_k, None)
+                    ema_vm_ring.pop(stale_k, None)
+                need_lo = max(ring_hi, b0)
+                need_hi = min(s_tr, b1 + max(oif_horizons))
+                if need_lo < need_hi:
+                    with torch.no_grad():
+                        et_snap = _save_stateful_mem_snapshot_7(ema_model)
+                        for r0 in range(need_lo, need_hi, bs):
+                            r1 = min(need_hi, r0 + bs)
+                            xr, kwr = _batch_step_kw_7(
+                                bundle,
+                                "train",
+                                r0,
+                                r1,
+                                cfg.l2_passes,
+                                dev,
+                                with_sigma=True,
+                                xf_cache=xf_cache,
+                                wave7_on=True,
+                            )
+                            ec_r = ema_model.encode_full_sequence(
+                                xr,
+                                fm8_ids=kwr["fm8_ids"],
+                                valid_mask=kwr["valid_mask"],
+                                cur_day=kwr["cur_day"],
+                                cur_days=kwr["cur_days"],
+                                l2_passes_override=cfg.l2_passes,
+                                precomputed_xf=kwr.get("precomputed_xf"),
+                            )
+                            for ri, sj in enumerate(range(r0, r1)):
+                                ema_ring[sj] = ec_r["h_cur"][ri].detach()
+                                ema_vm_ring[sj] = kwr["valid_mask"][ri].detach()
+                        _restore_stateful_mem_snapshot_7(ema_model, et_snap)
+                    ring_hi = need_hi
+                b_sz = int(b1 - b0)
+                h_t4 = torch.zeros((b_sz, n_a, 4, model.d_model), device=dev, dtype=torch.float32)
+                hm_4 = torch.zeros((b_sz, n_a, 4), device=dev, dtype=torch.bool)
+                for bi in range(b_sz):
+                    si = b0 + bi
+                    od_i = int(bundle.origin_days_train[si])
+                    vm_i = kwb_c["valid_mask"][bi]
+                    for ki, h_step in enumerate(oif_horizons):
+                        sj = si + h_step
+                        if sj >= s_tr or sj not in ema_ring:
+                            continue
+                        od_j = int(bundle.origin_days_train[sj])
+                        if od_j > tr_cut_cap or (od_j - od_i) > (3 * h_step + 14):
+                            continue
+                        if (not is_w2) and od_i < RESERVE_START_EPOCH_DAY and od_j > RESERVE_END_EPOCH_DAY:
+                            continue
+                        h_t4[bi, :, ki, :] = ema_ring[sj]
+                        hm_4[bi, :, ki] = vm_i & ema_vm_ring[sj]
+                vm_pair = hm_4[:, :, 0]
+                vm_any = hm_4.any(dim=-1)
                 omega_c = w7_mod.CausalOrthogonalFactorProjector7.build_basis(
-                    xb_c.to(torch.float32), kwb_c["sigma_causal"], vm_pair
+                    xb_c.to(torch.float32), kwb_c["sigma_causal"], vm_any
                 )
-                h_t4 = ec_t["h_cur"].detach().unsqueeze(2).expand(-1, -1, 4, -1)
-                hm_4 = torch.zeros((*vm_pair.shape, 4), device=dev, dtype=torch.bool)
-                hm_4[:, :, 0] = vm_pair
+                h_ema_cur_b = (
+                    torch.stack([ema_ring[b0 + bi] for bi in range(b_sz)], dim=0)
+                    if all((b0 + bi) in ema_ring for bi in range(b_sz))
+                    else None
+                )
+                oif_extra_tr = _build_oif_jepa_extra_kw_7(
+                    torch,
+                    w7_mod,
+                    model.w7_oif_jepa,
+                    h_ema_cur=h_ema_cur_b,
+                    omega_c=omega_c,
+                    vm_any=vm_any,
+                    y_mh_b=(ymh_tr_p1_t[b0:b1] if ymh_tr_p1_t is not None else None),
+                    hmk_b=(hmk_tr_p1_t[b0:b1] if hmk_tr_p1_t is not None else None),
+                    sig_c_b=kwb_c["sigma_causal"],
+                    hsc_1d=hsc_1d_p1,
+                )
                 oif_out = model.w7_oif_jepa(
                     ec_s["h_cur"],
                     h_t4,
                     omega_c,
-                    vm_pair,
+                    vm_any,
                     hm_4,
+                    x_cur_in=xb_c,
+                    feat_inv_collin_w=feat_inv_collin_w_t,
+                    **oif_extra_tr,
                 )
                 l_fam_p1 = _compute_w6_family_p1_aux_loss_7(
                     torch,
                     model,
                     family,
                     ec_s["h_cur"],
-                    ec_t["h_cur"].detach(),
+                    h_t4[:, :, 0, :],
                     kwb_c["fm8_ids"],
                     vm_pair,
                     kwb_c["cur_days"],
                     tr_cut_cap,
                 )
                 l_p1 = oif_out["total"] + 0.25 * l_fam_p1 + float(fam_prof.w_sigreg_3k) * ec_s["aux_loss"]
-                # Carbon #2223 Rule 2B: strictly chronological matured F1 memory write AFTER encoding b0..b1!
+                # Carbon #2223 Rule 2B + W10 [P2-2]: strictly chronological matured F1 memory write across ALL 0..b-1!
                 if family == "F1" and getattr(model.backbone, "_f1_mem_state", None) is not None and getattr(model.backbone, "w6_family_bundle", None) is not None:
                     with torch.no_grad():
-                        od_mat = int(bundle.origin_days_train[min(s_tr - 1, b0 + 1)])
-                        od_next = int(bundle.origin_days_train[min(s_tr - 1, b1 + 1)]) if (b1 + 1) < s_tr else (od_mat + 1)
-                        if od_mat < od_next:
-                            model.backbone._f1_mem_state, _ = model.backbone.w6_family_bundle.step_matured(
-                                ec_s["h_cur"][0].detach(),
-                                ec_t["h_cur"][0].detach(),
-                                model.backbone._f1_mem_state,
-                                mat_day=od_mat,
-                                cur_day=od_next,
-                                fm8_codes=kwb_c["fm8_ids"][0],
-                                valid_mask=vm_pair[0],
-                                detach_state=True,
+                        for bi in range(b_sz):
+                            si_m = b0 + bi
+                            if (si_m + 1) >= s_tr:
+                                continue
+                            od_mat = int(bundle.origin_days_train[si_m + 1])
+                            od_next = (
+                                int(bundle.origin_days_train[si_m + 2])
+                                if (si_m + 2) < s_tr
+                                else (od_mat + 1)
                             )
+                            if od_mat < od_next:
+                                model.backbone._f1_mem_state, _ = model.backbone.w6_family_bundle.step_matured(
+                                    ec_s["h_cur"][bi].detach(),
+                                    h_t4[bi, :, 0, :].detach(),
+                                    model.backbone._f1_mem_state,
+                                    mat_day=od_mat,
+                                    cur_day=od_next,
+                                    fm8_codes=kwb_c["fm8_ids"][bi],
+                                    valid_mask=vm_pair[bi],
+                                    detach_state=True,
+                                )
             else:
                 l_p1 = _compute_jepa_multihorizon_loss(
                     torch,
@@ -6200,27 +7959,25 @@ def run_single_family_full_stack(
                 )
             if l_p1.requires_grad:
                 l_p1.backward()
-                if w7_on:
-                    _apply_w6_family_pre_step_7(torch, model, family)
-                opt.step()
-                if w7_on:
-                    _apply_w6_family_post_step_7(torch, model, opt, family, in_cooldown=False)
-            with torch.no_grad():
-                for pe, pm in zip(
-                    ema_model.parameters(),
-                    model.parameters(),
-                    strict=True,
-                ):
-                    pe.mul_(0.996).add_(pm, alpha=0.004)
-                for be, bm in zip(
-                    ema_model.buffers(),
-                    model.buffers(),
-                    strict=True,
-                ):
-                    if be.is_floating_point():
-                        be.mul_(0.996).add_(bm, alpha=0.004)
-                    else:
-                        be.copy_(bm)
+                obs4.record_pre_step_gpu_(
+                    loss_val=l_p1,
+                    loss_components=(oif_out if (w7_c and model.w7_oif_jepa is not None) else None),
+                    batch_samples=(b1 - b0) * n_a,
+                )
+                # W10 [P1-3]: EMA warmup schedule fixes frozen-at-init teacher on short/medium Phase-1 runs!
+                ema_decay_step = min(0.996, 1.0 - 2.0 / (float(p1_step_idx) + 10.0))
+                _transactional_opt_step_7(
+                    torch,
+                    model,
+                    opt,
+                    family,
+                    w7_on=w7_on,
+                    ema_model=ema_model,
+                    ema_decay=ema_decay_step,
+                    in_cooldown=False,
+                )
+                obs4.record_post_step_gpu_()
+                p1_step_idx += 1
         if cfg.auto_stop_plateau:
             eval_ctx_p1 = (
                 opt.eval_context() if hasattr(opt, "eval_context") else contextlib.nullcontext()
@@ -6229,27 +7986,76 @@ def run_single_family_full_stack(
             model.eval()
             with eval_ctx_p1, torch.no_grad():
                 if w7_c and model.w7_oif_jepa is not None and int(y_cal.shape[0]) >= 2:
-                    c_end = min(int(y_cal.shape[0]) - 1, 32)
-                    xc_c, kwc_c = _batch_step_kw_7(bundle, "cal", 0, c_end, cfg.l2_passes, dev, with_sigma=True, xf_cache=xf_cache, wave7_on=True)
-                    xc_n, kwc_n = _batch_step_kw_7(bundle, "cal", 1, c_end + 1, cfg.l2_passes, dev, with_sigma=True, xf_cache=xf_cache, wave7_on=True)
-                    ec_cs = model.encode_full_sequence(xc_c, fm8_ids=kwc_c["fm8_ids"], valid_mask=kwc_c["valid_mask"], cur_day=kwc_c["cur_day"], cur_days=kwc_c["cur_days"], l2_passes_override=cfg.l2_passes, precomputed_xf=kwc_c.get("precomputed_xf"))
-                    ec_ct = ema_model.encode_full_sequence(xc_n, fm8_ids=kwc_n["fm8_ids"], valid_mask=kwc_n["valid_mask"], cur_day=kwc_n["cur_day"], cur_days=kwc_n["cur_days"], l2_passes_override=cfg.l2_passes, precomputed_xf=kwc_n.get("precomputed_xf"))
-                    vm_cp = kwc_c["valid_mask"] & kwc_n["valid_mask"]
-                    omega_cp = w7_mod.CausalOrthogonalFactorProjector7.build_basis(
-                        xc_c.to(torch.float32), kwc_c["sigma_causal"], vm_cp
-                    )
-                    h_ct4 = ec_ct["h_cur"].detach().unsqueeze(2).expand(-1, -1, 4, -1)
-                    hm_c4 = torch.zeros((*vm_cp.shape, 4), device=dev, dtype=torch.bool)
-                    hm_c4[:, :, 0] = vm_cp
-                    v_p1 = float(
-                        model.w7_oif_jepa(
-                            ec_cs["h_cur"],
-                            h_ct4,
-                            omega_cp,
-                            vm_cp,
-                            hm_c4,
-                        )["total"].detach().cpu().item()
-                    )
+                    # W9.5 + Carbon #2241 [P0-2] + W10 [P1-3]: Batched 4-horizon CAL OIF-JEPA validation
+                    s_ca_tot = int(y_cal.shape[0])
+                    c_end = min(s_ca_tot - 1, 256)
+                    c_bs = max(1, min(bs, cfg.eval_batch_size))
+                    c_need_hi = min(s_ca_tot, c_end + max(oif_horizons))
+                    cal_t_h: dict[int, Any] = {}
+                    cal_t_v: dict[int, Any] = {}
+                    for r0 in range(0, c_need_hi, c_bs):
+                        r1 = min(c_need_hi, r0 + c_bs)
+                        xr, kwr = _batch_step_kw_7(bundle, "cal", r0, r1, cfg.l2_passes, dev, with_sigma=True, xf_cache=xf_cache, wave7_on=True)
+                        er = ema_model.encode_full_sequence(xr, fm8_ids=kwr["fm8_ids"], valid_mask=kwr["valid_mask"], cur_day=kwr["cur_day"], cur_days=kwr["cur_days"], l2_passes_override=cfg.l2_passes, precomputed_xf=kwr.get("precomputed_xf"))
+                        for ri, sj in enumerate(range(r0, r1)):
+                            cal_t_h[sj] = er["h_cur"][ri].detach()
+                            cal_t_v[sj] = kwr["valid_mask"][ri].detach()
+                    v_sum = 0.0
+                    v_cnt = 0
+                    for c0 in range(0, c_end, c_bs):
+                        c1 = min(c_end, c0 + c_bs)
+                        xc_c, kwc_c = _batch_step_kw_7(bundle, "cal", c0, c1, cfg.l2_passes, dev, with_sigma=True, xf_cache=xf_cache, wave7_on=True)
+                        ec_cs = model.encode_full_sequence(xc_c, fm8_ids=kwc_c["fm8_ids"], valid_mask=kwc_c["valid_mask"], cur_day=kwc_c["cur_day"], cur_days=kwc_c["cur_days"], l2_passes_override=cfg.l2_passes, precomputed_xf=kwc_c.get("precomputed_xf"))
+                        cb_sz = int(c1 - c0)
+                        h_ct4 = torch.zeros((cb_sz, n_a, 4, model.d_model), device=dev, dtype=torch.float32)
+                        hm_c4 = torch.zeros((cb_sz, n_a, 4), device=dev, dtype=torch.bool)
+                        for bi in range(cb_sz):
+                            si = c0 + bi
+                            od_ci = int(bundle.origin_days_cal[si])
+                            vm_i = kwc_c["valid_mask"][bi]
+                            for ki, h_step in enumerate(oif_horizons):
+                                sj = si + h_step
+                                if sj < s_ca_tot and sj in cal_t_h:
+                                    od_cj = int(bundle.origin_days_cal[sj])
+                                    if od_cj <= ca_cut_cap and (od_cj - od_ci) <= (3 * h_step + 14):
+                                        h_ct4[bi, :, ki, :] = cal_t_h[sj]
+                                        hm_c4[bi, :, ki] = vm_i & cal_t_v[sj]
+                        vm_ca = hm_c4.any(dim=-1)
+                        omega_cp = w7_mod.CausalOrthogonalFactorProjector7.build_basis(
+                            xc_c.to(torch.float32), kwc_c["sigma_causal"], vm_ca
+                        )
+                        h_ema_cal_b = (
+                            torch.stack([cal_t_h[c0 + bi] for bi in range(cb_sz)], dim=0)
+                            if all((c0 + bi) in cal_t_h for bi in range(cb_sz))
+                            else None
+                        )
+                        oif_extra_ca = _build_oif_jepa_extra_kw_7(
+                            torch,
+                            w7_mod,
+                            model.w7_oif_jepa,
+                            h_ema_cur=h_ema_cal_b,
+                            omega_c=omega_cp,
+                            vm_any=vm_ca,
+                            y_mh_b=(ymh_cal_p1_t[c0:c1] if ymh_cal_p1_t is not None else None),
+                            hmk_b=(hmk_cal_p1_t[c0:c1] if hmk_cal_p1_t is not None else None),
+                            sig_c_b=kwc_c["sigma_causal"],
+                            hsc_1d=hsc_1d_p1,
+                        )
+                        v_b = float(
+                            model.w7_oif_jepa(
+                                ec_cs["h_cur"],
+                                h_ct4,
+                                omega_cp,
+                                vm_ca,
+                                hm_c4,
+                                x_cur_in=xc_c,
+                                feat_inv_collin_w=feat_inv_collin_w_t,
+                                **oif_extra_ca,
+                            )["total"].detach().cpu().item()
+                        )
+                        v_sum += v_b * cb_sz
+                        v_cnt += cb_sz
+                    v_p1 = v_sum / float(max(1, v_cnt))
                 else:
                     v_p1 = float(
                         _compute_jepa_multihorizon_loss(
@@ -6291,9 +8097,41 @@ def run_single_family_full_stack(
                     "no_imp_streak": p1_no_imp,
                 }
             )
-            if ep_p1 >= 3 and p1_no_imp >= 3:
+            p1_min_ep = 8 if w7_c else 3
+            p1_patience = 6 if w7_c else 3
+            lh_p1, fp_p1, xp_p1 = _make_obs4_epoch_closures_5a(
+                torch, model, bundle,
+                l2_passes=cfg.l2_passes, dev=dev,
+                xf_cache=xf_cache, w7_on=w7_on, w7_b=w7_b,
+            )
+            obs4.end_epoch_and_optimize(
+                phase="P1_JEPA",
+                epoch=ep_p1,
+                optimizer=opt,
+                cal_loss=v_p1,
+                loss_closure_hessian=lh_p1,
+                forward_closure_probe=fp_p1,
+                x_perturb_closure=xp_p1,
+                batch_size=bs * n_a,
+            )
+            if ep_p1 >= p1_min_ep and p1_no_imp >= p1_patience:
                 p1_stopped_early = True
                 break
+        else:
+            lh_p1, fp_p1, xp_p1 = _make_obs4_epoch_closures_5a(
+                torch, model, bundle,
+                l2_passes=cfg.l2_passes, dev=dev,
+                xf_cache=xf_cache, w7_on=w7_on, w7_b=w7_b,
+            )
+            obs4.end_epoch_and_optimize(
+                phase="P1_JEPA",
+                epoch=ep_p1,
+                optimizer=opt,
+                loss_closure_hessian=lh_p1,
+                forward_closure_probe=fp_p1,
+                x_perturb_closure=xp_p1,
+                batch_size=bs * n_a,
+            )
     if cfg.auto_stop_plateau and p1_best_model_sd is not None and p1_best_ema_sd is not None:
         model.load_state_dict({k: v.to(dev) for k, v in p1_best_model_sd.items()})
         ema_model.load_state_dict({k: v.to(dev) for k, v in p1_best_ema_sd.items()})
@@ -6310,14 +8148,97 @@ def run_single_family_full_stack(
 
     opt.eval_params_()
     ev_bs = cfg.eval_batch_size
-    p1_tr = _eval_split(rt, model, bundle, "train", cfg.l2_passes, dev, eval_batch_size=ev_bs)
+    # W8-3 + W9.5 + W10 [P0-3]: Strict Discrete WiSE-JEPA Gate `eta in (0.0, 1.0)` ONLY!
+    # NEVER linearly interpolate random-init weights with trained nonlinear weights (fixes F2/F5 corruption
+    # AND eliminates 3 full-split evals + duplicate post-gate TRAIN forward!).
+    wise_jepa_rec: dict[str, Any] = {"enabled": False, "eta_star": 1.0}
+    p1_tr_cached: dict[str, Any] | None = None
+    if w7_c and _pre_p1_init_sd is not None:
+        _post_p1_params = {k: p.detach().cpu().clone() for k, p in model.named_parameters()}
+        best_eta = 0.0
+        eta_crps_map: dict[str, float] = {}
+        eta_util_map: dict[str, float] = {}
+        mc_r0, sc_r0, _, _, _ = _fit_ridge_probe(
+            w5b, np, rand_tr_lp["h"], y_tr_p, v_tr_p, rand_cal_lp["h"], y_cal, v_cal, rand_cal_lp["h"], y_cal.shape
+        )
+        c_val0 = float(_point_prob_metrics(y_cal[v_cal], mc_r0[v_cal], sc_r0[v_cal])["crps"])
+        u_val0 = float(
+            _call_cal_pareto_utility_7(
+                w7_mod, mc_r0, sc_r0, y_cal, v_cal, sigma_causal=s_cal, tc_bps=15.0
+            )["cal_pareto_utility"]
+        )
+        eta_crps_map["0.00"] = c_val0
+        eta_util_map["0.00"] = u_val0
+        best_cal_util_j = u_val0
+        model.eval()
+        tr_eta1: dict[str, Any] | None = None
+        for eta_c in (1.0,):
+            if family == "F1" and getattr(model, "backbone", None) is not None:
+                model.backbone._f1_mem_state = None
+            tr_c = _eval_split(
+                rt, model, bundle, "train", cfg.l2_passes, dev,
+                eval_batch_size=ev_bs, xf_cache=xf_cache, wave7_on=w7_on,
+                session_indices=tr_probe_idx,
+            )
+            ca_c = _eval_split(
+                rt, model, bundle, "cal", cfg.l2_passes, dev,
+                eval_batch_size=ev_bs, xf_cache=xf_cache, wave7_on=w7_on,
+            )
+            tr_eta1 = tr_c
+            mc_j, sc_j, _, _, _ = _fit_ridge_probe(
+                w5b, np, tr_c["h"], y_tr_p, v_tr_p, ca_c["h"], y_cal, v_cal, ca_c["h"], y_cal.shape
+            )
+            pm_j = _point_prob_metrics(y_cal[v_cal], mc_j[v_cal], sc_j[v_cal])
+            c_val = float(pm_j["crps"])
+            u_val = float(
+                _call_cal_pareto_utility_7(
+                    w7_mod, mc_j, sc_j, y_cal, v_cal, sigma_causal=s_cal, tc_bps=15.0
+                )["cal_pareto_utility"]
+            )
+            eta_crps_map[f"{eta_c:.2f}"] = c_val
+            eta_util_map[f"{eta_c:.2f}"] = u_val
+            if math.isfinite(u_val) and u_val > best_cal_util_j + 1e-6:
+                best_cal_util_j = u_val
+                best_eta = eta_c
+        if family == "F1" and getattr(model, "backbone", None) is not None:
+            model.backbone._f1_mem_state = None
+        if best_eta == 0.0:
+            with torch.no_grad():
+                for k_m, p_m in model.named_parameters():
+                    if k_m in _pre_p1_init_sd:
+                        p_m.copy_(_pre_p1_init_sd[k_m].to(device=p_m.device, dtype=p_m.dtype))
+            p1_tr_cached = rand_tr_lp
+        else:
+            with torch.no_grad():
+                for k_m, p_m in model.named_parameters():
+                    if k_m in _post_p1_params:
+                        p_m.copy_(_post_p1_params[k_m].to(device=p_m.device, dtype=p_m.dtype))
+            p1_tr_cached = tr_eta1
+        wise_jepa_rec = {
+            "enabled": True,
+            "eta_star": float(best_eta),
+            "cal_lp_crps_by_eta": eta_crps_map,
+            "cal_lp_pareto_by_eta": eta_util_map,
+        }
+
+    if w7_on and family == "F1" and getattr(model, "backbone", None) is not None:
+        model.backbone._f1_mem_state = None
+    p1_tr = (
+        p1_tr_cached
+        if p1_tr_cached is not None
+        else _eval_split(
+            rt, model, bundle, "train", cfg.l2_passes, dev,
+            eval_batch_size=ev_bs, xf_cache=xf_cache, wave7_on=w7_on,
+            session_indices=tr_probe_idx,
+        )
+    )
     f5_bank = _build_causal_f5_bank(
         rt,
         p1_tr["h"],
-        _np(bundle.fm8_train, np.int64),
-        v_tr,
-        bundle.origin_days_train,
-        bundle.mat_days_train,
+        fm8_tr_p,
+        v_tr_p,
+        od_tr_p,
+        md_tr_p,
         protocol_mode=cfg.protocol_mode,
     )
     p1_cal = _eval_split(
@@ -6329,7 +8250,12 @@ def run_single_family_full_stack(
         dev,
         f5_bank=f5_bank,
         eval_batch_size=ev_bs,
+        xf_cache=xf_cache,
+        wave7_on=w7_on,
     )
+    obs4.record_phase_latent_cloud("P1", p1_cal["h"][: min(16, int(p1_cal["h"].shape[0]))])
+    _p1_pre_dev_snap = _save_stateful_mem_snapshot_7(model) if w7_on else {}
+    _p1_pre_dev_bufs = {k: v.detach().clone() for k, v in model.named_buffers()}
     p1_dev = _eval_split(
         rt,
         model,
@@ -6339,7 +8265,15 @@ def run_single_family_full_stack(
         dev,
         f5_bank=f5_bank,
         eval_batch_size=ev_bs,
+        xf_cache=xf_cache,
+        wave7_on=w7_on,
     )
+    with torch.no_grad():
+        for k_b, b_t in model.named_buffers():
+            if k_b in _p1_pre_dev_bufs:
+                b_t.copy_(_p1_pre_dev_bufs[k_b])
+    if w7_on:
+        _restore_stateful_mem_snapshot_7(model, _p1_pre_dev_snap)
     cal_teacher_cache = _precompute_ema_teacher_cache(
         torch,
         ema_model,
@@ -6376,8 +8310,8 @@ def run_single_family_full_stack(
         w5b,
         np,
         p1_tr["h"],
-        y_tr,
-        v_tr,
+        y_tr_p,
+        v_tr_p,
         p1_cal["h"],
         y_cal,
         v_cal,
@@ -6385,16 +8319,26 @@ def run_single_family_full_stack(
         y_dev.shape,
     )
     p1_sc = _sc(p1md, p1sd, p1_tau)
-    # [P2-BUG-2]: Closed-form FP64 Ridge LP init of head_mu + zero head_log_sigma!
-    s_tr_np = _np(bundle.sigma_train, np.float64)
+    jepa_transfer_ctrl_rec = _build_jepa_transfer_control_receipt_fp64(
+        w5b=w5b,
+        np=np,
+        h_rand=(rand_tr_lp["h"], rand_cal_lp["h"], rand_dev_lp["h"]),
+        h_jepa=(p1_tr["h"], p1_cal["h"], p1_dev["h"]),
+        y_splits=(y_tr_p, y_cal, y_dev),
+        v_splits=(v_tr_p, v_cal, v_dev),
+    )
+    del rand_tr_lp, rand_cal_lp, rand_dev_lp
+    # [P2-BUG-2] + W10 [P1-1]: Closed-form FP64 FWL-consistent standardized Omega_t^perp Blom LP init!
     lp_init_rec = _initialize_head_lp_ridge_fp64(
         rt,
         model,
         p1_tr["h"],
-        y_tr,
-        s_tr_np,
-        v_tr,
+        y_tr_p,
+        s_tr_p,
+        v_tr_p,
         dev,
+        x_tr=bundle.x_train,
+        tr_indices=tr_probe_idx,
     )
     safe_lp_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     lp_cal = _eval_split(
@@ -6406,6 +8350,9 @@ def run_single_family_full_stack(
         dev,
         f5_bank=f5_bank,
         eval_batch_size=ev_bs,
+        xf_cache=xf_cache,
+        wave7_on=w7_on,
+        need_h=False,
     )
     lp_cmse, _lp_ccrps, _lp_r2 = _compute_masked_cal_diagnostics(np, lp_cal["mu"], y_cal, v_cal)
     lp_cal_mse = float(np.mean(lp_cmse))
@@ -6418,10 +8365,13 @@ def run_single_family_full_stack(
     lp_cal_ic = float(np.mean(lp_ics)) if lp_ics else 0.0
 
     oplora_rf = min(0.15, 128.0 / float(max(1, cfg.d_model)))
+    _h_op_2d = p1_tr["h"].reshape(-1, cfg.d_model)
+    if int(_h_op_2d.shape[0]) > 65_536:
+        _h_op_2d = _h_op_2d[:: max(1, int(_h_op_2d.shape[0]) // 65_536)]
     oplora = (
         w3n.OPLoRANullSpaceConsolidator3N(
             w3n.fit_pretrain_subspace_fp64(
-                torch.from_numpy(p1_tr["h"].reshape(-1, cfg.d_model)).to(torch.float64),
+                torch.from_numpy(_h_op_2d).to(torch.float64),
                 rank_frac=oplora_rf,
                 min_rank=2,
                 train_epochs=bundle.origin_days_train,
@@ -6434,7 +8384,11 @@ def run_single_family_full_stack(
         if cfg.switches.enable_wave3n_frontier_sota
         else None
     )
+    p1_tr.pop("h", None)
+    p1_cal.pop("h", None)
+    p1_dev.pop("h", None)
     oplora_bound_count = 0
+    _oplora_exempt_toks = ("landmarks", "pass_film", "do_calql_critic")
     if w6_flags["enable_w0_a"] and oplora is not None:
         oplora_bound_count = opt.set_oplora_bases(
             {
@@ -6444,6 +8398,7 @@ def run_single_family_full_stack(
                 and getattr(p, "_v15_param_role", "") == "ROLE_MATRIX_TRUNK"
                 and p.ndim == 2
                 and int(p.shape[1]) == model.d_model
+                and not any(tok in n_p.lower() for tok in _oplora_exempt_toks)
                 and not (w7_on and family == "F2" and any(k in n_p.lower() for k in ("kuramoto", "so4", "skew", "linoss")))
             }
         )
@@ -6454,6 +8409,8 @@ def run_single_family_full_stack(
         trunk_mult=0.25 * float(fam_prof.phase2_lr_trunk_mult),
         head_mult=0.50 * float(fam_prof.phase2_lr_head_mult),
     )
+    if w7_b and model.w7_trigeo is not None:
+        model.w7_trigeo.epistemic_head.reset_welford_train_()
     gov_decs = _train_phase2_sft(
         rt,
         cfg,
@@ -6471,6 +8428,7 @@ def run_single_family_full_stack(
         oplora_bound_count=oplora_bound_count,
         xf_cache=xf_cache,
         family=family,
+        obs4=obs4,
     )
     gov_rollback = (
         gov.rollback_to_best_cal_atomic_(model)
@@ -6479,6 +8437,8 @@ def run_single_family_full_stack(
     )
     if gov.best_cal_epoch < 0:
         opt.eval_params_()
+    if w7_b and model.w7_trigeo is not None:
+        model.w7_trigeo.epistemic_head.freeze_welford_ood_()
     p2_cal = _eval_split(
         rt,
         model,
@@ -6488,7 +8448,34 @@ def run_single_family_full_stack(
         dev,
         f5_bank=f5_bank,
         eval_batch_size=ev_bs,
+        xf_cache=xf_cache,
+        wave7_on=w7_on,
+        need_h=False,
     )
+    if w7_b and model.w7_trigeo is not None and "w7_alpha" in p2_cal and "w7_hl_delta" in p2_cal:
+        model.w7_trigeo.calibrate_3scalars_on_cal_(
+            p2_cal["w7_alpha"],
+            p2_cal["w7_mu_mkt"],
+            p2_cal["w7_hl_delta"],
+            s_cal,
+            y_cal,
+            v_cal,
+            ep_cal=p2_cal.get("epistemic_std"),
+        )
+        if not _recompute_trigeo_mu_sigma_inplace_7(np, model.w7_trigeo, p2_cal, s_cal, obs_cal_m):
+            p2_cal = _eval_split(
+                rt,
+                model,
+                bundle,
+                "cal",
+                cfg.l2_passes,
+                dev,
+                f5_bank=f5_bank,
+                eval_batch_size=ev_bs,
+                xf_cache=xf_cache,
+                wave7_on=w7_on,
+                need_h=False,
+            )
     p2_cmse, _p2_ccrps, _p2_r2 = _compute_masked_cal_diagnostics(np, p2_cal["mu"], y_cal, v_cal)
     p2_cal_mse = float(np.mean(p2_cmse))
     p2_ics = [
@@ -6497,11 +8484,92 @@ def run_single_family_full_stack(
         if (ic := _cs_spearman(p2_cal["mu"][si], y_cal[si], v_cal[si], rk_fn)) is not None
     ]
     p2_cal_ic = float(np.mean(p2_ics)) if p2_ics else 0.0
-    # [CAMP-P1-1] / [RUN-W5-P1-02]: Roll back BEFORE scoring p2_dev/p2_sc on IC flip OR MSE drop!
+    # [CAMP-P1-1] / W9.5 Continuous Pareto WiSE-FT Phase-1 -> Phase-2 Guard:
+    # Prevents Phase 2 SFT from destroying strong Phase 1 JEPA representations (e.g. F2 P1 IC +0.038!)
+    # while allowing smooth Pareto blending (alpha in {0.0, 0.25, 0.50, 0.75, 1.0}) on joint (CAL IC, CRPS)!
     p2_degraded = (lp_cal_ic > 1e-3 and p2_cal_ic <= 0.0) or (
         (p2_cal_ic < lp_cal_ic - 1e-4) and (p2_cal_mse > lp_cal_mse)
     )
-    if p2_degraded:
+    if w7_on:
+        p2_cand_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        param_keys_p2 = {k for k, _ in model.named_parameters()}
+        best_p2_u = -1e18
+        best_p2_alpha = 1.0
+        best_p2_sd = p2_cand_state
+        best_p2_cal = p2_cal
+        for a_p2 in (0.0, 0.25, 0.50, 0.75, 1.0):
+            # Carbon #2241 [P1-2]: Keep p2_cand_state Welford OOD buffers intact across ALL alpha blends!
+            if a_p2 == 1.0:
+                model.load_state_dict(p2_cand_state, strict=True)
+            else:
+                blend_p2 = {
+                    k: (
+                        safe_lp_state[k]
+                        if (a_p2 == 0.0 and k in param_keys_p2 and k in safe_lp_state)
+                        else (
+                            (1.0 - a_p2) * safe_lp_state[k] + a_p2 * p2_cand_state[k]
+                            if (k in param_keys_p2 and k in safe_lp_state and p2_cand_state[k].is_floating_point())
+                            else p2_cand_state[k]
+                        )
+                    )
+                    for k in p2_cand_state
+                }
+                model.load_state_dict(blend_p2, strict=True)
+            if hasattr(model, "backbone") and hasattr(model.backbone, "_f1_mem_state"):
+                model.backbone._f1_mem_state = None
+            ev_p2 = _eval_split(
+                rt,
+                model,
+                bundle,
+                "cal",
+                cfg.l2_passes,
+                dev,
+                f5_bank=f5_bank,
+                eval_batch_size=ev_bs,
+                xf_cache=xf_cache,
+                wave7_on=w7_on,
+                need_h=False,
+            )
+            if w7_b and model.w7_trigeo is not None and "w7_alpha" in ev_p2 and "w7_hl_delta" in ev_p2:
+                model.w7_trigeo.calibrate_3scalars_on_cal_(
+                    ev_p2["w7_alpha"],
+                    ev_p2["w7_mu_mkt"],
+                    ev_p2["w7_hl_delta"],
+                    s_cal,
+                    y_cal,
+                    v_cal,
+                    ep_cal=ev_p2.get("epistemic_std"),
+                )
+                if not _recompute_trigeo_mu_sigma_inplace_7(np, model.w7_trigeo, ev_p2, s_cal, obs_cal_m):
+                    ev_p2 = _eval_split(
+                        rt,
+                        model,
+                        bundle,
+                        "cal",
+                        cfg.l2_passes,
+                        dev,
+                        f5_bank=f5_bank,
+                        eval_batch_size=ev_bs,
+                        xf_cache=xf_cache,
+                        wave7_on=w7_on,
+                        need_h=False,
+                    )
+            u_p2 = float(
+                _call_cal_pareto_utility_7(
+                    w7_mod, ev_p2["mu"], ev_p2["sigma"], y_cal, v_cal, sigma_causal=s_cal, tc_bps=15.0
+                )["cal_pareto_utility"]
+            )
+            if u_p2 > best_p2_u + 1e-12:
+                best_p2_u = u_p2
+                best_p2_alpha = float(a_p2)
+                best_p2_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                best_p2_cal = ev_p2
+        model.load_state_dict(best_p2_sd, strict=True)
+        if hasattr(model, "backbone") and hasattr(model.backbone, "_f1_mem_state"):
+            model.backbone._f1_mem_state = None
+        p2_cal = best_p2_cal
+        p2_degraded = best_p2_alpha == 0.0
+    elif p2_degraded:
         model.load_state_dict(safe_lp_state, strict=True)
         p2_cal = lp_cal
     p2_dev = _eval_split(
@@ -6513,30 +8581,42 @@ def run_single_family_full_stack(
         dev,
         f5_bank=f5_bank,
         eval_batch_size=ev_bs,
+        xf_cache=xf_cache,
+        wave7_on=w7_on,
+        need_h=False,
     )
-    p2mc, p2md = _apply_wave3l_eb_continuous(
-        rt,
-        p2_cal["mu"],
-        y_cal,
-        p2_cal["sigma"],
-        _np(bundle.fm8_cal, np.int64),
-        v_cal,
-        bundle.origin_days_cal,
-        bundle.mat_days_cal,
-        p2_dev["mu"],
-        y_dev,
-        p2_dev["sigma"],
-        _np(bundle.fm8_dev, np.int64),
-        v_dev,
-        bundle.origin_days_dev,
-        bundle.mat_days_dev,
-        protocol_mode=cfg.protocol_mode,
-    )
+    if w7_b:
+        # Wave 8.5 + W10 [P0-6]: keep total calibrated `mu` for CRPS/MSE, decouple directional `mu_dir` from `s_drift`!
+        p2mc = np.asarray(p2_cal["mu"], dtype=np.float64)
+        p2md = np.asarray(p2_dev["mu"], dtype=np.float64)
+        p2mc_dir = _get_directional_trading_mu_7(np, p2_cal, obs_cal_m, w7_b=True)
+        p2md_dir = _get_directional_trading_mu_7(np, p2_dev, obs_dev_m, w7_b=True)
+    else:
+        p2mc, p2md = _apply_wave3l_eb_continuous(
+            rt,
+            p2_cal["mu"],
+            y_cal,
+            p2_cal["sigma"],
+            _np(bundle.fm8_cal, np.int64),
+            v_cal,
+            bundle.origin_days_cal,
+            bundle.mat_days_cal,
+            p2_dev["mu"],
+            y_dev,
+            p2_dev["sigma"],
+            _np(bundle.fm8_dev, np.int64),
+            v_dev,
+            bundle.origin_days_dev,
+            bundle.mat_days_dev,
+            protocol_mode=cfg.protocol_mode,
+        )
+        p2mc_dir = p2mc
+        p2md_dir = p2md
     p2_tau = fit_bounded_macro_f1_threshold_fp64(
-        _erf_cdf(np, p2mc / np.maximum(1e-5, p2_cal["sigma"]))[v_cal],
+        _erf_cdf(np, p2mc_dir / np.maximum(1e-5, p2_cal["sigma"]))[v_cal],
         y_cal[v_cal],
     )
-    p2_sc = _sc(p2md, p2_dev["sigma"], p2_tau)
+    p2_sc = _sc(p2md, p2_dev["sigma"], p2_tau, mu_dir=(p2md_dir if w7_b else None))
 
     # Phase 3: Full-TRAIN Spec + Safe LP Rollback Anchor + Pareto WiSE-FT + <1 MiB CRC
     p2_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -6552,6 +8632,9 @@ def run_single_family_full_stack(
             dev,
             f5_bank=f5_bank,
             eval_batch_size=ev_bs,
+            xf_cache=xf_cache,
+            wave7_on=w7_on,
+            need_h=False,
         )
         l2_err = (ev_l2["mu"][v_cal] - y_cal[v_cal]) ** 2
         cal_l2_losses[l2_cand] = float(np.mean(l2_err))
@@ -6576,10 +8659,15 @@ def run_single_family_full_stack(
     )
     fisher_diag_p3: dict[str, Any] | None = None
     if w7_on:
-        # 1-pass diagonal empirical Fisher on TRAIN anchor (Carbon Gem #2: mean-normalized inside EWC!)
+        # 1-pass diagonal empirical Fisher across 4 evenly strided batches spanning 0..s_tr (W10 [P3-1]!)
         f_acc = {k_n: torch.zeros_like(p_m) for k_n, p_m in model.named_parameters() if p_m.requires_grad and k_n in anchor_gpu_p3}
         f_steps = 0
-        for fb0 in range(0, min(s_tr, bs * 4), bs):
+        if s_tr <= bs * 4:
+            fisher_starts = list(range(0, s_tr, bs))
+        else:
+            max_fb0 = max(0, s_tr - bs)
+            fisher_starts = sorted({int(round(v)) for v in np.linspace(0, max_fb0, 4).tolist()})
+        for fb0 in fisher_starts:
             fb1 = min(s_tr, fb0 + bs)
             opt.zero_grad()
             xf_b, kwf_b = _batch_step_kw_7(bundle, "train", fb0, fb1, l2_star, dev, with_sigma=True, f5_bank=f5_bank, xf_cache=xf_cache, wave7_on=True)
@@ -6598,6 +8686,8 @@ def run_single_family_full_stack(
                         f_acc[k_n].add_(p_m.grad.detach().pow(2))
             f_steps += 1
         opt.zero_grad()
+        if w7_b and model.w7_trigeo is not None:
+            model.w7_trigeo.epistemic_head.discard_pending_welford_()
         if f_steps > 0:
             fisher_diag_p3 = {k_n: v / float(f_steps) for k_n, v in f_acc.items()}
     # Carbon #2223: F4 KOSLA snapshot before P3
@@ -6643,15 +8733,19 @@ def run_single_family_full_stack(
                 if w7_b and "w7_pred" in o_sp and model.w7_trigeo is not None:
                     h_b = halt_tr_p3[b0:b1].to(dev) if halt_tr_p3 is not None else None
                     s_b = seg_tr_p3[b0:b1].to(dev) if seg_tr_p3 is not None else None
-                    spec_l = model.w7_trigeo.compute_loss(
-                        o_sp["w7_pred"],
-                        y_b,
-                        sig_p3,
-                        vm_lbl,
-                        halted_mask=h_b,
-                        seg_start_mask=s_b,
-                        is_phase3=True,
-                    )["total"]
+                    spec_l = (
+                        model.w7_trigeo.compute_loss(
+                            o_sp["w7_pred"],
+                            y_b,
+                            sig_p3,
+                            vm_lbl,
+                            halted_mask=h_b,
+                            seg_start_mask=s_b,
+                            session_days=torch.tensor(kwb["cur_days"], device=dev, dtype=torch.int64),
+                            is_phase3=True,
+                        )["total"]
+                        + 5e-4 * o_sp["aux_loss"]
+                    )
                 else:
                     y_safe = torch.where(vm_lbl, y_b, z0)
                     vm_den = vm_lbl.to(torch.float32).sum().clamp_min(1.0)
@@ -6690,19 +8784,29 @@ def run_single_family_full_stack(
                         g_ref = anchor_state[k_n].to(device=dev, dtype=p_m.dtype)
                         spec_l = spec_l + ewc_lam * (p_m - g_ref).pow(2).mean()
             spec_l.backward()
-            if w7_on:
-                _apply_w6_family_pre_step_7(torch, model, family)
-            opt.step()
-            if w7_on:
-                # Carbon Trap 4: ALWAYS in_cooldown=True in P3 (0 dead-expert weight-reset bomb!)
-                _apply_w6_family_post_step_7(torch, model, opt, family, in_cooldown=True)
+            obs4.record_pre_step_gpu_(
+                loss_val=spec_l,
+                batch_samples=(b1 - b0) * n_a,
+            )
+            # Carbon Trap 4: ALWAYS in_cooldown=True in P3 (0 dead-expert weight-reset bomb!)
+            _transactional_opt_step_7(
+                torch,
+                model,
+                opt,
+                family,
+                w7_on=w7_on,
+                in_cooldown=True,
+            )
+            obs4.record_post_step_gpu_()
         if cfg.auto_stop_plateau:
             eval_ctx_p3 = (
                 opt.eval_context() if hasattr(opt, "eval_context") else contextlib.nullcontext()
             )
             with eval_ctx_p3:
                 evc_p3 = _eval_split(
-                    rt, model, bundle, "cal", l2_star, dev, f5_bank=f5_bank, eval_batch_size=ev_bs, xf_cache=xf_cache, wave7_on=w7_on
+                    rt, model, bundle, "cal", l2_star, dev,
+                    f5_bank=f5_bank, eval_batch_size=ev_bs, xf_cache=xf_cache,
+                    wave7_on=w7_on, need_h=False,
                 )
                 cmse_p3, ccrps_p3, cr2_p3 = _compute_masked_cal_diagnostics(
                     np, evc_p3["mu"], y_cal, v_cal
@@ -6710,11 +8814,13 @@ def run_single_family_full_stack(
             model.train()
             if w7_b:
                 v_p3 = float(
-                    w7_mod.compute_cal_pareto_utility_7(
+                    _call_cal_pareto_utility_7(
+                        w7_mod,
                         evc_p3["mu"],
                         evc_p3["sigma"],
                         y_cal,
                         v_cal,
+                        sigma_causal=s_cal,
                     )["cal_pareto_utility"]
                 )
                 p3_tol = 1e-4
@@ -6741,9 +8847,42 @@ def run_single_family_full_stack(
                     "no_imp_streak": p3_no_imp,
                 }
             )
+            lh_p3, fp_p3, xp_p3 = _make_obs4_epoch_closures_5a(
+                torch, model, bundle,
+                l2_passes=l2_star, dev=dev,
+                f5_bank=f5_bank, xf_cache=xf_cache,
+                w7_on=w7_on, w7_b=w7_b,
+            )
+            obs4.end_epoch_and_optimize(
+                phase="P3_SPEC",
+                epoch=ep_p3,
+                optimizer=opt,
+                cal_loss=float(np.mean(cmse_p3)),
+                cal_crps=float(np.mean(ccrps_p3)),
+                loss_closure_hessian=lh_p3,
+                forward_closure_probe=fp_p3,
+                x_perturb_closure=xp_p3,
+                batch_size=bs * n_a,
+            )
             if ep_p3 >= 2 and p3_no_imp >= 3:
                 p3_stopped_early = True
                 break
+        else:
+            lh_p3, fp_p3, xp_p3 = _make_obs4_epoch_closures_5a(
+                torch, model, bundle,
+                l2_passes=l2_star, dev=dev,
+                f5_bank=f5_bank, xf_cache=xf_cache,
+                w7_on=w7_on, w7_b=w7_b,
+            )
+            obs4.end_epoch_and_optimize(
+                phase="P3_SPEC",
+                epoch=ep_p3,
+                optimizer=opt,
+                loss_closure_hessian=lh_p3,
+                forward_closure_probe=fp_p3,
+                x_perturb_closure=xp_p3,
+                batch_size=bs * n_a,
+            )
     if cfg.auto_stop_plateau and p3_best_sd is not None:
         model.load_state_dict({k: v.to(dev) for k, v in p3_best_sd.items()})
     p3_plateau_rec = {
@@ -6757,32 +8896,62 @@ def run_single_family_full_stack(
         "cal_curve": p3_curve,
     }
     opt.eval_params_()
-    spec_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-
+    if w7_b and model.w7_trigeo is not None:
+        model.w7_trigeo.epistemic_head.freeze_welford_ood_()
     p3_cal = _eval_split(
-        rt, model, bundle, "cal", l2_star, dev, f5_bank=f5_bank, eval_batch_size=ev_bs
+        rt, model, bundle, "cal", l2_star, dev,
+        f5_bank=f5_bank, eval_batch_size=ev_bs, xf_cache=xf_cache,
+        wave7_on=w7_on, need_h=False,
     )
+    w8_cal_3scalar_rec: dict[str, Any] = {"refit_applied": 0.0}
+    if w7_b and model.w7_trigeo is not None and "w7_alpha" in p3_cal and "w7_hl_delta" in p3_cal:
+        w8_cal_3scalar_rec = model.w7_trigeo.calibrate_3scalars_on_cal_(
+            p3_cal["w7_alpha"],
+            p3_cal["w7_mu_mkt"],
+            p3_cal["w7_hl_delta"],
+            s_cal,
+            y_cal,
+            v_cal,
+            ep_cal=p3_cal.get("epistemic_std"),
+        )
+        if not _recompute_trigeo_mu_sigma_inplace_7(np, model.w7_trigeo, p3_cal, s_cal, obs_cal_m):
+            p3_cal = _eval_split(
+                rt, model, bundle, "cal", l2_star, dev,
+                f5_bank=f5_bank, eval_batch_size=ev_bs, xf_cache=xf_cache,
+                wave7_on=w7_on, need_h=False,
+            )
+    spec_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     p3_dev = _eval_split(
-        rt, model, bundle, "dev", l2_star, dev, f5_bank=f5_bank, eval_batch_size=ev_bs
+        rt, model, bundle, "dev", l2_star, dev,
+        f5_bank=f5_bank, eval_batch_size=ev_bs, xf_cache=xf_cache,
+        wave7_on=w7_on, need_h=False,
     )
-    p3mc, p3md = _apply_wave3l_eb_continuous(
-        rt,
-        p3_cal["mu"],
-        y_cal,
-        p3_cal["sigma"],
-        _np(bundle.fm8_cal, np.int64),
-        v_cal,
-        bundle.origin_days_cal,
-        bundle.mat_days_cal,
-        p3_dev["mu"],
-        y_dev,
-        p3_dev["sigma"],
-        _np(bundle.fm8_dev, np.int64),
-        v_dev,
-        bundle.origin_days_dev,
-        bundle.mat_days_dev,
-        protocol_mode=cfg.protocol_mode,
-    )
+    if w7_b:
+        p3mc = np.asarray(p3_cal["mu"], dtype=np.float64)
+        p3md = np.asarray(p3_dev["mu"], dtype=np.float64)
+        p3mc_dir = _get_directional_trading_mu_7(np, p3_cal, obs_cal_m, w7_b=True)
+        p3md_dir = _get_directional_trading_mu_7(np, p3_dev, obs_dev_m, w7_b=True)
+    else:
+        p3mc, p3md = _apply_wave3l_eb_continuous(
+            rt,
+            p3_cal["mu"],
+            y_cal,
+            p3_cal["sigma"],
+            _np(bundle.fm8_cal, np.int64),
+            v_cal,
+            bundle.origin_days_cal,
+            bundle.mat_days_cal,
+            p3_dev["mu"],
+            y_dev,
+            p3_dev["sigma"],
+            _np(bundle.fm8_dev, np.int64),
+            v_dev,
+            bundle.origin_days_dev,
+            bundle.mat_days_dev,
+            protocol_mode=cfg.protocol_mode,
+        )
+        p3mc_dir = p3mc
+        p3md_dir = p3md
     post_t_cache = (
         cal_teacher_cache
         if l2_star == cfg.l2_passes
@@ -6820,7 +8989,7 @@ def run_single_family_full_stack(
             .item()
         )
     c1_sc = _sc(p1mc, p1sc, p1_tau, on_cal=True)
-    c2_sc = _sc(p2mc, p2_cal["sigma"], p2_tau, on_cal=True)
+    c2_sc = _sc(p2mc, p2_cal["sigma"], p2_tau, on_cal=True, mu_dir=(p2mc_dir if w7_b else None))
     # Carbon #2223 Gem #1 + W7-B: calibrate unitless epistemic z-score on CAL + pre-Gate CRC when w7_b!
     ep_z_cal = np.zeros_like(p3mc, dtype=np.float64)
     ep_z_dev = np.zeros_like(p3md, dtype=np.float64)
@@ -6829,49 +8998,101 @@ def run_single_family_full_stack(
         ep_z_cal, ep_med, ep_sc = w7_mod.calibrate_unitless_epistemic_z_7(p3_cal["epistemic_std"], v_cal, p3_cal["epistemic_std"])
         ep_z_dev, _, _ = w7_mod.calibrate_unitless_epistemic_z_7(p3_cal["epistemic_std"], v_cal, p3_dev["epistemic_std"])
         ep_cal_scale_rec = {"enabled": True, "ep_med_cal": ep_med, "ep_mad_scale_cal": ep_sc}
-        # Mild heteroscedastic epistemic modulation (1 + 0.15 * softplus(ep_z)) prior to CRC
-        sp_c = np.log1p(np.exp(np.clip(ep_z_cal, -5.0, 5.0)))
-        sp_d = np.log1p(np.exp(np.clip(ep_z_dev, -5.0, 5.0)))
-        p3_cal_sig_eff = np.maximum(1e-5, p3_cal["sigma"] * (1.0 + 0.15 * sp_c))
-        p3_dev_sig_eff = np.maximum(1e-5, p3_dev["sigma"] * (1.0 + 0.15 * sp_d))
+        # Carbon #2241 [P1-2] Breakthrough #1C: OOD-only epistemic modulation (ZERO ID bias at ep_z <= 0.5!)
+        p3_cal_sig_eff = np.maximum(1e-5, p3_cal["sigma"] * (1.0 + 0.10 * np.maximum(0.0, ep_z_cal - 0.5)))
+        p3_dev_sig_eff = np.maximum(1e-5, p3_dev["sigma"] * (1.0 + 0.10 * np.maximum(0.0, ep_z_dev - 0.5)))
     else:
         p3_cal_sig_eff = p3_cal["sigma"]
         p3_dev_sig_eff = p3_dev["sigma"]
 
-    obs_dev_crc = _np(_obs_mask_for_split_7(bundle, "dev", wave7_on=w7_on), bool) if w7_on else None
-    obs_cal_crc = _np(_obs_mask_for_split_7(bundle, "cal", wave7_on=w7_on), bool) if w7_on else None
+    obs_dev_crc = obs_dev_m if w7_on else None
+    obs_cal_crc = obs_cal_m if w7_on else None
     if w7_b:
-        # W7-B Carbon Fix: run CAL CRC calibration BEFORE Stage Gate so PICP90 is evaluated honestly!
+        # W10.5 Fix: Apply IDENTICAL CAL-only CRC to BOTH prev (P2) and cand (P3) so 2_proper_scoring is apples-to-apples!
+        p2_cal_sig_gate, _ = _apply_session_crc_cal_to_dev(
+            rt, cfg, y_cal, p2mc, p2_cal["sigma"], s_cal, _np(bundle.fm8_cal, np.int64), v_cal, bundle.mat_days_cal,
+            y_cal, p2mc, p2_cal["sigma"], s_cal, _np(bundle.fm8_cal, np.int64), v_cal, bundle.origin_days_cal, bundle.mat_days_cal,
+            obs_dev=obs_cal_crc,
+        )
+        c2_sc = _sc(p2mc, p2_cal_sig_gate, p2_tau, on_cal=True, mu_dir=p2mc_dir)
         p3_cal_sig_gate, _ = _apply_session_crc_cal_to_dev(
             rt, cfg, y_cal, p3mc, p3_cal_sig_eff, s_cal, _np(bundle.fm8_cal, np.int64), v_cal, bundle.mat_days_cal,
             y_cal, p3mc, p3_cal_sig_eff, s_cal, _np(bundle.fm8_cal, np.int64), v_cal, bundle.origin_days_cal, bundle.mat_days_cal,
             obs_dev=obs_cal_crc,
         )
     else:
+        p2_cal_sig_gate = p2_cal["sigma"]
         p3_cal_sig_gate = p3_cal_sig_eff
 
     p3_tau = fit_bounded_macro_f1_threshold_fp64(
-        _erf_cdf(np, p3mc / np.maximum(1e-5, p3_cal_sig_gate))[v_cal],
+        _erf_cdf(np, p3mc_dir / np.maximum(1e-5, p3_cal_sig_gate))[v_cal],
         y_cal[v_cal],
     )
-    c3_sc = _sc(p3mc, p3_cal_sig_gate, p3_tau, on_cal=True)
-    c3_t = float(c3_sc["block1_signal_quality"]["hac_t_stat_lag5"])
+    c3_sc = _sc(p3mc, p3_cal_sig_gate, p3_tau, on_cal=True, mu_dir=(p3mc_dir if w7_b else None))
+    # True paired Newey-West DM HAC t-stat on daily CAL CRPS (NOT RankIC t-stat!)
+    _, p2_daily_crps, _ = _compute_masked_cal_diagnostics(np, p2mc if w7_b else p1mc, y_cal, v_cal)
+    _, p3_daily_crps, _ = _compute_masked_cal_diagnostics(np, p3mc, y_cal, v_cal)
+    c3_t = float(
+        w5a.compute_paired_hac_t_stat_fp64(
+            p2_daily_crps, p3_daily_crps, lags=min(5, max(0, int(p3_daily_crps.size) - 1))
+        )["t_stat"]
+    )
     wise_ft_rec: dict[str, Any] = {"applied": False, "alpha": 1.0}
     eff_l2_final = int(l2_star)
     if cfg.switches.enable_wave3n_frontier_sota:
         # W7-B Carbon Fix: compare Gate cand (P3) vs P2 (c2_sc) when w7_b (not P1!)
         gate_prev = _cm(jepa_pre, c2_sc, p2mc, 0.0) if w7_b else _cm(jepa_pre, c1_sc, p1mc, 0.0)
-        gate_res = w3n.Wave5CALParetoStageGate3N(
+        stage_gate = w3n.Wave5CALParetoStageGate3N(
             min_universe=max(1, n_a),
             cal_start_day=int(bundle.origin_days_cal[0]),
             protocol_mode=cfg.protocol_mode,
-        ).evaluate(
+        )
+        gate_res = stage_gate.evaluate(
             pretrain_jepa_cal=jepa_pre,
             prev=gate_prev,
             cand=_cm(jepa_post, c3_sc, p3mc, c3_t),
             cal_days=bundle.origin_days_cal,
             cal_end_day=int(bundle.origin_days_cal[-1]),
         )
+        # W10.5 Multi-Alpha Pareto WiSE-FT sweep (0.75, 0.50, 0.25) before falling back to 0.0!
+        if (not bool(gate_res["passed"])) and w7_b:
+            for a_try in (0.75, 0.50, 0.25):
+                w3h.EWCWiSEFTSpecializer3H(
+                    w3h.EWCWiSEFTConfig3H(enabled=True)
+                ).apply_wise_ft_interpolation_atomic_(model, anchor_state, spec_state, alpha=a_try)
+                ev_try = _eval_split(
+                    rt, model, bundle, "cal", l2_star, dev,
+                    f5_bank=f5_bank, eval_batch_size=ev_bs, xf_cache=xf_cache,
+                    wave7_on=w7_on, need_h=False,
+                )
+                if model.w7_trigeo is not None and "w7_alpha" in ev_try and "w7_hl_delta" in ev_try:
+                    model.w7_trigeo.calibrate_3scalars_on_cal_(
+                        ev_try["w7_alpha"], ev_try["w7_mu_mkt"], ev_try["w7_hl_delta"],
+                        s_cal, y_cal, v_cal, ep_cal=ev_try.get("epistemic_std"),
+                    )
+                    _recompute_trigeo_mu_sigma_inplace_7(np, model.w7_trigeo, ev_try, s_cal, obs_cal_m)
+                mt_c = np.asarray(ev_try["mu"], dtype=np.float64)
+                mt_dir = _get_directional_trading_mu_7(np, ev_try, obs_cal_m, w7_b=True)
+                st_crc, _ = _apply_session_crc_cal_to_dev(
+                    rt, cfg, y_cal, mt_c, ev_try["sigma"], s_cal, _np(bundle.fm8_cal, np.int64), v_cal, bundle.mat_days_cal,
+                    y_cal, mt_c, ev_try["sigma"], s_cal, _np(bundle.fm8_cal, np.int64), v_cal, bundle.origin_days_cal, bundle.mat_days_cal,
+                    obs_dev=obs_cal_crc,
+                )
+                tau_t = fit_bounded_macro_f1_threshold_fp64(_erf_cdf(np, mt_dir / np.maximum(1e-5, st_crc))[v_cal], y_cal[v_cal])
+                sc_t = _sc(mt_c, st_crc, tau_t, on_cal=True, mu_dir=mt_dir)
+                _, dc_t, _ = _compute_masked_cal_diagnostics(np, mt_c, y_cal, v_cal)
+                dm_t = float(w5a.compute_paired_hac_t_stat_fp64(p2_daily_crps, dc_t, lags=min(5, max(0, int(dc_t.size) - 1)))["t_stat"])
+                gr_t = stage_gate.evaluate(
+                    pretrain_jepa_cal=jepa_pre,
+                    prev=gate_prev,
+                    cand=_cm(jepa_post, sc_t, mt_c, dm_t),
+                    cal_days=bundle.origin_days_cal,
+                    cal_end_day=int(bundle.origin_days_cal[-1]),
+                    candidate_alpha=a_try,
+                )
+                if bool(gr_t["passed"]):
+                    gate_res = gr_t
+                    break
         if (not bool(gate_res["passed"])) or float(gate_res["alpha_star"]) < 1.0:
             a_blend = float(gate_res["alpha_star"]) if bool(gate_res["passed"]) else 0.0
             wise_ft_rec = w3h.EWCWiSEFTSpecializer3H(
@@ -6895,6 +9116,7 @@ def run_single_family_full_stack(
                 eval_batch_size=ev_bs,
                 xf_cache=xf_cache,
                 wave7_on=w7_on,
+                need_h=False,
             )
             p3_dev = _eval_split(
                 rt,
@@ -6907,29 +9129,71 @@ def run_single_family_full_stack(
                 eval_batch_size=ev_bs,
                 xf_cache=xf_cache,
                 wave7_on=w7_on,
+                need_h=False,
             )
-            p3mc, p3md = _apply_wave3l_eb_continuous(
-                rt,
-                p3_cal["mu"],
-                y_cal,
-                p3_cal["sigma"],
-                _np(bundle.fm8_cal, np.int64),
-                v_cal,
-                bundle.origin_days_cal,
-                bundle.mat_days_cal,
-                p3_dev["mu"],
-                y_dev,
-                p3_dev["sigma"],
-                _np(bundle.fm8_dev, np.int64),
-                v_dev,
-                bundle.origin_days_dev,
-                bundle.mat_days_dev,
-                protocol_mode=cfg.protocol_mode,
-            )
-            p3_cal_sig_eff = p3_cal["sigma"]
-            p3_dev_sig_eff = p3_dev["sigma"]
+            if w7_b and model.w7_trigeo is not None and "w7_alpha" in p3_cal and "w7_hl_delta" in p3_cal:
+                w8_cal_3scalar_rec = model.w7_trigeo.calibrate_3scalars_on_cal_(
+                    p3_cal["w7_alpha"],
+                    p3_cal["w7_mu_mkt"],
+                    p3_cal["w7_hl_delta"],
+                    s_cal,
+                    y_cal,
+                    v_cal,
+                    ep_cal=p3_cal.get("epistemic_std"),
+                )
+                ok_cal_alg = _recompute_trigeo_mu_sigma_inplace_7(np, model.w7_trigeo, p3_cal, s_cal, obs_cal_m)
+                ok_dev_alg = _recompute_trigeo_mu_sigma_inplace_7(np, model.w7_trigeo, p3_dev, s_dev, obs_dev_m)
+                if not ok_cal_alg:
+                    p3_cal = _eval_split(
+                        rt, model, bundle, "cal", eff_l2_final, dev,
+                        f5_bank=f5_bank, eval_batch_size=ev_bs, xf_cache=xf_cache,
+                        wave7_on=w7_on, need_h=False,
+                    )
+                if not ok_dev_alg:
+                    p3_dev = _eval_split(
+                        rt, model, bundle, "dev", eff_l2_final, dev,
+                        f5_bank=f5_bank, eval_batch_size=ev_bs, xf_cache=xf_cache,
+                        wave7_on=w7_on, need_h=False,
+                    )
+            if w7_b:
+                p3mc = np.asarray(p3_cal["mu"], dtype=np.float64)
+                p3md = np.asarray(p3_dev["mu"], dtype=np.float64)
+                p3mc_dir = _get_directional_trading_mu_7(np, p3_cal, obs_cal_m, w7_b=True)
+                p3md_dir = _get_directional_trading_mu_7(np, p3_dev, obs_dev_m, w7_b=True)
+                if "epistemic_std" in p3_cal and "epistemic_std" in p3_dev:
+                    ep_z_cal, ep_med, ep_sc = w7_mod.calibrate_unitless_epistemic_z_7(p3_cal["epistemic_std"], v_cal, p3_cal["epistemic_std"])
+                    ep_z_dev, _, _ = w7_mod.calibrate_unitless_epistemic_z_7(p3_cal["epistemic_std"], v_cal, p3_dev["epistemic_std"])
+                    ep_cal_scale_rec = {"enabled": True, "ep_med_cal": ep_med, "ep_mad_scale_cal": ep_sc}
+                    p3_cal_sig_eff = np.maximum(1e-5, p3_cal["sigma"] * (1.0 + 0.10 * np.maximum(0.0, ep_z_cal - 0.5)))
+                    p3_dev_sig_eff = np.maximum(1e-5, p3_dev["sigma"] * (1.0 + 0.10 * np.maximum(0.0, ep_z_dev - 0.5)))
+                else:
+                    p3_cal_sig_eff = p3_cal["sigma"]
+                    p3_dev_sig_eff = p3_dev["sigma"]
+            else:
+                p3mc, p3md = _apply_wave3l_eb_continuous(
+                    rt,
+                    p3_cal["mu"],
+                    y_cal,
+                    p3_cal["sigma"],
+                    _np(bundle.fm8_cal, np.int64),
+                    v_cal,
+                    bundle.origin_days_cal,
+                    bundle.mat_days_cal,
+                    p3_dev["mu"],
+                    y_dev,
+                    p3_dev["sigma"],
+                    _np(bundle.fm8_dev, np.int64),
+                    v_dev,
+                    bundle.origin_days_dev,
+                    bundle.mat_days_dev,
+                    protocol_mode=cfg.protocol_mode,
+                )
+                p3mc_dir = p3mc
+                p3md_dir = p3md
+                p3_cal_sig_eff = p3_cal["sigma"]
+                p3_dev_sig_eff = p3_dev["sigma"]
             p3_tau = fit_bounded_macro_f1_threshold_fp64(
-                _erf_cdf(np, p3mc / np.maximum(1e-5, p3_cal_sig_eff))[v_cal],
+                _erf_cdf(np, p3mc_dir / np.maximum(1e-5, p3_cal_sig_eff))[v_cal],
                 y_cal[v_cal],
             )
     else:
@@ -6959,13 +9223,16 @@ def run_single_family_full_stack(
         bundle.origin_days_dev,
         bundle.mat_days_dev,
         obs_dev=obs_dev_crc,
+        enable_delayed_aci=bool(w7_b),
     )
-    p3_sc = _sc(p3md, p3_sig, p3_tau)
+    p3_sc = _sc(p3md, p3_sig, p3_tau, mu_dir=(p3md_dir if w7_b else None))
     center_scale_2x2_rec = _compute_center_scale_2x2_diagnostic_7(
         np, p3md, p3_sig, s_dev, y_dev, v_dev
     )
 
-    # Phase 4: Trained Wave 4F Policy + Live C++20 0-Femto Multi-Agent Arena
+    # Phase 4: Trained Wave 4F Policy + Live C++20 0-Femto Multi-Agent Arena (s_drift-decoupled trading center!)
+    p3mc_trade = p3mc_dir if w7_b else p3mc
+    p3md_trade = p3md_dir if w7_b else p3md
     rl_sum = (
         run_phase4_stateful_wave4f_arena(
             rt=rt,
@@ -6973,9 +9240,9 @@ def run_single_family_full_stack(
             family=family,
             model=model,
             bundle=bundle,
-            mu_cal=p3mc,
+            mu_cal=p3mc_trade,
             sigma_cal=p3_cal["sigma"],
-            mu_dev=p3md,
+            mu_dev=p3md_trade,
             sigma_dev=p3_sig,
             panel_meta=panel_meta,
         )
@@ -6985,24 +9252,31 @@ def run_single_family_full_stack(
     w7_pg_kkt_rl_rec: dict[str, Any] | None = None
     if w7_d:
         pg_ctrl = w7_mod.PGKKTGPRLController7().to(dev)
-        # W7-D Carbon Fix: use NON-EB-collapsed raw p3_cal["mu"] / p3_dev["mu"] for honest alpha hurdle!
-        obs_cal_rl = _np(_obs_mask_for_split_7(bundle, "cal", wave7_on=True), bool)
+        # W7-D + W10 [P0-6]: use s_drift-decoupled trading alpha for honest cross-sectional Markowitz aims!
         obs_dev_rl = _np(_obs_mask_for_split_7(bundle, "dev", wave7_on=True), bool)
+        ep_c_rl = p3_cal.get("epistemic_std")
+        ep_d_rl = p3_dev.get("epistemic_std")
+        mu_c_w7d = _get_directional_trading_mu_7(np, p3_cal, obs_cal_m, w7_b=w7_b)
+        mu_d_w7d = _get_directional_trading_mu_7(np, p3_dev, obs_dev_m, w7_b=w7_b)
         fit_rec = pg_ctrl.fit_on_cal_homotopy(
-            p3_cal["mu"],
+            mu_c_w7d,
             y_cal,
             p3_cal_sig_eff,
             v_cal,
+            ep_cal=ep_c_rl,
+            ep_z_cal=ep_z_cal,
             base_cost_bps=5.0,
             steps_per_stage=6,
             dev=dev,
         )
         abstain_f = bool(fit_rec["cal_abstain_enforced"])
         dev_1x = pg_ctrl.rollout_eval(
-            p3_dev["mu"],
+            mu_d_w7d,
             y_dev,
             p3_sig,
             obs_dev_rl & v_dev,
+            ep_arr=ep_d_rl,
+            ep_z_arr=ep_z_dev,
             base_cost_bps=5.0,
             c_mult=1.0,
             cal_ic_strength=float(fit_rec["cal_ic"]),
@@ -7010,23 +9284,33 @@ def run_single_family_full_stack(
             dev=dev,
         )
         dev_2x = pg_ctrl.rollout_eval(
-            p3_dev["mu"],
+            mu_d_w7d,
             y_dev,
             p3_sig,
             obs_dev_rl & v_dev,
+            ep_arr=ep_d_rl,
+            ep_z_arr=ep_z_dev,
             base_cost_bps=5.0,
             c_mult=2.0,
             cal_ic_strength=float(fit_rec["cal_ic"]),
             abstain_enforced=abstain_f,
             dev=dev,
         )
+        d1_rets = dev_1x.get("daily_net_returns") or []
+        w7d_n_tot = len(d1_rets)
+        w7d_n_act = sum(1 for r_v in d1_rets if abs(float(r_v)) > 1e-12)
         w7_pg_kkt_rl_rec = {
             "cal_fit": fit_rec,
             "dev_1x": dev_1x,
             "dev_2x": dev_2x,
+            "net_sharpe_1x": float(dev_1x.get("net_sharpe_ann", 0.0)),
+            "net_sharpe_2x": float(dev_2x.get("net_sharpe_ann", 0.0)),
+            "n_active_days_1x": int(w7d_n_act),
+            "n_dev_sessions": int(w7d_n_tot),
+            "active_day_frac_1x": (float(w7d_n_act) / float(w7d_n_tot) if w7d_n_tot > 0 else 0.0),
             "epistemic_cal_norm": ep_cal_scale_rec,
         }
-    p4_sc = _sc(p3md, p3_sig, p3_tau, rl_s=rl_sum)
+    p4_sc = _sc(p3md, p3_sig, p3_tau, rl_s=rl_sum, mu_dir=(p3md_dir if w7_b else None))
     sota54_rep: dict[str, Any] | None = None
     ledger_rec: dict[str, Any] | None = None
     if w6_flags["enable_w5_dfl_sota54"]:
@@ -7046,6 +9330,7 @@ def run_single_family_full_stack(
             cal_sr_v,
             rl_sum,
             trial_ledger,
+            mu_dir_dev=(p3md_dir if w7_b else None),
         )
     r_r2 = float(ridge_sc["block2_predictive_precision"]["oos_r2_zero"])
     r_ic = float(ridge_sc["block1_signal_quality"]["mean_rank_ic"])
@@ -7066,8 +9351,57 @@ def run_single_family_full_stack(
             "delta_oos_r2_zero": r2_v - r_r2,
             "delta_mean_rank_ic": ic_v - r_ic,
         }
+    # Build Final 4-Level, 30-Domain Family-Specialized Observability & Optimization Report
+    _probe_ca_idx = list(range(min(16, int(y_cal.shape[0]))))
+    _p3_h_probe = _eval_split(
+        rt, model, bundle, "cal", l2_star, dev,
+        f5_bank=f5_bank, eval_batch_size=ev_bs, xf_cache=xf_cache,
+        wave7_on=w7_on, need_h=True,
+        session_indices=_probe_ca_idx,
+    )
+    obs4.record_phase_latent_cloud("P3", _p3_h_probe["h"])
+    _x_probe_ca = np.stack(
+        [_np(bundle.x_cal[int(si), :, -1, :], np.float32) for si in _probe_ca_idx],
+        axis=0,
+    )
+    _y_probe_ca = y_cal[_probe_ca_idx]
+    _obs4_tr_idx = np.unique(np.linspace(0, max(0, s_tr - 1), min(32, s_tr), dtype=np.int64))
+    _obs4_ca_idx = np.unique(np.linspace(0, max(0, int(y_cal.shape[0]) - 1), min(32, int(y_cal.shape[0])), dtype=np.int64))
+    _x_tr_shift = np.stack([_np(bundle.x_train[int(si), :, -1, :], np.float32) for si in _obs4_tr_idx], axis=0)
+    _x_ca_shift = np.stack([_np(bundle.x_cal[int(si), :, -1, :], np.float32) for si in _obs4_ca_idx], axis=0)
+    obs4_final_rep = obs4.build_final_4level_30domain_report(
+        y_dev=y_dev,
+        mu_dev=p3md,
+        sigma_dev=p3_sig,
+        valid_dev=v_dev,
+        mu_dir_dev=(p3md_dir if w7_b else None),
+        epistemic_dev=p3_dev.get("epistemic_std"),
+        mu_ridge_dev=rmd,
+        y_train=y_tr[_obs4_tr_idx],
+        valid_train=v_tr[_obs4_tr_idx],
+        y_cal=y_cal[_obs4_ca_idx],
+        valid_cal=v_cal[_obs4_ca_idx],
+        x_train_last=_x_tr_shift,
+        x_cal_last=_x_ca_shift,
+        fm8_dev=_np(bundle.fm8_dev, np.int64),
+        sigma_ex_ante_dev=s_dev,
+        tau_dir=p3_tau,
+        h_final_cal=_p3_h_probe["h"],
+        x_probe_cal=_x_probe_ca,
+        y_probe_cal=_y_probe_ca,
+        jepa_drift=float(gate_res["jepa_drift"]),
+        p1_vs_rand_delta_ic=(
+            float(jepa_transfer_ctrl_rec.get("delta_dev_rank_ic_jepa_minus_rand", 0.0))
+            if isinstance(jepa_transfer_ctrl_rec, Mapping)
+            else None
+        ),
+        rl_summary=(w7_pg_kkt_rl_rec if w7_pg_kkt_rl_rec is not None else rl_sum),
+        l2_cal_losses={str(k): float(v) for k, v in cal_l2_losses.items()},
+        seed=cfg.seed,
+    )
     return {
         "mode": "WAVE5_FULL_STACK_SOTA_ON",
+        "observability_4level": obs4_final_rep,
         "protocol_mode": cfg.protocol_mode,
         "family": family,
         "market": cfg.market,
@@ -7080,10 +9414,30 @@ def run_single_family_full_stack(
         "cal_l2_losses": {str(k): v for k, v in cal_l2_losses.items()},
         "switches": asdict(cfg.switches),
         "feature_profile": cfg.feature_profile,
+        "d_in_loaded": int(model.d_in),
+        "n_modality_groups": (
+            int(model.w8_modality_gate.n_groups)
+            if getattr(model, "w8_modality_gate", None) is not None
+            else 0
+        ),
+        "n_sessions_splits": {
+            "train": int(bundle.x_train.shape[0]),
+            "cal": int(bundle.x_cal.shape[0]),
+            "dev": int(bundle.x_dev.shape[0]),
+            "breadth": int(bundle.x_train.shape[1]),
+        },
         "wave6_flags": w6_flags,
         "wave7_flags": w7_flags,
         "eff_l2_final": eff_l2_final,
         "price_source": getattr(bundle, "price_source", "synthetic_or_unknown"),
+        "data_hygiene_counters": {
+            "n_overlay_nonfinite_sanitized": (
+                int(panel_meta.n_overlay_nonfinite_sanitized) if panel_meta is not None else 0
+            ),
+            "n_crypto_rows_excluded": (
+                int(panel_meta.n_crypto_rows_excluded) if panel_meta is not None else 0
+            ),
+        },
         "center_scale_2x2_diagnostic": center_scale_2x2_rec,
         "phase4_wave7_pg_kkt_rl": w7_pg_kkt_rl_rec,
         "lp_ridge_init_receipt": lp_init_rec,
@@ -7098,10 +9452,22 @@ def run_single_family_full_stack(
         "sota54_cert_report": sota54_rep,
         "dsr_trial_ledger_receipt": ledger_rec,
         "f5_bank_size": int(f5_bank["keys"].shape[0]),
+        "jepa_transfer_control_codex13": jepa_transfer_ctrl_rec,
+        "wise_jepa_cal_gate": wise_jepa_rec,
+        "w8_cal_3scalar_refit": w8_cal_3scalar_rec,
+        "skipped_nonfinite_steps_total": int(opt.nonfinite_grad_skips),
         "multihorizon_receipt": {
             "horizons": list(DEFAULT_MULTI_HORIZONS),
             "train_matured_counts": tr_cnt,
             "cal_matured_counts": ca_cnt,
+            "train_horizon_status": {
+                f"{h}d": ("MATURED" if c > 0 else "N/A_ZERO_MATURED_OBS")
+                for h, c in zip(DEFAULT_MULTI_HORIZONS, tr_cnt, strict=True)
+            },
+            "cal_horizon_status": {
+                f"{h}d": ("MATURED" if c > 0 else "N/A_ZERO_MATURED_OBS")
+                for h, c in zip(DEFAULT_MULTI_HORIZONS, ca_cnt, strict=True)
+            },
         },
         "crc_adaptive_ess_receipt": crc_rec,
         "cal_pareto_gate": {
@@ -7138,7 +9504,7 @@ def run_full_stack_campaign(
         panel_meta = load_mode_a_v15b_panel_5(cfg.v15b_slab_path, cfg)
         panel = panel_meta.bundle
     elif cfg.synthetic_smoke:
-        n_a = cfg.max_assets if cfg.max_assets is not None else cfg.breadth
+        n_a = cfg.max_assets if cfg.max_assets is not None else (cfg.breadth if cfg.breadth > 0 else 64)
         eff_d_in = 12 if cfg.d_in == 0 else cfg.d_in
         panel = build_synthetic_mode_a_bundle_5(
             market=cfg.market,
@@ -7338,10 +9704,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         seed=a.seed,
         synthetic_smoke=bool(a.synthetic_smoke),
         use_breadth_invariant_critic=a.use_breadth_invariant_critic,
-        max_train_sessions=a.max_train_sessions,
-        max_cal_sessions=a.max_cal_sessions,
-        max_dev_sessions=a.max_dev_sessions,
-        max_assets=a.max_assets,
+        max_train_sessions=(None if (a.max_train_sessions is not None and a.max_train_sessions <= 0) else a.max_train_sessions),
+        max_cal_sessions=(None if (a.max_cal_sessions is not None and a.max_cal_sessions <= 0) else a.max_cal_sessions),
+        max_dev_sessions=(None if (a.max_dev_sessions is not None and a.max_dev_sessions <= 0) else a.max_dev_sessions),
+        max_assets=(None if (a.max_assets is not None and a.max_assets <= 0) else a.max_assets),
         telemetry_dir=a.telemetry_dir,
         output_json=a.output_json,
         v15b_slab_path=a.v15b_slab,

@@ -1543,3 +1543,66 @@ Todos los resultados siguientes provienen directamente de los reportes JSON `54/
 - **Reserva `Mode B (2024+)`:** sigue **100 % sellada (`0` filas leídas)**.
 - **`[PENDIENTE]` para la siguiente ventana multi-hora de producción:** al priorizar convergencia real sin recortes (`techo 100 épocas`, donde una sola familia completa a `D=512, L=6, N=192` requiere `~35–75 min` según arquitectura), quedan pendientes de cerrar en una ventana dedicada más larga (`~6–10 h` continuas) los reportes JSON completos `D=512` de `F2..F5` en `DS1` y `F1..F5` en `DS2`, junto con la matriz pareada de ablaciones (`SIN Ola 6`, `SIN JEPA/Wave3M`, `L//2 = 2 vs 3`, `SIN W4-Family` y `SIN RL 4F`) tanto en escala grande como en `<1B`.
 
+---
+
+## Capítulo 16 — Auditoría Hostil `W10 / W10.5`, Eliminación de Defectos `P0–P3`, Corrección `0-5D` en `F3` y Sistema Integral de Observabilidad 4 Niveles / 30 Dominios con Optimización en Lazo Cerrado (`2026-12-18`)
+
+### 16.1 Diagnóstico desde Primeros Principios sobre la Cosecha `2026-12-18` y Cierre de Defectos `P0–P3` (`W10` y `W10.5`)
+
+La auditoría forense de los `25` informes cosechados el `2026-12-18` junto con la contraauditoría línea por línea sobre los cargadores `.v15b`, las cabezas probabilísticas `TriGeo` / `HL-Gauss`, el gate de fases y el controlador `RL` reveló **siete defectos raíz reales** que fueron corregidos *in-place* sin máscaras ni relajación de pruebas, preservando siempre **`IEEE-754 FP32/FP64` estricto** (`0` `FP16/BF16/TF32`, `0` `.ftz`/`.approx`) y el sello hermético de **`Mode B (2024+)`**:
+
+1. **Rechazo cerrado ante etiquetas ausentes (`P0`) y precios sintéticos (`P0`):** se eliminaron los fallbacks silenciosos que podían rellenar ceros válidos o fabricar objetivos desde la columna `0`, exigiendo fallo cerrado explícito (`MISSING_TARGET_RETURN_COLUMN`) y diferenciando `observed_usd` frente a reconstrucción `exp(y)` en las rutas de certificación real.
+2. **Estabilidad numérica `0` pasos omitidos en `TriGeo` y `HL-Gauss` (`P0`):** se sustituyó la parametrización inestable por regularización `L2 = 0,05` sobre `s_drift`, calibración causal de tres escalares únicamente en `CAL` y evaluación direccional coherente mediante `mu_dir_panel` en `SOTA-54` (eliminando el colapso `MCC = 0,000` previo).
+3. **Sonda lineal Ridge validada por `CAL` multi-regularización (`W10.5`):** se sustituyó la sonda Ridge de regularización fija (que disparaba explosiones de varianza `OOS R² = -13,19` en fases intermedias) por selección causal en `CAL` sobre `7` niveles de regularización, estabilizando el gate discreto `WiSE-JEPA` (`η ∈ {0,0; 1,0}`) sin interpolar nunca pesos aleatorios con pesos entrenados no lineales.
+4. **Gate de Pareto `CAL` homogéneo post-CRC + prueba `DM` pareada Newey–West HAC + barrido multi-`α` `WiSE-FT`:** ambos candidatos (`P2` y `P3`) se comparan ahora en igualdad exacta de condiciones post-CRC sobre `CAL` con barrido `(1,0; 0,75; 0,50; 0,25)`, evitando descartar falsamente mejoras reales de Fase 3.
+5. **Controlador `PG-KKT-GP-RL` (`Gârleanu–Pedersen`, `W10.5`):** se incorporó prior tranquilo (`η` piso `0,01`, persistencia `ρ_aim` ajustada únicamente en `CAL` y congelada en evaluación) preservando estrictamente la abstención en ruido blanco (`cal_ic_t < 1,5` o `net_sharpe <= 0` ⇒ rotación `0,000`).
+6. **Eliminación del cuello de botella de memoria `5D` en `F3` (`wave6_f3_scpr_loop_lpit_moe_irr_dojepa.py`, `29/29` pruebas en verde):** al pasar a `P2_SFT` con `B = 8` (y `B = 16` en `RTX PRO 6000`), el `einsum` ternario y el *gather* de *landmarks* materializaban dos tensores `5D` redundantes (`[c, T, H, R, Dh]`), superando `8,15 GiB` en `RTX 5050` y obligando a recortar *batch* en `RTX PRO 6000`. La reescritura a `StridedBatchedGEMM` estático (`chunk <= 32`, `0` sincronizaciones host, `0` tensores `5D`) con recomputación controlada (`use_reentrant=False, preserve_rng_state=False`) redujo la VRAM pico en `P2_SFT` a **`3.987 MiB`** (`< 49 %` de `8 GiB`) con paridad bit a bit de pérdida `P1_JEPA` a `16` cifras (`2,5417444767096105`) y **`0` sincronizaciones host** verificadas por `RuntimeZeroHostSyncAuditor3K`.
+7. **Liberación inmediata de `raw_x` en `.v15b` (`load_mode_a_v15b_panel_5`):** al concluir la construcción de los tensores compactos por segmento (`_CompactSegmentedSeqTensor5` / `as_strided`), la referencia intermedia se libera con recolección inmediata (`~50 %` menos pico de RAM host), permitiendo ejecutar el `100 %` de sesiones reales de `DS2` (`6.118`) y `DS1` (`25.785`) con `P = 114` y `G = 8` modalidades.
+
+### 16.2 Sistema Integral de Observabilidad 4 Niveles / 30 Dominios y Optimización en Lazo Cerrado (`Wave 5A`)
+
+Se implementó e integró *in-place* en `src/mars_titan/ops/wave5a_learning_observability_4level.py` (enlazado a `AutonomousConvergenceGovernor5A`, `ProductionTelemetryStreamer5A`, `RoleRoutedCautiousOptimizer5` y el orquestador de `4` fases) un motor determinista en **`FP32/FP64` estricto** con cero sincronizaciones CUDA en el lazo caliente (`torch._foreach_norm` / `_foreach_sub`), aislamiento exacto `0-bit` de RNG CPU+CUDA y verificación formal **`Z3` (`3/3` teoremas nuevos, `8/8` acumulados en `Wave 5A`)**:
+
+```mermaid
+flowchart LR
+    subgraph L4["Observabilidad Integral 4 Niveles (FP32/FP64 · 0 Syncs en Bucle Caliente)"]
+        N1["Nivel 1 Global\nGradientes, GSNR/GNS, Actualizaciones,\nCurvatura Hessiana HVP, Perdida, Eficiencia"]
+        N2["Nivel 2 Por Capa\nNorma gradiente/peso, Flujo,\nDesvanecimiento/Explosion, LR efectivo"]
+        N3["Nivel 3 Por Componente F1..F5\nAtencion, FFN, MoE router/entropia,\nMemorias Titans/Engram/RSM, ODE, G0..G7"]
+        N4["Nivel 4 Temporal JSONL\nTendencias por epoca, Anomalias,\nTransferencia CKA RAND->P1->P2->P3"]
+    end
+    subgraph LOOP["Optimizacion en Lazo Cerrado (Solo CAL · 0 Fuga DEV)"]
+        C1["Tope de Curvatura EoS\neta_eff < 2 / eig_max"]
+        C2["Equilibrio por Componente\nMultiplicadores LR [0,5x..2,0x]"]
+        C3["Enfriamiento WSD y Meseta\nRollback SHA-256 al mejor CAL"]
+    end
+    subgraph D30["Scorecard 30 Dominios FP64"]
+        S1["Regresion, Clasificacion, CRPS/ECE,\nIncertidumbre AURC, OOD AUROC"]
+        S2["Shift KL/JS/W1/MMD/PSI, Causalidad\nGranger/TE/IRM/CUSUM, Bootstrap/McNemar/FDR"]
+    end
+    N1 --> LOOP
+    N2 --> LOOP
+    N3 --> LOOP
+    N4 --> LOOP
+    LOOP --> D30
+```
+
+- **Cobertura completa de `30/30` dominios (`0` ceros ficticios):** incluye `44` métricas de geometría y teoría de la información (`CKA`, `SVCCA`, `PWCCA`, `RSA`, `Procrustes`, `Betti-0` MST, `TwoNN`, `Levina–Bickel`, `Marchenko–Pastur`, `MI(H;Y)`, `I(X;H)`, `Information Bottleneck`, `Fisher`, `NC1`, `Trustworthiness`, `Continuity`, `kNN` alineados fila a fila sobre las mismas `16` sesiones `CAL`), `adjusted_r2` estabilizado mediante grados de libertad efectivos `p_eff` (evitando el colapso `N_params >> N_obs`), degradación `AURC` / curva riesgo-cobertura, `OOD High-Vol AUROC`, `Shift` multivariante (`KL/JS/W1/MMD/PSI`), causalidad lag-1 (`Granger`, `TE`, `IRM`, `CUSUM`, `0` fugas futuras) e inferencia estadística (`Block-Bootstrap 95 %`, `Cohen's d`, `McNemar`, permutación y corrección `BH-FDR`).
+- **Demarcación honesta de límites físicos:** se separan explícitamente las ganancias multiplicativas comprobables en ingeniería, observabilidad, estabilidad numérica y memoria (`5×–59.000×`) del límite irreducible de Bayes impuesto por noticias futuras no observables en retornos diarios (`R²_Bayes(1d) ~ 0,0015–0,0080`), prohibiendo cualquier atajo, fuga o métrica inflada.
+
+### 16.3 Verificación Real en Silicio Blackwell (`5/5` Familias `F1..F5` · `ALL_ON_MAX` · `P = 114, G = 8` · `0` Skips · `54/54` Finitas)
+
+Las `5/5` familias completaron en procesos OS aislados sobre **`DS2` real (`P = 114, G = 8`, `N = 128`, `D = 64, L = 2, B = 8`, `ALL_ON_MAX`, `FP32` estricto, `all_ok = True`)** en la `RTX 5050` local, con **`0` pasos no finitos omitidos** y **`54/54` métricas finitas** en `5/5`:
+
+| Familia (`DS2` real · `P=114, G=8`) | Skips / `54` | `η*` JEPA | `RankIC` Ridge → Final | `CRPS` / `CRPSS` | `OOS R²` | `MCC` / `Macro-F1` | Evidencia en Lazo Cerrado / `30` Dominios (`obs4`) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **`F1`** (`HOPE + Atlas + 3-Mem`) | `0` / `54/54` | `1,00` | `+0,00972` → **`+0,02410`** (`2,48×`) | `0,011848` / **`+6,54 %`** | **`+0,000081`** | `+0,0284` / `0,5140` | `0` skips, `0` OOM, `430,5 s` |
+| **`F2`** (`Mamba-3 SO(2) + Holo`) | `0` / `54/54` | `1,00` | `+0,00972` → **`+0,01739`** (`1,79×`) | **`0,011832`** / **`+6,68 %`** | **`+0,002117`** | `+0,0206` / `0,4606` | Mayor `OOS R²` y `CRPSS` del lote, `442,4 s` |
+| **`F3`** (`SCPR-Loop + MoE · 0-5D`) | `0` / `54/54` | **`1,00`** | `-0,01502` → **`+0,02508`** | `0,011850` / **`+6,53 %`** | **`+0,000324`** | **`+0,0355`** / **`0,5174`** | **`< 4,0 GiB` VRAM** (antes OOM), `GSNR` **`4,36×`** (`0,351→1,529`), curvatura `21,18→14,40`, **`OOD AUROC = 98,40 %`**, `McNemar p = 0,0343` |
+| **`F4`** (`Unified CfC + Lie-PSGD`) | `0` / `54/54` | `0,00` | `+0,00972` → **`+0,02025`** (`2,08×`) | `0,011852` / **`+6,52 %`** | **`+0,000398`** | `+0,0226` / `0,5112` | `0` skips, `0` OOM, `2.015,4 s` |
+| **`F5`** (`TabICL + RSM + TabM`) | `0` / `54/54` | `0,00` | `-0,01502` → **`+0,02895`** (`+36,5 %` vs pre-W10.5) | `0,011843` / **`+6,59 %`** | **`+0,000037`** | `+0,0314` / `0,5153` | **`GSNR` `6,75×`** (`0,424→2,858`), curvatura **`6,75×` más plana** (`167,3→24,8`), equilibrio auto (`jepa_ssl 1,52×`, `trigeo_dist 0,52×`, `engram 0,72×`), **`OOD AUROC = 98,04 %`**, MSE **`2,62×` menor** al 20 % cobertura, `McNemar p = 0,0202`, `503,1 s` (`-18,4 %`) |
+
+- **Compuertas de ingeniería verificadas tras la última edición:** `ruff --select F,E402` (`0` errores), **`140/140` pruebas CPU en verde** (incluyendo `8/8` de observabilidad 4 niveles + propiedades y casos extremos `test_08`, `29/29` de `F3` con `0` host-syncs, `14/14` de `Wave 7`, `Wave 8`, `Wave 6 E2E` y reproductores `P0–P2`), `scripts/check_repository.py` (`0` referencias rotas) y `make docs` en verde.
+- **Lanzamiento en curso y estado de reserva:** con todo cerrado y auditado en `main`, queda preparado el lanzador de campaña completa de todas las sesiones reales de **`DS2` (`6.118`) + `DS1` (`25.785`)** con `P = 114, G = 8`, `ALL_ON_MAX` y observabilidad 4 niveles / 30 dominios en la `RTX 5050` local (`0,00 EUR/h` de gasto externo); **`Mode B (2024+)` permanece `100 %` sellado (`0` filas leídas)**.
+
+

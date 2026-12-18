@@ -14,6 +14,7 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
         "blackwell_async_concurrency",
         "blackwell_fp32_profile",
         "wave5a_autonomous_scale_trainer_and_monitor",
+        "wave5a_learning_observability_4level",
         "wave5b_unified_4phase_5family_production_trainer",
         "wave5c_gcp_credit_guard_and_fsdp2_sizer",
         "wave5d_blackwell_baremetal_zerocopy_and_profiler",

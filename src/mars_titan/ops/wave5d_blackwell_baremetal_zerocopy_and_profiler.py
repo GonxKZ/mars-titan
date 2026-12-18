@@ -1697,10 +1697,20 @@ class DoubleBufferedPinnedPrefetcher5D:
                     h_buf = self._host_slots[slot_i][k]
                     d_buf = self._dev_slots[slot_i][k]
                     if n_rows > 0:
-                        h_view = h_buf[:n_rows]
+                        # Host-side DMA write-after-read hazard fix (zero host syncs): a FRESH pinned
+                        # staging block from PyTorch's CachingHostAllocator per stage. The allocator
+                        # records a stream event for the `non_blocking` H2D read and only recycles
+                        # the block after that copy completes, so the CPU can never overwrite pinned
+                        # memory a previous in-flight DMA is still reading (the persistent host slot
+                        # was reused without any host-side ordering).
+                        h_view = (
+                            torch.empty((n_rows, *h_buf.shape[1:]), dtype=h_buf.dtype, pin_memory=True)
+                            if self._pin
+                            else h_buf[:n_rows]
+                        )
                         d_view = d_buf[:n_rows]
                         h_view.numpy()[...] = src_np
-                        d_view.copy_(h_view, non_blocking=True)
+                        d_view.copy_(h_view, non_blocking=self._pin)
                         out_slot[k] = d_view
                     else:
                         out_slot[k] = d_buf[:0]

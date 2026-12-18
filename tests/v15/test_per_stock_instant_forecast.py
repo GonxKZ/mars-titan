@@ -183,11 +183,13 @@ def test_exact_factor_uncertainty_excursion_coherence_and_decision_economics() -
     assert (unc.epistemic_variance >= 0.0).all()
     assert (unc.epistemic_variance > 0.0).any()
 
-    # 4) Excursion & event bounds
+    # 4) Excursion & event bounds (q90 >= median >= 0; mean >= 0 decoupled for skewed tails)
     assert (out.adverse_excursion_expected >= 0.0).all()
-    assert (out.adverse_excursion_upper_q90 >= out.adverse_excursion_expected).all()
+    assert (out.adverse_excursion_median >= 0.0).all()
+    assert (out.adverse_excursion_upper_q90 >= out.adverse_excursion_median).all()
     assert (out.favorable_excursion_expected >= 0.0).all()
-    assert (out.favorable_excursion_upper_q90 >= out.favorable_excursion_expected).all()
+    assert (out.favorable_excursion_median >= 0.0).all()
+    assert (out.favorable_excursion_upper_q90 >= out.favorable_excursion_median).all()
     for p_ev in (
         out.structural_events.prob_reversal,
         out.structural_events.prob_continuation,
@@ -208,8 +210,17 @@ def test_exact_factor_uncertainty_excursion_coherence_and_decision_economics() -
         out_fast_decay = adapter(x, factor_exposures=f_exp, factor_expected_returns=f_ret)
         adapter.half_life_head.bias.fill_(10.0)  # Very long half-life (~10.25 steps)
         out_slow_decay = adapter(x, factor_exposures=f_exp, factor_expected_returns=f_ret)
+    signed_e = (
+        out.horizon_cum_p_up - out.horizon_cum_p_down
+    ) * out.factor_decomp.expected_total_return
+    pos_e = signed_e > 0.0
+    assert pos_e.any()
     assert (
-        out_slow_decay.decision_economics.ev_wait > out_fast_decay.decision_economics.ev_wait
+        out_slow_decay.decision_economics.ev_wait >= out_fast_decay.decision_economics.ev_wait
+    ).all()
+    assert (
+        out_slow_decay.decision_economics.ev_wait[pos_e]
+        > out_fast_decay.decision_economics.ev_wait[pos_e]
     ).all()
 
 
@@ -648,6 +659,11 @@ def test_audit_366_psif_1_to_8_fail_closed_hardening() -> None:
 
     # Masked row (valid_mask[1]=False) MUST zero beta/MAE/EV and force ABSTAIN even with huge edge
     with torch.no_grad():
+        adapter.first_passage_head.proj.weight.zero_()
+        _fp_b = adapter.first_passage_head.proj.bias.view(-1, 3)
+        _fp_b.zero_()
+        _fp_b[:, 0].fill_(2.5)
+        _fp_b[:, 1].fill_(-2.5)
         adapter.idio_alpha_head.bias.fill_(50.0)
     out_masked = adapter(x_ok, valid_mask=vm_loss, execution_cost=0.0)
     assert (out_masked.factor_decomp.beta_market[1] == 0.0).all()

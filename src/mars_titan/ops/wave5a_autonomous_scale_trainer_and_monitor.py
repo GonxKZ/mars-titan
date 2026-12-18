@@ -43,6 +43,21 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
+from mars_titan.ops.wave5a_learning_observability_4level import (
+    ALL_30_OBSERVABILITY_DOMAINS,
+    ClosedLoopOptimizationAction5A,
+    LearningObservability4LevelConfig5A,
+    LearningObservability4LevelEngine5A,
+    classify_param_component_5a,
+    classify_param_layer_5a,
+    compute_30domain_comprehensive_scorecard_fp64,
+    compute_central_diff_hessian_diagnostics_fp32,
+    compute_representation_geometry_info_fp64,
+    inspect_family_structural_probes_5a,
+    probe_epoch_activations_and_components_5a,
+    verify_wave5a_observability_z3_theorems,
+)
+
 __all__ = [
     "FM8_LEGAL_CODES",
     "FM8_PADDING_CODE",
@@ -80,6 +95,18 @@ __all__ = [
     "validate_strict_fp_torch",
     "validate_wave5a_source_path",
     "validate_wave5a_source_paths",
+    "ALL_30_OBSERVABILITY_DOMAINS",
+    "ClosedLoopOptimizationAction5A",
+    "LearningObservability4LevelConfig5A",
+    "LearningObservability4LevelEngine5A",
+    "classify_param_component_5a",
+    "classify_param_layer_5a",
+    "compute_30domain_comprehensive_scorecard_fp64",
+    "compute_central_diff_hessian_diagnostics_fp32",
+    "compute_representation_geometry_info_fp64",
+    "inspect_family_structural_probes_5a",
+    "probe_epoch_activations_and_components_5a",
+    "verify_wave5a_observability_z3_theorems",
     "verify_wave5a_z3_theorems",
 ]
 
@@ -1182,6 +1209,7 @@ class AutonomousConvergenceGovernor5A:
         srank: float,
         dormant_pct: float,
         crps_weight: float = 0.25,
+        recommend_wsd_cooldown: bool = False,
     ) -> ConvergenceDecision5A:
         """
         Evaluates strictly CAL-only convergence signals (validating ALL Mode-A/CAL
@@ -1218,6 +1246,7 @@ class AutonomousConvergenceGovernor5A:
         sr_val = _require_finite_float(srank, "srank", min_val=0.0)
         dorm_val = _require_finite_float(dormant_pct, "dormant_pct", min_val=0.0, max_val=100.0)
         cw = _require_finite_float(crps_weight, "crps_weight", min_val=0.0)
+        rec_wsd = _require_strict_bool(recommend_wsd_cooldown, "recommend_wsd_cooldown")
 
         comp_s = loss_s + cw * crps_s
         cal_loss_mean = float(loss_s[0]) if loss_s.size == 1 else float(np.mean(loss_s))
@@ -1354,17 +1383,23 @@ class AutonomousConvergenceGovernor5A:
                 reason = f"WSD_BEMA_COOLDOWN_REMAINING({self._cooldown_remaining})"
         elif (
             self._checks >= self.cfg.min_checks_before_stop
-            and self._no_improve_streak >= self.cfg.patience
+            and (self._no_improve_streak >= self.cfg.patience or rec_wsd)
         ):
             if self.cfg.wsd_cooldown_checks > 0:
                 self._in_wsd_cooldown = True
                 self._cooldown_remaining = self.cfg.wsd_cooldown_checks
                 action = "WSD_COOLDOWN"
                 should_stop = False
-                reason = (
-                    f"HAC_PATIENCE_REACHED(streak={self._no_improve_streak}, t={hac_t:.3f}): "
-                    f"entering WSD_COOLDOWN({self.cfg.wsd_cooldown_checks})"
-                )
+                if rec_wsd and self._no_improve_streak < self.cfg.patience:
+                    reason = (
+                        f"OBS4_SHARPNESS_OR_OSCILLATION_TRIGGER(t={hac_t:.3f}): "
+                        f"entering WSD_COOLDOWN({self.cfg.wsd_cooldown_checks})"
+                    )
+                else:
+                    reason = (
+                        f"HAC_PATIENCE_REACHED(streak={self._no_improve_streak}, t={hac_t:.3f}): "
+                        f"entering WSD_COOLDOWN({self.cfg.wsd_cooldown_checks})"
+                    )
             else:
                 action = "STOP_CONVERGED"
                 should_stop = True
@@ -1562,6 +1597,7 @@ class ProductionTelemetryStreamer5A:
         epoch_day: int | None = None,
         event: str = "metric",
         extra: Mapping[str, Any] | None = None,
+        obs4_summary: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Emits one strict RFC-8259 telemetry record (fsync JSONL + atomic summary)."""
         st_i = _require_strict_int(step, "step", min_val=0)
@@ -1624,6 +1660,10 @@ class ProductionTelemetryStreamer5A:
             for k, v in extra.items():
                 if isinstance(v, (bool, int, str)) or (isinstance(v, float) and math.isfinite(v)):
                     rec[str(k)] = v
+        if obs4_summary is not None:
+            for k, v in obs4_summary.items():
+                if isinstance(v, (bool, int, str)) or (isinstance(v, float) and math.isfinite(v)):
+                    rec[f"obs4_{k}"] = v
 
         if not self.cfg.enabled:
             return rec
